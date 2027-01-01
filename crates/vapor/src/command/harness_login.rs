@@ -31,8 +31,15 @@ the link in Claude’s newest email.
 Enter that code on the sign-in page
 in your browser.";
 
+const GROK_PAGES: &str = "\
+If you see both choices, use
+“Sign in with Grok Build” for Cursor
+or work SSO and “Sign in with Grok”
+for a Grok account.
+Unified accounts can use either.";
+
 const USAGE: &str =
-    "usage: vapor harness login <claude|codex|antigravity|harness-id> [--private] [--default]";
+    "usage: vapor harness login <claude|codex|antigravity|grok|harness-id> [--private] [--default]";
 
 const ELSEWHERE: &str = "This signs in on the computer that Vapor's daemon runs on. Run it there, \
 or unset VAPOR_DAEMON_URL to use the daemon of this computer.";
@@ -72,7 +79,10 @@ pub(super) fn parse(words: impl Iterator<Item = String>) -> Result<Who, String> 
             "agy" | "antigravity" => {
                 return Err("Name the Antigravity login to use by default.".into());
             }
-            "claude" | "codex" | "opencode" | "" => {
+            name if name.is_empty()
+                || name == "opencode"
+                || ProviderKind::from_command(name).is_some() =>
+            {
                 return Err("Only Antigravity accepts --private and --default.".into());
             }
             flag if flag.starts_with('-') => {
@@ -87,13 +97,10 @@ pub(super) fn parse(words: impl Iterator<Item = String>) -> Result<Who, String> 
         });
     }
     Ok(match who.as_str() {
-        "claude" => Who::New(ProviderKind::Claude),
-        "codex" => Who::New(ProviderKind::Codex),
-        "antigravity" | "agy" => Who::New(ProviderKind::Antigravity),
         "opencode" => return Err("Run `vapor opencode login` to connect OpenCode.".into()),
         "" => return Err(format!("Name one client or one harness ID. {USAGE}")),
         flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`. {USAGE}")),
-        id => Who::Harness(id.to_owned()),
+        id => ProviderKind::from_command(id).map_or_else(|| Who::Harness(id.to_owned()), Who::New),
     })
 }
 
@@ -273,7 +280,7 @@ impl SignIn {
         tokio::task::spawn_blocking(move || place.read(&program, &home, true))
     }
 
-    /// Adds a login of Claude Code or Codex.
+    /// Adds a login in the client’s own folder or a private profile.
     async fn add(
         &mut self,
         client: ProviderKind,
@@ -407,7 +414,7 @@ impl SignIn {
         None
     }
 
-    /// Signs in again to a login of Claude Code or Codex.
+    /// Renews a saved login without changing its owner.
     async fn renew(
         &mut self,
         row: &AccountRecord,
@@ -493,10 +500,8 @@ impl SignIn {
         if logins::saved_folder(&now).is_some() {
             return Ok(now);
         }
-        let variable = match row.provider {
-            ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
-            ProviderKind::Codex => "CODEX_HOME",
-            ProviderKind::Antigravity => return Ok(now),
+        let Some(variable) = vapor_providers::installation(row.provider).profile_env else {
+            return Ok(now);
         };
         if std::env::var_os(variable).is_some_and(|dir| !dir.is_empty()) {
             return Err(unsafe_folder(
@@ -533,7 +538,27 @@ impl SignIn {
         if blocked {
             now.readiness = AccountReadiness::Ready;
         }
-        if renamed || blocked || found {
+        let mut bound = false;
+        if now.provider == ProviderKind::Grok {
+            let key = account
+                .subject
+                .as_deref()
+                .ok_or_else(|| unsafe_folder(row, "Grok did not identify this login."))?;
+            match vapor_providers::grok::binding(&now) {
+                Some(prior) if prior != key => {
+                    return Err(unsafe_folder(
+                        row,
+                        "Grok signed in to a different subscription. Sign in with the original account or add a new login.",
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    vapor_providers::grok::bind(&mut now, key);
+                    bound = true;
+                }
+            }
+        }
+        if renamed || blocked || found || bound {
             self.client.upsert_account(&now).await?;
         }
         Ok(())
@@ -550,8 +575,10 @@ impl SignIn {
         let client = name(place.client);
         if !*done {
             println!("{client} opens your browser.\nVapor never sees your password.");
-            if place.client == ProviderKind::Claude {
-                println!("{CLAUDE_PAGES}");
+            match place.client {
+                ProviderKind::Claude => println!("{CLAUDE_PAGES}"),
+                ProviderKind::Grok => println!("{GROK_PAGES}"),
+                ProviderKind::Codex | ProviderKind::Antigravity => {}
             }
             println!();
             let mut command = in_place(program, place);
@@ -564,6 +591,17 @@ impl SignIn {
                         // user can already read it in Claude's own files.
                         command.args(["--email", email]);
                     }
+                }
+                ProviderKind::Grok => {
+                    let profile = place.files(&self.home);
+                    let bin = program.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        vapor_providers::grok::version(&bin, &profile, LOGIN_STATUS_TIMEOUT)
+                    })
+                    .await
+                    .map_err(|_| "Vapor couldn't check Grok Build.".to_owned())??;
+                    // Offer both subscription pages even on a new profile with no saved choice.
+                    command.env("GROK_SIGN_IN_CHOOSER", "1").arg("login");
                 }
                 ProviderKind::Codex | ProviderKind::Antigravity => {
                     command.arg("login");
@@ -1120,7 +1158,12 @@ fn in_place(program: &Path, place: &Place) -> Command {
         (ProviderKind::Codex, Some(folder)) => {
             command.env("CODEX_HOME", folder);
         }
-        (ProviderKind::Codex, None) | (ProviderKind::Antigravity, _) => {}
+        (ProviderKind::Grok, Some(folder)) => {
+            vapor_providers::grok::set_profile(command.as_std_mut(), folder)
+        }
+        (ProviderKind::Grok, None)
+        | (ProviderKind::Codex, None)
+        | (ProviderKind::Antigravity, _) => {}
     }
     command
 }
@@ -1639,6 +1682,7 @@ esac
             ("codex", ProviderKind::Codex),
             ("antigravity", ProviderKind::Antigravity),
             ("agy", ProviderKind::Antigravity),
+            ("grok", ProviderKind::Grok),
         ] {
             assert_eq!(read(&[word]), Ok(Who::New(client)));
         }
@@ -1655,6 +1699,55 @@ esac
         ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn grok_keeps_two_teams_separate_and_discards_a_cancelled_login() {
+        alone(|home| async move {
+            use vapor_providers::grok;
+            let bin = home.0.join("bin/grok");
+            vapor_test_support::write_ready_script(
+                &bin,
+                r#"#!/bin/sh
+login="$GROK_HOME/person"
+[ "$CURSOR_CONFIG_DIR" = "$GROK_HOME/.cursor" ] || exit 8
+[ "$GROK_DISABLE_API_KEY_AUTH" = 1 ] || exit 10
+case "$*" in
+--version) echo 'grok 2.0.31 (test) [unified]' ;;
+login) [ "$GROK_SIGN_IN_CHOOSER" = 1 ] || exit 11; . "$HOME/sign-in" ;;
+"whoami --format json")
+    [ -f "$login" ] || { echo '{"status":"unauthenticated","isAuthenticated":false}'; exit 0; }
+    team=$(cat "$login")
+    printf '{"status":"authenticated","isAuthenticated":true,"userEmail":"ann@example.com","teamId":"%s"}\n' "$team" ;;
+*) exit 9 ;;
+esac
+"#,
+                0o755,
+            );
+            let new = || Who::New(ProviderKind::Grok);
+            home.person_picks(&["1", "give up", "1", "2"]);
+            assert_eq!(home.login(new(), &[]).await, Ok(0));
+            assert_eq!(home.login(new(), &[]).await, Ok(1));
+            assert_eq!(home.login(new(), &[]).await, Ok(1));
+            assert_eq!(home.login(new(), &[]).await, Ok(0));
+            let saved = home.store().snapshot().unwrap().accounts;
+            assert_eq!(saved.len(), 2);
+            assert!(saved.iter().all(|row| grok::binding(row).is_some()));
+            assert_ne!(grok::binding(&saved[0]), grok::binding(&saved[1]));
+            let folder = home.0.join(".config/vapor/profiles/grok");
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+            assert!(folder.join("1/person").is_file());
+            let first = saved
+                .iter()
+                .find(|row| grok::folder(row).unwrap() == home.0.join(".grok"))
+                .unwrap();
+            home.person_picks(&["3"]);
+            assert_ne!(
+                home.login(Who::Harness(first.id.0.clone()), &[]).await,
+                Ok(0)
+            );
+            assert_eq!(home.store().snapshot().unwrap().accounts, saved);
+        });
     }
 
     #[test]

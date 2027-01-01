@@ -74,19 +74,55 @@ pub enum ProviderKind {
     Claude,
     Codex,
     Antigravity,
+    Grok,
 }
 
 impl ProviderKind {
-    pub fn as_str(self) -> &'static str {
+    /// Subscription clients in their initial routing order. An API connection
+    /// and OpenCode cannot enter this list. [prompt.default]
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Grok];
+
+    /// Product name in setup, login instructions, and diagnostics.
+    pub const fn product_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok Build",
+        }
+    }
+
+    /// The installed executable, also the short name in settings and commands.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            other => other.as_str(),
+        }
+    }
+
+    /// Parse a stored name. Aliases belong only at the command boundary.
+    pub fn parse_str(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+
+    /// Accept both the executable and its full name in a command.
+    pub fn from_command(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.command() == name || p.as_str() == name)
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Grok => "grok",
         }
     }
 
-    /// Whether Vapor asks a session of this client on the side with `/btw`. Claude Code has the
-    /// command, but its panel holds the keyboard until the person closes it.
+    /// Whether Vapor can ask a side question while work continues. The /btw panels in
+    /// Claude Code and Grok Build hold the keyboard until the person closes them.
     #[must_use]
     pub const fn supports_btw(self) -> bool {
         matches!(self, Self::Codex | Self::Antigravity)
@@ -97,7 +133,7 @@ impl ProviderKind {
     #[must_use]
     pub const fn concurrency_mode(self) -> ProviderConcurrency {
         match self {
-            Self::Claude | Self::Codex => ProviderConcurrency::ConcurrentProfiles,
+            Self::Claude | Self::Codex | Self::Grok => ProviderConcurrency::ConcurrentProfiles,
             Self::Antigravity => ProviderConcurrency::ExclusiveHostSlot,
         }
     }

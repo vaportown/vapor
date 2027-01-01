@@ -12,56 +12,22 @@ use vapor_core::ranking::{only_by_name, timed_hold};
 use vapor_os::private_file;
 use vapor_proto::home::Client;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
-    PoolSnapshot, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, PoolSnapshot, ProviderKind,
 };
 use vapor_providers::{
     LOGIN_STATUS_TIMEOUT, claude, claude_auth, codex_rpc, host_identity, import, sharing,
 };
 
 pub(crate) const fn name(client: ProviderKind) -> &'static str {
-    match client {
-        ProviderKind::Claude => "Claude Code",
-        ProviderKind::Codex => "Codex",
-        ProviderKind::Antigravity => "Antigravity",
-    }
+    client.product_name()
 }
 
 /// The page that says how to install a client.
 pub(crate) const fn install_page(client: ProviderKind) -> &'static str {
-    match client {
-        ProviderKind::Claude => "https://code.claude.com/docs/en/setup",
-        ProviderKind::Codex => "https://developers.openai.com/codex/cli",
-        ProviderKind::Antigravity => "https://antigravity.google/cli",
-    }
+    vapor_providers::installation(client).instructions
 }
 
-/// The client's program. Nothing when it isn't installed.
-pub(crate) fn program(client: ProviderKind, home: &Path) -> Option<PathBuf> {
-    let (variable, name) = match client {
-        ProviderKind::Claude => ("VAPOR_CLAUDE_BIN", "claude"),
-        ProviderKind::Codex => ("VAPOR_CODEX_BIN", "codex"),
-        ProviderKind::Antigravity => ("VAPOR_AGY_BIN", "agy"),
-    };
-    let named = std::env::var(variable).unwrap_or_default();
-    let name = Some(named.trim()).filter(|n| !n.is_empty()).unwrap_or(name);
-    let runs = |path: &PathBuf| {
-        path.metadata().is_ok_and(|file| {
-            file.is_file() && vapor_os::process::is_executable(&file) != Some(false)
-        })
-    };
-    if Path::new(name).components().count() > 1 {
-        return Some(PathBuf::from(name)).filter(runs);
-    }
-    // A pane that Rex opens can have a shorter `PATH` than the person's shell. The service's
-    // own path names the folders that clients install to.
-    let service = crate::daemon::default_launch_agent_path(home);
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .chain(std::env::split_paths(&service))
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(name))
-        .find(runs)
-}
+pub(crate) use vapor_providers::installed_program as program;
 
 /// Where a client keeps one login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,24 +109,17 @@ pub(crate) fn saved_folder(row: &AccountRecord) -> Option<&str> {
 impl Place {
     /// The place a client uses when nobody names a folder.
     pub(crate) fn own(client: ProviderKind, home: &Path) -> Self {
-        let folder = match client {
-            ProviderKind::Claude => {
-                Some(claude_auth::inherited_profile().unwrap_or_else(|| home.join(".claude")))
-            }
-            ProviderKind::Codex => Some(
-                std::env::var_os("CODEX_HOME")
-                    .filter(|folder| !folder.is_empty())
-                    .map_or_else(|| home.join(".codex"), PathBuf::from),
-            ),
-            ProviderKind::Antigravity => None,
-        };
+        let install = vapor_providers::installation(client);
+        let folder = install.profile_env.map(|_| {
+            vapor_providers::inherited_profile(client).unwrap_or_else(|| home.join(install.folder))
+        });
         Self { client, folder }
     }
 
     /// The place of a login that Vapor has.
     pub(crate) fn of(row: &AccountRecord, home: &Path) -> Self {
         match (row.provider, saved_folder(row)) {
-            (ProviderKind::Claude | ProviderKind::Codex, Some(dir)) => Self {
+            (ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Grok, Some(dir)) => Self {
                 client: row.provider,
                 folder: Some(dir.into()),
             },
@@ -249,13 +208,9 @@ impl Place {
 
     /// Where the login's files are, also when Vapor didn't save that.
     pub(crate) fn files(&self, home: &Path) -> PathBuf {
-        self.folder.clone().unwrap_or_else(|| {
-            home.join(match self.client {
-                ProviderKind::Claude => ".claude",
-                ProviderKind::Codex => ".codex",
-                ProviderKind::Antigravity => ".gemini/antigravity-cli",
-            })
-        })
+        self.folder
+            .clone()
+            .unwrap_or_else(|| home.join(vapor_providers::installation(self.client).folder))
     }
 
     pub(crate) fn shares_files_with(&self, other: &Self, home: &Path) -> bool {
@@ -311,6 +266,17 @@ impl Place {
                     Err(_) => Reading::Unknown,
                 }
             }
+            ProviderKind::Grok => {
+                match vapor_providers::grok::whoami(
+                    Path::new(program),
+                    &files,
+                    LOGIN_STATUS_TIMEOUT,
+                ) {
+                    Ok(Some(login)) => account(login.email, Some(login.key)),
+                    Ok(None) => Reading::SignedOut,
+                    Err(_) => Reading::Unknown,
+                }
+            }
             ProviderKind::Antigravity => {
                 match import::antigravity_email(program, LOGIN_STATUS_TIMEOUT) {
                     Ok(Some(email)) => account(email, None),
@@ -335,15 +301,8 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
 }
 
 pub(crate) fn shell_profile(client: Client) -> Option<(ProviderKind, PathBuf)> {
-    Some(match client {
-        Client::Claude => (ProviderKind::Claude, claude_auth::inherited_profile()?),
-        // In a session that Vapor started, the variable names the folder of its login.
-        Client::Codex if std::env::var_os("VAPOR_ACCOUNT_ID").is_none() => {
-            let folder = std::env::var_os("CODEX_HOME").filter(|folder| !folder.is_empty())?;
-            (ProviderKind::Codex, PathBuf::from(folder))
-        }
-        _ => return None,
-    })
+    let provider = client.provider()?;
+    Some((provider, vapor_providers::inherited_profile(provider)?))
 }
 
 /// The login whose folder the person's shell names, as in
@@ -461,40 +420,48 @@ pub(crate) async fn shell_login(
 
 /// The record of a new login. Its address is its name.
 pub(crate) fn record(place: &Place, account: &Account) -> AccountRecord {
-    let mut row = AccountRecord {
-        facets: Default::default(),
-        id: import::default_harness_id(place.client, &account.email).unwrap_or_else(|| {
-            AccountId(format!(
-                "{}:login",
-                import::provider_id_prefix(place.client)
-            ))
-        }),
-        label: account.email.clone(),
-        provider: place.client,
-        host_id: None,
-        pinned_host: None,
-        config_dir: place
-            .folder
-            .as_ref()
-            .map(|folder| folder.to_string_lossy().into_owned()),
-        readiness: AccountReadiness::Ready,
-        usage: None,
-        active_sessions: 0,
-        active_frontier_sessions: 0,
-        supports_images: place.client != ProviderKind::Antigravity,
-    };
-    if place.client == ProviderKind::Antigravity {
-        // Somebody is signed in to it, so this is the login that Antigravity uses.
-        ExclusiveSlotMeta {
-            state: ExclusiveSlotState::Active,
-            email: Some(account.email.to_ascii_lowercase()),
-            browser_profile: None,
-            last_active_at_secs: None,
-            last_switch_error: None,
-        }
-        .apply_to_record(&mut row);
+    import::signed_in(
+        place.client,
+        place.folder.as_deref(),
+        &account.email,
+        account.subject.as_deref(),
+    )
+}
+
+/// An explicit id or nickname is not evidence that this folder holds a subscription.
+/// `harness add` uses the same client and identity as the sign-in screen. [usage.actions]
+pub(crate) async fn identify_grok(
+    row: &mut AccountRecord,
+    email: Option<&str>,
+) -> Result<(), String> {
+    use vapor_providers::grok;
+    if row.pinned_host.is_some() {
+        return Err("Add this Grok login on the computer where you use it.".into());
     }
-    row
+    let home = vapor_os::paths::local_client_home().ok_or("Cannot find the local home folder.")?;
+    let place = if saved_folder(row).is_some() {
+        Place::of(row, &home)
+    } else {
+        Place::own(row.provider, &home)
+    };
+    let folder = place.files(&home);
+    let binary = program(row.provider, &home)
+        .ok_or_else(|| format!("Install Grok Build from {}.", install_page(row.provider)))?;
+    let who = tokio::task::spawn_blocking(move || place.read(&binary, &home, true))
+        .await
+        .map_err(|_| grok::UNVERIFIED)?;
+    let person = match who {
+        Reading::SignedIn(account) => account,
+        Reading::SignedOut => return Err("Run `vapor harness login grok` to sign in.".into()),
+        Reading::Unknown => return Err(grok::UNVERIFIED.into()),
+    };
+    let expected = email.or_else(|| claude_auth::address_in_name(&row.label));
+    if expected.is_some_and(|address| !address.trim().eq_ignore_ascii_case(&person.email)) {
+        return Err("Grok is signed in with another address. Check the login folder.".into());
+    }
+    row.config_dir = Some(folder.to_string_lossy().into_owned());
+    grok::bind(row, person.subject.as_deref().ok_or(grok::UNVERIFIED)?);
+    Ok(())
 }
 
 /// A lost answer can mean the daemon saved the login. An explicit refusal is final,

@@ -15,7 +15,7 @@
 use crate::claude_screen::ClaudeLimitNotice;
 pub use crate::claude_screen::{LimitMenu, LimitedModel};
 use crate::screen::VtScreen;
-use crate::{antigravity_screen, claude_screen, codex_screen};
+use crate::{antigravity_screen, claude_screen, codex_screen, grok_screen};
 
 /// Supported CLI agent providers for deterministic VT screen classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +23,7 @@ pub enum ProviderKind {
     ClaudeCode,
     Codex,
     Antigravity,
+    Grok,
 }
 
 /// Deterministic screen states for Claude Code.
@@ -58,25 +59,42 @@ pub enum AntigravityState {
     WorkspaceTrustDialog,
 }
 
+/// Grok Build with the active unified editor in view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GrokState {
+    CommandApprovalPrompt,
+    Unknown,
+    Working,
+    EmptyInputBox,
+    UsageLimitRefusal,
+}
+
 /// Unified provider-tagged screen classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenClassification {
     ClaudeCode(ClaudeCodeState),
     Codex(CodexState),
     Antigravity(AntigravityState),
+    Grok(GrokState),
+}
+
+impl ScreenClassification {
+    /// The client has not drawn enough of its editor to act on it.
+    pub const fn unknown(provider: ProviderKind) -> Self {
+        match provider {
+            ProviderKind::Grok => Self::Grok(GrokState::Unknown),
+            ProviderKind::ClaudeCode => Self::ClaudeCode(ClaudeCodeState::Unknown),
+            ProviderKind::Codex => Self::Codex(CodexState::Unknown),
+            ProviderKind::Antigravity => Self::Antigravity(AntigravityState::Unknown),
+        }
+    }
 }
 
 /// Classifies a `VtScreen` for the given `ProviderKind`.
 #[must_use]
 pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassification {
     if !settled(screen) {
-        return match provider {
-            ProviderKind::ClaudeCode => ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
-            ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
-            ProviderKind::Antigravity => {
-                ScreenClassification::Antigravity(AntigravityState::Unknown)
-            }
-        };
+        return ScreenClassification::unknown(provider);
     }
     classify_lines(
         provider,
@@ -93,7 +111,9 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
 pub fn client_rows(provider: ProviderKind, screen: &VtScreen) -> Vec<String> {
     match provider {
         ProviderKind::ClaudeCode => claude_screen::rows(screen),
-        ProviderKind::Codex | ProviderKind::Antigravity => screen.visible_lines(),
+        ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok => {
+            screen.visible_lines()
+        }
     }
 }
 
@@ -110,6 +130,7 @@ pub fn classify_lines(
         ProviderKind::ClaudeCode => {
             ScreenClassification::ClaudeCode(claude_code_state(lines, columns, cursor))
         }
+        ProviderKind::Grok => ScreenClassification::Grok(grok_screen::state(lines)),
         ProviderKind::Codex => ScreenClassification::Codex(codex_state(lines, columns)),
         ProviderKind::Antigravity => {
             ScreenClassification::Antigravity(antigravity_state(lines, columns))
@@ -263,7 +284,9 @@ pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
     let lines = client_rows(provider, screen);
     match provider {
         ProviderKind::Codex => codex_screen::shows_draft_at_width(&lines, Some(screen.cols())),
-        ProviderKind::ClaudeCode | ProviderKind::Antigravity => shows_draft_lines(provider, &lines),
+        ProviderKind::ClaudeCode | ProviderKind::Antigravity | ProviderKind::Grok => {
+            shows_draft_lines(provider, &lines)
+        }
     }
 }
 
@@ -273,6 +296,7 @@ pub fn shows_draft_lines(provider: ProviderKind, lines: &[String]) -> bool {
     match provider {
         ProviderKind::ClaudeCode => claude_screen::composer(lines)
             .is_some_and(|c| !c.empty && c.placeholder.is_none() && !c.working),
+        ProviderKind::Grok => grok_screen::editor(lines).is_some_and(|e| !e.empty && !e.working),
         ProviderKind::Codex => codex_screen::shows_draft(lines),
         ProviderKind::Antigravity => matches!(
             antigravity_screen::composer(lines),
@@ -413,6 +437,7 @@ pub fn has_empty_working_composer_lines(
                         && (c.empty || (cursor.is_some() && c.placeholder == cursor))
                 })
         }
+        ProviderKind::Grok => grok_screen::editor(lines).is_some_and(|e| e.empty && e.working),
         ProviderKind::Codex => codex_screen::has_empty_working_composer(lines, columns),
         ProviderKind::Antigravity => {
             antigravity_screen::folder_question(lines, columns).is_none()
@@ -438,6 +463,14 @@ fn prompt_echo_inner(
     let lines = client_rows(provider, screen);
     let main;
     let (rows, width): (&[String], usize) = match provider {
+        ProviderKind::Grok => {
+            let editor = grok_screen::editor(&lines)?;
+            if editor.empty || editor.limited || (editor.working && !allow_working) {
+                return None;
+            }
+            main = (editor.draft, editor.width);
+            (&main.0, main.1)
+        }
         ProviderKind::Codex => {
             main = if allow_working {
                 codex_screen::draft_for_enter_while_working(lines, screen.cols())?
@@ -523,6 +556,7 @@ fn folded(provider: ProviderKind, label: &str, prompt: &str) -> bool {
             between("[Pasted Content ", " chars]").and_then(number) == Some(long)
         }
         ProviderKind::ClaudeCode => between("[Pasted text #", "]").and_then(number).is_some(),
+        ProviderKind::Grok => false,
         ProviderKind::Antigravity => between("[Pasted text #", " chars]").is_some_and(counted),
     }
 }
@@ -536,6 +570,7 @@ fn prompt_rows(
     let marks: &[char] = match provider {
         ProviderKind::Codex => &['›', '»'],
         ProviderKind::ClaudeCode => &['❯', '>'],
+        ProviderKind::Grok => &['❯'],
         ProviderKind::Antigravity => &['>'],
     };
     let (line, rest) = rows.split_first()?;

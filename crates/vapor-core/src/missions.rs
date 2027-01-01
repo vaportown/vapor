@@ -1128,7 +1128,7 @@ pub fn weaker_notice(
 pub fn manager_model(client: Client, _repairs: u32) -> Option<Family> {
     match client {
         Client::Claude | Client::Codex => strength::models(client).first().copied(),
-        Client::Antigravity | Client::OpenCode => None,
+        Client::Antigravity | Client::Grok | Client::OpenCode => None,
     }
 }
 

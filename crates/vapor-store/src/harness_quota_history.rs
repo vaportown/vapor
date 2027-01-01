@@ -24,15 +24,6 @@ const COLUMNS: &str = "account_id, provider, kind, quota_window, quota_group, ob
      previous_observed_at_secs, scheduled_reset_at_secs, used_before_bp, used_after_bp, \
      early_by_secs, cause";
 
-fn parse_provider(raw: &str) -> Option<ProviderKind> {
-    match raw {
-        "claude" => Some(ProviderKind::Claude),
-        "codex" => Some(ProviderKind::Codex),
-        "antigravity" => Some(ProviderKind::Antigravity),
-        _ => None,
-    }
-}
-
 fn opt_u64(row: &SqlRow, idx: usize) -> Option<u64> {
     row.0
         .get(idx)
@@ -54,7 +45,7 @@ fn row_to_mark(row: &SqlRow) -> Option<HarnessQuotaMark> {
     let group = row.get_string(4);
     Some(HarnessQuotaMark {
         account_id: AccountId(row.get_string(0)),
-        provider: parse_provider(&row.get_string(1))?,
+        provider: ProviderKind::parse_str(&row.get_string(1))?,
         kind: QuotaMarkKind::parse_str(&row.get_string(2))?,
         window: if window.is_empty() {
             None
@@ -212,6 +203,25 @@ mod tests {
             used_after: None,
             early_by_secs: None,
             cause: None,
+        }
+    }
+
+    // [usage.actions]
+    #[test]
+    fn quota_history_keeps_every_subscription() {
+        let store = VaporStore::open_in_memory("test-host").unwrap();
+        for provider in ProviderKind::ALL {
+            let mark = HarnessQuotaMark {
+                provider,
+                ..reset(&format!("{}:work", provider.as_str()), NOW)
+            };
+            store
+                .record_quota_marks_at(std::slice::from_ref(&mark), NOW)
+                .unwrap();
+            assert_eq!(
+                store.load_quota_marks(Some(&mark.account_id), 0).unwrap(),
+                [mark]
+            );
         }
     }
 

@@ -59,6 +59,7 @@ VAPORD_LONG_RUN=(
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::a_limit_stays_with_the_account_that_reached_it
   probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold
+  probe::tests::grok_verifies_the_same_login_before_and_after_each_meter
   probe::tests::private_agy_meters_confirm_the_login_before_and_after_the_reading
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently

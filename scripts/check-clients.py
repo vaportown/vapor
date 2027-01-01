@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Notice when Claude Code, Codex, or Antigravity changes under Vapor. clients.yml runs this every day.
+"""Notice when Claude Code, Codex, Antigravity, or Grok Build changes under Vapor. clients.yml runs this every day.
 
 Vapor reads their screens and records, and passes them options. This installs the newest version of each client and the
 one in clients.json, which somebody looked at last, both without a sign-in. It reports what the older one has and the
@@ -118,6 +118,13 @@ CLIENTS = {
         ["", "models", "login"], r"flags provided but not defined:.* -{}(?![\w-])",
         ["--effort", "high", "--mode", "auto", "--add-dir", "."],
         [("Select login method", "")]),
+    "grok": Client(
+        "Grok Build", "grok", "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+        "curl -fsSL https://x.ai/cli/unified/install.sh | bash -s {version}",
+        ["", "login", "whoami", "about", "models", "usage"], "unexpected argument '--{}'",
+        ["--model", "grok-5-beta", "--effort", "high", "--rules", "Words",
+         "--session-id", "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b"],
+        [("Choose a sign-in method", "")]),
 }
 
 # --- Our own words
@@ -240,7 +247,8 @@ def has(program, words):
 def surroundings(home):
     return {"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/bash",
             "USER": "somebody", "LOGNAME": "somebody", "LANG": "en_US.UTF-8", "TERM": "xterm-256color", "COLORTERM": "truecolor",
-            "CODEX_NON_INTERACTIVE": "1", "DISABLE_AUTOUPDATER": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+            "CODEX_NON_INTERACTIVE": "1", "DISABLE_AUTOUPDATER": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "GROK_DISABLE_AUTOUPDATER": "1", "GROK_DISABLE_API_KEY_AUTH": "1", "GROK_SIGN_IN_CHOOSER": "1"}
 
 
 def program(home, key):

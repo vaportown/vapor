@@ -88,7 +88,7 @@ static CODEX: Places = Places {
 };
 
 /// The shared login uses `~/.gemini`. A private Antigravity login keeps its own files.
-static ANTIGRAVITY: Places = Places {
+static ISOLATED: Places = Places {
     always: &[],
     others: &[],
 };
@@ -195,7 +195,7 @@ fn usual_folder(client: ProviderKind, home: &Path) -> Option<PathBuf> {
     match client {
         ProviderKind::Claude => Some(home.join(".claude")),
         ProviderKind::Codex => Some(home.join(".codex")),
-        ProviderKind::Antigravity => None,
+        ProviderKind::Antigravity | ProviderKind::Grok => None,
     }
 }
 
@@ -466,13 +466,14 @@ impl<'a> Login<'a> {
         match self.client {
             ProviderKind::Claude => &CLAUDE,
             ProviderKind::Codex => &CODEX,
-            ProviderKind::Antigravity => &ANTIGRAVITY,
+            ProviderKind::Antigravity | ProviderKind::Grok => &ISOLATED,
         }
     }
 
     /// Whether there is nothing to link.
     fn is_same(&self) -> bool {
-        self.client == ProviderKind::Antigravity || same_folder(self.folder, self.from)
+        matches!(self.client, ProviderKind::Antigravity | ProviderKind::Grok)
+            || same_folder(self.folder, self.from)
     }
 
     /// Two programs must not move the same files at once. The lock is on the login's folder, so

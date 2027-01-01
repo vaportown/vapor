@@ -509,6 +509,16 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     known.is_some_and(|known| known["id"] == id)
 }
 
+/// The local launcher checks this digest before spending the subscription.
+/// Exclude it from remote snapshots and events. [usage.actions]
+fn with_local_identity(account: &mut AccountRecord, keep: impl FnOnce(&mut AccountRecord)) {
+    let key = vapor_providers::grok::binding(account).map(str::to_owned);
+    keep(account);
+    if let Some(key) = key {
+        vapor_providers::grok::bind(account, &key);
+    }
+}
+
 /// Besides its own fields, a login shows which one has a client's only slot, whether it shares
 /// the person's files and sessions, and which models it refused.
 fn only_shown(account: &mut AccountRecord) {
@@ -2480,7 +2490,9 @@ impl DaemonState {
                 ledger.account_revisions(),
             )
         };
-        snapshot.accounts.iter_mut().for_each(only_shown);
+        for row in &mut snapshot.accounts {
+            with_local_identity(row, only_shown);
+        }
         // A waiting session sees only these rows. Mark the room a normal lease
         // would leave for managers, without changing the stored login.
         let now = snapshot.generated_at_secs;
@@ -2518,7 +2530,7 @@ impl DaemonState {
         revisions: &BTreeMap<AccountId, u64>,
         now: u64,
         antigravity: &crate::agy_login::LoginCache,
-        claude: &crate::signins::Logins,
+        profiles: &crate::signins::Logins,
         codex: &[vapor_providers::native_codex_display::NativeCodexDisplay],
     ) {
         for row in &mut *rows {
@@ -2531,7 +2543,7 @@ impl DaemonState {
         {
             login.present(&mut rows[index]);
         }
-        crate::signins::present(claude, codex, rows, revisions, self.host_id(), now);
+        crate::signins::present(profiles, codex, rows, revisions, self.host_id(), now);
     }
 
     /// This machine's logins, with the names their clients gave. Async code reads them too,
@@ -2541,7 +2553,7 @@ impl DaemonState {
         for _ in 0..200 {
             if let Ok(ledger) = self.inner.ledger.try_read()
                 && let Ok(antigravity) = runtime.native_login.try_read()
-                && let Ok(claude) = runtime.local_logins.try_read()
+                && let Ok(profiles) = runtime.local_logins.try_read()
                 && let Ok(codex) = runtime.native_codex_displays.try_read()
             {
                 let mine = |row: &AccountRecord| {
@@ -2550,7 +2562,7 @@ impl DaemonState {
                 };
                 let mut rows: Vec<_> = ledger.accounts_at(now).filter(mine).collect();
                 let revisions = ledger.account_revisions();
-                self.present_logins(&mut rows, &revisions, now, &antigravity, &claude, &codex);
+                self.present_logins(&mut rows, &revisions, now, &antigravity, &profiles, &codex);
                 return Some(rows);
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -2602,9 +2614,10 @@ impl DaemonState {
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
-        account
-            .facets
-            .retain(|name, _| name == vapor_proto::SHARING || name == vapor_proto::AGY_PROFILE);
+        with_local_identity(&mut account, |row| {
+            row.facets
+                .retain(|name, _| name == vapor_proto::SHARING || name == vapor_proto::AGY_PROFILE);
+        });
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
@@ -2618,7 +2631,7 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            vapor_providers::onboarding::guard_agy_edit(
+            vapor_providers::onboarding::guard_login_edit(
                 ledger,
                 &mut account,
                 matches!(&edit, LoginEdit::Save { allocate: true, .. }),
@@ -3601,14 +3614,12 @@ impl DaemonState {
 
     /// Like [`Self::probe_local_usage`], using an explicit `home_dir`.
     pub async fn probe_local_usage_with_home(&self, home_dir: &Path) -> io::Result<PoolSnapshot> {
-        let agy_bin = crate::probe::resolve_agy_bin();
-        let claude_bin = crate::probe::resolve_claude_bin();
-        let codex_bin = crate::probe::resolve_codex_bin();
-        self.probe_local_usage_with_home_and_bins(home_dir, &agy_bin, &claude_bin, &codex_bin)
+        self.probe_with_programs(home_dir, &crate::probe::Programs::installed())
             .await
     }
 
     /// Like [`Self::probe_local_usage_with_home`], using explicit CLI binary paths (useful for tests).
+    #[cfg(test)]
     pub(crate) async fn probe_local_usage_with_home_and_bins(
         &self,
         home_dir: &Path,
@@ -3616,18 +3627,27 @@ impl DaemonState {
         claude_bin: &str,
         codex_bin: &str,
     ) -> io::Result<PoolSnapshot> {
+        self.probe_with_programs(
+            home_dir,
+            &crate::probe::programs(agy_bin, claude_bin, codex_bin),
+        )
+        .await
+    }
+
+    pub(crate) async fn probe_with_programs(
+        &self,
+        home_dir: &Path,
+        programs: &crate::probe::Programs,
+    ) -> io::Result<PoolSnapshot> {
         let mut guard = self.inner.probe_lock.lock().await;
         *guard = None;
-        self.probe_locked(home_dir, agy_bin, claude_bin, codex_bin, None)
-            .await
+        self.probe_locked(home_dir, programs, None).await
     }
 
     async fn probe_locked(
         &self,
         home_dir: &Path,
-        agy_bin: &str,
-        claude_bin: &str,
-        codex_bin: &str,
+        programs: &crate::probe::Programs,
         rotation: Option<&rotation_probe::Candidates>,
     ) -> io::Result<PoolSnapshot> {
         self.subscription_access()?;
@@ -3673,13 +3693,14 @@ impl DaemonState {
         });
         let active = accounts.iter().find(|row| Some(&row.id) == owner.as_ref());
         let trail = crate::trail::executable();
+        let agy_bin = programs.get(ProviderKind::Antigravity);
+        let claude_bin = programs.get(ProviderKind::Claude);
+        let codex_bin = programs.get(ProviderKind::Codex);
         let meters = crate::probe::probe_observations(
             &accounts,
             home_dir,
             now,
-            agy_bin,
-            claude_bin,
-            codex_bin,
+            programs,
             crate::probe::ProbeScope {
                 collect_identity: true,
                 rotation,
@@ -3710,6 +3731,7 @@ impl DaemonState {
             .and_then(|row| pass.trouble.remove(&row.id))
             .or(nameless);
         let (mut updated, logins) = (pass.observations, pass.logins);
+        let mut catalogs = Vec::new();
         let mut native_codex = Vec::new();
         let mut codex_plans = BTreeMap::new();
         let mut bindings = HashMap::new();
@@ -3755,6 +3777,7 @@ impl DaemonState {
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
                 for crate::probe::Observation {
                     mut account,
+                    catalog,
                     identity,
                     subscription,
                     codex_plan,
@@ -3792,17 +3815,21 @@ impl DaemonState {
                         .iter()
                         .find(|r| r.id == account.id)
                         .expect("probed enrollment");
-                    if (account.provider == ProviderKind::Claude || private_agy)
+                    if (matches!(account.provider, ProviderKind::Claude | ProviderKind::Grok)
+                        || private_agy)
                         && current.readiness != before.readiness
                     {
                         continue;
                     }
+                    catalogs.extend(catalog);
                     let private_sign_in = private_agy && !native_agy;
-                    let clear = (account.provider == ProviderKind::Claude
-                        || (private_sign_in && account.readiness == AccountReadiness::SignedOut))
-                        && account.usage.is_none()
-                        && current.usage.is_some()
-                        && current.usage == before.usage;
+                    let clear =
+                        (matches!(account.provider, ProviderKind::Claude | ProviderKind::Grok)
+                            || (private_sign_in
+                                && account.readiness == AccountReadiness::SignedOut))
+                            && account.usage.is_none()
+                            && current.usage.is_some()
+                            && current.usage == before.usage;
                     // A cached reading can shorten a meter deadline too.
                     // Only a native observation may authorize a credit claim.
                     let previous_limit = if account.provider == ProviderKind::Codex {
@@ -3848,13 +3875,14 @@ impl DaemonState {
                         && vapor_providers::interrupted::account_held(current);
                     let came_back = hold_lifted
                         || native && *vapor_core::lease::provider_readiness(current) == codex_out;
-                    let update_claude_readiness = account.provider == ProviderKind::Claude
-                        && account.readiness != current.readiness;
+                    let update_readiness =
+                        matches!(account.provider, ProviderKind::Claude | ProviderKind::Grok)
+                            && account.readiness != current.readiness;
                     if left {
                         // Nobody gets the login back by waiting for its limit to end.
                         ledger.confirm_account_quota_reset(&account.id);
                     }
-                    let mut updated = (update_claude_readiness || private_sign_in || left)
+                    let mut updated = (update_readiness || private_sign_in || left)
                         .then(|| {
                             ledger.observe_account_readiness(&account.id, account.readiness.clone())
                         })
@@ -3862,7 +3890,7 @@ impl DaemonState {
                     let several = ledger
                         .accounts()
                         .any(|a| a.provider == ProviderKind::Codex && a.id != account.id);
-                    if came_back && several {
+                    if came_back && several && account.provider == ProviderKind::Codex {
                         // Someone may have signed in to the login of another profile.
                         if hold_lifted {
                             updated = ledger.observe_account_readiness(
@@ -4000,6 +4028,15 @@ impl DaemonState {
                 stored
             };
 
+            if !catalogs.is_empty() {
+                let home = home_dir.to_owned();
+                // Model discovery is best effort. A cache write must never
+                // keep a sign-out or a new limit out of the saved pool.
+                let _ = crate::blocking::run(move || {
+                    vapor_providers::model_cache::ObservedCatalog::record(&home, now, catalogs)
+                })
+                .await;
+            }
             // The history lives in the store, apart from `pool.json`: keep it even
             // when the snapshot write below fails.
             self.record_quota_marks(&quota_marks);
@@ -4645,13 +4682,11 @@ impl DaemonState {
         };
 
         let (Some(account), Some(revision)) = (account, revision) else {
-            let inferred_provider = if account_id.0.starts_with("codex:") {
-                ProviderKind::Codex
-            } else if account_id.0.starts_with("antigravity:") || account_id.0.starts_with("agy:") {
-                ProviderKind::Antigravity
-            } else {
-                ProviderKind::Claude
-            };
+            let inferred_provider = account_id
+                .0
+                .split_once(':')
+                .and_then(|(name, _)| ProviderKind::from_command(name))
+                .unwrap_or(ProviderKind::Claude);
             return Ok(ClaimResetResponse {
                 account_id: account_id.clone(),
                 provider: inferred_provider,
@@ -4663,42 +4698,33 @@ impl DaemonState {
             });
         };
 
-        if account.provider == ProviderKind::Codex {
-            let bin = crate::probe::resolve_codex_bin();
-            return self
-                .claim_codex_reset(account, revision, &bin, requester)
-                .await;
-        }
-
-        if account.provider == ProviderKind::Claude {
-            let turn_within = crate::resets::TURN_WITHIN;
-            let answer = self.claim_claude_reset(account, requester, turn_within);
-            return Ok(answer.await);
-        }
-
-        if account.provider == ProviderKind::Antigravity {
-            return Ok(ClaimResetResponse {
-                account_id: account.id,
-                provider: account.provider,
-                status: ClaimResetStatus::Unavailable,
-                reason: Some("Antigravity refreshes usage on its quota schedule. Check `/usage` for the next refresh.".into()),
-                reason_code: None,
-                claim_url: None,
-                source: "none".into(),
-            });
-        }
-
+        let reason = match account.provider {
+            ProviderKind::Codex => {
+                let bin = crate::probe::resolve_codex_bin();
+                return self
+                    .claim_codex_reset(account, revision, &bin, requester)
+                    .await;
+            }
+            ProviderKind::Claude => {
+                return Ok(self
+                    .claim_claude_reset(account, requester, crate::resets::TURN_WITHIN)
+                    .await);
+            }
+            ProviderKind::Antigravity => {
+                "Antigravity refreshes usage on its quota schedule. Check `/usage` for the next refresh."
+            }
+            ProviderKind::Grok => {
+                "Grok refreshes usage on its quota schedule. Run `grok usage` to see the next refresh."
+            }
+        };
         Ok(ClaimResetResponse {
             account_id: account.id,
             provider: account.provider,
             status: ClaimResetStatus::Unavailable,
-            reason: Some(format!(
-                "no claim_reset handler configured for provider '{}'",
-                account.provider.as_str()
-            )),
+            reason: Some(reason.into()),
             reason_code: None,
             claim_url: None,
-            source: "none".to_string(),
+            source: "none".into(),
         })
     }
 
@@ -6444,6 +6470,64 @@ mod tests {
         assert_eq!(
             ledger.snapshot(until).accounts[0].readiness,
             AccountReadiness::SignedOut
+        );
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    async fn unavailable_resets_identify_the_subscription_even_after_removal() {
+        use vapor_providers::codex_rpc::ClaimRequester;
+        let state = DaemonState::new(Default::default(), None, None);
+        for kind in ProviderKind::ALL {
+            for prefix in [kind.as_str(), kind.command()] {
+                let id = AccountId(format!("{prefix}:missing"));
+                let reply = state
+                    .claim_reset(&id, ClaimRequester::Person)
+                    .await
+                    .unwrap();
+                assert_eq!(reply.provider, kind);
+                assert_eq!(reply.status, ClaimResetStatus::Unavailable);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let row = vapor_providers::import::signed_in(
+            ProviderKind::Grok,
+            Some(dir.path()),
+            "dev@example.com",
+            Some(&"a".repeat(64)),
+        );
+        let id = row.id.clone();
+        state.upsert_account(row).await.unwrap();
+        let reply = state
+            .claim_reset(&id, ClaimRequester::Person)
+            .await
+            .unwrap();
+        assert_eq!(reply.provider, ProviderKind::Grok);
+        assert_eq!(reply.status, ClaimResetStatus::Unavailable);
+        assert!(reply.reason.unwrap().contains("grok usage"));
+    }
+
+    #[tokio::test]
+    async fn a_grok_login_identifies_the_subscription_only_on_the_local_machine() {
+        use vapor_providers::{grok, import};
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), None, None);
+        let key = "a".repeat(64);
+        let row = import::signed_in(
+            ProviderKind::Grok,
+            Some(dir.path()),
+            "dev@example.com",
+            Some(&key),
+        );
+        state.upsert_account(row).await.unwrap();
+        assert_eq!(grok::binding(&state.snapshot().await.accounts[0]), None);
+        let mut local = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(grok::binding(&local), Some(key.as_str()));
+        grok::bind(&mut local, &"b".repeat(64));
+        assert!(state.upsert_account(local).await.is_err());
+        assert_eq!(
+            grok::binding(&state.local_snapshot().await.accounts[0]),
+            Some(key.as_str())
         );
     }
 

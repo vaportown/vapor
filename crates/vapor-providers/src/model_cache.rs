@@ -8,7 +8,8 @@
 //! never wait. Asking starts no turn, so it uses nothing.
 
 use crate::host_identity::{load_host_id, local_hostname};
-use crate::mission_routing::{capture, claude_catalog, executable};
+use crate::installation::executable;
+use crate::mission_routing::{capture, claude_catalog};
 #[cfg(test)]
 use crate::opencode::routing::reviewed_by_id;
 use crate::opencode::routing::{GLM_5_4, KIMI_PRO, MISTRAL_FLASH};
@@ -67,7 +68,7 @@ impl Offer {
             // OpenCode asks which local or OpenRouter model to use in the pane.
             _ if self.family == Family::Local => args = vec!["--local".into()],
             _ if self.family == Family::OpenRouter => args = Vec::new(),
-            (Client::Claude, Some(level)) => {
+            (Client::Claude | Client::Grok, Some(level)) => {
                 args.extend(["--effort", level.name()].map(String::from));
             }
             (Client::Codex, Some(level)) => {
@@ -237,7 +238,7 @@ fn refusal_key(provider: ProviderKind) -> &'static str {
     let [claude, others] = REFUSALS;
     match provider {
         ProviderKind::Claude => claude,
-        ProviderKind::Codex | ProviderKind::Antigravity => others,
+        ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok => others,
     }
 }
 
@@ -349,7 +350,7 @@ const ANSWER_FORMAT: u8 = 1;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Lists(BTreeMap<AccountId, Answer>);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Answer {
     /// The login's folder and the client's program. After a change of either, the login may
     /// offer something else.
@@ -361,6 +362,52 @@ struct Answer {
     #[serde(default)]
     format: u8,
     offers: Vec<Offer>,
+}
+
+/// A client that checks access while reading usage can answer the picker in
+/// the same pass. An empty answer withdraws a previous offer. [prompt.models]
+pub struct ObservedCatalog {
+    login: AccountId,
+    folder: String,
+    offers: Vec<Offer>,
+}
+
+impl ObservedCatalog {
+    pub fn new(login: &AccountRecord, models: Vec<(String, Vec<Effort>)>) -> Self {
+        Self {
+            login: login.id.clone(),
+            folder: login.config_dir.clone().unwrap_or_default(),
+            offers: newest(&login.id, client(login.provider), models),
+        }
+    }
+
+    /// Called after the daemon accepts the login revision, outside the ledger lock.
+    pub fn record(home: &Path, now: Secs, catalogs: Vec<Self>) -> io::Result<()> {
+        Lists::update(home, |lists| {
+            for Self {
+                login,
+                folder,
+                offers,
+            } in catalogs
+            {
+                let answer = lists.0.entry(login).or_default();
+                if answer.folder != folder
+                    || answer.offers != offers
+                    || answer.read == 0
+                    || answer.format != ANSWER_FORMAT
+                {
+                    *answer = Answer {
+                        folder,
+                        offers,
+                        asked: now,
+                        read: now,
+                        format: ANSWER_FORMAT,
+                        ..Answer::default()
+                    };
+                }
+            }
+        })
+    }
 }
 
 fn file(home: &Path) -> PathBuf {
@@ -431,9 +478,13 @@ impl Lists {
             private_file::create_dir(folder, true)?;
         }
         let _lock = private_file::lock(&file.with_extension("lock"))?;
-        let mut lists = Self::read(home);
+        let before = std::fs::read(&file).unwrap_or_default();
+        let mut lists: Self = serde_json::from_slice(&before).unwrap_or_default();
         let out = change(&mut lists);
         let bytes = serde_json::to_vec(&lists)?;
+        if bytes == before {
+            return Ok(out);
+        }
         stage_atomic_with(&file, |file| file.write_all(&bytes))?;
         Ok(out)
     }
@@ -445,6 +496,10 @@ impl Lists {
         }
         if let Some(answer) = self.answer(login) {
             return answer.offers.iter().find(|o| o.family == family).cloned();
+        }
+        // A beta offer belongs to the login that returned it. [prompt.models]
+        if family == Family::Grok {
+            return None;
         }
         let guess = || {
             let (release, efforts) = guess(family);
@@ -604,7 +659,7 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::Kimi => (KIMI_PRO.id, &[]),
         Family::Glm => (GLM_5_4.id, &[]),
         Family::Mistral => (MISTRAL_FLASH.id, &[]),
-        Family::DeepSeek | Family::OpenRouter | Family::Local => ("", &[]),
+        Family::Grok | Family::DeepSeek | Family::OpenRouter | Family::Local => ("", &[]),
     }
 }
 
@@ -710,17 +765,18 @@ fn jobs<'a>(
     let host = load_host_id(home);
     let logins = local_catalogs(logins, host.as_ref(), &local_hostname());
     let job = |login: &'a AccountRecord| {
+        // The usage probe already read this list with the same verified
+        // owner. A separate poll could overwrite a newer loss of access.
+        if login.provider == ProviderKind::Grok {
+            return None;
+        }
         // A login that is signed out or on hold keeps its last list.
         let usable = matches!(
             login.readiness,
             AccountReadiness::Ready | AccountReadiness::Limited { .. }
         );
         let folder = login.config_dir.clone().filter(|_| usable)?;
-        let program = find(match login.provider {
-            ProviderKind::Claude => "claude",
-            ProviderKind::Codex => "codex",
-            ProviderKind::Antigravity => "agy",
-        })?;
+        let program = find(&crate::program(login.provider))?;
         let mark = mark(&program)?;
         let fresh = lists.0.get(&login.id).is_some_and(|a| {
             let wait = if a.read >= a.asked { FRESH } else { RETRY };
@@ -772,6 +828,7 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
                 program, folder, &place, deadline,
             )?)
         }
+        ProviderKind::Grok => crate::grok::catalog(&job.program, job.login, deadline)?,
         ProviderKind::Antigravity if job.login.has_agy_profile() => {
             let bin = job
                 .program
@@ -878,6 +935,43 @@ mod tests {
         offers
             .map(|o| (o.family, o.release, o.efforts.len()))
             .collect()
+    }
+
+    // [prompt.models] A beta login cannot supply another login's catalog.
+    #[test]
+    fn grok_requires_an_offer_from_the_selected_login() {
+        use Effort::{High, Low, Max, Medium};
+        use vapor_core::mission_routing::GROK_5_BETA;
+
+        let offered = id("grok:one");
+        let other = id("grok:two");
+        let mut lists = Lists::default();
+        assert!(lists.offer(&offered, Family::Grok).is_none());
+        let levels = vec![Low, Medium, High, Max];
+        let offers = newest(
+            &offered,
+            Client::Grok,
+            vec![
+                ("grok-5-beta-fast".into(), vec![Low]),
+                (GROK_5_BETA.into(), levels.clone()),
+            ],
+        );
+        lists.0.insert(
+            offered.clone(),
+            Answer {
+                read: 1,
+                offers,
+                ..Default::default()
+            },
+        );
+        let login = lists.offer(&offered, Family::Grok).unwrap();
+        assert_eq!(login.release, GROK_5_BETA);
+        assert_eq!(login.efforts, levels);
+        assert_eq!(
+            login.args(&Started::new(Family::Grok, Some(High))),
+            ["--model", GROK_5_BETA, "--effort", "high"]
+        );
+        assert!(lists.offer(&other, Family::Grok).is_none());
     }
 
     #[test]

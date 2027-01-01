@@ -22,13 +22,17 @@ pub enum Addition {
 
 /// [usage.actions] Ordinary saves, including pre-upgrade clients with a stale
 /// copy of the pool, cannot create or remove a private login or pick a default.
-pub fn guard_agy_edit(
+pub fn guard_login_edit(
     ledger: &PoolLedger,
     row: &mut AccountRecord,
     allocate: bool,
 ) -> std::io::Result<()> {
     use vapor_proto::{AGY_DEFAULT, AGY_PROFILE, ExclusiveSlotMeta};
     let saved = (!allocate).then(|| ledger.get_account(&row.id)).flatten();
+    if row.provider == ProviderKind::Grok || saved.is_some_and(|r| r.provider == ProviderKind::Grok)
+    {
+        guard_grok_login(ledger, row, saved, allocate)?;
+    }
     let address = ExclusiveSlotMeta::email_for(row);
     if row.facets.contains_key(AGY_PROFILE)
         || saved.is_some_and(AccountRecord::has_agy_profile)
@@ -62,10 +66,92 @@ pub fn keep_login_restriction(live: &AccountRecord, edit: &AccountRecord) -> boo
             || crate::interrupted::account_held(live))
 }
 
+const GROK_FOLDER_TAKEN: &str = "Another Grok subscription uses this folder.";
+
+/// The same folder and subscription may be saved twice. A second folder for
+/// that subscription must not create room in the pool, and a new subscription
+/// cannot inherit the sessions and limits of a saved profile. [usage.actions]
+fn guard_grok_login(
+    ledger: &PoolLedger,
+    row: &AccountRecord,
+    saved: Option<&AccountRecord>,
+    allocate: bool,
+) -> std::io::Result<()> {
+    use crate::grok::binding;
+    use std::io::{Error, ErrorKind::WouldBlock};
+
+    let subject = binding(row);
+    if saved.is_some_and(|prior| !same_login(prior, row) || binding(prior) != subject) {
+        return Err(Error::new(
+            WouldBlock,
+            "Keep the original Grok subscription and folder. Run `vapor harness login grok` to add a login.",
+        ));
+    }
+    if subject.is_none()
+        || row
+            .config_dir
+            .as_deref()
+            .is_none_or(|dir| !Path::new(dir).is_absolute())
+    {
+        return Err(Error::new(
+            WouldBlock,
+            "Run `vapor harness login grok` to verify this subscription in its own folder.",
+        ));
+    }
+    for prior in ledger.accounts().filter(|prior| {
+        prior.provider == ProviderKind::Grok
+            && prior.host_id == row.host_id
+            && prior.pinned_host == row.pinned_host
+    }) {
+        let same_folder = same_directory(prior, row);
+        if binding(prior) == subject {
+            if !same_folder || (!allocate && prior.id != row.id) {
+                return Err(Error::new(
+                    WouldBlock,
+                    "Vapor already has this Grok subscription. Run `vapor harness ls` to find the login.",
+                ));
+            }
+        } else if same_folder {
+            return Err(Error::new(WouldBlock, GROK_FOLDER_TAKEN));
+        }
+    }
+    Ok(())
+}
+
 fn same_login(live: &AccountRecord, edit: &AccountRecord) -> bool {
     live.provider == edit.provider
         && (live.config_dir.as_deref().is_none_or(str::is_empty)
             || live.config_dir == edit.config_dir)
+}
+
+// [usage.actions] A second folder doesn't turn one subscription into two.
+#[test]
+fn a_second_grok_profile_needs_its_own_subscription() {
+    let login = |folder, key: &str| {
+        crate::import::signed_in(
+            ProviderKind::Grok,
+            Some(Path::new(folder)),
+            "dev@example.org",
+            Some(key),
+        )
+    };
+    let mut ledger = PoolLedger::new();
+    let first = login("/one", &"a".repeat(64));
+    ledger.upsert_account(first.clone());
+    let mut copy = login("/two", &"a".repeat(64));
+    let mut other = login("/one", &"b".repeat(64));
+    for allocate in [true, false] {
+        assert!(guard_login_edit(&ledger, &mut first.clone(), allocate).is_ok());
+        if !allocate {
+            copy.id = AccountId("second".into());
+        }
+        let duplicate = guard_login_edit(&ledger, &mut copy, allocate).unwrap_err();
+        assert!(duplicate.to_string().contains("already"), "{duplicate}");
+        let mismatch = guard_login_edit(&ledger, &mut other, allocate).unwrap_err();
+        assert!(mismatch.to_string().contains("folder"), "{mismatch}");
+    }
+    let mut new_login = login("/two", &"b".repeat(64));
+    assert!(guard_login_edit(&ledger, &mut new_login, true).is_ok());
 }
 
 #[test]
@@ -215,6 +301,11 @@ pub fn prepare_add(
             name,
         )
     {
+        if record.provider == ProviderKind::Grok
+            && crate::grok::binding(saved) != crate::grok::binding(record)
+        {
+            return Err(Error::new(WouldBlock, GROK_FOLDER_TAKEN));
+        }
         if let Some(folder) = inferred {
             // Claude Code can use two macOS logins for the default folder.
             // If both are enrolled, a name like “Work” cannot tell them apart.
@@ -558,19 +649,18 @@ fn discover_local_inventory_for_host(
         ..Default::default()
     };
     let hostname = crate::host_identity::local_hostname();
-    let mut accounts = crate::import::discover_local_accounts(home);
+    let mut accounts = crate::import::discover(home, matches!(scope, Reconcile::Import));
     if matches!(scope, Reconcile::CodexSeats) {
         accounts.retain(|row| row.provider == ProviderKind::Codex);
     }
     include_enrolled_local_codex(&mut accounts, existing, host_id, &hostname);
-    let bin = std::env::var("VAPOR_CODEX_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "codex".into());
+    let bin = crate::program(ProviderKind::Codex);
     let claude = crate::claude_auth::bin();
     out.native_baseline = existing
         .iter()
-        .filter(|row| matches!(row.provider, ProviderKind::Claude | ProviderKind::Codex))
+        .filter(|row| {
+            row.provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ConcurrentProfiles
+        })
         .cloned()
         .collect();
     let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
@@ -605,7 +695,7 @@ fn discover_local_inventory_for_host(
     for (idx, mut record) in accounts.into_iter().enumerate() {
         // Claude can supply an email label even when the status command is
         // unavailable. Its provisional slug can name a different directory.
-        if record.provider == ProviderKind::Claude
+        if matches!(record.provider, ProviderKind::Claude | ProviderKind::Grok)
             && let Some(base) = crate::import::default_harness_id(record.provider, &record.label)
             && existing.iter().any(|row| row.id == record.id)
         {
@@ -872,7 +962,10 @@ impl LocalAccountInventory {
         let conflicts = |row: &AccountRecord, record: &AccountRecord| {
             !local(row)
                 || row.provider != record.provider
-                || (matches!(record.provider, ProviderKind::Claude | ProviderKind::Codex)
+                || (record.provider == ProviderKind::Grok
+                    && crate::grok::binding(row) != crate::grok::binding(record))
+                || (record.provider.concurrency_mode()
+                    == vapor_proto::ProviderConcurrency::ConcurrentProfiles
                     && !same_directory(row, record))
         };
         let mut conflict_notice = |candidate: &Candidate| {
@@ -893,7 +986,14 @@ impl LocalAccountInventory {
                 return false;
             }
             let known = existing(ledger, record).and_then(|id| ledger.get_account(&id));
-            let stale = record.provider == ProviderKind::Codex && {
+            let other_folder = record.provider == ProviderKind::Grok
+                && ledger.accounts().any(|row| {
+                    local(row)
+                        && row.provider == ProviderKind::Grok
+                        && !same_directory(row, record)
+                        && crate::grok::binding(row) == crate::grok::binding(record)
+                });
+            let stale = matches!(record.provider, ProviderKind::Codex | ProviderKind::Grok) && {
                 let original = enrollment(&self.native_baseline, record);
                 original.is_some_and(|old| known.is_none_or(|row| row.id != old.id))
                     || self.enrollment_revisions.as_ref().is_some_and(|versions| {
@@ -902,7 +1002,7 @@ impl LocalAccountInventory {
                         })
                     })
             };
-            if !stale && !known.is_some_and(|row| conflicts(row, record)) {
+            if !other_folder && !stale && !known.is_some_and(|row| conflicts(row, record)) {
                 return known.is_some() || matches!(scope, Reconcile::Import);
             }
             skipped.push(record.id.clone());

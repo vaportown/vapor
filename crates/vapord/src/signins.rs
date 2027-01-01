@@ -12,18 +12,18 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, NATIVE_LOG
 use vapor_providers::native_codex_display::NativeCodexDisplay;
 
 #[derive(PartialEq, Eq)]
-pub(crate) struct Profile(String);
+pub(crate) struct Profile(ProviderKind, String);
 
 impl Profile {
     pub(crate) fn read(account: &AccountRecord) -> Option<Self> {
-        if account.provider != ProviderKind::Claude {
+        if !matches!(account.provider, ProviderKind::Claude | ProviderKind::Grok) {
             return None;
         }
         let path = Path::new(account.config_dir.as_deref()?);
         if !path.is_absolute() {
             return None;
         }
-        vapor_providers::trail::profile_key(path).map(Self)
+        vapor_providers::trail::profile_key(path).map(|key| Self(account.provider, key))
     }
 }
 
@@ -63,6 +63,8 @@ impl Login {
                 .usage
                 .as_ref()
                 .is_some_and(|meter| meter.observed_at_secs == self.observed)
+            && (row.provider != ProviderKind::Grok
+                || vapor_providers::grok::binding(row) == Some(self.subject.as_str()))
             && Profile::read(row).as_ref() == Some(&self.profile)
     }
 }

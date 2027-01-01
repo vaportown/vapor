@@ -46,6 +46,17 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
 pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
+    Some(rfc3339_parts(input)?.0)
+}
+
+/// Keep the millisecond part of client timestamps when comparing events
+/// with a local start time. Truncate higher precision without rounding up.
+pub fn parse_rfc3339_to_unix_ms(input: &str) -> Option<u64> {
+    let (secs, ms) = rfc3339_parts(input)?;
+    secs.checked_mul(1_000)?.checked_add(ms)
+}
+
+fn rfc3339_parts(input: &str) -> Option<(u64, u64)> {
     let bytes = input.as_bytes();
     if bytes.len() < 20 || !bytes.is_ascii() {
         return None;
@@ -86,6 +97,7 @@ pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
         return None;
     }
 
+    let mut ms = 0;
     let mut idx = 19;
     if idx < bytes.len() && bytes[idx] == b'.' {
         idx += 1;
@@ -95,6 +107,9 @@ pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
         }
         if idx == start {
             return None;
+        }
+        for (digit, scale) in bytes[start..idx].iter().zip([100, 10, 1]) {
+            ms += u64::from(*digit - b'0') * scale;
         }
     }
 
@@ -126,7 +141,7 @@ pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
         .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
         .checked_sub(offset_secs)?;
 
-    u64::try_from(secs).ok()
+    Some((u64::try_from(secs).ok()?, ms))
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -162,6 +177,23 @@ mod tests {
             Some(951_782_400)
         );
         assert_eq!(parse_rfc3339_to_unix_secs("2100-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn fractional_seconds_are_truncated_only_after_milliseconds() {
+        for (suffix, ms) in [
+            ("", 0),
+            (".8", 800),
+            (".02", 20),
+            (".123", 123),
+            (".004999", 4),
+        ] {
+            assert_eq!(
+                parse_rfc3339_to_unix_ms(&format!("1970-01-01T03:30:01{suffix}+03:30")),
+                Some(1000 + ms)
+            );
+        }
+        assert_eq!(parse_rfc3339_to_unix_ms("1970-01-01T00:00:01.Z"), None);
     }
 
     #[test]

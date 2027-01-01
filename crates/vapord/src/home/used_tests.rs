@@ -1648,8 +1648,10 @@ fn a_model_goes_by_the_name_that_the_price_list_has() {
             Some(("google", "gemini-4-neon-xhigh")),
         ),
         ("codex", "gpt-6.3-astra", Some(("openai", "gpt-6.3-astra"))),
+        ("grok", "grok-5-beta", Some(("xai", "grok-5-beta"))),
         ("codex", "a model", None),
         ("vapor", "", None),
+        ("xai", "grok-5-beta", None),
     ];
     for (client, model, name) in names {
         assert_eq!(listed(client, model), name, "{model}");

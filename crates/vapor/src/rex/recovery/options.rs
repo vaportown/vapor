@@ -3,13 +3,44 @@
 
 //! Save the client's model and permission choices without saving an argv.
 
+use crate::approvals::ApprovalMode;
 use crate::swap::RunnerConfig;
 use crate::swap::running::Kept;
 use vapor_proto::AccountId;
-use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex, Grok};
 use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
+
+/// A checkpoint can restore a session without the person. Save it only when
+/// every launch choice can be restored.
+pub(super) fn capture(
+    config: &RunnerConfig,
+    kind: ProviderKind,
+    login: &AccountId,
+    used: Option<&Kept>,
+) -> Option<Options> {
+    let (options, all) = known(config, kind, login, used);
+    all.then_some(options)
+}
+
+/// Start with the explicit limit. A temporary file setting can change before
+/// reopen. Apply any tighter client restrictions after this step. [settings.now]
+fn saved_permissions(config: &RunnerConfig) -> String {
+    let Some((reader, _)) = &config.settings else {
+        return config.approvals.mode.as_str().into();
+    };
+    let mode = match (reader.limit, reader.permissions.fixed) {
+        (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
+        (ApprovalMode::Review, Some(ApprovalMode::Review)) => "fixed-review",
+        (limit, _) => limit.as_str(),
+    };
+    if reader.permissions.no_copy {
+        format!("no-copy:{mode}")
+    } else {
+        mode.to_owned()
+    }
+}
 
 /// The options that a session can be opened with again, and whether these are all of them.
 pub(super) fn known(
@@ -24,7 +55,7 @@ pub(super) fn known(
         sandbox: None,
         approval: None,
         mode: None,
-        permissions: config.approvals.mode.as_str().into(),
+        permissions: saved_permissions(config),
         native_review: config.native_auto_review,
         launch_questions: config.auto_approve_folder,
         retries: config.auto_continue,
@@ -55,6 +86,21 @@ pub(super) fn known(
     }
     note(&mut opts, used);
     all &= leave_out_unknown(kind, &mut opts).is_empty();
+    if kind == Grok {
+        let args = if config.provider == Grok {
+            config.extra_args.as_slice()
+        } else {
+            &[]
+        };
+        if !vapor_providers::grok::can_switch_clients(args) {
+            // Don't store tool lists, sandbox profiles, or the environment.
+            // Refuse an unattended checkpoint. A person can reopen the
+            // session in plan mode, with automatic actions off. [sessions.open]
+            all = false;
+            only_read(kind, &mut opts);
+            opts.turn_off_approvals();
+        }
+    }
     (opts, all)
 }
 
@@ -110,8 +156,10 @@ fn take<'a>(
         .map_or((arg, None), |(key, value)| (key, Some(value)));
     let mut value = || value.or_else(|| args.next());
     match (kind, key) {
-        (_, "--model") | (Codex, "-m") => opts.model = Some(value()?.into()),
-        (Claude | Antigravity, "--effort") => opts.effort = Some(value()?.into()),
+        (_, "--model") | (Codex | Grok, "-m") => opts.model = Some(value()?.into()),
+        (Claude | Antigravity | Grok, "--effort") | (Grok, "--reasoning-effort") => {
+            opts.effort = Some(value()?.into())
+        }
         (Codex, "-c" | "--config") => {
             let (setting, val) = value()?.split_once('=')?;
             if setting != "model_reasoning_effort" {
@@ -121,10 +169,11 @@ fn take<'a>(
         }
         (Codex, "-s" | "--sandbox") => opts.sandbox = Some(value()?.into()),
         (Codex, "-a" | "--ask-for-approval") => opts.approval = Some(value()?.into()),
-        (Claude, "--permission-mode") | (Antigravity, "--mode") => {
+        (Claude | Grok, "--permission-mode") | (Antigravity, "--mode") => {
             opts.mode = Some(value()?.into())
         }
-        (Claude, "--resume" | "--session-id" | "-r")
+        (Claude | Grok, "--resume" | "--session-id" | "-r")
+        | (Grok, "-s")
         | (Antigravity, "--conversation" | "--resume" | "-r")
         | (Codex, "resume") => {
             if !uuid(value()?) {
@@ -164,6 +213,9 @@ fn note(opts: &mut Options, used: Option<&Kept>) {
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
     let mut args = Vec::new();
     if let Some(model) = &opts.model {
+        if kind == Grok && model != vapor_core::mission_routing::GROK_5_BETA {
+            return None;
+        }
         if !model_id(model)
             && !(kind == Antigravity && model.len() <= 160 && model.split(' ').all(model_id))
         {
@@ -172,6 +224,9 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
         args.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &opts.effort {
+        if kind == Grok && !vapor_providers::grok::effort(effort) {
+            return None;
+        }
         if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
             return None;
         }
@@ -200,7 +255,8 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
     }
     if let Some(mode) = &opts.mode {
         let name = match (kind, mode.as_str()) {
-            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto" | "dontAsk") => {
+            (Claude, "manual")
+            | (Claude | Grok, "default" | "plan" | "acceptEdits" | "auto" | "dontAsk") => {
                 "--permission-mode"
             }
             (Antigravity, "plan" | "accept-edits" | "auto") => "--mode",
@@ -221,6 +277,64 @@ mod tests {
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
         let (options, all) = known(&config, kind, &AccountId("a".into()), None);
         all.then_some(options)
+    }
+
+    #[test]
+    fn grok_recovers_the_model_effort_and_mode_without_a_prompt_or_session_id() {
+        let grok = ProviderKind::Grok;
+        let options = saved(
+            grok,
+            &[
+                "-m",
+                "grok-5-beta",
+                "--reasoning-effort=high",
+                "--permission-mode",
+                "plan",
+                "-s",
+                "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b",
+                "--",
+                "private prompt",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            arguments(grok, &options).unwrap(),
+            [
+                "--model",
+                "grok-5-beta",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "plan"
+            ]
+        );
+        for wrong in [
+            "--model=other",
+            "--effort=xhigh",
+            "--permission-mode=bypassPermissions",
+            "--resume=last",
+        ] {
+            assert!(saved(grok, &[wrong]).is_none());
+        }
+    }
+
+    // [sessions.open] Never replay an unsupported Grok restriction as an
+    // unrestricted session, even when the person reopens it from Home.
+    #[test]
+    fn grok_registration_falls_back_to_plan_when_restrictions_cannot_be_saved() {
+        for restriction in ["--deny=Shell", "--sandbox=enabled", "--no-subagents"] {
+            let mut config = RunnerConfig::new(Grok, "/work");
+            config.extra_args = vec!["--effort=high".into(), restriction.into()];
+            config.auto_continue = true;
+            config.auto_followup = true;
+            assert!(saved(Grok, &[restriction]).is_none());
+            let options = super::super::for_registration(&config);
+            assert_eq!(options.mode.as_deref(), Some("plan"), "{restriction}");
+            assert_eq!(options.effort.as_deref(), Some("high"));
+            assert_eq!(options.permissions, "off");
+            assert!(!options.retries && !options.followup && !options.native_review);
+            assert!(!options.launch_questions);
+        }
     }
 
     #[test]

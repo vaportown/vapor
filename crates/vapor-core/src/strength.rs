@@ -18,6 +18,7 @@ pub const fn models(client: Client) -> &'static [Family] {
         Client::Claude => &[Family::Opus, Family::Sonnet],
         Client::Codex => &[Family::Astra, Family::Sol, Family::Terra],
         Client::Antigravity => &[Family::Neon, Family::Carbon, Family::Helium],
+        Client::Grok => &[Family::Grok],
         Client::OpenCode => &[],
     }
 }
@@ -126,7 +127,7 @@ pub fn counterpart(
             on && match client {
                 Client::Claude => true,
                 Client::Codex => has(Effort::Ultra),
-                Client::Antigravity | Client::OpenCode => false,
+                Client::Antigravity | Client::Grok | Client::OpenCode => false,
             }
         }),
         persistent: wish.persistent && client == Client::Codex && has(Effort::Persistent),
@@ -190,6 +191,7 @@ mod tests {
             Family::Sol | Family::Terra => vec![Low, Medium, High, Xhigh, Max, Ultra],
             Family::Neon | Family::Helium => vec![Low, Medium, High, Xhigh],
             Family::Carbon => vec![Low, Medium, High],
+            Family::Grok => vec![Low, Medium, High, Max],
             _ => return None,
         })
     }

@@ -87,6 +87,63 @@ pub const CODEX_RECAP_CARD: &str = "\x1b[2J\x1b[H  >_ OpenAI Codex (v0.179.0)\r\
 /// it. Accepting takes Enter.
 pub const CODEX_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H\r\n  Folder access\r\n  /tmp/vapor-fixture/project\r\n\r\n  Trust this folder? Codex can read, edit, and run files.\r\n\r\n› 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n\r\n  enter continue · esc back · ⌃c quit";
 
+/// Grok Build under a quoted reply.
+pub fn grok_composer(working: bool, draft: bool) -> Vec<&'static str> {
+    let mut rows = vec!["     That is the whole file.", ""];
+    if working {
+        rows.extend(["   ⠴ Waiting for response… 3.1s    3.1s [stop]", ""]);
+    }
+    rows.extend([
+        "  ╭────────────────────────────────────────────╮",
+        if draft {
+            "  │ ❯ fix the build                            │"
+        } else {
+            "  │ ❯                                          │"
+        },
+        "  ╰────────────────────────────── Grok 5 Beta ─╯",
+        "",
+        if draft {
+            "  Enter:send                           [unified]"
+        } else {
+            "  Shift+Tab:mode                       [unified]"
+        },
+    ]);
+    rows
+}
+
+/// Unified Grok Build at 50 columns.
+pub const GROK_IDLE: &str = concat!(
+    "\x1b[2J\x1b[H",
+    "  ╭────────────────────────────────────────────╮\r\n",
+    "  │ ❯                                          │\r\n",
+    "  ╰────────────────────────────── Grok 5 Beta ─╯\r\n",
+    "\r\n",
+    "  Shift+Tab:mode                       [unified]",
+);
+
+pub const GROK_WORKING: &str = concat!(
+    "\x1b[2J\x1b[H",
+    "   ⠴ Waiting for response… 3.1s    3.1s [stop]\r\n",
+    "\r\n",
+    "  ╭────────────────────────────────────────────╮\r\n",
+    "  │ ❯                                          │\r\n",
+    "  ╰────────────────────────────── Grok 5 Beta ─╯\r\n",
+    "\r\n",
+    "  Shift+Tab:mode  │  Ctrl+c:cancel     [unified]",
+);
+
+pub const GROK_USAGE_LIMIT: &str = concat!(
+    "\x1b[2J\x1b[H",
+    "  ┃  Retry failed: rate_limit_error: You have\r\n",
+    "  ┃  reached your weekly usage limit.\r\n",
+    "\r\n",
+    "  ╭────────────────────────────────────────────╮\r\n",
+    "  │ ❯                                          │\r\n",
+    "  ╰────────────────────────────── Grok 5 Beta ─╯\r\n",
+    "\r\n",
+    "  Shift+Tab:mode                       [unified]",
+);
+
 /// Antigravity with an empty composer: `AntigravityState::EmptyInputBox`.
 pub const ANTIGRAVITY_IDLE: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\n? for shortcuts       auto · Gemini 4 Carbon · medium";
 
@@ -176,6 +233,15 @@ pub fn command_request(provider: ProviderKind, lines: usize) -> String {
                 "  Would you like to run the following command?\r\n\r\n  Reason: Clean the parts\r\n\r\n",
             ) + &command("  $ ", "  ")
                 + "\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel"
+        }
+        ProviderKind::Grok => {
+            String::from("  ┃  ›  Clean the parts\r\n")
+                + &command("  ┃  │ ", "  ┃  │ ")
+                + "  ┃  → narrow scope · e edit pattern\r\n  ┃\r\n"
+                + "  ┃  1 (○) Always allow: rm\r\n  ┃  3 (●) Yes, proceed\r\n"
+                + "  ┃  4 (○) No, reject (type to add feedback)\r\n  ┃  5 (○) Never allow: rm\r\n"
+                + "  ┃    (○) Yes, and don't ask again for anything (always-approve mode)\r\n  ┃\r\n\r\n"
+                + "  1/5:select  │  Tab:next option  │  →:scope  │  e:edit pattern      [unified]"
         }
         ProviderKind::Antigravity => {
             String::from("Command\r\n")

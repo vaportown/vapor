@@ -302,6 +302,7 @@ proptest! {
             ProviderKind::ClaudeCode,
             ProviderKind::Codex,
             ProviderKind::Antigravity,
+            ProviderKind::Grok,
         ] {
             let state = classify(provider, &screen);
             let question = read_folder_question(provider, &screen);
@@ -320,6 +321,7 @@ proptest! {
                     state == ClaudeCodeState::FolderTrustDialog,
                     question.is_some()
                 ),
+                ScreenClassification::Grok(_) => prop_assert!(question.is_none()),
                 ScreenClassification::Antigravity(state) => prop_assert_eq!(
                     state == AntigravityState::WorkspaceTrustDialog,
                     question.is_some()

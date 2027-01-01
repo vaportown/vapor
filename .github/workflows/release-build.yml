@@ -184,6 +184,14 @@ jobs:
           fi
 
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git diff --quiet HEAD^1 HEAD -- \
+            'crates/*/src/grok*' crates/vapor-providers/src/{installation,model_cache}.rs \
+            crates/vapor/src/{command/harness_login,onboarding/logins}.rs \
+            scripts/trial/client.py scripts/trial/journeys/{first_run,prompt}.py; then
+            python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
+              --out "$RUNNER_TEMP/subscription" --require first-run.grok prompt.grok
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git diff --quiet HEAD^1 HEAD -- \
             scripts/trial/journeys/{answers,missions}.py scripts/trial/rex.py 'crates/*/src/*below*' \
             crates/vapor/src/swap/direct.rs crates/vapor-os/src/client_pty.rs crates/vapord/src/home/pane.rs; then
             python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \

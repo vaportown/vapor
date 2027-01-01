@@ -133,10 +133,11 @@ pub const SPARE: &str = "vapor.mission.spare";
 
 /// [missions.reserve] Older wrappers must refuse the command before
 /// choosing an ordinary login. Keep the client's usual invocation intact.
-pub const SPARE_WRAPPERS: [(&str, crate::ProviderKind); 3] = [
+pub const SPARE_WRAPPERS: [(&str, crate::ProviderKind); crate::ProviderKind::ALL.len()] = [
     ("mission-claude", crate::ProviderKind::Claude),
     ("mission-codex", crate::ProviderKind::Codex),
     ("mission-agy", crate::ProviderKind::Antigravity),
+    ("mission-grok", crate::ProviderKind::Grok),
 ];
 
 pub fn facet(mission: &str, role: Role) -> serde_json::Value {

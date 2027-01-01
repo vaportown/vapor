@@ -536,12 +536,7 @@ fn holder(state: &DaemonState, id: &str) -> Option<TaskRecord> {
 /// The session that had this conversation until it went on in another client.
 fn left(state: &DaemonState, id: &str) -> Option<TaskRecord> {
     let db = state.vapor_store().ok()?;
-    let clients = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ];
-    let sources = clients.map(|client| trail_session_id(client.as_str(), id));
+    let sources = ProviderKind::ALL.map(|client| trail_session_id(client.as_str(), id));
     let left = sources.into_iter().flatten();
     let left = left.filter_map(|sid| db.sessions_that_left(&state.host_id().0, &sid).ok());
     let left = left.flatten().filter_map(|id| state.get_task(&id));
@@ -813,12 +808,12 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
             facets.insert(MISSION_KEY.into(), new.key.into());
         }
     }
-    let provider = match new.family.client() {
-        // A record can't name OpenCode. Its family does.
-        Client::Claude | Client::OpenCode => ProviderKind::Claude,
-        Client::Codex => ProviderKind::Codex,
-        Client::Antigravity => ProviderKind::Antigravity,
-    };
+    // OpenCode runs outside the subscription pool. Its family identifies it.
+    let provider = new
+        .family
+        .client()
+        .provider()
+        .unwrap_or(ProviderKind::Claude);
     blank(
         state, id, provider, new.folder, new.prompt, new.title, facets,
     )
@@ -1063,22 +1058,16 @@ async fn launch(
 ) -> Result<(), No> {
     // An older Vapor must fail on an unknown command before it can pick a login.
     // Other conversations may have moved to another client since the start.
-    let client = match super::sessions::client(task) {
-        _ if task.facets.contains_key(vapor_proto::missions::SPARE) => {
-            let choice = vapor_proto::missions::SPARE_WRAPPERS
-                .into_iter()
-                .find(|(_, kind)| {
-                    vapor_providers::model_cache::client(*kind) == super::sessions::client(task)
-                });
-            choice
-                .map(|(command, _)| command)
-                .ok_or_else(|| No::new(Refusal::Failed, "Extra work needs a subscription."))?
-        }
-        _ if task.uses_connection() => "connection-wrapper",
-        Client::Claude => "claude",
-        Client::Codex => "codex",
-        Client::Antigravity => "agy",
-        Client::OpenCode => "opencode",
+    let subscription = super::sessions::client(task).provider();
+    let client = if task.facets.contains_key(vapor_proto::missions::SPARE) {
+        vapor_proto::missions::SPARE_WRAPPERS
+            .into_iter()
+            .find_map(|(command, kind)| (Some(kind) == subscription).then_some(command))
+            .ok_or_else(|| No::new(Refusal::Failed, "Extra work needs a subscription."))?
+    } else if task.uses_connection() {
+        "connection-wrapper"
+    } else {
+        subscription.map_or("opencode", ProviderKind::command)
     };
     let key = task.facets.get(OPENING).and_then(|key| key.as_str());
     let opening = session_id(key.unwrap_or(&task.id));

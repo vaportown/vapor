@@ -23,7 +23,7 @@ mod paid_fallback;
 use input::{HostInputQueue, InputProgress, InputRouter, MenuSelection};
 mod limit;
 mod limit_record;
-use limit::{CodexLimit, LimitHold, LimitLatch};
+use limit::{LimitHold, LimitLatch, ScreenRefusal};
 mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
@@ -98,14 +98,16 @@ use vapor_providers::interrupted::{
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mode::Mode;
-use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
+use vapor_providers::{
+    SessionProgram, adapter_for, antigravity, claude, codex, model_cache, stage,
+};
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
-    ClaudePanel, CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification,
-    StatusFrame, VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501,
-    offers_paid_usage, read_account_copy_question_lines, read_approval_request_lines,
-    read_folder_question_lines, shows_draft,
+    ClaudePanel, CodexState, FolderQuestion, GrokState, LimitedModel, ProgramStatus,
+    ScreenClassification, StatusFrame, VtScreen, classify, classify_lines, claude_limited_model,
+    encode_osc_7501, offers_paid_usage, read_account_copy_question_lines,
+    read_approval_request_lines, read_folder_question_lines, shows_draft,
 };
 
 use crate::approvals::{
@@ -474,7 +476,7 @@ enum NextConversation {
 fn open_command(client: ProviderKind, id: &str) -> Vec<String> {
     let [option, folder] = codex::STAYS_IN_ITS_FOLDER;
     let words = match client {
-        ProviderKind::Claude => vec!["--resume", id],
+        ProviderKind::Claude | ProviderKind::Grok => vec!["--resume", id],
         ProviderKind::Codex => vec![option, folder, "resume", id],
         ProviderKind::Antigravity => vec!["--conversation", id],
     };
@@ -1010,11 +1012,12 @@ fn bundled_cli_on_path(cmd: &mut CommandBuilder, program: &Path) {
 impl LivePty {
     fn spawn(
         spec: &SpawnSpec,
+        program: SessionProgram,
         account: AccountRecord,
-        provider: ProviderKind,
         size: TermSize,
         identity: ClientIdentity<'_>,
     ) -> Result<Self, String> {
+        let provider = account.provider;
         let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -1026,7 +1029,7 @@ impl LivePty {
             })
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
-        let mut cmd = CommandBuilder::new(&spec.program);
+        let mut cmd = CommandBuilder::new(program.path);
         // On Windows the builder replaces PATH, TEMP, and other variables with the
         // registry's values. Put the wrapper's own values back, so a private
         // profile's values apply and the program is found on its PATH. A name
@@ -1038,9 +1041,13 @@ impl LivePty {
         let collect = index_metadata && crate::trail::local_subscription(spec, provider);
         // Every Claude launch gets a conversation id it can be resumed by, unless its
         // command line already names one.
-        let named = (provider == ProviderKind::Claude)
-            .then(|| vapor_providers::claude::named_conversation(&spec.argv))
-            .flatten();
+        let named = match provider {
+            ProviderKind::Claude => vapor_providers::claude::named_conversation(&spec.argv),
+            ProviderKind::Grok => {
+                vapor_providers::grok::conversation(&spec.argv).map(str::to_owned)
+            }
+            _ => None,
+        };
         let explicit_id = if provider == ProviderKind::Claude && named.is_none() {
             let options: Vec<_> =
                 crate::trail::launch_options_without_vapor_flags(provider, &spec.argv)
@@ -1056,14 +1063,8 @@ impl LivePty {
         }
         cmd.args(&spec.argv);
         cmd.cwd(&spec.cwd);
-        if provider == ProviderKind::Claude {
-            // The shell, or the session that this one starts in, can name another login's folder.
-            cmd.env_remove("CLAUDE_CONFIG_DIR");
-        }
-        if account.has_agy_profile() {
-            for key in vapor_providers::agy_profile::REMOVE {
-                cmd.env_remove(*key);
-            }
+        for key in program.remove_env {
+            cmd.env_remove(*key);
         }
         for (k, v) in &spec.env {
             cmd.env(k, v);
@@ -1116,6 +1117,10 @@ impl LivePty {
         )?;
         let opens = match provider {
             ProviderKind::Claude => claude::opens_conversation(&spec.argv),
+            ProviderKind::Grok => {
+                vapor_providers::grok::resume_id(&spec.argv).is_some()
+                    && !spec.argv.iter().any(|a| a == "--")
+            }
             ProviderKind::Codex => codex::only_opens(&spec.argv),
             ProviderKind::Antigravity => false,
         };
@@ -1286,6 +1291,7 @@ impl LivePty {
                         profile: PathBuf::from(profile),
                         cwd: spec.cwd.clone(),
                         explicit_id: native_id.clone(),
+                        request_after_ms: None,
                         pid,
                     })
                 })
@@ -1310,6 +1316,7 @@ impl LivePty {
                         profile,
                         cwd: spec.cwd.clone(),
                         explicit_id: native_id.clone(),
+                        request_after_ms: None,
                         pid,
                     })
             })
@@ -2488,7 +2495,7 @@ impl LivePty {
         let unanswered = self.opening_history.is_some()
             && match self.provider {
                 ProviderKind::Claude => self.asked_on.get() == Some(self.screen.screen_epoch()),
-                ProviderKind::Codex => true,
+                ProviderKind::Codex | ProviderKind::Grok => true,
                 ProviderKind::Antigravity => false,
             };
         if !opened && !unanswered {
@@ -2502,6 +2509,13 @@ impl LivePty {
                     ClaudeCodeState::EmptyInputBox
                 } else {
                     ClaudeCodeState::Unknown
+                })
+            }
+            ScreenClassification::Grok(GrokState::UsageLimitRefusal) => {
+                ScreenClassification::Grok(if opened {
+                    GrokState::EmptyInputBox
+                } else {
+                    GrokState::Unknown
                 })
             }
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
@@ -3550,7 +3564,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// For a pool that others change too.
-    pub fn from_shared(config: RunnerConfig, transport: Arc<T>) -> Self {
+    pub fn from_shared(mut config: RunnerConfig, transport: Arc<T>) -> Self {
+        if config.provider == ProviderKind::Grok
+            && !vapor_providers::grok::can_switch_clients(&config.extra_args)
+        {
+            config.allow_cross_provider = false;
+        }
         let size = TermSize {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
@@ -4349,10 +4368,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// `--fork-session` has a file of its own, and a script means what it says.
     fn opens_it_alone(&self) -> Result<(), String> {
         let args = &self.config.extra_args;
-        if self.config.provider == ProviderKind::Claude
-            && self.opens().is_none()
-            && !claude::prints(args)
-            && let Some((_, id)) = claude::resumed_conversation(args)
+        if self.opens().is_some() {
+            return Ok(());
+        }
+        let resumed = match self.config.provider {
+            ProviderKind::Claude if !claude::prints(args) => {
+                claude::resumed_conversation(args).map(|(_, id)| id)
+            }
+            ProviderKind::Grok => vapor_providers::grok::resume_id(args),
+            _ => None,
+        };
+        if let Some(id) = resumed
             && let Some(title) = self.open_in.as_ref().and_then(|open_in| open_in(&id))
         {
             return Err(format!(
@@ -5229,11 +5255,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Keep the first input boundary across writer retries and a
             // second walk of the pool. A later key belongs to this client.
             let warning = is_codex_warning(view.classification);
-            let codex_limit = warning
+            let screen_refusal = warning
                 || view.classification
-                    == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
-            if codex_limit && limit.codex_limit.is_none() {
-                limit.codex_limit = Some(CodexLimit {
+                    == ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                || view.classification == ScreenClassification::Grok(GrokState::UsageLimitRefusal);
+            if screen_refusal && limit.screen_refusal.is_none() {
+                limit.screen_refusal = Some(ScreenRefusal {
                     generation: before_typing.generation,
                     seen_ms: unix_ms(SystemTime::now()),
                     writer_seen: false,
@@ -5245,7 +5272,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // final redraw. Preserve it even if the choice is repainted.
             let first_choice = match active.provider {
                 ProviderKind::Claude => limit_input.map(|first| first.selection),
-                ProviderKind::Codex => limit.codex_limit.map(|first| first.generation),
+                ProviderKind::Codex | ProviderKind::Grok => {
+                    limit.screen_refusal.map(|first| first.generation)
+                }
                 ProviderKind::Antigravity => agy_limit.generation,
             };
             let untouched = router.can_leave_limit(active.provider)
@@ -5257,7 +5286,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // failure can still confirm another limit on the same screen.
             let screen_limit = is_limit_state(view.classification).filter(|_| {
                 !view.person_question()
-                    && !(codex_limit
+                    && !(screen_refusal
                         && suppressed_limit_epoch == Some(active.screen.screen_epoch()))
                     // Another conversation came on the screen. Its refusal can be an old one.
                     && !(active.provider == ProviderKind::Claude
@@ -5444,16 +5473,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let (typed, screen) = (selection.generation, view.classification);
                     Some(WriterRecheck::incomplete(misses, quiet, typed, screen))
                 };
-                // Says why a limit of Antigravity waits, once the quick looks are over.
+                let client_name = active.provider.product_name();
                 let mut waits_for = |what: &str, tracker: &mut StatusTracker| {
                     if misses == 3 {
-                        let what = format!("Waiting for the Antigravity {what} before switching");
+                        let what = format!("Waiting for the {client_name} {what} before switching");
                         let blocked = ProgramStatus::Blocked;
                         emit_osc_force(&mut host_out, blocked, &what, &mut last_osc_status)?;
                     }
                     if misses >= 6 && tracker.hold_kind().is_none() {
                         let what = format!(
-                            "Vapor can’t switch without the Antigravity {what}. It tries again every 30 seconds."
+                            "Vapor can’t switch without the {client_name} {what}. It tries again every 30 seconds."
                         );
                         tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, what)));
                     }
@@ -5461,7 +5490,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 let active_conversation = match active.provider {
                     ProviderKind::Claude => failures.resolve_path(active.last_change),
-                    ProviderKind::Codex => failures.active_path(),
+                    ProviderKind::Codex | ProviderKind::Grok => failures.active_path(),
                     ProviderKind::Antigravity => match failures.antigravity_conversation() {
                         Ok(path) if path.is_some() || !agy_limit.writer_seen => path,
                         Err(AntigravityWriterError::WaitingForPreview) => {
@@ -5555,6 +5584,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 let window = window.and_then(Result::ok);
+                // Grok reports the reason on the screen and the failed request id
+                // in usage.json. Neither is sufficient by itself. [sessions.open]
+                if active.provider == ProviderKind::Grok
+                    && (router.conversation_resets(active.provider) != seen_conversation_resets
+                        || failures.grok_writer().as_deref() != active_conversation.as_deref()
+                        || !window.as_ref().is_some_and(|tail| {
+                            vapor_providers::grok::failed_since(
+                                tail.records(),
+                                unix_ms(failures.opened_at.unwrap_or(active.started_at)),
+                            )
+                        }))
+                {
+                    waits_for("failed turn", &mut tracker)?;
+                    writer_recheck = look_again();
+                    continue;
+                }
                 if window.as_ref().is_some_and(|w| w.rejects_refusal()) {
                     suppressed_limit_epoch = Some(screen_epoch);
                     continue;
@@ -5623,7 +5668,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
-                    ProviderKind::Antigravity => None,
+                    ProviderKind::Grok | ProviderKind::Antigravity => None,
                 };
                 let was_answered = answered.is_some();
                 let mut completed =
@@ -5662,9 +5707,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     writer_recheck = look_again().map(WriterRecheck::often);
                     continue;
                 }
-                if codex_limit
+                // Grok confirmed the failed turn above. The Codex writer
+                // checks apply only to a rollout and its refusal picker.
+                if active.provider == ProviderKind::Codex
+                    && screen_refusal
                     && transcript_failure_id.is_none()
-                    && let Some(observed) = &mut limit.codex_limit
+                    && let Some(observed) = &mut limit.screen_refusal
                 {
                     observed.writer_seen |= active_conversation.is_some();
                     if observed.writer_seen
@@ -5797,8 +5845,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 if !no_limit && !limit.reported {
                     let refused_at = match active.provider {
-                        ProviderKind::Codex => limit
-                            .codex_limit
+                        ProviderKind::Codex | ProviderKind::Grok => limit
+                            .screen_refusal
                             .map(|c| c.seen_ms / 1000)
                             .unwrap_or_else(now_secs),
                         ProviderKind::Antigravity if !login_blocked && agy_limit.seen_ms > 0 => {
@@ -6025,7 +6073,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         )?;
                     }
                     if matches!(delivery, SwitchDelivery::RecheckLog)
-                        && let Some(observed) = &mut limit.codex_limit
+                        && let Some(observed) = &mut limit.screen_refusal
                     {
                         observed.writer_seen = true;
                     }
@@ -6651,6 +6699,37 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;
+                if active.provider == ProviderKind::Grok {
+                    // /clear and /new leave the old database open. Cancel its
+                    // observation and wait for a request on this child's tab.
+                    let after = router.grok_reset_ms();
+                    active.native_id = None;
+                    active.waiting_for_record = true;
+                    failures.set_native_id(None);
+                    failures.opened_at = Some(UNIX_EPOCH + Duration::from_millis(after));
+                    if let Some(source) = &mut active.conversation_source {
+                        source.request_after_ms = Some(after);
+                        source.explicit_id = None;
+                    }
+                    heartbeat.follow(
+                        rotation.active_lease(),
+                        &active.account,
+                        active.trail_source.clone(),
+                        active.conversation_source.clone(),
+                    );
+                    if let Some(recorder) = &mut recovery {
+                        recorder.follow(
+                            &self.config,
+                            &active.account,
+                            Some(&self.used(active.provider)),
+                            active.child.process_id(),
+                            None,
+                            &mut host_out,
+                        );
+                    }
+                    self.registers(&active.account, None);
+                    network = network::Recovery::default();
+                }
                 reset_from_native_id = matches!(
                     active.provider,
                     ProviderKind::Codex | ProviderKind::Antigravity
@@ -6664,7 +6743,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut followup,
                     &mut pending_handoff,
                 );
-                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
+                if matches!(active.provider, ProviderKind::Codex | ProviderKind::Grok)
+                    && active.conversation_source.is_some()
+                {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -6672,7 +6753,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let current_conv_enters = router.enters();
             if current_conv_enters != seen_conversation_enters {
                 seen_conversation_enters = current_conv_enters;
-                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
+                if matches!(active.provider, ProviderKind::Codex | ProviderKind::Grok)
+                    && active.conversation_source.is_some()
+                {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -6735,10 +6818,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.native_id.as_deref() != Some(id.as_str())
             {
                 let prior = active.native_id.replace(id);
+                if active.provider == ProviderKind::Grok {
+                    active.waiting_for_record = true;
+                }
                 if let Some(old) = prior
                     && matches!(
                         active.provider,
-                        ProviderKind::Codex | ProviderKind::Antigravity
+                        ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok
                     )
                 {
                     check_conversation_at = None;
@@ -6758,7 +6844,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 false
             };
             if copied || discovered {
-                if copied && let Some(recorder) = &mut recovery {
+                if (copied || active.provider == ProviderKind::Grok)
+                    && let Some(recorder) = &mut recovery
+                {
                     recorder.follow(
                         &self.config,
                         &active.account,
@@ -7967,6 +8055,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Register it before SessionEnded, never from the newest file in a folder.
         if active.waiting_for_record && active.native_id.is_none() {
             active.native_id = heartbeat.observed_id(rotation.active_lease(), &active);
+            failures.set_native_id(active.native_id.as_deref());
         }
         self.register_saved_turn(&mut active, &failures);
         active.look_over(&mut host_out);
@@ -8071,6 +8160,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return;
         }
         let path = match active.provider {
+            ProviderKind::Grok => reader.active_path(),
             ProviderKind::Claude => reader.named_claude_path(),
             ProviderKind::Codex => reader.active_path().or_else(|| reader.closed_codex_path()),
             ProviderKind::Antigravity => None,
@@ -8144,6 +8234,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ProviderKind::Codex => true,
             // Moving from Claude Code or Codex can reuse the repository trust they recorded.
             ProviderKind::Antigravity => moves && !own.other_roots.is_empty(),
+            ProviderKind::Grok => false,
         };
         if !looks && !own.moved {
             return None;
@@ -8344,7 +8435,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut attempt_same_conversation: Option<bool> = None;
                 let mut last_falls_back = false;
                 let mut last_target_label: Option<String> = None;
-                let mut other_agy_home = false;
+                let mut needs_handoff = false;
                 let mut admitted_rep_progress: Option<u64> = None;
                 let mut rep_compromised = false;
                 let mut handoff_check = prompt::HandoffCheck::Unneeded;
@@ -8400,7 +8491,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let running = evidence
                     .source
                     .path
-                    .and_then(conversation_in)
+                    .and_then(|path| {
+                        if active.provider == ProviderKind::Grok {
+                            active.native_id.as_deref()
+                        } else {
+                            conversation_in(path)
+                        }
+                    })
                     // The client has not written its copy yet. It opened this one.
                     .or(active.resumed.as_deref().filter(|_| !active.forks))
                     .map(|id| ResumeConversation {
@@ -8739,6 +8836,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                         )
                                     } else {
                                         let build = match active.provider {
+                                        ProviderKind::Grok => stage::portable_handoff,
                                         ProviderKind::Codex => codex::build_session_handoff,
                                         ProviderKind::Claude => {
                                             claude::ClaudeAdapter::build_session_handoff
@@ -8767,13 +8865,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }) {
                                         Ok(handoff) => {
                                             last_target_label = Some(target_account.label.clone());
-                                            other_agy_home = active.provider
-                                                == ProviderKind::Antigravity
-                                                && target_account.provider == active.provider
-                                                && !agy_can_resume(
-                                                    Some(&active.account),
-                                                    target_account,
-                                                );
+                                            needs_handoff =
+                                                !can_reopen(Some(&active.account), target_account);
                                             let (next, _) =
                                                 rotation.step(RotationInput::ReplacementLeased {
                                                     now_secs: now_secs(),
@@ -8849,7 +8942,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .as_ref()
                                 .filter(|_| lease.provider == active.provider && !launch_only);
                             let next = match same {
-                                Some(_) if anew || other_agy_home => NextConversation::New,
+                                Some(_) if anew || needs_handoff => NextConversation::New,
                                 Some(running) => NextConversation::Running(running.clone()),
                                 None => NextConversation::AsNamed,
                             };
@@ -9564,7 +9657,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // replacement saved a turn. Keep the old recovery record.
                             active.waiting_for_record = !goes_on
                                 && (active.native_id.is_none()
-                                    || active.launch.explicit_id == active.native_id);
+                                    || active.launch.explicit_id == active.native_id
+                                    || active.provider == ProviderKind::Grok);
                             // Starting over on the same login needs no new
                             // registration yet. None there means a deliberate clear.
                             if receipt.from_account != receipt.to_account
@@ -9722,7 +9816,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(started) = &picked {
             use vapor_proto::home::Family;
             req.tier = match started.family {
-                Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
+                Family::Fable | Family::Astra | Family::Carbon | Family::Grok => {
+                    ModelTier::Frontier
+                }
                 Family::Opus | Family::Sol | Family::Neon | Family::AntigravityOpus => {
                     ModelTier::Standard
                 }
@@ -9782,11 +9878,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && (named || !initial || other.readiness != AccountReadiness::SignedOut)
         };
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            if self.config.provider == ProviderKind::Antigravity
-                && let Some(resume) = &opens
+            if matches!(
+                self.config.provider,
+                ProviderKind::Antigravity | ProviderKind::Grok
+            ) && let Some(resume) = &opens
             {
                 let original = now.accounts.iter().find(|row| row.id == resume.account);
-                if !agy_can_resume(original, login) {
+                if self.config.provider != login.provider || !can_reopen(original, login) {
                     return true;
                 }
             }
@@ -10142,6 +10240,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<LivePty, String> {
         let (mut spec, review_route, launch_notice) =
             self.build_spawn_spec_with_hook(&account, initial)?;
+        let program = SessionProgram::prepare(&account, &spec.program)?;
         mark_session_lines(&mut spec, self.inbox.is_some());
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
@@ -10213,9 +10312,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         // [sessions.by-hand] A new policy can arrive after the lease.
         let mut pty = vapor_providers::connections::allow_subscriptions()
-            .and_then(|()| {
-                LivePty::spawn(&spec, account, lease.provider, self.size.get(), identity)
-            })
+            .and_then(|()| LivePty::spawn(&spec, program, account, self.size.get(), identity))
             .inspect_err(|_| {
                 // A resumed conversation is already claimed under the wrapper
                 // PID. No child exited. Let host liveness mark the claim lost so
@@ -10332,11 +10429,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<(), String> {
         let client = leased.provider;
         let had = self.find_account(&resume.account).ok();
-        if client == ProviderKind::Antigravity {
-            return agy_can_resume(had.as_ref(), leased)
+        if matches!(client, ProviderKind::Antigravity | ProviderKind::Grok) {
+            return can_reopen(had.as_ref(), leased)
                 .then_some(())
                 .ok_or_else(|| {
-                    "Open the conversation on its original Antigravity login.".to_owned()
+                    format!(
+                        "Open the conversation on its original {} login.",
+                        client.product_name()
+                    )
                 });
         }
         if had.as_ref().is_some_and(|had| had.provider != client) {
@@ -10456,7 +10556,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|account| account.provider == client)
             .filter_map(|account| {
                 let profile = provider_config_dir(&account, client)?;
-                let written = if client == ProviderKind::Codex {
+                let written = if client == ProviderKind::Grok {
+                    let path = vapor_providers::grok::transcript(&profile, &self.config.cwd, id)?;
+                    (String::new(), path.metadata().ok()?.modified().ok()?)
+                } else if client == ProviderKind::Codex {
                     codex::last_written(&profile, id)?
                 } else {
                     let found = claude::find_conversation_anywhere(&[profile], id)?;
@@ -10618,11 +10721,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         match account.provider {
             _ if as_typed => {}
             ProviderKind::Claude => claude::without_conversation(&mut extra),
+            ProviderKind::Grok => {
+                extra = vapor_providers::grok::replacement(&extra)
+                    .ok_or("Check the Grok launch options.")?;
+            }
             ProviderKind::Codex => codex::without_folder(&mut extra),
             ProviderKind::Antigravity => {}
         }
         if let NextConversation::Running(running) = &next {
-            if account.provider == ProviderKind::Codex {
+            if matches!(account.provider, ProviderKind::Codex | ProviderKind::Grok) {
                 self.place_resumed_conversation(running, account)?;
             }
             extra.extend(open_command(account.provider, &running.id));
@@ -10639,7 +10746,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
             extra.splice(end..end, ["--resume".to_string(), resume.id.clone()]);
         }
-        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
+        if account.provider == ProviderKind::Grok
+            && as_typed
+            && let Some(resume) = &self.config.resume
+        {
+            self.place_resumed_conversation(resume, account)?;
+            if vapor_providers::grok::resume_id(&extra).is_none() {
+                extra.splice(0..0, open_command(account.provider, &resume.id));
+            }
+        }
+        if account.provider == ProviderKind::Claude
             && let Some((_, source)) = claude::forked_conversation(&extra)
         {
             // A fork is made once, under an id Vapor gives it, and later launches resume
@@ -10675,7 +10791,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         }
         if !restoring
-            && (account.provider == ProviderKind::Claude || self.config.resume.is_some())
+            && account.provider == ProviderKind::Claude
             && let Some((_, named)) = claude::resumed_conversation(&extra)
         {
             // A conversation resumed by id resumes on whichever harness is leased, and
@@ -10825,17 +10941,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 home.as_deref().map(Path::new),
             );
         }
+        // The provider is a dependency, so its own cfg(test) doesn't apply.
+        // Discard both PATH and inherited binary overrides before a unit test
+        // gets the chance to supply its own stand-in.
+        #[cfg(test)]
+        if account.provider == ProviderKind::Codex {
+            spec.program = "/dev/null/codex".into();
+        }
         let mut spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
-            // The provider is a dependency here, so its own cfg(test) doesn't apply.
-            // Exercise the missing-client fallback unless the test supplied a stand-in.
-            #[cfg(test)]
-            if spec.program == "codex" {
-                spec.program = "/dev/null/codex".into();
-            }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             left_out.then_some(mode::LEFT_OUT)
@@ -10868,6 +10985,7 @@ fn works_in(
             let at = at.filter(|at| !at.is_empty());
             claude::folder_of(&profile, &running?.id, at.as_ref().unwrap_or(&active.cwd))
         }
+        ProviderKind::Grok => None,
         ProviderKind::Codex => codex::folder_of(file?),
         ProviderKind::Antigravity => None,
     };
@@ -10946,6 +11064,9 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
         Fork,
     }
 
+    if provider == ProviderKind::Grok {
+        return vapor_providers::grok::replacement(args);
+    }
     if provider == ProviderKind::Antigravity {
         let mut kept = Vec::new();
         agy_arguments(args, |arg| kept.push(arg.clone()));
@@ -11246,6 +11367,7 @@ impl ScreenView {
         matches!(
             self.classification,
             ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt)
+                | ScreenClassification::Grok(GrokState::CommandApprovalPrompt)
         )
     }
 
@@ -11260,15 +11382,7 @@ impl ScreenView {
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
         let unknown = |agent_focus| {
-            let classification = match provider {
-                vapor_vt::ProviderKind::ClaudeCode => {
-                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
-                }
-                vapor_vt::ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
-                vapor_vt::ProviderKind::Antigravity => {
-                    ScreenClassification::Antigravity(AntigravityState::Unknown)
-                }
-            };
+            let classification = ScreenClassification::unknown(provider);
             Self {
                 classification,
                 folder_question: None,
@@ -11411,9 +11525,11 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
     match cls {
         ScreenClassification::ClaudeCode(ClaudeCodeState::Working)
         | ScreenClassification::Codex(CodexState::Working)
+        | ScreenClassification::Grok(GrokState::Working)
         | ScreenClassification::Antigravity(AntigravityState::Working) => Some(Status::working()),
         ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
         | ScreenClassification::Codex(CodexState::EmptyInputBox)
+        | ScreenClassification::Grok(GrokState::EmptyInputBox)
         | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox) => {
             Some(Status::idle())
         }
@@ -11890,6 +12006,7 @@ impl BeforeSwap {
             ProviderKind::Claude => {
                 evidence.reader.named_claude_path().as_deref() != evidence.source.path
             }
+            ProviderKind::Grok => evidence.reader.grok_writer().as_deref() != evidence.source.path,
             ProviderKind::Antigravity => match evidence.reader.antigravity_conversation() {
                 Ok(current) => {
                     agy_writer_appeared = current.is_some() && evidence.source.path.is_none();
@@ -12007,6 +12124,24 @@ impl From<CompletedTurnRead> for TurnRead {
     }
 }
 
+/// [limit.switch] Profile databases stay with their login. Only the two
+/// clients with portable native transcripts can place a copy on another login.
+fn can_reopen(original: Option<&AccountRecord>, target: &AccountRecord) -> bool {
+    if original.is_some_and(|row| row.provider != target.provider) {
+        return false;
+    }
+    match target.provider {
+        ProviderKind::Claude | ProviderKind::Codex => true,
+        ProviderKind::Antigravity => agy_can_resume(original, target),
+        ProviderKind::Grok => original.is_some_and(|row| {
+            row.id == target.id
+                && row.config_dir == target.config_dir
+                && vapor_providers::grok::binding(row)
+                    .is_some_and(|key| vapor_providers::grok::binding(target) == Some(key))
+        }),
+    }
+}
+
 /// A shared login can reopen another shared login's conversation. Private
 /// homes have independent databases and take a handoff on a live switch.
 fn agy_can_resume(original: Option<&AccountRecord>, target: &AccountRecord) -> bool {
@@ -12048,6 +12183,12 @@ pub(crate) fn saved_turn(
 ) -> bool {
     if !vapor_providers::trail::uuid(id) {
         return false;
+    }
+    if provider == ProviderKind::Grok {
+        return relative.is_some_and(|path| {
+            path == Path::new("agent-host/sessions").join(id).join("meta.json")
+                && vapor_providers::grok::saved_turn(&root.join(path), id)
+        });
     }
     let recorded = |path: &Path| {
         vapor_os::private_file::open_regular_below(root, path)
@@ -12210,7 +12351,27 @@ impl FailureReader {
         self.native_id = native_id.map(str::to_owned);
     }
 
+    /// Recheck the owner on both sides of a switch. A Grok process can
+    /// have several open tabs in the same workspace. [limit.safe]
+    fn grok_writer(&self) -> Option<PathBuf> {
+        let files = vapor_os::process::writable_files(self.child_pid?)?;
+        let (id, path) = vapor_providers::grok::current(
+            self.config_dir.as_deref()?,
+            &self.cwd,
+            &files,
+            self.opened_at.map(unix_ms),
+        )?;
+        (self.native_id.as_ref() == Some(&id)).then_some(path)
+    }
+
     fn active_path(&self) -> Option<PathBuf> {
+        if self.provider == ProviderKind::Grok {
+            return vapor_providers::grok::transcript(
+                self.config_dir.as_deref()?,
+                &self.cwd,
+                self.native_id.as_deref()?,
+            );
+        }
         if self.provider == ProviderKind::Antigravity {
             return self.antigravity_conversation().ok().flatten();
         }
@@ -12302,6 +12463,9 @@ impl FailureReader {
     }
 
     fn resolve_path(&mut self, last_output: Instant) -> Option<PathBuf> {
+        if self.provider == ProviderKind::Grok {
+            return self.active_path();
+        }
         if self.provider == ProviderKind::Codex {
             return self.codex_path(last_output);
         }
@@ -12366,7 +12530,9 @@ impl FailureReader {
 
     fn conversation_for_completed_turn(&mut self, last_output: Instant) -> Option<PathBuf> {
         match self.provider {
-            ProviderKind::Claude | ProviderKind::Antigravity => self.resolve_path(last_output),
+            ProviderKind::Claude | ProviderKind::Antigravity | ProviderKind::Grok => {
+                self.resolve_path(last_output)
+            }
             ProviderKind::Codex => {
                 if let Some(path) = self.resolve_path(last_output) {
                     self.last_verified_codex = Some(path.clone());
@@ -12610,6 +12776,7 @@ impl FailureReader {
             }
             ProviderKind::Codex => {}
             // Quota still requires the visible notice and its error ID.
+            ProviderKind::Grok => return None,
             ProviderKind::Antigravity if failure.kind == FailureKind::UsageLimit => return None,
             ProviderKind::Antigravity => {}
         }
@@ -13003,6 +13170,7 @@ fn to_vt_provider(provider: ProviderKind) -> vapor_vt::ProviderKind {
     match provider {
         ProviderKind::Claude => vapor_vt::ProviderKind::ClaudeCode,
         ProviderKind::Codex => vapor_vt::ProviderKind::Codex,
+        ProviderKind::Grok => vapor_vt::ProviderKind::Grok,
         ProviderKind::Antigravity => vapor_vt::ProviderKind::Antigravity,
     }
 }
@@ -13125,6 +13293,7 @@ fn is_stop_screen(cls: ScreenClassification) -> bool {
         ScreenClassification::ClaudeCode(
             ClaudeCodeState::LimitDialog | ClaudeCodeState::ClientResetWait
         ) | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+            | ScreenClassification::Grok(GrokState::UsageLimitRefusal)
             | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
     )
 }
@@ -13142,6 +13311,9 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
         }
         ScreenClassification::Codex(CodexState::RateLimitWarning) => {
             Some("Codex is approaching its rate limit")
+        }
+        ScreenClassification::Grok(GrokState::UsageLimitRefusal) => {
+            Some("Grok usage limit reached")
         }
         ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => {
             Some("Antigravity usage limit reached")
@@ -13233,6 +13405,7 @@ fn at_work(cls: ScreenClassification) -> bool {
         cls,
         ScreenClassification::ClaudeCode(ClaudeCodeState::Working)
             | ScreenClassification::Codex(CodexState::Working)
+            | ScreenClassification::Grok(GrokState::Working)
             | ScreenClassification::Antigravity(AntigravityState::Working)
     )
 }
@@ -13378,6 +13551,7 @@ fn command_to_open(account: &AccountRecord) -> Option<String> {
             ("CLAUDE_CONFIG_DIR", "claude", folder)
         }
         ProviderKind::Codex => ("CODEX_HOME", "codex", own.map(PathBuf::from)),
+        ProviderKind::Grok => return None,
         ProviderKind::Antigravity => return (!account.has_agy_profile()).then(|| "agy".into()),
     };
     Some(folder.map_or_else(
@@ -13483,6 +13657,7 @@ fn is_admitted_state(cls: ScreenClassification) -> bool {
         cls,
         ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
             | ScreenClassification::Codex(CodexState::EmptyInputBox)
+            | ScreenClassification::Grok(GrokState::EmptyInputBox)
             | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox)
     )
 }
@@ -13491,11 +13666,13 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
     match cls {
         ScreenClassification::ClaudeCode(ClaudeCodeState::Working)
         | ScreenClassification::Codex(CodexState::Working)
+        | ScreenClassification::Grok(GrokState::Working)
         | ScreenClassification::Antigravity(AntigravityState::Working) => {
             Some(ProgramStatus::Working)
         }
         ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
         | ScreenClassification::Codex(CodexState::EmptyInputBox)
+        | ScreenClassification::Grok(GrokState::EmptyInputBox)
         | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox) => {
             Some(ProgramStatus::Idle)
         }
@@ -13507,6 +13684,9 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
         | ScreenClassification::Codex(
             CodexState::UsageLimitRefusal | CodexState::RateLimitWarning,
         )
+        | ScreenClassification::Grok(
+            GrokState::CommandApprovalPrompt | GrokState::UsageLimitRefusal,
+        )
         | ScreenClassification::Antigravity(
             AntigravityState::WorkspaceTrustDialog
             | AntigravityState::CommandApprovalPrompt
@@ -13514,6 +13694,7 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
         ) => Some(ProgramStatus::Blocked),
         ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
         | ScreenClassification::Codex(CodexState::Unknown)
+        | ScreenClassification::Grok(GrokState::Unknown)
         | ScreenClassification::Antigravity(AntigravityState::Unknown) => None,
     }
 }
@@ -13744,7 +13925,7 @@ fn verified_conversation(
         ProviderKind::Antigravity => {
             vapor_os::paths::local_client_home()?.join(".gemini/antigravity-cli")
         }
-        ProviderKind::Codex => provider_config_dir(account, account.provider)?,
+        ProviderKind::Codex | ProviderKind::Grok => provider_config_dir(account, account.provider)?,
         ProviderKind::Claude => return None,
     };
     if !profile.is_absolute() {
@@ -13754,6 +13935,10 @@ fn verified_conversation(
     let relative_file = match account.provider {
         ProviderKind::Antigravity => Path::new("conversations").join(format!("{}.db", resume.id)),
         ProviderKind::Codex => vapor_providers::codex::saved_rollout(&profile, &resume.id)?,
+        ProviderKind::Grok => vapor_providers::grok::transcript(&profile, &config.cwd, &resume.id)?
+            .strip_prefix(&profile)
+            .ok()?
+            .to_owned(),
         ProviderKind::Claude => return None,
     };
     // Recovery takes a checkpoint to verify the login, profile, and file together.
@@ -13802,6 +13987,11 @@ pub(crate) fn provider_config_dir(
         ProviderKind::Claude => {
             claude::login_folder(account).or_else(|| home.map(|h| h.join(".claude")))
         }
+        // Writer paths on macOS use /private/var even for a profile in /var.
+        ProviderKind::Grok => vapor_providers::grok::folder(account)
+            .ok()?
+            .canonicalize()
+            .ok(),
         ProviderKind::Codex => own
             .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .or_else(|| home.map(|h| h.join(".codex"))),
@@ -13819,7 +14009,7 @@ fn discover_latest_transcript(
         ProviderKind::Claude => {
             claude::find_latest_transcript(&dir, cwd).map(|p| p.to_string_lossy().into_owned())
         }
-        ProviderKind::Codex | ProviderKind::Antigravity => None,
+        ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok => None,
     }
 }
 
@@ -13854,7 +14044,12 @@ fn no_eligible_harness_error(
     let mut held = 0usize;
     let mut at_limit = 0usize;
     let mut signed_out = 0usize;
+    let mut blocked = std::collections::BTreeSet::new();
     for a in &matching {
+        if let Some(why) = vapor_providers::interrupted::hold_reason(a.provider, &a.readiness) {
+            blocked.insert(why);
+            continue;
+        }
         if ranking::operator_hold(&a.readiness) {
             held += 1;
             continue;
@@ -13901,6 +14096,11 @@ fn no_eligible_harness_error(
     if let Some((at, false)) = returns.min() {
         let back = vapor_core::usage_outlook::back(at, now_secs, utc_offset);
         says.push_str(&format!(" The first one is {back}."));
+    }
+    for reason in blocked {
+        says.push(' ');
+        says.push_str(reason.trim_end_matches('.'));
+        says.push('.');
     }
     says + " Run `vapor harness ls` to check availability."
 }
@@ -14479,6 +14679,7 @@ mod tests {
                 profile_key: String::new(),
                 kind: ProviderKind::Claude,
                 explicit_id: Some("first".into()),
+                request_after_ms: None,
             })
         };
         let mut state = HeartbeatState {
@@ -14634,7 +14835,11 @@ mod tests {
     }
 
     /// Every state a screen can read as, but a turn at work.
-    const NOT_AT_WORK: [ScreenClassification; 14] = [
+    const NOT_AT_WORK: [ScreenClassification; 18] = [
+        ScreenClassification::Grok(GrokState::Unknown),
+        ScreenClassification::Grok(GrokState::CommandApprovalPrompt),
+        ScreenClassification::Grok(GrokState::EmptyInputBox),
+        ScreenClassification::Grok(GrokState::UsageLimitRefusal),
         ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
         ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait),
         ScreenClassification::ClaudeCode(ClaudeCodeState::FolderTrustDialog),
@@ -14651,7 +14856,8 @@ mod tests {
         ScreenClassification::Antigravity(AntigravityState::Unknown),
     ];
 
-    const AT_WORK: [ScreenClassification; 3] = [
+    const AT_WORK: [ScreenClassification; 4] = [
+        ScreenClassification::Grok(GrokState::Working),
         ScreenClassification::ClaudeCode(ClaudeCodeState::Working),
         ScreenClassification::Codex(CodexState::Working),
         ScreenClassification::Antigravity(AntigravityState::Working),
@@ -14661,7 +14867,7 @@ mod tests {
         reserve_at: None,
         startup_retry: StartupRetry::NONE,
         said: String::new(),
-        codex_limit: Some(CodexLimit {
+        screen_refusal: Some(ScreenRefusal {
             generation: 1,
             seen_ms: 1,
             writer_seen: true,
@@ -15046,6 +15252,7 @@ mod tests {
             let idle = match provider {
                 vapor_vt::ProviderKind::Codex => CODEX_IDLE,
                 vapor_vt::ProviderKind::ClaudeCode => CLAUDE_IDLE,
+                vapor_vt::ProviderKind::Grok => vapor_vt::samples::GROK_IDLE,
                 vapor_vt::ProviderKind::Antigravity => ANTIGRAVITY_IDLE,
             };
             // On the limit screen or its picker, any keys; at the prompt, an Enter on an
@@ -15843,6 +16050,7 @@ mod tests {
             provider: match client {
                 ProviderKind::Claude => vapor_vt::ProviderKind::ClaudeCode,
                 ProviderKind::Codex => vapor_vt::ProviderKind::Codex,
+                ProviderKind::Grok => vapor_vt::ProviderKind::Grok,
                 ProviderKind::Antigravity => vapor_vt::ProviderKind::Antigravity,
             },
             folder: Some(text(works_in)),
@@ -16533,7 +16741,7 @@ mod tests {
         // HOME) cannot borrow the repository's trust.
         let escape = repo.join("escape");
         vapor_os::update::symlink(&other, &escape).unwrap();
-        for client in [Codex, Claude, Antigravity] {
+        for client in ProviderKind::ALL {
             for moves in [false, true] {
                 let escaped = answers_for_with_mission(
                     moves,
@@ -16708,8 +16916,8 @@ mod tests {
         };
         let mut pty = LivePty::spawn(
             &spec,
+            SessionProgram::prepare(&account, &spec.program).unwrap(),
             account,
-            ProviderKind::Codex,
             TermSize { rows: 24, cols: 80 },
             ClientIdentity {
                 session: "scoped-status",
@@ -20132,8 +20340,8 @@ mod tests {
         };
         let mut pty = LivePty::spawn(
             &spec,
+            SessionProgram::prepare(&account, &spec.program).unwrap(),
             account,
-            ProviderKind::Antigravity,
             TermSize { rows: 24, cols: 80 },
             ClientIdentity {
                 session: "refused-prompt",
@@ -20733,8 +20941,8 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                 spec.program = client.to_string_lossy().into_owned();
                 let mut active = LivePty::spawn(
                     &spec,
+                    SessionProgram::prepare(login, &spec.program).unwrap(),
                     login.clone(),
-                    login.provider,
                     runner.size.get(),
                     ClientIdentity::default(),
                 )
@@ -21704,6 +21912,20 @@ esac
             runner.run_with_writer(Vec::new(), None).err().as_deref(),
             Some("Vapor has no Claude Code login. Run `vapor harness login claude` to add one."),
         );
+    }
+
+    #[test]
+    fn a_missing_grok_beta_does_not_look_like_an_empty_allowance() {
+        use vapor_providers::grok::UNLISTED;
+        let mut row = codex_account("grok:a", "work", Path::new("/fixture/a"), false);
+        row.provider = ProviderKind::Grok;
+        row.readiness = AccountReadiness::Limited {
+            reason: UNLISTED.into(),
+            resets_at_secs: None,
+        };
+        assert_eq!(crate::shared::account_room(&row, 1), UNLISTED);
+        let why = no_eligible_harness_error(row.provider, &[row], &[], 1, 0);
+        assert!(why.contains(UNLISTED) && !why.contains("at limit"), "{why}");
     }
 
     #[test]

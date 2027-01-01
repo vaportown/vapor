@@ -126,6 +126,7 @@ impl TranscriptWatch {
                 }
                 reader.named_claude_path()?
             }
+            ProviderKind::Grok => reader.active_path()?,
             ProviderKind::Codex => reader.current_writer()?,
             ProviderKind::Antigravity => {
                 reader.antigravity_finish(reader.antigravity_files().ok()?)?

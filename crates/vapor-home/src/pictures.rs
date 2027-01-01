@@ -206,7 +206,7 @@ impl Picture {
 
 const MASK_SIDE: usize = 40;
 const MASK_PIXELS: usize = MASK_SIDE * MASK_SIDE;
-const MASK_BYTES: usize = 5 * MASK_PIXELS;
+const MASK_BYTES: usize = (1 + Client::ALL.len()) * MASK_PIXELS;
 struct Mask(&'static [u8; MASK_PIXELS]);
 
 fn decode_masks(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -216,10 +216,10 @@ fn decode_masks(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn mask(mark: Mark) -> Mask {
-    // Decode once, in the order build.rs packs the five marks.
+    // Decode once, in the order build.rs packs the marks.
     static ALPHA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
         decode_masks(include_bytes!(concat!(env!("OUT_DIR"), "/marks.z")))
-            .expect("embedded marks must contain five complete masks")
+            .expect("embedded marks must contain complete masks")
     });
     let index = match mark {
         Mark::Vapor => 0,
@@ -227,6 +227,7 @@ fn mask(mark: Mark) -> Mask {
         Mark::Client(Client::Codex) => 2,
         Mark::Client(Client::Antigravity) => 3,
         Mark::Client(Client::OpenCode) => 4,
+        Mark::Client(Client::Grok) => 5,
     };
     let (masks, _) = ALPHA.as_chunks::<MASK_PIXELS>();
     Mask(&masks[index])
@@ -617,6 +618,7 @@ pub(crate) mod tests {
                 }
             }
         }
+        check(Mark::Client(Client::Grok), include_bytes!("marks/grok.png"));
         check(Mark::Vapor, include_bytes!("marks/vapor.png"));
         check(
             Mark::Client(Client::Claude),

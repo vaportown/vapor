@@ -46,6 +46,7 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
             }
             None => ends_in_keys(lines, cols, '›'),
         },
+        ProviderKind::Grok => crate::grok_screen::permission(lines).is_some(),
         ProviderKind::Antigravity => {
             // Its footer stands under a menu as it does under the editor. Only the last row can
             // hold a model alone: above it, that is a choice.
@@ -295,6 +296,7 @@ mod tests {
             for editor in match provider {
                 ClaudeCode => [samples::CLAUDE_IDLE, samples::CLAUDE_WORKING],
                 Codex => [samples::CODEX_IDLE, samples::CODEX_WORKING],
+                crate::ProviderKind::Grok => [samples::GROK_IDLE, samples::GROK_WORKING],
                 Antigravity => [samples::ANTIGRAVITY_IDLE, samples::ANTIGRAVITY_WORKING],
             } {
                 let mut screen = rows(&menu);

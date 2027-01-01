@@ -2734,8 +2734,12 @@ fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
     part.close();
     part.enter(From::Below, &home, &pane);
     press(&mut part, &home, &pane, &[Code::Enter]);
-    // At 30 cells the three names fit on one row. At 28 the last wraps.
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Pass);
+    // A resize changes which login starts the next row.
+    assert_eq!(press(&mut part, &home, &cx(48), &[Code::Down]), Did::Pass);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Grok)));
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+    assert_eq!(part.on, Some(Act::Add(Client::Claude)));
     let pane = cx(28);
     assert_eq!(press(&mut part, &home, &pane, &[Code::Down]), Did::Done);
     assert_eq!(part.on, Some(Act::Add(Client::Antigravity)));
@@ -3069,6 +3073,34 @@ fn the_last_row_adds_a_login_and_opens_the_settings() {
     // An earlier daemon has no settings to show.
     home.settings = Settings::default();
     assert_eq!(last(&part, &home), "> Add a login…");
+}
+
+// [usage.actions]
+#[test]
+fn every_subscription_can_be_added_at_every_width() {
+    let home = busy();
+    for width in [30, 40, 60, 80] {
+        let pane = cx(width);
+        for (index, client) in Client::ALL
+            .into_iter()
+            .filter(|c| c.provider().is_some())
+            .enumerate()
+        {
+            let mut part = Usage::default();
+            part.enter(From::Below, &home, &pane);
+            press(&mut part, &home, &pane, &[Code::Enter]);
+            let shown = text(&part.lines(&home, &pane));
+            assert!(
+                shown.contains(client.name()),
+                "{width}: {client:?}\n{shown}"
+            );
+            press(&mut part, &home, &pane, &vec![Code::Right; index]);
+            assert_eq!(
+                asks(press(&mut part, &home, &pane, &[Code::Enter])),
+                HomeRequest::AddLogin { client }
+            );
+        }
+    }
 }
 
 /// The settings, opened from the last row as somebody does it.
@@ -4355,7 +4387,8 @@ fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
 #[test]
 fn new_sessions_lists_models_in_the_selected_subscription_order() {
     use vapor_proto::home::SubscriptionOrder;
-    for order in SubscriptionOrder::ALL {
+    for preferred in vapor_proto::ProviderKind::ALL {
+        let order = SubscriptionOrder::default().prefer(preferred);
         let mut home = crate::sample::quiet();
         home.choices.personal.order = Some(order);
         for width in [40, 80] {
@@ -4368,7 +4401,10 @@ fn new_sessions_lists_models_in_the_selected_subscription_order() {
                 .filter(|l| l.contains("Automatic · "))
                 .collect();
             assert_eq!(rows.len(), 3, "{shown}");
-            for (row, client) in rows.iter().zip(order.clients()) {
+            for (row, client) in rows
+                .iter()
+                .zip(order.clients().into_iter().filter(|c| *c != Client::Grok))
+            {
                 assert!(row.contains(client.name()), "{order:?}\n{shown}");
             }
         }

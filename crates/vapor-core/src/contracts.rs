@@ -204,7 +204,7 @@ pub struct SpawnSpec {
     pub initial_prompt_via_queue: bool,
 }
 
-/// Provider-specific adapter contract (Claude Code, Codex, Antigravity).
+/// Adapter contract for a subscription client.
 pub trait ProviderAdapter: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn supports_images(&self) -> bool;

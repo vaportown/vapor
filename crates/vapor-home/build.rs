@@ -38,7 +38,14 @@ fn marks() {
     println!("cargo:rerun-if-changed=src/marks");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut alpha = Vec::new();
-    for name in ["vapor", "claude", "codex", "antigravity", "opencode"] {
+    for name in [
+        "vapor",
+        "claude",
+        "codex",
+        "antigravity",
+        "opencode",
+        "grok",
+    ] {
         let file = std::fs::File::open(format!("src/marks/{name}.png")).unwrap();
         let mut reader = png::Decoder::new(file).read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];

@@ -231,6 +231,7 @@ fn composer(provider: ProviderKind, live: Live) -> Vec<&'static str> {
     let working = live == Live::Working;
     let draft = live == Live::Draft;
     match provider {
+        ProviderKind::Grok => vapor_vt::samples::grok_composer(working, draft),
         ProviderKind::ClaudeCode => {
             let mut rows = vec!["⏺ That is the whole file.", ""];
             if working {
@@ -283,6 +284,11 @@ fn composer(provider: ProviderKind, live: Live) -> Vec<&'static str> {
 
 fn expected(provider: ProviderKind, live: Live) -> ScreenClassification {
     match (provider, live) {
+        (ProviderKind::Grok, live) => ScreenClassification::Grok(match live {
+            Live::Idle => vapor_vt::GrokState::EmptyInputBox,
+            Live::Working => vapor_vt::GrokState::Working,
+            Live::Draft => vapor_vt::GrokState::Unknown,
+        }),
         (ProviderKind::ClaudeCode, Live::Idle) => {
             ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
         }
@@ -318,6 +324,7 @@ fn by_lines(provider: ProviderKind, lines: &[String]) -> ScreenClassification {
         ProviderKind::ClaudeCode => {
             ScreenClassification::ClaudeCode(classify_claude_code_lines(lines))
         }
+        ProviderKind::Grok => vapor_vt::classify_lines(provider, lines, None, None),
         ProviderKind::Codex => ScreenClassification::Codex(classify_codex_lines(lines)),
         ProviderKind::Antigravity => {
             ScreenClassification::Antigravity(classify_antigravity_lines(lines))
@@ -325,7 +332,8 @@ fn by_lines(provider: ProviderKind, lines: &[String]) -> ScreenClassification {
     }
 }
 
-const PROVIDERS: [ProviderKind; 3] = [
+const PROVIDERS: [ProviderKind; 4] = [
+    ProviderKind::Grok,
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
     ProviderKind::Antigravity,
@@ -404,6 +412,7 @@ fn quoted_text_with_a_shell_prompt_under_it_is_nobodys_screen() {
                 ProviderKind::ClaudeCode => {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
                 }
+                ProviderKind::Grok => ScreenClassification::Grok(vapor_vt::GrokState::Unknown),
                 ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
                 ProviderKind::Antigravity => {
                     ScreenClassification::Antigravity(AntigravityState::Unknown)
@@ -458,6 +467,10 @@ fn a_quote_directly_above_the_composer_never_reads_as_a_dialog_or_a_limit() {
                                 | ClaudeCodeState::Unknown
                         ) | ScreenClassification::Codex(
                             CodexState::EmptyInputBox | CodexState::Working | CodexState::Unknown
+                        ) | ScreenClassification::Grok(
+                            vapor_vt::GrokState::EmptyInputBox
+                                | vapor_vt::GrokState::Working
+                                | vapor_vt::GrokState::Unknown
                         ) | ScreenClassification::Antigravity(
                             AntigravityState::EmptyInputBox
                                 | AntigravityState::Working

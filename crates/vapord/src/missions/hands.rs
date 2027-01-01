@@ -233,11 +233,7 @@ impl Hands for Real {
         let logins = self.logins();
         let login = |id: AccountId| {
             let known = logins.iter().find(|login| login.id == id)?;
-            let client = match known.provider {
-                ProviderKind::Claude => Client::Claude,
-                ProviderKind::Codex => Client::Codex,
-                ProviderKind::Antigravity => Client::Antigravity,
-            };
+            let client = Client::subscription(known.provider);
             Some(Login { id, client })
         };
         let found = match room {

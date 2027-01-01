@@ -847,6 +847,8 @@ fn judge_harnesses<'a>(
     };
     let ready = move |account: &&AccountRecord| {
         account.provider == provider
+            // Grok Build cannot isolate an unattended review from configured MCP tools.
+            && provider != ProviderKind::Grok
             && (provider != ProviderKind::Antigravity || shared == Some(&account.id))
             && matches!(account.readiness, AccountReadiness::Ready)
             && local(account)
@@ -1433,6 +1435,7 @@ fn run_one_followup(
 ) -> Attempt<FollowupVerdict> {
     review.check()?;
     let assessment = match choice.provider {
+        ProviderKind::Grok => return Err("Grok Build cannot isolate a review.".into()),
         ProviderKind::Claude => {
             let (command, _dir) = isolated_command(
                 choice.provider,
@@ -1486,6 +1489,7 @@ fn run_one(
 ) -> Attempt {
     review.check()?;
     let verdict = match choice.provider {
+        ProviderKind::Grok => return Err("Grok Build cannot isolate a review.".into()),
         ProviderKind::Claude => {
             run_claude_warm_or_cold(standby, choice, account, prompt, timeout, review)
         }
@@ -1674,12 +1678,14 @@ fn spawn_standby_with(
     let args = match choice.provider {
         ProviderKind::Claude => claude_stream_argv(&choice.model),
         ProviderKind::Antigravity => agy_judge_argv(&choice.model),
-        ProviderKind::Codex => return Err("codex does not use stream-json standby".into()),
+        ProviderKind::Codex | ProviderKind::Grok => {
+            return Err("This client has no review standby.".into());
+        }
     };
     let home = agy_home(account);
     let program = home
         .as_ref()
-        .and_then(|_| crate::mission_routing::executable(&spec.program));
+        .and_then(|_| crate::installation::executable(&spec.program));
     let new = || {
         let mut command = Command::new(program.as_deref().unwrap_or(Path::new(&spec.program)));
         command.current_dir(work);
@@ -1872,7 +1878,7 @@ fn standby_event(provider: ProviderKind, frame: &Value) -> Result<Option<&str>, 
     let key = match provider {
         ProviderKind::Claude => "type",
         ProviderKind::Antigravity => "event",
-        ProviderKind::Codex => return Ok(None),
+        ProviderKind::Codex | ProviderKind::Grok => return Ok(None),
     };
     match frame[key].as_str() {
         Some("error") => Err(reported_failure(frame)),
@@ -1957,7 +1963,7 @@ fn read_standby_with_parser<R: Read, T: PartialEq>(
                 _ => None,
             },
             ProviderKind::Antigravity => agy_response_with(frame, &mut response, parse)?,
-            ProviderKind::Codex => return Err(INVALID_VERDICT.into()),
+            ProviderKind::Codex | ProviderKind::Grok => return Err(INVALID_VERDICT.into()),
         };
         finish_event(&mut reader)?;
         if let Some(verdict) = answer {
@@ -3537,6 +3543,7 @@ mod tests {
             |choice, account, _| {
                 tried.push((choice.provider, account.id.0.clone()));
                 match choice.provider {
+                    ProviderKind::Grok => panic!("Grok cannot run isolated reviews"),
                     ProviderKind::Claude => Err("weekly limit".into()),
                     ProviderKind::Antigravity => Err("temporary timeout".into()),
                     ProviderKind::Codex => Ok(Verdict::Approve {
@@ -6552,6 +6559,7 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             vec![],
             |choice| {
                 let slice: &[AccountRecord] = match choice.provider {
+                    ProviderKind::Grok => &[],
                     ProviderKind::Claude => &claude_accounts,
                     ProviderKind::Antigravity => &agy_account,
                     ProviderKind::Codex => &codex_account,

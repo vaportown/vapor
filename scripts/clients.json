@@ -1,5 +1,6 @@
 {
   "claude": {"version": "2.1.358"},
   "codex": {"version": "0.180.0"},
-  "agy": {"version": "1.6.5", "build": "6320729260687360"}
+  "agy": {"version": "1.6.5", "build": "6320729260687360"},
+  "grok": {"version": "2.0.31"}
 }

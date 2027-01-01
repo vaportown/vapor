@@ -107,10 +107,11 @@ impl Command {
 /// The order in which letters find a name: the model that each client starts with, the other
 /// models, a mission, and then the rest. It never follows what the person chose before, so a
 /// letter never changes its meaning.
-const MODELS: [Family; 13] = [
+const MODELS: [Family; 14] = [
     Family::Opus,
     Family::Sol,
     Family::Neon,
+    Family::Grok,
     Family::Kimi,
     Family::Fable,
     Family::Sonnet,
@@ -198,6 +199,7 @@ impl Word {
                 }
                 parts.join(" ")
             }
+            Self::Target(Target::Model(Family::Grok)) => "@grok".into(),
             Self::Target(Target::Model(Family::AntigravityOpus)) => "@agy-opus".into(),
             Self::Target(Target::Model(Family::AntigravitySonnet)) => "@agy-sonnet".into(),
             Self::Folder(path) => format!("@{}", last(path)),
@@ -223,6 +225,7 @@ impl Word {
     fn theirs(&self) -> &'static [&'static str] {
         match self {
             Self::Effort(Effort::Ultra) => &["ultracode"],
+            Self::Target(Target::Model(Family::Grok)) => &["grok", "grok-5-beta", "grok5"],
             Self::Target(Target::Model(Family::AntigravityOpus)) => &["agy-opus", "claude-opus"],
             Self::Target(Target::Model(Family::AntigravitySonnet)) => {
                 &["agy-sonnet", "claude-sonnet"]
@@ -451,6 +454,17 @@ pub(crate) fn split<'a>(
 mod tests {
     use super::*;
     use crate::picker::tests::sample;
+
+    #[test]
+    fn grok_aliases_choose_the_beta_only_when_offered() {
+        for name in ["@grok", "@grok5", "@grok-5-beta"] {
+            assert_eq!(
+                matches(name, &crate::sample::grok())[0],
+                Word::Target(Target::Model(Family::Grok))
+            );
+            assert!(matches(name, &crate::sample::quiet()).is_empty());
+        }
+    }
 
     #[test]
     fn a_letter_always_means_the_same_name() {

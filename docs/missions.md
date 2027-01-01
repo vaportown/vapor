@@ -243,7 +243,7 @@ The Vapor screen lists your missions. First comes what needs you, then what work
 
 Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
 
-The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
+The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, `Grk` for Grok Build, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 
 A mission can meet its brief and keep checking. Look for the next check before deciding to archive it. A completed mission with no next check has stopped. A pause at report time can leave work unfinished.
 
@@ -423,7 +423,7 @@ An archived mission closes its tabs. After a restart of Rex, the manager reopens
 
 Press Enter on a mission to see how much fuel it used in the last seven days and in all. Each bar shows one day, with today on the right. Lines mark switches and requests that needed you. Open a worker’s session to see its use over shorter intervals.
 
-One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
+One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. Vapor reads usage from the files each client keeps on this computer. The numbers can be half a minute behind. For Grok Build, Vapor reads the token counts in the session’s `usage.json`. The bundled version of Vapor Trail has no price for Grok 5 Beta, so totals that include it say “at least.”
 
 The details say “at least” when Vapor can’t read or price a part of the work, or hasn’t been able to count for two minutes. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 

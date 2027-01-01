@@ -141,7 +141,7 @@ pub(crate) fn fresh_subscription(client: Client, args: &[String]) -> bool {
 // [sessions.by-hand]
 #[test]
 fn native_options_commands_and_restores_keep_their_own_defaults() {
-    for client in [Client::Codex, Client::Claude, Client::Antigravity] {
+    for client in vapor_proto::ProviderKind::ALL.map(Client::subscription) {
         let fresh = |args: &[&str]| {
             fresh_subscription(
                 client,
@@ -183,6 +183,7 @@ fn prints(client: Client, option: &str) -> bool {
         Client::Claude => &["p", "print", "bg", "background", "desktop"],
         // Its `-p` names a profile.
         Client::Codex => &[],
+        Client::Grok => &["p", "single"],
         Client::Antigravity => &["p", "print", "prompt", "hub"],
         Client::OpenCode => &[],
     };
@@ -245,6 +246,7 @@ pub(crate) fn commands(client: Client) -> &'static [&'static str] {
             "unarchive",
             "update",
         ],
+        Client::Grok => vapor_providers::grok::COMMANDS,
         Client::Antigravity => &[
             "acp",
             "agent",

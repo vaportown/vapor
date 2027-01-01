@@ -109,11 +109,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let refused = pool.still_limited(self);
         let own_wait = self.own_wait.borrow();
         let (mut logins, mut offers) = (Vec::new(), BTreeMap::new());
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-        ] {
+        for kind in ProviderKind::ALL {
             let of_kind = pool.accounts.iter().filter(|login| login.provider == kind);
             let rows: Vec<_> = of_kind.filter(may_use).collect();
             for (row, (offered, family)) in rows.iter().zip(self.offered(client, &rows, pool)) {

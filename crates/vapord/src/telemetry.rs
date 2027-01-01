@@ -46,6 +46,7 @@ fn harness(provider: ProviderKind) -> Harness {
         ProviderKind::Claude => Harness::Claude,
         ProviderKind::Codex => Harness::Codex,
         ProviderKind::Antigravity => Harness::Agy,
+        ProviderKind::Grok => Harness::Grok,
     }
 }
 

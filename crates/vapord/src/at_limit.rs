@@ -157,7 +157,7 @@ impl DaemonState {
                 self.auto_claim_after(&row.id) <= now
                     && !automatic_claim_blocked(&journal(), &row.id.0, now)
             }
-            ProviderKind::Antigravity => false,
+            ProviderKind::Antigravity | ProviderKind::Grok => false,
         };
         open.then_some(FreeReset { ends, claimed_at })
     }

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vapor_core::messaging::is_notice;
 use vapor_proto::{
-    AccountId, HandoffBundle, ProviderKind, PublicTurn, SessionId, TranscriptWatermark,
+    AccountId, AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId,
+    TranscriptWatermark,
 };
 
 #[cfg(unix)]
@@ -28,6 +29,7 @@ pub struct TranscriptRevision {
     pub(crate) path: PathBuf,
     modified: SystemTime,
     changed: Option<(i64, i64)>,
+    grok_limit: Option<Box<[u8; 32]>>,
 }
 
 impl TranscriptRevision {
@@ -38,7 +40,15 @@ impl TranscriptRevision {
             path: path.to_owned(),
             modified: meta.modified()?,
             changed: vapor_os::private_file::file_change_time(&meta),
+            grok_limit: None,
         })
+    }
+
+    /// A Grok refusal is a joint observation of the branch and the meter.
+    /// Take it when reading the turn, before preparing a replacement.
+    pub(crate) fn with_grok_limit(mut self, digest: [u8; 32]) -> Self {
+        self.grok_limit = Some(Box::new(digest));
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -46,7 +56,16 @@ impl TranscriptRevision {
     }
 
     pub fn unchanged(&self) -> bool {
-        Self::read(&self.path).is_ok_and(|current| current == *self)
+        let Ok(mut current) = Self::read(&self.path) else {
+            return false;
+        };
+        if self.grok_limit.is_some() {
+            let Ok(digest) = crate::grok::limit_digest(&self.path) else {
+                return false;
+            };
+            current = current.with_grok_limit(digest);
+        }
+        current == *self
     }
 }
 
@@ -76,8 +95,12 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            end: (self.digest_end(self.watermark.byte_len))
-                .filter(|_| self.only_grew(|| Self::read(&self.path))),
+            end: if self.grok_limit.is_some() {
+                None // Neither file is an append-only log.
+            } else {
+                self.digest_end(self.watermark.byte_len)
+                    .filter(|_| self.only_grew(|| Self::read(&self.path)))
+            },
         }
     }
 
@@ -108,6 +131,13 @@ impl SwitchCheckpoint {
     /// Verify both sides of a possible append. An edit during either read, replacement,
     /// truncation or an unavailable end cannot carry the previous refusal into another walk.
     pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
+        if provider == ProviderKind::Grok {
+            return if self.original.grok_limit.is_some() && self.original.unchanged() {
+                TranscriptChange::Unchanged
+            } else {
+                TranscriptChange::Rewritten
+            };
+        }
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
         };
@@ -717,6 +747,89 @@ pub fn left_unread(bundle: &HandoffBundle) -> bool {
         && (bundle.background_note.as_deref()).is_some_and(|note| note.starts_with(UNREAD))
 }
 
+/// [limit.other-client] Carry public requests and a quoted screen copy.
+/// Private native databases and credentials stay in the source login.
+pub fn portable_handoff(
+    session_id: &SessionId,
+    cwd: &str,
+    source_account: &AccountRecord,
+    target_account: &AccountRecord,
+    screen_tail: &str,
+    handoff_dir: &Path,
+    mut source: HandoffSource<'_>,
+) -> Result<HandoffBundle, String> {
+    use crate::antigravity::{
+        build_continuation_prompt, contains_private_transcript_path, sanitize_public_screen_tail,
+        without_log_paths,
+    };
+    const MAX_RECENT_TURNS: usize = 20;
+    let dir_str = handoff_dir.to_string_lossy();
+    if contains_private_transcript_path(&dir_str) {
+        return Err(format!(
+            "refusing to write handoff into private transcript directory: {dir_str}"
+        ));
+    }
+    let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
+    let mut unread = None;
+    if let Some(path) = source.path {
+        let found = match source_account.provider {
+            ProviderKind::Antigravity => {
+                crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS).ok()
+            }
+            ProviderKind::Grok => crate::grok::history(path, MAX_RECENT_TURNS),
+            _ => None,
+        };
+        match found {
+            Some(asked) => history = asked,
+            None => unread = Some(source.unread(&mut history)),
+        }
+    }
+    let mut active_prompt = history.last_request();
+    let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
+    let background_note = unread.or(inherited);
+    let (mut recent_turns, last_final_answer_index) = history.finish();
+    for turn in &mut recent_turns {
+        turn.text = without_log_paths(&turn.text);
+    }
+
+    let redacted_screen_tail =
+        vapor_core::secrets::redact_secrets(&sanitize_public_screen_tail(screen_tail));
+    let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
+    let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
+    let note = background_note.as_deref();
+    // Codex can replace pasted text with a character count. Keep the
+    // screen copy in the file so the editor can show the complete request.
+    let continuation_prompt = if target_account.provider == ProviderKind::Codex {
+        source.action.prompt(cwd, &handoff_path, &[note])
+    } else {
+        let screen = &redacted_screen_tail;
+        build_continuation_prompt(source.action, &handoff_path, cwd, note, screen)
+    };
+
+    let bundle = HandoffBundle {
+        handoff_id,
+        session_id: session_id.clone(),
+        cwd: cwd.to_string(),
+        source_provider: source_account.provider,
+        source_account: source_account.id.clone(),
+        target_provider: target_account.provider,
+        target_account: target_account.id.clone(),
+        active_prompt: active_prompt.as_deref().map(without_log_paths),
+        recent_turns,
+        last_final_answer_index,
+        background_note,
+        redacted_screen_tail,
+        staged_transcript_path: None,
+        watermark: None,
+        continuation_prompt,
+    };
+
+    source
+        .action
+        .save(handoff_dir, bundle)
+        .map_err(|err| format!("failed to write handoff JSON: {err}"))
+}
+
 /// [limit.other-client] OpenCode takes no subscription lease. Keep the public
 /// conversation in a private file for this session only, off the command line.
 pub struct OpenCodeHandoff {
@@ -748,6 +861,7 @@ pub fn opencode_handoff(
         ProviderKind::Claude => crate::claude::interrupted_history(path)?,
         ProviderKind::Codex => crate::codex::interrupted_history(path)?,
         ProviderKind::Antigravity => crate::completed_turn::antigravity_asked(path, 20).ok()?,
+        ProviderKind::Grok => crate::grok::history(path, 20)?,
     };
     let mut source = HandoffSource {
         path: Some(path),

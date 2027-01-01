@@ -9,7 +9,6 @@ use crate::fit::Token;
 use crate::picker::{self, Pick};
 use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, flow};
 use vapor_core::strength;
-use vapor_proto::ProviderKind;
 use vapor_proto::connection::{ConnectionDefault, Selection};
 use vapor_proto::home::{
     Client, DefaultEdit, Family, Home, HomeRequest, PaidFallback, SUGGESTED_WEEKLY_USD,
@@ -18,13 +17,6 @@ use vapor_proto::home::{
 use vapor_proto::settings::Quality;
 
 pub(crate) const OPEN: &str = "new-sessions";
-
-fn name(client: Client) -> &'static str {
-    match client {
-        Client::Claude => "Claude Code",
-        other => other.name(),
-    }
-}
 
 fn client(home: &Home) -> Option<Client> {
     let personal = &home.choices.personal;
@@ -36,20 +28,11 @@ fn client(home: &Home) -> Option<Client> {
     }
 }
 
-fn provider(client: Client) -> Option<ProviderKind> {
-    Some(match client {
-        Client::Claude => ProviderKind::Claude,
-        Client::Codex => ProviderKind::Codex,
-        Client::Antigravity => ProviderKind::Antigravity,
-        Client::OpenCode => return None,
-    })
-}
-
 pub(crate) fn paid(home: &Home, client: Client) -> Option<&ConnectionDefault> {
     home.choices
         .connection_policy
         .defaults
-        .get(&provider(client)?)
+        .get(&client.provider()?)
 }
 
 fn saved(home: &Home, client: Client) -> Option<Family> {
@@ -125,14 +108,21 @@ pub(crate) fn notice(pick: &Pick, home: &Home) -> Option<String> {
         return Some(if d.stale {
             format!("{} changed. Press Tab to review.", d.id)
         } else {
-            format!("{} default · {} · Tab to choose", name(client), d.id)
+            format!(
+                "{} default · {} · Tab to choose",
+                client.product_name(),
+                d.id
+            )
         });
     }
     if let Some(why) = prefs.error.as_ref().or_else(|| prefs.problems.get(&client)) {
         return Some(why.clone());
     }
     if prefs.home == Some(client) && only_connections(home, client) && pick.unselected(home) {
-        return Some(format!("Tab to choose a {} connection.", name(client)));
+        return Some(format!(
+            "Tab to choose a {} connection.",
+            client.product_name()
+        ));
     }
     let Target::Model(shown) = choice.target else {
         return None;
@@ -156,8 +146,8 @@ pub(crate) fn notice(pick: &Pick, home: &Home) -> Option<String> {
     .then(|| {
         format!(
             "{} unavailable. Using {}.",
-            name(client),
-            name(shown.client())
+            client.product_name(),
+            shown.client().product_name()
         )
     })
 }
@@ -198,7 +188,7 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String 
             (Client::for_connection(selection), selection.id.as_str())
         }
         DefaultEdit::ForgetConnection { client, .. } => {
-            return format!("{} connection default removed.", name(*client));
+            return format!("{} connection default removed.", client.product_name());
         }
         DefaultEdit::ResetEffort { family } => {
             return format!("{} uses the default effort.", family.name());
@@ -209,14 +199,14 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String 
         DefaultEdit::Home { client } => {
             return client.map_or_else(
                 || "Home chooses automatically.".into(),
-                |c| format!("Home starts with {}.", name(c)),
+                |c| format!("Home starts with {}.", c.product_name()),
             );
         }
     };
     if home.models.is_empty() {
         return format!(
             "{what} saved for {}. Use Tab to choose a connection.",
-            name(which)
+            which.product_name()
         );
     }
     let model = matches!(edit, DefaultEdit::Model { .. }).then_some(which);
@@ -224,7 +214,7 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String 
         home,
         model,
         place,
-        format!("{what} saved for {}.", name(which)),
+        format!("{what} saved for {}.", which.product_name()),
     )
 }
 
@@ -234,7 +224,7 @@ pub(crate) fn already(home: &Home, model: Family, place: SavedIn) -> String {
         home,
         Some(which),
         place,
-        format!("{} is your {} default.", model.name(), name(which)),
+        format!("{} is your {} default.", model.name(), which.product_name()),
     )
 }
 
@@ -246,7 +236,7 @@ fn with_home(
 ) -> String {
     let starts = match home.choices.default.target {
         Target::Model(Family::Local) => "Local",
-        _ => client(home).map_or("a mission", name),
+        _ => client(home).map_or("a mission", Client::product_name),
     };
     result.push_str(&format!(" Home starts with {starts}."));
     if model_client.is_some() && client(home) != model_client {
@@ -395,7 +385,7 @@ impl Review {
                 format!(
                     "Use {} for new {} sessions?",
                     c.id,
-                    name(Client::for_connection(c))
+                    Client::for_connection(c).product_name()
                 ),
                 format!(
                     "{} · {}\nPayer label · {}\nAPI or cloud charges may apply.",
@@ -411,7 +401,7 @@ impl Review {
                 previous: Some(old),
                 ..
             } => (
-                format!("Use your {} subscription?", name(*client)),
+                format!("Use your {} subscription?", client.product_name()),
                 format!(
                     "New sessions use {}. You can choose {} for one start.",
                     model.map_or("the automatic model", Family::name),
@@ -420,7 +410,7 @@ impl Review {
                 "Use subscription",
             ),
             DefaultEdit::ForgetConnection { client, previous } => (
-                format!("Remove the {} default?", name(*client)),
+                format!("Remove the {} default?", client.product_name()),
                 format!("You can choose {} for one start.", previous.id),
                 "Remove default",
             ),
@@ -468,7 +458,7 @@ impl Page {
         match self {
             Self::Main => "New sessions",
             Self::Home => "Home starts with",
-            Self::Client(c) => name(c),
+            Self::Client(c) => c.product_name(),
             Self::Effort => Quality::LABEL,
             Self::Paid => "Paid fallback",
             Self::Weekly => "Weekly limit",
@@ -599,7 +589,7 @@ fn client_options(home: &Home, c: Client) -> Vec<Row> {
         }
     }
     let first = rows.len();
-    if let Some(provider) = provider(c)
+    if let Some(provider) = c.provider()
         && policy.can_remember(provider)
     {
         for selection in choices {
@@ -654,7 +644,15 @@ fn home_options(home: &Home) -> Vec<Row> {
     let mut rows = Vec::new();
     if subscriptions {
         let on = active && !personal.home.is_some_and(|c| only_connections(home, c));
-        for order in SubscriptionOrder::ALL {
+        let current = personal.subscription_order();
+        let mut orders = vec![SubscriptionOrder::default()];
+        for client in current.clients() {
+            let order = current.prefer(client.provider().expect("subscription"));
+            if !orders.contains(&order) {
+                orders.push(order);
+            }
+        }
+        for order in orders {
             let mut row = Row::save(
                 order_label(order),
                 DefaultEdit::Order { order },
@@ -663,7 +661,7 @@ fn home_options(home: &Home) -> Vec<Row> {
             if order == SubscriptionOrder::default() {
                 row.group = Some("Default subscription order");
             } else if rows.len() == 1 {
-                row.group = Some("Other orders");
+                row.group = Some("Move a client to the front");
             }
             rows.push(row);
         }
@@ -674,14 +672,15 @@ fn home_options(home: &Home) -> Vec<Row> {
             active && personal.home.is_none(),
         ));
     }
+    let first_connection = rows.len();
     for c in clients(home) {
         if !subscriptions || only_connections(home, c) {
             let mut row = Row::save(
-                name(c),
+                c.product_name(),
                 DefaultEdit::Home { client: Some(c) },
                 active && personal.home == Some(c),
             );
-            if subscriptions && rows.len() == SubscriptionOrder::ALL.len() {
+            if subscriptions && rows.len() == first_connection {
                 row.group = Some("API or cloud");
             }
             rows.push(row);
@@ -711,7 +710,7 @@ fn main_options(home: &Home) -> Vec<Row> {
             {
                 order_label(p.subscription_order())
             }
-            _ if let Some(c) = p.home => name(c).to_owned(),
+            _ if let Some(c) = p.home => c.product_name().to_owned(),
             _ => client(home).map_or_else(
                 || "Automatic".into(),
                 |c| format!("Automatic · {}", c.name()),
@@ -968,7 +967,7 @@ impl Menu {
             out.extend(lines("All Vapor use of OpenRouter on this computer counts. The limit resets Monday at 00:00 UTC.", Tone::Dim, cx));
         }
         if self.page == Page::Paid {
-            out.extend(lines("When Codex, Claude Code, and Antigravity are full, Home asks before sending your prompt. Running personal sessions can continue automatically in OpenCode. OpenRouter charges count toward your weekly limit.", Tone::Dim, cx));
+            out.extend(lines("When Codex, Claude Code, Antigravity, and any Grok logins are full, Home asks before sending your prompt. Running personal sessions can continue automatically in OpenCode. OpenRouter charges count toward your weekly limit.", Tone::Dim, cx));
         }
         if self.page == Page::Home {
             out.extend(lines(

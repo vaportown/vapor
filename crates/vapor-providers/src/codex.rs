@@ -1272,7 +1272,7 @@ impl ProviderAdapter for CodexAdapter {
         }
 
         Ok(SpawnSpec {
-            program: "codex".to_string(),
+            program: crate::program(ProviderKind::Codex),
             argv,
             env,
             cwd: cwd.to_string(),

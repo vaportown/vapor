@@ -181,6 +181,7 @@ pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool 
                 .map_or(reason, |(text, _)| text);
             CODEX_HOLDS.contains(&notice) || CODEX_HOLD_CODES.contains(&notice)
         }
+        vapor_proto::ProviderKind::Grok => crate::grok::access_issue(reason).is_some(),
         vapor_proto::ProviderKind::Antigravity => {
             reason == AGY_BLOCKED
                 || reason.rsplit_once(' ').is_some_and(|(text, link)| {
@@ -190,11 +191,28 @@ pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool 
     }
 }
 
+/// A confirmed access problem is distinct from an exhausted allowance.
+/// Only reasons the client adapter recognizes can appear here. [usage.login]
+pub fn hold_reason(
+    provider: vapor_proto::ProviderKind,
+    readiness: &vapor_proto::AccountReadiness,
+) -> Option<&str> {
+    match readiness {
+        vapor_proto::AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason,
+        } if provider_hold(provider, reason) => Some(reason),
+        _ => None,
+    }
+}
+
 /// A provider refusal has no deadline and can sit under a temporary operator hold.
 pub fn account_held(account: &vapor_proto::AccountRecord) -> bool {
-    matches!(vapor_core::lease::provider_readiness(account).as_ref(),
-        vapor_proto::AccountReadiness::Limited { resets_at_secs: None, reason }
-            if provider_hold(account.provider, reason))
+    hold_reason(
+        account.provider,
+        &vapor_core::lease::provider_readiness(account),
+    )
+    .is_some()
 }
 
 /// The failure a conversation's latest turn ended on.
@@ -225,6 +243,7 @@ pub fn session_failure(
         ProviderKind::Claude => claude_failure(tail, Some(claude_session?)),
         ProviderKind::Codex => codex_failure(tail),
         ProviderKind::Antigravity => agy_failure(tail),
+        ProviderKind::Grok => None,
     }
 }
 
@@ -1396,6 +1415,9 @@ pub fn first_answer_ms(
         let message = &row["message"];
         let item = &row["payload"];
         let answered = match provider {
+            ProviderKind::Grok => {
+                row["role"] == "assistant" && row["complete"] == true && words(&row["text"])
+            }
             ProviderKind::Claude => {
                 row["type"] == "assistant"
                     && row["isSidechain"] != true
@@ -1553,6 +1575,11 @@ pub fn handoff_progress(
                 Some("queue-operation") => Unknown,
                 _ => continue,
             },
+            ProviderKind::Grok => match row["role"].as_str() {
+                Some("user") => row["text"].as_str().map_or(Unknown, request),
+                Some("assistant") => progress,
+                _ => Unknown,
+            },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
                 Some(AgyStep::Ignore) => continue,
                 Some(AgyStep::Request(text)) => request(text),
@@ -1596,6 +1623,8 @@ pub fn has_saved_turn(provider: vapor_proto::ProviderKind, file: fs::File, id: &
         }
     }
     let is_turn = |row: &Value| match provider {
+        // Grok requires the root and the database together. See grok::saved_turn.
+        ProviderKind::Grok => false,
         ProviderKind::Claude => {
             matches!(row["type"].as_str(), Some("user" | "assistant"))
                 && row["sessionId"]

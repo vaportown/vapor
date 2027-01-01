@@ -43,11 +43,7 @@ pub fn client_home(home: &Path, c: &Connection, space: &str) -> PathBuf {
         .join(&c.id)
         .join(c.profile.as_deref().unwrap_or("default"))
         .join(space)
-        .join(match c.source.provider() {
-            ProviderKind::Codex => ".codex",
-            ProviderKind::Claude => ".claude",
-            ProviderKind::Antigravity => ".gemini/antigravity-cli",
-        })
+        .join(crate::installation(c.source.provider()).folder)
 }
 
 /// Resolve only a validated private session. No client runs and no credential
@@ -101,11 +97,7 @@ fn build(
         return Err("Choose an accessible home and project folder.".into());
     }
     let provider = c.source.provider();
-    let (name, binary) = match provider {
-        ProviderKind::Codex => ("codex", "VAPOR_CODEX_BIN"),
-        ProviderKind::Claude => ("claude", "VAPOR_CLAUDE_BIN"),
-        ProviderKind::Antigravity => ("agy", "VAPOR_AGY_BIN"),
-    };
+    let (name, binary) = (provider.command(), crate::installation(provider).binary_env);
     let program = match var(binary) {
         Some(path) if Path::new(&path).is_absolute() => path,
         Some(_) => return Err(format!("Use an absolute path for {binary}.")),
@@ -166,6 +158,7 @@ fn build(
         ProviderKind::Codex => codex(&mut cmd, c, &profile, cwd, resume)?,
         ProviderKind::Claude => claude(&mut cmd, c, &profile, space, resume),
         ProviderKind::Antigravity => agy(&mut cmd, c, &profile, resume)?,
+        ProviderKind::Grok => return Err("Start Grok with a subscription login.".into()),
     }
     if let Some(prompt) = prompt {
         cmd.args(crate::adapter_for(provider).first_prompt_args(prompt));

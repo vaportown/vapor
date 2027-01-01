@@ -1387,7 +1387,7 @@ pub(crate) fn model_label(session: &Session, home: &Home, footer: bool) -> Strin
                 effort = effort.or(encoded);
                 let mut name = family.name().to_owned();
                 if (footer || older(home, family, &version))
-                    && let Some(number) = picker::version_number(version)
+                    && let Some(number) = choice::version_number(family, version)
                 {
                     name.push(' ');
                     name.push_str(&number);
@@ -1438,6 +1438,7 @@ pub(crate) const fn brief(client: Client) -> &'static str {
         Client::Claude => "Cld",
         Client::Codex => "Cdx",
         Client::Antigravity => "Agy",
+        Client::Grok => "Grk",
         Client::OpenCode => "Opn",
     }
 }

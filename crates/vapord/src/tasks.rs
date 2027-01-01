@@ -1743,10 +1743,9 @@ mod tests {
     // reports takes over once. Until then the old client owns the saved ID.
     #[test]
     fn a_blank_replacement_only_keeps_the_previous_id_until_its_own_arrives() {
-        use ProviderKind::{Antigravity, Claude, Codex};
         let original_id = "0f8e6c1a-1111-4222-8333-444455556666";
         let replacement_id = "1f8e6c1a-1111-4222-8333-444455556666";
-        let providers = [Claude, Codex, Antigravity];
+        let providers = ProviderKind::ALL;
         for (from, to) in providers
             .into_iter()
             .flat_map(|from| providers.map(|to| (from, to)))
@@ -1807,7 +1806,7 @@ mod tests {
             let lost = store.session_lost(&request.session_id, 104).unwrap();
             assert_eq!(
                 lost.resumable_conversation(),
-                (from == Claude).then_some(original_id)
+                (from == ProviderKind::Claude).then_some(original_id)
             );
             request.native_session_id = Some(replacement_id.into());
             for at in [105, 106] {

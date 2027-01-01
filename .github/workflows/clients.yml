@@ -1,4 +1,4 @@
-# Once a day: did Claude Code, Codex, or Antigravity change under Vapor? See scripts/check-clients.py.
+# Once a day: did Claude Code, Codex, Antigravity, or Grok Build change under Vapor? See scripts/check-clients.py.
 name: Clients
 
 on:

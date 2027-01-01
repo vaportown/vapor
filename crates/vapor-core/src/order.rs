@@ -177,11 +177,11 @@ pub fn full_past_short_wait(window: &QuotaWindow, now: u64) -> bool {
             .is_some_and(|end| end > now.saturating_add(SOON))
 }
 
-/// [limit.other-client] A wait alone is not proof of exhaustion. All three clients
-/// must have a subscription, and every one must report an actual full meter.
+/// [limit.other-client] Preserve the three required subscriptions in paid
+/// fallback consent. Every additional login must also show a full meter.
 /// A free reset or a short wait takes precedence over paid work.
 pub fn subscriptions_exhausted(logins: &[Login], now: u64) -> bool {
-    let mut full = [false; 3];
+    let mut full = [false; ProviderKind::ALL.len()];
     for login in logins.iter().filter(|login| !login.per_token) {
         if login.door == Door::Shut
             || login
@@ -197,7 +197,13 @@ pub fn subscriptions_exhausted(logins: &[Login], now: u64) -> bool {
         }
         full[SubscriptionOrder::default().position(login.client)] = true;
     }
-    full.into_iter().all(|found| found)
+    [
+        ProviderKind::Codex,
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+    ]
+    .into_iter()
+    .all(|p| full[SubscriptionOrder::default().position(p)])
 }
 
 /// When the daemon looks whether to claim the free reset of a login.
@@ -315,7 +321,7 @@ fn comes_back(client: ProviderKind, used: u64, limit: &QuotaWindow, now: u64) ->
             let ahead = limit.resets_at_secs.unwrap_or(0).saturating_sub(now);
             (used + ahead.min(length) * ALL / length).saturating_sub(ALL)
         }
-        ProviderKind::Antigravity => 0,
+        ProviderKind::Antigravity | ProviderKind::Grok => 0,
     }
 }
 
@@ -501,19 +507,18 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         )
     }
 
-    /// Even a short turn on a preferred login comes before the last
-    /// alternative. Skip the current client when comparing the other two.
-    fn comes_last(&self, login: &Login) -> bool {
-        let order = self.session.order;
-        let last = if order.position(self.session.client) == 2 {
-            1
-        } else {
-            2
-        };
-        order.position(login.client) == last
-            && login.client != self.session.client
-            && login.client != self.session.home
-            && self.on(Rule::ClientOrder)
+    /// [limit.other-client] Even a short turn on a preferred subscription
+    /// precedes the next alternative. Skip the current client in the order.
+    fn alternative(&self, login: &Login) -> usize {
+        let session = self.session;
+        if !self.on(Rule::ClientOrder)
+            || login.client == session.client
+            || login.client == session.home
+        {
+            return 0;
+        }
+        let at = session.order.position(login.client);
+        at - usize::from(session.order.position(session.client) < at)
     }
 
     /// What expires first goes first. Without a date nothing expires.
@@ -619,17 +624,20 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             left.map(|left| left / sessions)
         };
         let most = |login: &Login| Reverse(share(login).filter(|_| self.on(Rule::MostLeft)));
+        const LOWER_MODEL: usize = ProviderKind::ALL.len() - 1;
         let turn = |login: &Login| match self.equal(login) {
-            true => u8::from(self.comes_last(login)),
-            false => 2,
+            true => self.alternative(login),
+            false => LOWER_MODEL,
         };
-        for (line, now) in [(5, 0), (6, 1), (6, 2)] {
+        for now in 0..=LOWER_MODEL {
+            let line = if now == 0 { 5 } else { 6 };
             let group = || {
                 let others = others.iter().copied();
                 others.filter(move |login| turn(login) == now)
             };
-            let next = group()
-                .filter(|login| now == 2 || !same_client(login) && self.on(Rule::OtherClient));
+            let next = group().filter(|login| {
+                now == LOWER_MODEL || !same_client(login) && self.on(Rule::OtherClient)
+            });
             if let Some(step) = self.best_move(next) {
                 return say(line, step);
             }

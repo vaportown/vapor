@@ -33,6 +33,7 @@ impl Installation {
             ProviderKind::Claude => "claude-profile",
             ProviderKind::Codex => "codex-profile",
             ProviderKind::Antigravity => ".gemini/antigravity-cli",
+            ProviderKind::Grok => ".grok",
         });
         fs::create_dir_all(&dir).unwrap();
         AccountRecord {

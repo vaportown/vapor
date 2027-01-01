@@ -57,6 +57,24 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
     }
     let end = options_end(&spec.argv);
     match kind {
+        ProviderKind::Grok => {
+            if spec.argv[..end].iter().any(|a| {
+                matches!(
+                    a.split('=').next(),
+                    Some(
+                        "--rules"
+                            | "--system-prompt"
+                            | "--system-prompt-override"
+                            | "--system-prompt-file"
+                    )
+                )
+            }) {
+                return Applied::Skipped("the launch has its own instructions");
+            }
+            spec.argv
+                .splice(0..0, ["--rules".into(), PRIMER.to_owned()]);
+            Applied::Added
+        }
         ProviderKind::Claude => {
             let options = &spec.argv[..end];
             let file_flag = format!("{CLAUDE_FLAG}-file");
@@ -126,12 +144,9 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
 /// Whether a launch runs the client itself. A managed launcher or a wrapper script may not take
 /// the client's flags.
 pub(crate) fn runs_client(kind: ProviderKind, program: &str) -> bool {
-    let expected = match kind {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    };
+    let expected = kind.command();
     Path::new(program).file_name() == Some(std::ffi::OsStr::new(expected))
+        || program == crate::program(kind)
 }
 
 /// Options before `--`, excluding the primer, what a login shares, and the Codex flags that
@@ -140,6 +155,7 @@ pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let options = &argv[..options_end(argv)];
     let [flag, no_question] = crate::codex::NO_UPDATE_QUESTION;
     let own = match kind {
+        ProviderKind::Grok => vec![("--rules", PRIMER.to_owned())],
         ProviderKind::Claude => vec![(CLAUDE_FLAG, PRIMER.to_owned())],
         ProviderKind::Codex => vec![
             (flag, codex_setting()),
