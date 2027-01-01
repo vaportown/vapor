@@ -145,18 +145,28 @@ pub(super) struct Choice {
 pub(super) struct Controls {
     pub page: u8,
     pub choices: Vec<Choice>,
+    pub toolbar: Vec<Choice>,
     action: u8,
     terminal: Route,
 }
 
 impl Controls {
-    pub fn new(page: u8, caps: [bool; 7]) -> Option<Self> {
+    pub fn new(page: u8, caps: [bool; 7], wide: bool, replying: bool) -> Option<Self> {
         let plan = presentation::navigation(page, caps)?;
-        let choices = (0..8u8)
+        let links = plan.toolbar(wide, replying);
+        let choices: Vec<_> = (0..8u8)
             .filter(|i| plan.menu & (1 << i) != 0)
             .map(|page| Choice {
                 page,
                 label: NAMES[usize::from(page)],
+            })
+            .collect();
+        let toolbar = choices
+            .iter()
+            .filter(|item| links & (1 << item.page) != 0)
+            .map(|item| Choice {
+                page: item.page,
+                label: if item.page == 5 { "Usage" } else { item.label },
             })
             .collect();
         let terminal = match plan.terminal {
@@ -172,6 +182,7 @@ impl Controls {
         Some(Self {
             page: plan.page,
             choices,
+            toolbar,
             action: plan.action,
             terminal,
         })

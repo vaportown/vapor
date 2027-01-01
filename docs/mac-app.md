@@ -66,7 +66,9 @@ Press Shift+Command+F to find text in the reader. Command+G moves to the next ma
 
 Select part of a reply, command, or path in the reader and press Option+Command+C to copy its whole text block. Command+C copies only your selection. Both keep the original line breaks.
 
-Press Command+K to choose **Activity**, **Needs you**, **Missions**, **Usage and connections**, **Settings**, or **Keyboard shortcuts**. Clear the search and the status filter to return to your place in the list.
+A wide window shows shortcuts to **Overview**, **Needs you**, **Missions**, and **Usage**. When reading a session, switch between **Latest answer** and **Activity** in the same spot.
+
+Press Command+K to open **Go to** at any window width. Choose a section, including **Settings** and **Keyboard shortcuts**, or type part of a title or folder to open a session from the current results. Clear the session search and status filter to return to the full list.
 
 Type part of a name to narrow a list of sections, workers, models, or answers. Use the arrow keys to move the highlight. Return picks the highlighted row. A checkmark shows your current choice. Esc closes the list. Your session search stays in place.
 

@@ -424,6 +424,13 @@ def plain_paths(files):
     return text if len(text.encode()) <= 65536 else None
 
 
+def text_points(size):
+    # Home measures text in logical display units. CSS pt and Pango
+    # points both use 72 per inch at GTK's baseline 96 logical pixels.
+    # Keep the desktop's configured DPI and accessibility zoom.
+    return size * 72 / 96
+
+
 class ChoiceList(Gtk.Box):
     """Filter local labels without renumbering Home's choices or editing the session search."""
 
@@ -546,6 +553,8 @@ class ChoiceList(Gtk.Box):
 class Overview:
     """One inherited Home connection. GTK owns preedit, scrolling and native text selection."""
 
+    MARKS = {"Needs you": "?", "Working": "▶", "Idle": "Ⅱ", "Landing": "↑", "Done": "✓", "Closed": "×"}
+
     def __init__(self, app):
         self.app = app
         self.channel = HomeChannel(self.receive, self.disconnect)
@@ -566,6 +575,7 @@ class Overview:
         self.narrow_reader = False
         self.collapsed = False
         self.last_split = 0
+        self.preferred_split = self.pane_width = None
         self.receipt = self.visible = self.last_style = None
         self.commit_source = self.report_source = None
         self.root = None
@@ -678,6 +688,8 @@ class Overview:
         if self.view is not None and window.get_mapped():
             if window.get_width() and self.width != window.get_width():
                 self.metrics()
+            elif self.last_split:
+                self.pane_width = self.panes.get_width()
             self.fit_prompt()
         return True
 
@@ -818,8 +830,8 @@ class Overview:
             parent.append(control)
             return control
 
-        self.collapse = button(bar, "", self.toggle_sidebar, "Hide sidebar (Ctrl Shift S)")
-        self.collapse.set_icon_name("sidebar-show-symbolic")
+        bar.add_css_class("home-controls")
+        self.collapse = button(bar, "Hide list", self.toggle_sidebar, "Hide sidebar (Ctrl Shift S)")
         self.collapse.update_property([Gtk.AccessibleProperty.LABEL], ["Hide sidebar"])
         self.find = Gtk.SearchEntry()
         self.find.set_property("placeholder-text", "Find sessions")
@@ -827,15 +839,27 @@ class Overview:
         self.find.connect("changed", self.search)
         self.find.connect("activate", self.first_result)
         self.find.connect("next-match", self.first_result)
+        self.find.update_property([Gtk.AccessibleProperty.LABEL], ["Find sessions"])
         self.find.set_tooltip_text("Return opens the first result")
         bar.append(self.find)
-        self.filter = Gtk.MenuButton(icon_name="view-filter-symbolic")
+        self.filter = Gtk.MenuButton(label="Filter")
         sections = Gtk.Popover()
         sections.connect("show", self.show_filters)
         self.filter.set_popover(sections)
         bar.append(self.filter)
         self.back = button(bar, "Sessions", self.sessions)
         self.home = button(bar, "Summary", self.summary)
+        self.topbar = bar
+        self.page_bar = Gtk.Box()
+        self.page_bar.add_css_class("linked")
+        self.page_bar.update_property([Gtk.AccessibleProperty.LABEL], ["Pages"])
+        self.page_buttons = {}
+        self.direct_pages = None
+        self.page_strip = Gtk.ScrolledWindow()
+        self.page_strip.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.page_strip.set_propagate_natural_width(True)
+        self.page_strip.set_child(self.page_bar)
+        bar.append(self.page_strip)
         self.item_picker = Gtk.MenuButton(label="Workers")
         items = Gtk.Popover()
         items.connect("show", self.show_items)
@@ -851,12 +875,14 @@ class Overview:
         # A click must not take focus away from the draft before we read its selection.
         self.resume.set_focus_on_click(False)
         self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        self.panes.connect("notify::position", self.split_changed)
         self.panes.set_resize_start_child(False)
         self.panes.set_shrink_start_child(False)
         self.panes.set_shrink_end_child(False)
         self.panes.set_wide_handle(True)
         self.root.append(self.panes)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.update_property([Gtk.AccessibleProperty.LABEL], ["Sessions"])
         self.list.add_css_class("navigation-sidebar")
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=16, halign=Gtk.Align.CENTER)
         self.empty_list = Gtk.Label()
@@ -899,7 +925,7 @@ class Overview:
                                     ["Select part of a block and press Ctrl Alt C to copy the entire block."])
         self.reading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
         self.panes.set_end_child(self.reading)
-        self.balances = Gtk.Box(spacing=16, homogeneous=True)
+        self.balances = Gtk.Box(spacing=12, homogeneous=True, margin_start=10, margin_end=10)
         self.readings = []
         self.reading.append(self.balances)
         self.reader_find = ReaderFind(self.reader)
@@ -939,7 +965,7 @@ class Overview:
         answers.connect("show", self.show_answers)
         self.answers.set_popover(answers)
         self.root.append(self.answers)
-        foot = Gtk.Box(spacing=6)
+        foot = self.footer = Gtk.Box(spacing=6)
         self.root.append(foot)
         self.go = Gtk.MenuButton(label="Go to")
         foot.append(self.go)
@@ -1085,12 +1111,19 @@ class Overview:
             needed = low
         self.compose.set_size_request(-1, max(1, min(cap, max(low, needed))))
 
+    def sync_choice_buttons(self):
+        if self.view:
+            self.page_strip.set_sensitive(self.current_results() and self.view["connected"])
+            enabled = self.view["draft"]["editable"] and self.view["connected"]
+            self.destination.set_sensitive(self.choosing(self.destination) or (enabled and not self.unsaved()))
+
     def preedit(self, _, marked):
         self.marked = bool(marked)
         self.fit_key = None
         self.hint.set_visible(False)
         if not self.marked:
             self.changed()
+        self.sync_choice_buttons()
 
     def changed(self, *_):
         self.fit_key = None
@@ -1104,6 +1137,9 @@ class Overview:
             return False
         text = text_of(self.editor.get_buffer())
         if self.previous == text:
+            # Cancelling composition sends no edit and gets no Home reply.
+            self.sync_choice_buttons()
+            self.fit_prompt()
             return False
         if len(text.encode()) > 1 << 20:
             self.refuse()
@@ -1452,19 +1488,28 @@ class Overview:
         elif mods == ctrl | shift and key in (Gdk.KEY_f, Gdk.KEY_F) and self.current_results() and self.view.get("filters"):
             self.sessions()
             self.filter.popup()
-        elif key == Gdk.KEY_f and not self.review_key and not self.replying() and self.view:
-            self.sessions()
+        elif key == Gdk.KEY_f and self.view:
+            self.find_text()
         elif key == Gdk.KEY_l and self.editor.get_editable():
             self.editor.grab_focus()
         else:
             return False
         return True
 
+    def find_text(self):
+        if self.refused or self.marked or self.reader_find.composing or self.switching():
+            return
+        if self.review_key or self.replying():
+            self.find_in_reader()
+        elif self.view:
+            self.sessions()
+
     def find_in_reader(self, *_):
         if self.view and not self.marked and self.reader.get_buffer().get_char_count():
             self.go.popdown()
-            self.narrow_reader = True
-            self.flow()
+            if not self.review_key and not self.replying():
+                self.narrow_reader = True
+                self.flow()
             self.reader_find.open()
 
     def show_items(self, popover):
@@ -1493,6 +1538,11 @@ class Overview:
                 or not 0 <= index < len(self.view.get("workers", []))):
             return
         self.open_reader({"op": "worker", "frame": frame, "index": index})
+
+    def read_session(self, epoch, frame, session):
+        if (self.current_results() and self.packet["epoch"] == epoch and self.packet["frame"] == frame
+                and self.view["connected"] and any(row["id"] == session for row in self.view["rows"])):
+            self.open_reader({"op": "read", "frame": frame, "session": session})
 
     def show_sections(self, popover):
         if not self.view or self.marked or self.refused:
@@ -1523,6 +1573,11 @@ class Overview:
         if self.insertion():
             add("Insert file paths…", lambda: self.pick_paths(None, False))
             add("Insert folder paths…", lambda: self.pick_paths(None, True))
+
+        if self.current_results() and self.view["connected"]:
+            for row in self.view["rows"]:
+                add(row["title"], lambda key=row["id"]: self.read_session(epoch, frame, key),
+                    f"Session · {row['client']} · {row['folder']}")
 
         def pick(index):
             popover.popdown()
@@ -1567,6 +1622,54 @@ class Overview:
     def showing_session(self):
         return self.view["selected"] is not None and self.view.get("controls", {}).get("page", 1) in (1, 2)
 
+    def show_pages(self, split, fallback):
+        controls = self.view.get("controls", {})
+        pages = [(entry["page"], entry["label"]) for entry in controls.get("toolbar", [])]
+        # Activity and Latest answer can keep their labels when a
+        # different session takes over the reader. Retire those buttons,
+        # but keep keyboard focus across updates to the same session.
+        target = (self.packet["epoch"], self.view["selected"], pages)
+        if target != self.direct_pages:
+            self.direct_pages = target
+            for button in self.page_buttons.values():
+                self.page_bar.remove(button)
+            self.page_buttons.clear()
+            for number, title in pages:
+                button = Gtk.ToggleButton(label=title)
+                button.set_focus_on_click(False)
+                button.connect("clicked", self.visit_page, number)
+                self.page_bar.append(button)
+                self.page_buttons[number] = button
+        for number, button in self.page_buttons.items():
+            button.set_active(controls["page"] == number)
+        # Keep the strip out of the window's minimum width. A narrow window
+        # can drop it and keep the same actions in Go to.
+        direct = bool(pages) and (split or self.collapsed) and not self.replying() and not self.review_key
+        if direct:
+            base = self.topbar.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+            width = self.page_bar.measure(Gtk.Orientation.HORIZONTAL, -1).natural
+            if self.home.get_visible():
+                base -= self.home.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+            direct = self.width >= base + width + 18
+        self.page_strip.set_visible(direct)
+        self.home.set_visible(fallback and not direct)
+
+    def visit_page(self, button, number):
+        if (not self.current_results() or self.page_buttons.get(number) != button
+                or not self.page_strip.get_visible() or not self.view["connected"]):
+            return
+        controls = self.view.get("controls", {})
+        button.set_active(controls.get("page") == number)
+        if any(page["page"] == number for page in controls.get("toolbar", [])):
+            self.open_reader({"op": "browse", "frame": self.packet["frame"], "page": number})
+
+    def split_changed(self, panes, _):
+        # GTK clamps the divider during allocation before Home can switch
+        # to one pane. Only a change at a stable width is a preference.
+        if (self.last_split and panes.get_width() and self.pane_width in (None, panes.get_width())
+                and self.width == self.window_size()[0]):
+            self.preferred_split = panes.get_position()
+
     def flow(self):
         width = self.view["style"][6]
         narrow = width == 0
@@ -1578,6 +1681,7 @@ class Overview:
         panes = self.view["layout"][mode]
         detail = not panes["list"]
         browsing = not reviewing and not replying
+        self.app.describe_search()
         split = panes["list"] and panes["reader"]
         self.item_picker.set_label("Requests" if self.view.get("requests") else "Workers")
         picker = panes.get("picker", panes.get("workers", False))
@@ -1594,6 +1698,14 @@ class Overview:
         self.larger.set_visible(not narrow)
         self.compose.set_visible(panes["editor"])
         self.go.set_visible(self.choosing(self.go) or browsing)
+        # A narrow footer clips the model and folder between the buttons.
+        # Keep a single status label for both layouts, including recovery.
+        parent = self.root if narrow else self.footer
+        if self.info.get_parent() != parent:
+            self.info.get_parent().remove(self.info)
+            parent.insert_child_after(self.info, self.answers if narrow else self.destination)
+            self.review.set_hexpand(narrow)
+            self.review.set_halign(Gtk.Align.END if narrow else Gtk.Align.FILL)
         self.destination.set_visible(self.choosing(self.destination) or (not reviewing and bool(self.view.get("destinations"))))
         self.cancel.set_visible(reviewing)
         self.unread.set_visible(reviewing and not panel["complete"])
@@ -1626,13 +1738,16 @@ class Overview:
         # Set the initial position once per breakpoint. Repainting the reader
         # or receiving a heartbeat must not undo a drag.
         self.sidebar.set_size_request(200 if split else -1, -1)
-        self.reading.set_size_request(320 if split else -1, -1)
-        if split and self.last_split != width:
+        self.reading.set_size_request(300 if split else -1, -1)
+        if not split:
+            self.last_split = 0
+        elif self.last_split != width:
+            self.last_split = 0
+            self.panes.set_position(self.preferred_split or width)
             self.last_split = width
-            self.panes.set_position(width)
         self.sidebar.set_hexpand(narrow)
         self.back.set_visible(panes["back"])
-        self.home.set_visible(not detail and (narrow or self.view["selected"] is not None))
+        self.show_pages(split, not detail and (narrow or self.view["selected"] is not None))
         self.schedule_report()
 
     @staticmethod
@@ -1678,7 +1793,8 @@ class Overview:
                     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                     entry = Gtk.Box(spacing=8)
                     entry.add_css_class("session")
-                    icon = Gtk.Image()
+                    icon = Gtk.Label(valign=Gtk.Align.CENTER, accessible_role=Gtk.AccessibleRole.PRESENTATION)
+                    icon.add_css_class("session-mark")
                     entry.append(icon)
                     entry.append(box)
                     labels = []
@@ -1691,14 +1807,13 @@ class Overview:
                     self.row_widgets.append((row, *labels, icon))
                     self.list.append(row)
                 row, title, meta, icon = self.row_widgets[index]
-                symbol = {
-                    "Needs you": "dialog-question",
-                    "Working": "media-playback-start",
-                    "Landing": "go-up",
-                    "Done": "object-select",
-                    "Closed": "folder",
-                }.get(data["status"], "media-playback-pause")
-                icon.set_from_icon_name(symbol + "-symbolic")
+                # The text and accessible name carry the full status even
+                # without a desktop icon theme or a symbolic SVG loader.
+                icon.set_text(self.MARKS.get(data["status"], "·"))
+                if data["status"] == "Needs you":
+                    icon.add_css_class("attention")
+                else:
+                    icon.remove_css_class("attention")
                 row.update_property([Gtk.AccessibleProperty.LABEL],
                                     [", ".join([data["title"], data["status"], data["client"]])])
                 self.highlight(title, data["title"], data.get("marks", []))
@@ -1763,7 +1878,7 @@ class Overview:
                 raise ValueError("unknown paragraph")
             if (role, gap) not in tags:
                 extra = dict(family="monospace") if role == 4 else {}
-                tags[role, gap] = buffer.create_tag(None, size_points=float(sizes[role]),
+                tags[role, gap] = buffer.create_tag(None, size_points=text_points(sizes[role]),
                     weight=weight[role], pixels_below_lines=gap, **extra)
             buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"] + "\n", tags[role, gap])
         buffer.place_cursor(buffer.get_start_iter())
@@ -1801,6 +1916,8 @@ class Overview:
         if changed:
             self.exposure = None
             self.review_key = key
+            self.reader.update_property([Gtk.AccessibleProperty.LABEL],
+                                        ["Review before sending" if panel else "Session reader"])
         if panel and panel["options"]:
             n = panel["picked"]
             self.answers.set_label("Choose an answer" if n is None else f"Answer {n + 1}")
@@ -1877,10 +1994,14 @@ class Overview:
                 _, body, title, meta, _, pad, _, _ = style
                 css = f"""
                 .vapor-home {{ background: @theme_bg_color; color: @theme_fg_color; padding: 10px; }}
+                .vapor-home .home-controls button {{ padding-left: 9px; padding-right: 9px; }}
+                .vapor-home progressbar.horizontal trough {{ min-width: 40px; }}
                 .vapor-home .session {{ padding: {pad}px 5px; }}
-                .vapor-home .session-title {{ font-size: {title}pt; font-weight: 600; }}
-                .vapor-home .session-meta {{ font-size: {meta}pt; }}
-                .vapor-home .composer {{ font-size: {body}pt; }}
+                .vapor-home .session-mark {{ min-width: 16px; min-height: 16px; font-size: 9pt; font-weight: 700; }}
+                .vapor-home .session-mark.attention {{ border: 1px solid currentColor; border-radius: 20px; }}
+                .vapor-home .session-title {{ font-size: {text_points(title)}pt; font-weight: 600; }}
+                .vapor-home .session-meta {{ font-size: {text_points(meta)}pt; }}
+                .vapor-home .composer {{ font-size: {text_points(body)}pt; }}
                 .vapor-home .draft {{ border: 2px solid alpha(@theme_fg_color, 0.22); border-radius: 8px; }}
                 .vapor-home .draft:focus-within {{ border-color: @theme_selected_bg_color; }}
                 """
@@ -1891,10 +2012,7 @@ class Overview:
             panel = view.get("review")
             if self.picker and (self.refused or self.choice_version != self.choice_source()):
                 self.picker.get_child().expire()
-            self.review_panel(panel)
-            self.flow()
             self.render_rows()
-            self.render_reader()
             draft = view["draft"]
             route = "  ·  ".join(x for x in (draft["model"], draft["folder"]) if x)
             n = len(self.rows)
@@ -1917,9 +2035,21 @@ class Overview:
             self.clear_button.set_label("All statuses" if self.list_filter else "Clear search")
             self.clear_button.set_sensitive(not self.refused)
             label = f"Filter sessions by status. Showing {current}, {n}"
+            caption = f"Filter · {current}" if self.list_filter else "Filter"
+            if self.filter.get_label() != caption:
+                self.filter.set_label(caption)
             self.filter.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.filter.set_tooltip_text(label + " (Ctrl Shift F)")
             self.find.set_property("placeholder-text", "Search these sessions" if self.list_filter else "Find sessions")
+            # The toolbar needs the current filter width and the query
+            # that Home restored on return from the terminal.
+            self.find.set_sensitive(not self.refused)
+            if (not self.find.get_focus_child() and not self.find.has_focus()
+                    and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
+                self.find.set_text(view["query"])
+            self.review_panel(panel)
+            self.flow()
+            self.render_reader()
             self.filter.set_sensitive(not self.refused and not self.review_key and not self.replying())
             if view.get("waiting"):
                 count += " · Searching history…"
@@ -1937,10 +2067,6 @@ class Overview:
                 message = "Unsaved. Copy the draft before restoring."
             self.info.set_text(message)
             self.info.set_tooltip_text(message)
-            self.find.set_sensitive(not self.refused)
-            if (not self.find.get_focus_child() and not self.find.has_focus()
-                    and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
-                self.find.set_text(view["query"])
             available = not self.switching() and not self.refused
             self.editor.set_editable(not panel and draft["editable"] and available)
             self.hint.set_text("Write a reply…" if replying else "Describe a new task…")
@@ -1968,7 +2094,7 @@ class Overview:
             self.review.set_label("Restore saved draft" if self.refused else label)
             self.go.set_sensitive(self.choosing(self.go) or (bool(controls.get("choices")) and not self.refused))
             self.home.set_sensitive(self.go.get_sensitive())
-            self.destination.set_sensitive(self.choosing(self.destination) or (enabled and not self.unsaved()))
+            self.sync_choice_buttons()
             self.resume.set_sensitive(not self.refused)
             if not (self.editing() or self.marked or self.refused or self.commit_source is not None):
                 buffer = self.editor.get_buffer()
@@ -2070,8 +2196,8 @@ class Desktop(Gtk.Application):
         bar = Gtk.HeaderBar()
         self.window.set_titlebar(bar)
         self.search = Gtk.Button(icon_name="system-search-symbolic", sensitive=False)
-        self.search.set_tooltip_text("Find a session (Ctrl+F)")
-        self.search.connect("clicked", lambda *_: self.home.sessions() if self.home.view else self.send(b"\x06"))
+        self.search.set_focus_on_click(False)
+        self.search.connect("clicked", self.find_text)
         self.overview = Gtk.Button(label="Overview", visible=False)
         self.overview.connect("clicked", lambda *_: self.home.metrics("overview"))
         bar.pack_start(self.overview)
@@ -2098,6 +2224,7 @@ class Desktop(Gtk.Application):
         keys.connect("key-pressed", self.shortcut)
         term.add_controller(keys)
         self.stack = Gtk.Stack(hhomogeneous=False, vhomogeneous=False)
+        self.stack.connect("notify::visible-child", self.describe_search)
         self.stack.add_named(term, "terminal")
         self.window.set_child(self.stack)
         self.home.connect()
@@ -2123,6 +2250,19 @@ class Desktop(Gtk.Application):
             self.started,
             None,
         )
+
+    def describe_search(self, *_):
+        native = self.stack.get_visible_child() != self.terminal
+        reader = native and (self.home.review_key or self.home.replying())
+        hint = "Find in reader (Ctrl+F)" if reader else "Find a session (Ctrl+F)"
+        if self.search.get_tooltip_text() != hint:
+            self.search.set_tooltip_text(hint)
+
+    def find_text(self, *_):
+        if self.stack.get_visible_child() == self.terminal:
+            self.send(b"\x06")
+        elif self.home.view:
+            self.home.find_text()
 
     def close_request(self, window):
         if not self.home.unsaved():
