@@ -527,7 +527,12 @@ fn pills(
         }
     }
     let apart = |gap| spread(need, &buttons, on, gap, cx);
-    let (rows, closer) = (apart("  "), apart(" "));
+    let rows = apart("  ");
+    // A single row of choices already fits, including the thumb space on a phone.
+    if rows.len() <= 1 + usize::from(thumbs(cx)) {
+        return rows;
+    }
+    let closer = apart(" ");
     if closer.len() < rows.len() {
         closer
     } else {
@@ -554,7 +559,8 @@ fn spread(
         let parts = wrap(words, width - 2, 2);
         for (part, words) in parts.iter().enumerate() {
             let pill = pill(choice, need, words, on == Some(n));
-            if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {
+            let cells = pill.width();
+            if used > 0 && (parts.len() > 1 || used + gap.len() + cells > width) {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
@@ -565,7 +571,7 @@ fn spread(
                 row.left.push(Piece::new(Tone::Text, gap));
                 used += gap.len();
             }
-            used += pill.width();
+            used += cells;
             if parts.len() > 1 {
                 used = width;
             }

@@ -1083,6 +1083,11 @@ pub fn flow(text: &str, width: usize, hang: usize) -> Vec<(String, Join)> {
     let hang = hang.min(width.saturating_sub(2));
     let mut rows = Vec::new();
     for paragraph in text.lines() {
+        // Most prompts and answer labels fit on one line. As below, leave off the final gap.
+        if paragraph.len() <= width && paragraph.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            rows.push((paragraph.trim_end_matches(' ').to_owned(), Join::Line));
+            continue;
+        }
         let paragraph = paragraph.replace('\t', "    ");
         let mut rest = paragraph.as_str();
         let mut row = String::new();
@@ -1142,6 +1147,13 @@ mod tests {
         assert_eq!(wrap("a\n\n  b", 9, 0), ["a", "", "  b"]);
         assert_eq!(wrap("say abcdefghij", 6, 0), ["say ab", "cdefgh", "ij"]);
         assert_eq!(wrap("", 9, 0), [""]);
+    }
+
+    #[test]
+    fn short_answer_labels_keep_their_spacing_and_start_a_new_line() {
+        let rows = flow("  Yes  please \n  \n2. Later\nNo\tthanks", 14, 2);
+        let lines = ["  Yes  please", "", "2. Later", "No    thanks"];
+        assert_eq!(rows, lines.map(|line| (line.to_owned(), Join::Line)));
     }
 
     #[test]
