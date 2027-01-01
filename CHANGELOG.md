@@ -2,6 +2,11 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.27 (prerelease)
+
+- **Reach the choices above a question.** In Needs you or below a session, open Show all and press Up on the first page. Down takes you back to the text. You can still press Down on the last page to reach the choices. Moving the highlight sends nothing. Before you approve a long command or a file change, every line must still appear on screen.
+- **Reach the buttons below a Qt preview.** In apps that use Vapor’s Qt panel, press Down at the bottom of a question or reply. Press Up on a button to return to where you were reading.
+
 ## 0.8.26 (prerelease)
 
 - **Open Settings with F4.** Home shows a single Settings button beside Add a login. When that row is out of view, look in the footer.

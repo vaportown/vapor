@@ -27,6 +27,49 @@ fn first(home: Home) -> Saved {
     Saved::new(Some(home), serde_json::Map::new(), None)
 }
 
+fn prompt_medians<const N: usize>(mut pairs: [impl FnMut() -> [Duration; 2]; N]) -> [Duration; N] {
+    // Visit every prompt in each round so a brief slowdown affects only part of
+    // its sample. Keep the upper median of all 30 keys, including the first round.
+    let mut samples = [[Duration::ZERO; 30]; N];
+    for start in [0, 10, 20] {
+        for (pair, times) in pairs.iter_mut().zip(&mut samples) {
+            for keys in times[start..start + 10].as_chunks_mut::<2>().0 {
+                *keys = pair();
+            }
+        }
+    }
+    samples.map(|mut times| {
+        times.sort_unstable();
+        times[times.len() / 2]
+    })
+}
+
+#[test]
+fn prompt_samples_keep_all_thirty_keys_and_the_upper_median_across_rounds() {
+    let order = std::cell::RefCell::new(Vec::new());
+    let cases = [0, 1, 2].map(|case| {
+        // One slow round, two slow round medians, and exactly half the keys slow.
+        let slow = [[10, 0, 0], [6, 6, 2], [10, 4, 1]][case];
+        let order = &order;
+        let mut key = 0;
+        move || {
+            order.borrow_mut().push(case);
+            std::array::from_fn(|_| {
+                let ms = if key % 10 < slow[key / 10] { 12 } else { 4 };
+                key += 1;
+                Duration::from_millis(ms)
+            })
+        }
+    });
+    assert_eq!(prompt_medians(cases), [4, 4, 12].map(Duration::from_millis));
+    let expected: Vec<_> = [0, 1, 2]
+        .repeat(3)
+        .into_iter()
+        .flat_map(|i| [i; 5])
+        .collect();
+    assert_eq!(order.into_inner(), expected);
+}
+
 /// A key, up to the bytes for the terminal, with 500 sessions, a full field, and 50,000 files.
 /// The loop also compares what is saved before a key and after it. `[speed]` in a commit's
 /// message runs it in a release build.
@@ -58,7 +101,8 @@ fn a_key_takes_under_twelve_milliseconds() {
         ("files", vec![], "see space @", ["s", "back"]),
         ("commands", vec![], "/", ["down", "up"]),
     ];
-    for (what, texts, before, pressed) in days {
+    let names = days.each_ref().map(|day| day.0);
+    let cases = days.map(|(_, texts, before, pressed)| {
         let prompt = Prompt {
             files: Some(Indexed {
                 folder: Pick::default().choice(&home).folder.unwrap(),
@@ -75,7 +119,7 @@ fn a_key_takes_under_twelve_milliseconds() {
         for text in texts {
             screen.input(Input::Paste(text), ms);
         }
-        let mut press = |key| {
+        let mut press = move |key| {
             ms += 1_000;
             let start = Instant::now();
             let before = screen.saved_parts();
@@ -91,11 +135,9 @@ fn a_key_takes_under_twelve_milliseconds() {
         for name in pressed {
             press(keys(name)[0]);
         }
-        let mut times: Vec<_> = (0..15)
-            .flat_map(|_| pressed.map(|n| press(keys(n)[0])))
-            .collect();
-        times.sort_unstable();
-        let took = times[times.len() / 2];
+        move || pressed.map(|n| press(keys(n)[0]))
+    });
+    for (what, took) in names.into_iter().zip(prompt_medians(cases)) {
         let in_ms = took.as_secs_f64() * 1_000.0;
         println!("PERF_METRIC home_prompt_{what}_ms={in_ms:.3}");
         assert!(
