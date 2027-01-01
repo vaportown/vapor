@@ -1888,6 +1888,7 @@ async fn a_saved_ellipsis_keeps_its_source_separate_from_the_proposed_title() {
     assert!(row.content.detail.is_none());
     let needs = super::super::needs::read(&state);
     let note = needs.iter().find(|n| n.id == notification).unwrap();
+    assert!(note.unchecked, "a mission edit must wait for a choice");
     assert!(note.text.contains("Check every lane…") && note.text.contains("List all lanes"));
     assert_eq!(
         note.detail,

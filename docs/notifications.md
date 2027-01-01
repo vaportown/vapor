@@ -22,6 +22,8 @@ Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide
 
 The answers move above the text. To reach them, press Up on the first page or Down on the last. If you skip part of a long request, Vapor takes you to the first unread line before it accepts an answer. Esc folds the request. Press Esc again to return to the client.
 
+A mission edit starts with no answer selected. The arrow beside a row of answers shows where the keyboard is. Press Left or Right to choose, then Enter to send. If you came up from the text and the answers wrap, Down returns you to the same page before you choose.
+
 When you review a mission rename, compare the saved title with the proposed title. An older saved title can end in an ellipsis. If the current brief still starts with those words, Vapor shows the full first line separately.
 
 In Vapor, **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.

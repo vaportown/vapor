@@ -5119,6 +5119,41 @@ fn reaching_the_choices_does_not_preselect_a_sensitive_answer() {
     }
 }
 
+// [queue.show-all] [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_without_a_default_let_down_return_to_the_text() {
+    for (care, unchecked) in [(true, false), (false, true)] {
+        let home = home([Need {
+            care,
+            unchecked,
+            text: "Check this edit.\n".repeat(59),
+            ..keys()
+        }]);
+        let mut queue = entered(&home);
+        let pane = cx(30);
+        press_in(&mut queue, &home, &[Code::Enter], &pane);
+        let start = here(&queue, &home, &pane);
+        assert!(start.contains("Check this edit."), "{start}");
+        press_in(&mut queue, &home, &[Code::Up], &pane);
+        let row = here(&queue, &home, &pane);
+        assert!(row.contains("Open") && !row.contains("Allow once"), "{row}");
+        assert!(foot(&queue, &home, pane.width).ends_with("←→ choose"));
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &pane),
+            say(CHOOSE)
+        );
+        press_in(&mut queue, &home, &[Code::Down], &pane);
+        assert_eq!(here(&queue, &home, &pane), start);
+        assert_eq!(queue.on, None);
+        press_in(&mut queue, &home, &[Code::Up, Code::Right], &pane);
+        assert!(here(&queue, &home, &pane).contains("[Allow once]"));
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &pane),
+            say("Read these rows first.")
+        );
+    }
+}
+
 // [queue.show-all] [queue.changed] [screen.widths]
 #[test]
 fn returning_from_the_choices_keeps_the_end_and_the_answer() {

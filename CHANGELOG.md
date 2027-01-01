@@ -4,7 +4,8 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ## 0.8.27 (prerelease)
 
-- **Reach the choices above a question.** In Needs you or below a session, open Show all and press Up on the first page. Down takes you back to the text. You can still press Down on the last page to reach the choices. Moving the highlight sends nothing. Before you approve a long command or a file change, every line must still appear on screen.
+- **Reach the choices above a question.** In Needs you or below a session, open Show all and press Up on the first page. If the choices wrap, Up reaches the row closest to the text. Down takes you back to the same page. You can still press Down on the last page to reach the choices.
+- **Review a mission edit before choosing.** Up moves focus to the choices without selecting Allow once. Press Left or Right to choose an answer. Moving the highlight sends nothing. Before you approve a long command or a file change, every line must still appear on screen.
 - **Reach the buttons below a Qt preview.** In apps that use Vapor’s Qt panel, press Down at the bottom of a question or reply. Press Up on a button to return to where you were reading.
 
 ## 0.8.26 (prerelease)

@@ -869,19 +869,21 @@ impl Below {
                 "F6 expand"
             };
             let short = cx.width <= 42;
-            // The choices already say what Enter will do. Keep the
-            // expansion label longer in a split, except while typing.
-            let (fold, enter) = if short && !self.queue.writing {
-                (6, 3)
-            } else {
-                (3, 6)
-            };
+            // A selected answer already says what Enter will do. With
+            // no selection, keep the keys that choose an answer ahead
+            // of the longer labels on F6 and Esc.
+            let (fold, action) =
+                if short && !self.queue.writing && foot.right.iter().any(Token::is_enter) {
+                    (6, 3)
+                } else {
+                    (3, 6)
+                };
             right.push(Token::new(Tone::Text, name).or(fold, "F6").tap(EXPAND));
             let arrows = self.queue.arrows(&self.home, cx);
             right.extend(arrows.iter().map(|arrows| dim(arrows).or(2, "")));
             right.extend(foot.right.into_iter().map(|token| {
                 if short {
-                    token.gap(" ").until(enter)
+                    token.gap(" ").until(action)
                 } else {
                     token
                 }

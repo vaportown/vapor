@@ -794,6 +794,41 @@ fn permission() -> Need {
     ask
 }
 
+// [queue.show-all] [queue.person-answers] A mission edit has no default.
+// The marker on a wrapped row means focus, not permission to send.
+#[test]
+fn expanding_and_resizing_a_mission_edit_waits_for_an_explicit_choice() {
+    for (from, to) in [(80, 26), (26, 80), (40, 22), (22, 40)] {
+        let mut edit = permission();
+        edit.unchecked = true;
+        edit.until = Some(NOW + 86000);
+        let mut pane = Pane::new(from, 32, vec![edit]);
+        assert!(pane.types(&format!("{CTRL_Q}{F6}")).is_empty());
+        pane.cols = to;
+        pane.below.resize(to, 32, pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        let frame = pane.text();
+        let heading = frame.lines().next().unwrap();
+        assert!(heading.contains("F6"), "{frame}");
+        if to >= 40 {
+            assert!(heading.contains("←→ choose"), "{frame}");
+        }
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.types(DOWN).is_empty());
+        assert_eq!(pane.below.queue.on, None);
+        assert!(pane.types("\x1b[A").is_empty());
+        assert!(pane.types("\r").is_empty());
+        assert_eq!(pane.below.queue.on, None);
+        assert_eq!(
+            pane.types(&format!("{RIGHT}{RIGHT}\r")),
+            [answer("edit", Given::One("1".into()))],
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+    }
+}
+
 // [queue.person-answers] [screen.guard] Rex may finish sizing a new
 // pane after the person has already opened and expanded its question.
 #[test]
@@ -2065,6 +2100,25 @@ fn up_from_the_first_page_reaches_the_choices_below_a_session() {
             assert!(pane.text().contains("▸   Which store?"), "{}", pane.text());
         }
     }
+}
+
+// [queue.show-all] [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_without_a_default_return_to_the_same_page_below_a_session() {
+    let mut question = long();
+    question.unchecked = true;
+    question.text = "Check this edit.\n".repeat(59);
+    let mut pane = Pane::new(40, 24, vec![question]);
+    assert_eq!(pane.types(CTRL_Q), []);
+    assert_eq!(pane.types("\r"), []);
+    let start = pane.text();
+    assert!(start.contains("▸   Check this edit."), "{start}");
+    assert_eq!(pane.types("\x1b[A"), []);
+    let choices = pane.text();
+    assert!(choices.contains("▸   Other…    Later"), "{choices}");
+    assert!(choices.contains("←→ choose"), "{choices}");
+    assert_eq!(pane.types(DOWN), []);
+    assert_eq!(pane.text(), start);
 }
 
 // [queue.first]

@@ -62,7 +62,15 @@ def read_an_edit(home):
     home.app.key("q", "ctrl")
     home.front("Esc back")
     home.app.key("f6")
-    home.front("F6 fold", "Saved title", "Nightly build comparisons", "Include the last target.", "Reject", picture="whole-edit")
+    home.front("F6 fold", "←→ choose", "Saved title", "Nightly build comparisons", "Include the last target.", "Reject", picture="whole-edit")
+    # Moving between the edit and its choices must leave Allow once unselected.
+    home.app.key("down")
+    home.front("F6 fold", "↑↓")
+    home.app.key("up")
+    home.front("F6 fold", "←→ choose")
+    time.sleep(0.5)  # Let the guard for newly drawn answers expire.
+    home.app.key("enter")
+    home.front("F6 fold", "choose an answer first.", picture="no-default-answer")
     home.app.key("esc")
     home.front("F6 expand")
     home.app.key("esc")
