@@ -70,3 +70,40 @@ test "[screen.guard] only steady views can extend the uninterrupted review" {
     assert read_to(101, 42, 100, 100, 1, 402) == 0
     assert read_to(0, 0, std.u32.MAX, std.u32.MAX, 0, 400) == 4294967296u64
 }
+
+test "[screen.widths] every layout has a way to read or select work" {
+    for flags in 0u8..64u8 {
+        let plan = panes(flags)
+        let wide = (flags & 1u8) != 0
+        let review = (flags & 2u8) != 0
+        let browsing = (flags & 6u8) == 0
+        assert (plan >> 24) == 1
+        for mode in 0u32..3u32 {
+            let bits = (plan >> (mode * 8)) & 255u32
+            let list = (bits & 1u32) != 0
+            let reader = (bits & 2u32) != 0
+            assert list || reader
+            assert list == (browsing && mode < 2 && (wide || mode == 0))
+            assert reader == (!browsing || wide || mode != 0)
+            assert ((bits & 4u32) != 0) == (browsing && !list)
+            assert ((bits & 8u32) != 0) == (browsing && reader && (flags & 8u8) != 0)
+            assert ((bits & 16u32) != 0) == (browsing && reader && (flags & 24u8) == 16u8)
+            assert ((bits & 32u32) != 0) == (browsing && (bits & 24u32) == 0)
+            assert ((bits & 64u32) != 0) == (browsing && reader && (flags & 32u8) != 0)
+            assert ((bits & 128u32) == 0) == review
+        }
+    }
+    assert panes(64) == 0
+}
+
+test "[screen.widths] replay a sidebar collapse" (seed: u64, mut t: std.Tape) {
+    let wide = t.pick(2) == 1
+    let balances = t.pick(2) == 1
+    let flags = (if wide { 1u8 } else { 0u8 }) | (if balances { 32u8 } else { 0u8 })
+    let plan = panes(flags)
+    let reading = (plan >> 8) & 255u32
+    let collapsed = (plan >> 16) & 255u32
+    assert (collapsed & 7u32) == 6
+    assert (reading & 64u32) == (collapsed & 64u32)
+    assert ((collapsed & 64u32) != 0) == balances
+}

@@ -66,6 +66,7 @@ fn build_policy() {
         "extern uint32_t vapor_paint_v1(uint8_t *cells_ptr, size_t cells_len);",
         "extern uint8_t vapor_turn_v1(uint8_t step, uint8_t flags, uint64_t now, uint64_t due);",
         "extern uint8_t vapor_reach_v1(uint8_t flags, uint16_t column, uint16_t start, uint16_t width);",
+        "extern uint32_t vapor_panes_v1(uint8_t flags);",
         "extern uint32_t vapor_navigation_v1(uint8_t section, uint8_t caps);",
         "extern uint8_t vapor_held_v1(uint64_t first, uint64_t at);",
         "extern uint8_t vapor_observe_v1(uint8_t flags, uint64_t reserve, uint64_t recover, uint64_t prior, uint64_t current);",

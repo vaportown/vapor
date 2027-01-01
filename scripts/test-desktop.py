@@ -390,6 +390,24 @@ def native(binary, reviewing=False):
     assert host["reader_block"](paragraphs, 4, 8) == command
     assert host["reader_block"](paragraphs, 1, 5) is None
     assert host["reader_block"](paragraphs, 3, 3) is None
+    def match(text, query, *args):
+        buffer = Gtk.TextBuffer()
+        buffer.set_text(text)
+        return host["reader_match"](buffer, query, *args)
+
+    text = "👩🏽‍💻 a+b\n茶 A+B"
+    first = (text.index("a"), text.index("a") + 3)
+    last = (len(text) - 3, len(text))
+    assert match(text, "A+b") == (first, False)
+    assert match(text, "a+b", first) == (last, False)
+    assert match(text, "a+b", last) == (first, True)
+    assert match(text, "a+b", first, True) == (last, True)
+    assert match(text, "a+b", last, True) == (first, False)
+    assert match(text, "[unknown]") == (None, False)
+    assert match(text, "") == (None, False)
+    assert match(text, "💻") == ((0, len("👩🏽‍💻")), False)
+    assert match("cafe\u0301", "CAFÉ") == ((0, 5), False)
+    assert match("CAFÉ", "cafe\u0301", None, True) == ((0, 4), False)
     snippet = "draft 123 👩🏽‍💻\ncafé 更新"
 
     def focus(app):
@@ -443,6 +461,12 @@ def native(binary, reviewing=False):
     def filter_sessions(app):
         home = app.home
         assert home.filter.get_visible()
+        if home.view["style"][6]:
+            assert home.balances.get_visible()
+            home.toggle_sidebar()
+            assert home.balances.get_visible() and not home.sidebar.get_visible()
+            home.toggle_sidebar()
+            assert home.balances.get_visible() and home.sidebar.get_visible()
         ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
         assert home.shortcut(None, Gdk.KEY_F, 0, ctrl_shift)
         menu = home.filter.get_popover().get_child()
@@ -494,6 +518,35 @@ def native(binary, reviewing=False):
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         app.home.find.emit("activate")
 
+    def open_missions(app):
+        home = app.home
+        home.browse(None, home.packet["frame"], 4)
+
+    def open_worker(app):
+        home = app.home
+        assert home.workers.get_visible() and not home.missions.get_visible()
+        assert home.view["selected"] == home.rows[0]["id"]
+        home.workers.popup()
+        button = home.workers.get_popover().get_child().get_child()
+        # ScrolledWindow adds a viewport for a non-scrollable box.
+        if isinstance(button, Gtk.Viewport):
+            button = button.get_child()
+        button = button.get_first_child()
+        while button and not button.get_label().startswith("Fix the resize test"):
+            button = button.get_next_sibling()
+        assert button
+        home.inspect_worker(None, "retired", home.packet["frame"], 0)
+        assert not any(i and i["op"] == "worker" for i in [home.waiting, *home.queue])
+        button.emit("clicked")
+
+    def back_to_missions(app):
+        home = app.home
+        assert home.reading_session() == "m0-w0"
+        assert home.view["reader"][0]["text"] == "Fix the resize test"
+        assert not home.respond.get_visible() and home.missions.get_visible()
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        home.missions.emit("clicked")
+
     def copy_title(app):
         buf = app.home.reader.get_buffer()
         title = app.home.rows[0]["title"]
@@ -509,6 +562,36 @@ def native(binary, reviewing=False):
         app.home.reader.grab_focus()
         assert app.home.shortcut(None, Gdk.KEY_c, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK)
         assert tuple(p.get_offset() for p in buf.get_selection_bounds()) == (0, 3)
+
+    def find_in_reader(app):
+        home = app.home
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        start = home.view["selected"]
+        buffer = home.reader.get_buffer()
+        primary = app.window.get_primary_clipboard()
+        previous = primary.get_content()
+        assert tuple(p.get_offset() for p in buffer.get_selection_bounds()) == (0, 3)
+        assert home.shortcut(None, Gdk.KEY_f, 0, ctrl | Gdk.ModifierType.ALT_MASK)
+        search = home.reader_find
+        assert search.bar.get_visible()
+        search.field.set_text("unknown-part-5507")
+        assert search.result.get_text() == "No match"
+        search.field.set_text("FLAKY")
+        a, b = (buffer.get_iter_at_offset(n) for n in search.match)
+        tag = buffer.get_tag_table().lookup("reader-find")
+        assert a.has_tag(tag) and not b.has_tag(tag)
+        assert buffer.get_text(a, b, True) == "flaky"
+        assert home.shortcut(None, Gdk.KEY_f, 0, ctrl | Gdk.ModifierType.ALT_MASK)
+        assert home.shortcut(None, Gdk.KEY_g, 0, ctrl)
+        assert home.shortcut(None, Gdk.KEY_G, 0, ctrl | Gdk.ModifierType.SHIFT_MASK)
+        assert home.shortcut(None, Gdk.KEY_Escape, 0, 0)
+        assert not search.bar.get_visible() and search.field.get_text() == ""
+        assert search.match is None and not a.has_tag(tag)
+        assert tuple(p.get_offset() for p in buffer.get_selection_bounds()) == (0, 3)
+        assert primary.get_content() == previous
+        assert home.view["selected"] == start and home.find.get_text() == "flaky"
+        assert home.view["draft"]["text"] == snippet
+        home.scale(10)
 
     def pick_emoji(app):
         buf = app.home.editor.get_buffer()
@@ -623,9 +706,14 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
                             and app.home.view["query"] == "flaky"
                             and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
-            (lambda app, _: app.home.view["selected"] is not None, copy_title),
+            (lambda app, _: app.home.view["selected"] is not None, open_missions),
+            (lambda app, _: app.home.view.get("workers"), open_worker),
+            (lambda app, _: app.home.view.get("worker"), back_to_missions),
+            (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
+             lambda app: app.home.browse(None, app.home.packet["frame"], 1)),
+            (lambda app, _: app.home.showing_session(), copy_title),
             (copied("Fix"), copy_paragraph),
-            (copied("Fix the flaky upload test"), lambda app: app.home.scale(10)),
+            (copied("Fix the flaky upload test"), find_in_reader),
             (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),
             (copied("👩🏽‍💻"), verify_zoom),
             # Change only the range. The unchanged text cannot distinguish the two selections.

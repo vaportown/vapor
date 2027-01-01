@@ -237,6 +237,143 @@ def text_of(buffer):
     return buffer.get_text(*buffer.get_bounds(), True)
 
 
+def reader_match(buffer, query, current=None, previous=False):
+    """Search the original text with GTK's Unicode folding and cursor boundaries."""
+    if not query:
+        return None, False
+
+    def search(span):
+        flags = Gtk.TextSearchFlags.CASE_INSENSITIVE
+        if previous:
+            at = buffer.get_iter_at_offset(span[0]) if span else buffer.get_end_iter()
+            return at.backward_search(query, flags, None)
+        at = buffer.get_iter_at_offset(span[1]) if span else buffer.get_start_iter()
+        return at.forward_search(query, flags, None)
+
+    found = search(current)
+    wrapped = not found and current is not None
+    if wrapped:
+        found = search(None)
+    if not found:
+        return None, False
+    start, end = found
+    if not start.is_cursor_position():
+        start.backward_cursor_position()
+    if not end.is_cursor_position():
+        end.forward_cursor_position()
+    return (start.get_offset(), end.get_offset()), wrapped
+
+
+class ReaderFind:
+    """Find within the visible reader without changing Home or the user's selection."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.bar = Gtk.Box(spacing=4, visible=False)
+        self.field = Gtk.SearchEntry(hexpand=True)
+        self.field.set_property("placeholder-text", "Find in reader")
+        self.field.update_property([Gtk.AccessibleProperty.LABEL], ["Find in reader"])
+        self.field.set_tooltip_text("Return finds the next match. Shift Return finds the previous match. Escape closes Find.")
+        self.result = Gtk.Label()
+        self.match = None
+        self.composing = False
+        self.bar.append(self.field)
+        self.bar.append(self.result)
+        self.previous = self.button("↑", "Previous match (Ctrl Shift G)", lambda _: self.move(True))
+        self.next = self.button("↓", "Next match (Ctrl G)", lambda _: self.move())
+        self.button("Done", "Close Find", lambda _: self.close(True))
+        self.field.connect("changed", self.changed)
+        self.field.connect("activate", lambda _: self.move())
+        self.field.connect("stop-search", lambda _: self.close(True))
+        delegate = self.field.get_delegate()
+        if isinstance(delegate, Gtk.Text):
+            delegate.connect("preedit-changed", self.preedit)
+        self.invalidate()
+
+    def button(self, label, help_text, action):
+        button = Gtk.Button(label=label)
+        button.set_tooltip_text(help_text)
+        button.update_property([Gtk.AccessibleProperty.LABEL], [help_text])
+        self.bar.append(button)
+        button.connect("clicked", action)
+        return button
+
+    def preedit(self, _, marked):
+        self.composing = bool(marked)
+
+    def open(self):
+        self.bar.set_visible(True)
+        delegate = self.field.get_delegate()
+        if isinstance(delegate, Gtk.Text):
+            delegate.grab_focus_without_selecting()
+        else:
+            self.field.grab_focus()
+
+    def close(self, focus=False):
+        if not self.bar.get_visible() or (focus and self.composing):
+            return
+        if focus:
+            self.reader.grab_focus()
+        self.bar.set_visible(False)
+        self.composing = False
+        self.field.set_text("")
+        self.invalidate()
+
+    def highlight(self, match):
+        # A programmatic selection can replace the user's PRIMARY on Linux.
+        buffer = self.reader.get_buffer()
+        tag = buffer.get_tag_table().lookup("reader-find")
+        if tag and self.match:
+            buffer.remove_tag(tag, *(buffer.get_iter_at_offset(n) for n in self.match))
+        self.match = match
+        if match:
+            if tag is None:
+                tag = buffer.create_tag("reader-find", background="#ffdc74", foreground="#201900")
+            buffer.apply_tag(tag, *(buffer.get_iter_at_offset(n) for n in match))
+
+    def invalidate(self):
+        self.highlight(None)
+        self.result.set_text("")
+        for button in (self.previous, self.next):
+            button.set_sensitive(bool(self.field.get_text()))
+
+    def changed(self, _):
+        if not self.composing:
+            self.invalidate()
+            self.move()
+
+    def move(self, previous=False):
+        query = self.field.get_text()
+        if not query or not self.bar.get_visible() or self.composing:
+            return
+        buffer = self.reader.get_buffer()
+        match, wrap = reader_match(buffer, query, self.match, previous)
+        self.highlight(match)
+        for button in (self.previous, self.next):
+            button.set_sensitive(self.match is not None)
+        if self.match is None:
+            self.result.set_text("No match")
+            return
+        start = buffer.get_iter_at_offset(self.match[0])
+        self.reader.scroll_to_iter(start, 0.08, False, 0.0, 0.0)
+        self.result.set_text("Wrapped" if wrap else "Found")
+
+    def shortcut(self, key, mods):
+        if not self.bar.get_visible() or self.composing:
+            return False
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        shift = Gdk.ModifierType.SHIFT_MASK
+        if key == Gdk.KEY_Escape and not mods:
+            self.close(True)
+        elif key in (Gdk.KEY_g, Gdk.KEY_G) and mods in (ctrl, ctrl | shift):
+            self.move(bool(mods & shift))
+        elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and mods == shift and self.field.get_focus_child():
+            self.move(True)
+        else:
+            return False
+        return True
+
+
 def reader_block(paragraphs, start, end):
     """GTK offsets count Unicode scalars. Omit only the added paragraph separator."""
     at = 0
@@ -332,7 +469,13 @@ class Overview:
                 GLib.source_remove(tag)
         self.channel.close()
 
+    def reset_reader(self):
+        self.reader_key = self.reader_id = None
+        if self.root:
+            self.reader_find.close()
+
     def disconnect(self):
+        self.reset_reader()
         interrupted = self.unsaved()
         self.packet = self.view = self.waiting = None
         self.queue.clear()
@@ -421,7 +564,7 @@ class Overview:
         self.resume.set_sensitive(False)
         self.go.set_sensitive(False)
         self.destination.set_sensitive(False)
-        for button in (self.respond, self.steer, self.new_prompt):
+        for button in (self.respond, self.workers, self.missions, self.steer, self.new_prompt):
             button.set_sensitive(False)
         self.editor.set_editable(False)
         self.review.set_label("Restore saved draft")
@@ -459,6 +602,8 @@ class Overview:
             self.waiting = None
         previous = self.view
         self.view = packet["overview"]
+        if fresh or self.view is None:
+            self.reset_reader()
         self.app.overview.set_visible(self.view is None)
         if self.view is not None:
             if self.root is None:
@@ -519,6 +664,13 @@ class Overview:
         bar.append(self.filter)
         self.back = button(bar, "Sessions", self.sessions)
         self.home = button(bar, "Summary", self.summary)
+        self.workers = Gtk.MenuButton(label="Workers")
+        workers = Gtk.Popover()
+        workers.connect("show", self.show_workers)
+        self.workers.set_popover(workers)
+        bar.append(self.workers)
+        self.missions = button(bar, "Missions", lambda: self.browse(None, self.packet["frame"], 4),
+                               "Back to Missions")
         self.respond = button(bar, "Reply…", lambda: self.change_document(True), "Reply to this session")
         self.smaller = button(bar, "A−", lambda: self.scale(-10), "Decrease text size")
         self.larger = button(bar, "A+", lambda: self.scale(10), "Increase text size")
@@ -578,6 +730,8 @@ class Overview:
         self.balances = Gtk.Box(spacing=16, homogeneous=True)
         self.readings = []
         self.reading.append(self.balances)
+        self.reader_find = ReaderFind(self.reader)
+        self.reading.append(self.reader_find.bar)
         self.transcript = scroll(self.reader, self.reading)
         self.transcript.set_vexpand(True)
         self.transcript.get_vadjustment().connect("value-changed", self.schedule_report)
@@ -1015,6 +1169,14 @@ class Overview:
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
         shift = Gdk.ModifierType.SHIFT_MASK
+        if self.reader_find.composing:
+            return False
+        if not self.marked and self.reader_find.shortcut(key, mods):
+            return True
+        if (not self.marked and mods == ctrl | Gdk.ModifierType.ALT_MASK
+                and key in (Gdk.KEY_f, Gdk.KEY_F)):
+            self.find_in_reader()
+            return True
         if key == Gdk.KEY_Escape and not mods and self.review_key and not self.marked:
             self.cancel_review()
             return True
@@ -1056,6 +1218,39 @@ class Overview:
             return False
         return True
 
+    def find_in_reader(self, *_):
+        if self.view and not self.marked and self.reader.get_buffer().get_char_count():
+            self.go.popdown()
+            self.narrow_reader = True
+            self.flow()
+            self.reader_find.open()
+
+    def show_workers(self, popover):
+        options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        area = Gtk.ScrolledWindow()
+        area.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        area.set_max_content_height(230)
+        area.set_propagate_natural_height(True)
+        area.set_child(options)
+        popover.set_child(area)
+        if not self.current_results():
+            return
+        for index, entry in enumerate(self.view.get("workers", [])):
+            option = Gtk.Button(label=entry["label"])
+            option.get_child().set_max_width_chars(36)
+            option.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            option.set_tooltip_text(entry["label"])
+            option.connect("clicked", self.inspect_worker, self.packet["epoch"], self.packet["frame"], index)
+            options.append(option)
+
+    def inspect_worker(self, _, epoch, frame, index):
+        self.workers.popdown()
+        if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
+                or not self.view["connected"] or self.view.get("controls", {}).get("page") != 4
+                or not 0 <= index < len(self.view.get("workers", []))):
+            return
+        self.open_reader({"op": "worker", "frame": frame, "index": index})
+
     def show_sections(self, popover):
         if not self.view or self.marked or self.refused:
             return
@@ -1065,9 +1260,14 @@ class Overview:
         popover.set_child(options)
         for entry in controls.get("choices", []):
             here = controls["page"] == entry["page"]
-            option = Gtk.Button(label=("✓ " if here else "") + entry["label"])
-            option.connect("clicked", self.browse, frame, entry["page"])
+            returning = here and self.view.get("worker")
+            option = Gtk.Button(label="Back to Missions" if returning else ("✓ " if here else "") + entry["label"])
+            option.connect("clicked", self.browse, frame, entry["page"], self.packet["epoch"])
             options.append(option)
+        options.append(Gtk.Separator())
+        find = Gtk.Button(label="Find in reader…")
+        find.connect("clicked", self.find_in_reader)
+        options.append(find)
         if not self.view["style"][6]:
             options.append(Gtk.Separator())
             for label, change, enabled in (
@@ -1091,18 +1291,29 @@ class Overview:
             else:
                 self.density()
 
-    def browse(self, _, frame, page):
+    def browse(self, _, frame, page, epoch=None):
         self.go.popdown()
-        if not self.view or self.marked or self.refused or self.packet["frame"] != frame:
+        if (not self.view or self.marked or self.refused or self.packet["frame"] != frame
+                or (epoch is not None and self.packet["epoch"] != epoch)):
             return
+        self.open_reader({"op": "browse", "page": page, "frame": frame})
+
+    def open_reader(self, intent):
         self.narrow_reader = True
-        self.enqueue({"op": "browse", "page": page, "frame": frame})
+        self.enqueue(intent)
         self.flow()
         self.reader.grab_focus()
 
     def summary(self):
         if self.view and self.view.get("controls", {}).get("choices"):
             self.browse(None, self.packet["frame"], 0)
+
+    def reading_session(self):
+        if self.view.get("review"):
+            return None
+        if self.showing_session():
+            return self.view["selected"]
+        return (self.view.get("worker") or {}).get("session")
 
     def showing_session(self):
         return self.view["selected"] is not None and self.view.get("controls", {}).get("page", 1) in (1, 2)
@@ -1114,30 +1325,36 @@ class Overview:
         reviewing = panel is not None
         replying = self.replying()
         buttons = self.view.get("conversation", {})
-        detail = reviewing or replying or self.collapsed or (narrow and self.narrow_reader)
+        mode = "collapsed" if self.collapsed else "reading" if self.narrow_reader else "sessions"
+        panes = self.view["layout"][mode]
+        detail = not panes["list"]
         browsing = not reviewing and not replying
-        split = not narrow and not detail
-        can_reply = browsing and (not narrow or detail) and bool(buttons.get("enter"))
-        self.respond.set_visible(can_reply)
+        split = panes["list"] and panes["reader"]
+        workers = panes["workers"]
+        self.workers.set_visible(workers and not self.view.get("worker"))
+        self.missions.set_visible(workers and bool(self.view.get("worker")))
+        self.respond.set_visible(panes["reply"])
         self.steer.set_visible(not reviewing and bool(buttons.get("steer")))
         self.new_prompt.set_visible(replying and not reviewing)
         self.collapse.set_visible(split)
         self.find.set_visible(not detail)
         self.filter.set_visible(not detail and bool(self.view.get("filters")))
-        self.spacing.set_visible(browsing and not can_reply and not narrow)
+        self.spacing.set_visible(panes["density"] and not narrow)
         self.smaller.set_visible(not narrow)
         self.larger.set_visible(not narrow)
-        self.compose.set_visible(not reviewing)
+        self.compose.set_visible(panes["editor"])
         self.go.set_visible(browsing)
         self.destination.set_visible(not reviewing and bool(self.view.get("destinations")))
         self.cancel.set_visible(reviewing)
         self.unread.set_visible(reviewing and not panel["complete"])
         self.answers.set_visible(reviewing and bool(panel["options"]))
-        self.sidebar.set_visible(not detail)
-        self.reading.set_visible(not narrow or detail)
-        self.transcript.set_visible(not narrow or detail)
+        self.sidebar.set_visible(panes["list"])
+        if not panes["reader"]:
+            self.reader_find.close()
+        self.reading.set_visible(panes["reader"])
+        self.transcript.set_visible(panes["reader"])
         values = self.view.get("balances", [])
-        self.balances.set_visible(bool(values) and not narrow and not detail)
+        self.balances.set_visible(panes["balances"])
         if self.readings != values:
             self.readings = values
             while item := self.balances.get_first_child():
@@ -1164,7 +1381,7 @@ class Overview:
             self.last_split = width
             self.panes.set_position(width)
         self.sidebar.set_hexpand(narrow)
-        self.back.set_visible(detail and browsing)
+        self.back.set_visible(panes["back"])
         self.home.set_visible(not detail and (narrow or self.view["selected"] is not None))
         self.schedule_report()
 
@@ -1274,7 +1491,7 @@ class Overview:
     def render_reader(self):
         view = self.view
         section = view.get("controls", {}).get("page")
-        selected = self.review_key or (section, view["selected"] if self.showing_session() else None)
+        selected = self.review_key or (section, self.reading_session())
         key = (view["style"], selected, view["reader"])
         if key == self.reader_key:
             return
@@ -1308,7 +1525,13 @@ class Overview:
                 start = value.find(part)
             if start >= 0:
                 buffer.select_range(buffer.get_iter_at_offset(start + len(part)), buffer.get_iter_at_offset(start))
+        if not same:
+            self.reader_find.close()
+        elif text_of(old) != text_of(buffer):
+            self.reader_find.invalidate()
         self.reader.set_buffer(buffer)
+        if self.reader_find.match:
+            self.reader_find.highlight(self.reader_find.match)
         self.reader_version += 1
         menu = Gio.Menu()
         copy = Gio.MenuItem.new("Copy Text Block", None)
@@ -1474,6 +1697,8 @@ class Overview:
             self.editor.set_tooltip_text(label)
             self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.new_prompt.set_sensitive(available and bool(buttons.get("back")))
+            self.workers.set_sensitive(available and view["connected"])
+            self.missions.set_sensitive(available and view["connected"])
             self.respond.set_sensitive(available and bool(buttons.get("enter")))
             self.steer.set_sensitive(available and bool(buttons.get("steer")))
             enabled = draft["editable"] and view["connected"]
@@ -1549,8 +1774,7 @@ class Overview:
                     break
                 if area.y + area.height > lo:
                     seen.append(data["id"])
-        reading = not panel and self.transcript.get_mapped() and self.showing_session()
-        reader = self.view["selected"] if reading else None
+        reader = self.reading_session() if self.transcript.get_mapped() else None
         receipt = (self.packet["frame"], seen, reader)
         if self.receipt != receipt:
             self.receipt = receipt
