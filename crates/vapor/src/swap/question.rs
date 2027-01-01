@@ -149,20 +149,30 @@ impl Questions {
                     Input::WithOther(labels[..labels.len() - 1].to_vec())
                 }
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
-                // The confirmation can go back to a skipped question.
-                // A notes editor needs its own, separate submission.
-                Control::Choices { labels, .. }
-                    if panel.kind == Kind::Confirm || notes_row(panel, labels.len()).is_some() =>
-                {
-                    Input::Choices(labels.clone())
+                Control::Choices { labels, .. } if panel.kind == Kind::Confirm => {
+                    // Only the known submit button finishes the form.
+                    Input::Menu {
+                        answers: usize::from(labels == &["Submit", "Go back"]),
+                        labels: labels.clone(),
+                    }
+                }
+                Control::Choices { labels, .. } if notes_row(panel, labels.len()).is_some() => {
+                    // All but the last button submit the selected answer.
+                    Input::Menu {
+                        answers: labels.len() - 1,
+                        labels: labels.clone(),
+                    }
                 }
                 Control::Choices { labels, .. } => Input::Answers(labels.clone()),
-                Control::Window { selected, total } => Input::Choices(
-                    window(panel, *selected, *total)
-                        .into_iter()
-                        .map(|(label, _)| label)
-                        .collect(),
-                ),
+                Control::Window { selected, total } => {
+                    let actions = window(panel, *selected, *total);
+                    let sends = matches!(actions.first(), Some((_, Step::Enter)))
+                        && (*selected != *total || notes_row(panel, *selected).is_none());
+                    Input::Menu {
+                        answers: usize::from(sends),
+                        labels: actions.into_iter().map(|(label, _)| label).collect(),
+                    }
+                }
                 Control::Notes { selected } => {
                     Input::WithOther(vec![format!("Choose option {selected} without notes")])
                 }
@@ -716,19 +726,21 @@ impl Offered {
         }
         // Codex opens a second editor when the person chooses its write-in
         // row. Acknowledge only that transition. The note needs its own send.
-        if let (
-            Control::Choices { labels, .. },
-            Control::Notes { selected },
-            Some(Value::Choice(n)),
-        ) = (
-            &old.control,
-            &current.control,
-            self.answer.as_ref().map(|a| &a.value),
-        ) {
-            return n == selected
-                && *n == labels.len()
-                && notes_row(old, *n).is_some_and(|i| {
-                    notes_row(current, *n) == Some(i)
+        if let Control::Notes { selected } = current.control
+            && let Some(Value::Choice(n)) = self.answer.as_ref().map(|a| &a.value)
+        {
+            let last = match &old.control {
+                Control::Choices { labels, .. } => *n == selected && selected == labels.len(),
+                // The first action chooses the pointed row of a partial list.
+                Control::Window {
+                    selected: at,
+                    total,
+                } => *n == 1 && *at == selected && selected == *total,
+                _ => false,
+            };
+            return last
+                && notes_row(old, selected).is_some_and(|i| {
+                    notes_row(current, selected) == Some(i)
                         && old
                             .body
                             .lines()
@@ -1208,7 +1220,7 @@ mod tests {
         let live = offer(q, Value::Choice(2));
         assert!(live.panel.submit == Submit::F9);
         let form = Questions::form(1, (40, 100), &live.panel).unwrap();
-        assert!(matches!(form.input, Input::Choices(_)));
+        assert!(matches!(form.input, Input::Menu { answers: 1, .. }));
         assert!(matches!(
             live.step(Some(&live.panel), Codex, &[]),
             Step::Scroll(FolderStep::MoveDown, 2)
@@ -1255,7 +1267,10 @@ mod tests {
             &notes.replace("add details", "add\n                         details"),
             confirm,
         ] {
-            assert!(matches!(input(text), Input::Choices(_)), "{text}");
+            assert!(
+                matches!(input(text), Input::Menu { answers: 1, .. }),
+                "{text}"
+            );
         }
     }
 
@@ -1275,6 +1290,16 @@ mod tests {
             .replace("  2.", "› 2.");
         let opens = |s: &str| live.advanced(&read_question(Codex, &rows(s)).unwrap());
         assert!(opens(&notes));
+        let window = text
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.")
+            .replace("tab to add notes", "option 2/2 | tab to add notes");
+        let last = offer(&window, Value::Choice(1));
+        let menu = Questions::form(1, last.owner.size, &last.panel).unwrap();
+        assert!(matches!(menu.input, Input::Menu { answers: 0, .. }));
+        let opened = read_question(Codex, &rows(&notes)).unwrap();
+        assert!(last.advanced(&opened));
+        assert!(!offer(&window, Value::Choice(2)).advanced(&opened));
         assert!(!opens(&notes.replace("Desktop", "Watch")));
         assert!(!opens(&notes.replace("target", "platform")));
         assert!(!opens(

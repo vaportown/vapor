@@ -47,6 +47,9 @@ struct Live {
 }
 impl Live {
     fn seen(&self) -> String {
+        if let Input::Menu { answers, .. } = &self.form.input {
+            return vapor_proto::below::menu_version(self.revision, self.form.id, *answers);
+        }
         let answers = matches!(self.form.input, Input::Answers(_) | Input::WithOther(_));
         vapor_proto::below::terminal_version(self.revision, self.form.id, answers)
     }
@@ -113,19 +116,20 @@ impl Questions {
         need.text = live.form.original.clone();
         let controls = live.form.controls();
         need.reply = match controls {
-            Input::Answers(labels) | Input::Choices(labels) | Input::WithOther(labels) => {
-                wire::Reply::One {
-                    answers: labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                        .chain(
-                            matches!(controls, Input::WithOther(_))
-                                .then(|| say(OTHER, "Write an answer…")),
-                        )
-                        .collect(),
-                }
-            }
+            Input::Answers(labels)
+            | Input::Menu { labels, .. }
+            | Input::Choices(labels)
+            | Input::WithOther(labels) => wire::Reply::One {
+                answers: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
+                    .chain(
+                        matches!(controls, Input::WithOther(_))
+                            .then(|| say(OTHER, "Write an answer…")),
+                    )
+                    .collect(),
+            },
             Input::Reveal => wire::Reply::One {
                 answers: vec![say("reveal", "Show question")],
             },
@@ -470,6 +474,54 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     next.open();
     assert!(send().is_ok());
     drop((first, second));
+}
+
+// [queue.changed] An editor and an answer may have identical words
+// on successive pages. Bind each button's role to the form revision.
+#[test]
+fn a_partial_menu_keeps_button_roles_with_the_version() {
+    use vapor_proto::below::{is_terminal_control, terminal_menu};
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report = |id, answers| Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id,
+            original: "Which target?".into(),
+            input: Input::Menu {
+                labels: vec!["Desktop".into(), "None of the above".into()],
+                answers,
+            },
+        }),
+        took: None,
+    };
+    let ready = PollReady::default();
+    ready.open();
+    let (_, _first) = questions
+        .offer("s1", 7, report(1, 1), ready.clone())
+        .unwrap();
+    questions.show("s1", Some(7), &mut row);
+    let old = row.seen.clone();
+    assert!(terminal_menu(&row));
+    assert!(!is_terminal_control(&row, "pick-1"));
+    assert!(is_terminal_control(&row, "pick-2"));
+    assert!(matches!(
+        questions.offer("s1", 7, report(1, 2), ready.clone()),
+        Err(StatusCode::CONFLICT)
+    ));
+    let (_, _next) = questions.offer("s1", 7, report(2, 2), ready).unwrap();
+    questions.show("s1", Some(7), &mut row);
+    assert_ne!(row.seen, old);
+    assert!(terminal_menu(&row));
+    assert!(!is_terminal_control(&row, "pick-2"));
+    let pick = |seen| questions.send("s1", Some(7), &row.id, seen, Given::One("pick-2".into()));
+    assert_eq!(pick(&old).unwrap_err(), changed());
+    assert!(pick(&row.seen).is_ok());
 }
 
 // [queue.first] [queue.changed] The prompt is known even when only the

@@ -2815,6 +2815,43 @@ fn an_answer_named_after_a_button_has_its_own_label_and_tap() {
     }
 }
 
+// [queue.next] A named answer finishes the request even when the
+// next button on that very same menu would have opened an editor.
+#[test]
+fn a_named_answer_beside_an_editor_does_not_wait_for_a_redraw() {
+    let item = Need {
+        seen: vapor_proto::below::menu_version(1, 1, 1),
+        reply: Reply::One {
+            answers: answers(&[("pick-1", "Desktop"), ("pick-2", "None of the above")]),
+        },
+        ..client_question()
+    };
+    let start = home([item.clone()]);
+    let mut queue = entered(&start);
+    let cx = cx(WIDE);
+    #[cfg(feature = "desktop")]
+    assert!(queue.desktop_question(&start, &cx).is_none());
+    let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Enter]) else {
+        panic!("expected the answer");
+    };
+    queue.reply_to(&to, HomeReply::Done, &start, &cx);
+    let empty = home([]);
+    queue.changed(&empty, &cx);
+    assert_eq!(heading(&queue, &empty, WIDE), "✓ All clear");
+    let mut queue = entered(&start);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Right, Code::Enter]) else {
+        panic!("expected the editor");
+    };
+    queue.reply_to(&to, HomeReply::Done, &start, &cx);
+    queue.changed(&empty, &cx);
+    assert!(draw(&queue, &empty, WIDE).contains(WAITING));
+    queue.changed(&home([store()]), &cx);
+    assert_eq!(
+        press(&mut queue, &home([store()]), &[Code::Enter]),
+        Did::Done
+    );
+}
+
 // [queue.first] [queue.person-answers] [queue.unsure] An answer can
 // have the same words as a control. Only a confirmed answer menu
 // belongs in the desktop picker and gets the "send" hint.

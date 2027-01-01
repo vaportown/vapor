@@ -32,6 +32,12 @@ pub enum Input {
     Choices(Vec<String>),
     /// Every button selects a named answer on a complete menu.
     Answers(Vec<String>),
+    /// A menu that stays in the terminal. The first `answers` buttons
+    /// submit an answer. Any others open an editor or change the page.
+    Menu {
+        labels: Vec<String>,
+        answers: usize,
+    },
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
     Text,
@@ -81,7 +87,10 @@ impl Input {
     /// Use the same labels for redaction, validation and dispatch.
     pub fn labels(&self) -> Option<&[String]> {
         match self {
-            Self::Choices(labels) | Self::Answers(labels) | Self::WithOther(labels) => Some(labels),
+            Self::Choices(labels)
+            | Self::Answers(labels)
+            | Self::Menu { labels, .. }
+            | Self::WithOther(labels) => Some(labels),
             Self::Text | Self::Reveal | Self::InPane | Self::Preview => None,
         }
     }
@@ -92,6 +101,7 @@ impl Form {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
+            && !matches!(&self.input, Input::Menu { labels, answers } if *answers > labels.len())
             && self.input.labels().is_none_or(|labels| {
                 (1..=32).contains(&labels.len())
                     && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
@@ -180,6 +190,28 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_can_only_identify_answers_among_its_own_buttons() {
+        let menu = |answers| Form {
+            id: 1,
+            original: "Which device?".into(),
+            input: Input::Menu {
+                labels: vec!["Desktop".into(), "Open notes".into()],
+                answers,
+            },
+        };
+        for n in 0..=2 {
+            let form = menu(n);
+            assert!(form.valid());
+            assert!(form.accepts(&Value::Choice(1)));
+            assert!(form.accepts(&Value::Choice(2)));
+            assert!(!form.accepts(&Value::Choice(3)));
+            assert!(!form.accepts(&Value::Text("Notes".into())));
+        }
+        assert!(!menu(3).valid());
+    }
+
     // [queue.unsure] Options from a client hook or the OpenCode broker
     // must stay distinct even when whitespace falls at the end of a row.
     #[test]

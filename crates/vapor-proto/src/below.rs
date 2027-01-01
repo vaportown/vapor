@@ -126,6 +126,7 @@ pub fn native_version(nonce: u128, staged: bool) -> String {
 // A terminal menu can also scroll, resize, or change an editor. Older
 // wrappers used the same button IDs for those steps and for answers.
 const ANSWERS: &str = "question-answers-";
+const MENU: &str = "question-menu-";
 
 /// Bind the meaning of the buttons to the exact form being displayed.
 #[must_use]
@@ -134,11 +135,37 @@ pub fn terminal_version(nonce: u128, form: u64, answers: bool) -> String {
     format!("{prefix}{nonce:032x}-{form}")
 }
 
-/// Keep controls and unclassified menus out of an answer-only review.
+/// On a partial menu the wrapper knows which buttons submit an answer.
+/// Keep the existing pick IDs and bind that boundary to the revision.
+#[must_use]
+pub fn menu_version(nonce: u128, form: u64, answers: usize) -> String {
+    format!("{MENU}{answers}-{nonce:032x}-{form}")
+}
+
+/// A scrollable list can have just one visible action. Even then the
+/// desktop cannot offer the partial list as the complete set of answers.
+#[must_use]
+pub fn terminal_menu(need: &Need) -> bool {
+    need.seen.starts_with(MENU)
+}
+
 /// A real answer may have the same words as a control.
 #[must_use]
 pub fn is_terminal_control(need: &Need, id: &str) -> bool {
-    id == "reveal" || id.starts_with("pick-") && !need.seen.starts_with(ANSWERS)
+    let Some(pick) = id.strip_prefix("pick-") else {
+        return id == "reveal";
+    };
+    if need.seen.starts_with(ANSWERS) {
+        return false;
+    }
+    // Menus from older wrappers have no known answer buttons.
+    let answers = need
+        .seen
+        .strip_prefix(MENU)
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(count, _)| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    !pick.parse().is_ok_and(|n| (1..=answers).contains(&n))
 }
 
 /// Whether another question follows the answer to this one at once.

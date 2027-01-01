@@ -1832,6 +1832,7 @@ impl Part for Queue {
         // An approval, an opening action, an incomplete form, and any request
         // requiring the full reader always stay in the terminal.
         if need.kind != NeedKind::Question
+            || vapor_proto::below::terminal_menu(need)
             || need.held.is_some()
             || need.care
             || need.unchecked
