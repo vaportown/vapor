@@ -3,6 +3,7 @@
 
 """Exercise the Linux host on a private X server, with no service or account."""
 
+from collections import deque
 from ctypes import CDLL, c_char_p, c_ulong, c_void_p
 import faulthandler
 import os
@@ -27,6 +28,25 @@ LONG = 150_000 * "€"
 
 def journey(command, steps):
     app = Desktop(command)
+    # A timeout should identify the last acknowledged transition. Record
+    # operation names and counters only, never text or clipboard contents.
+    recent = deque(maxlen=16)
+    send = app.home.write
+    incoming = app.home.channel.receive
+
+    def write(number, intent):
+        if number:
+            recent.append((number, intent["op"], intent.get("frame"), intent.get("active")))
+        send(number, intent)
+
+    def receive(packet):
+        if packet:
+            view = packet.get("overview") or {}
+            recent.append(("ack", packet["ack"], packet["frame"], view.get("filter"), packet.get("error")))
+        incoming(packet)
+
+    app.home.write = write
+    app.home.channel.receive = receive
     result = []
     last = [""]
     ready = [0]
@@ -75,7 +95,9 @@ def journey(command, steps):
             print("active", app.window.is_active(), "visible", home.visible, "frame", home.packet["frame"],
                   "review", bool(home.review_key), "mapped", home.reader.get_mapped(),
                   "menu", [p.get_visible() for p in home.popovers], "area", home.review_area(),
+                  "filter", home.view.get("filter"), "current", home.current_results(),
                   "pending", [i["op"] for i in [home.waiting, *home.queue] if i], file=sys.stderr, flush=True)
+            print("Last transitions", list(recent), file=sys.stderr, flush=True)
         app.quit()
         return False
 
@@ -539,10 +561,25 @@ def native(binary, reviewing=False):
             assert home.balances.get_visible() and home.sidebar.get_visible()
         ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
         assert home.shortcut(None, Gdk.KEY_F, 0, ctrl_shift)
+
+    def menu_ready(app, _):
+        home = app.home
+        return home.filter.get_popover().get_mapped() and home.current_results() and not home.waiting and not home.queue
+
+    def choose_needs(app):
+        home = app.home
         menu = home.filter.get_popover().get_child()
         needs = menu.get_first_child().get_next_sibling()
         assert needs.get_label().startswith("Needs you (")
         needs.emit("clicked")
+        assert any(i and i["op"] == "filter" for i in [home.waiting, *home.queue])
+
+    def filtered(section):
+        def ready(app, _):
+            home = app.home
+            return (home.view["filter"] == section and home.visible and not home.covered()
+                    and home.current_results() and not home.waiting and not home.queue)
+        return ready
 
     def all_sessions(app):
         home = app.home
@@ -552,7 +589,14 @@ def native(binary, reviewing=False):
         assert home.view["draft"]["text"] == snippet
         home.pick_filter(None, "old", home.packet["frame"], 0)
         assert not any(i and i["op"] == "filter" for i in [home.waiting, *home.queue])
-        home.pick_filter(None, home.packet["epoch"], home.packet["frame"], 0)
+        home.filter.popup()
+
+    def choose_all(app):
+        home = app.home
+        first = home.filter.get_popover().get_child().get_first_child()
+        assert first.get_label().startswith("All (")
+        first.emit("clicked")
+        assert any(i and i["op"] == "filter" for i in [home.waiting, *home.queue])
 
     def empty_search(app):
         home = app.home
@@ -844,8 +888,10 @@ def native(binary, reviewing=False):
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
             (has_text(snippet), filter_sessions),
-            (lambda app, _: app.home.view["filter"] == 1, all_sessions),
-            (lambda app, _: app.home.view["filter"] == 0, empty_search),
+            (menu_ready, choose_needs),
+            (filtered(1), all_sessions),
+            (menu_ready, choose_all),
+            (filtered(0), empty_search),
             (lambda app, _: app.home.view["query"] == "no such session 723489", clear_search),
             (lambda app, _: not app.home.view["query"] and app.home.rows, find_session),
             (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
