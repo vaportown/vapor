@@ -1,0 +1,119 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// The specification counts complete pages. The implementation tracks the
+/// displayed prefix in points, including overlap when the reader scrolls.
+/// Conformance covers the abstract host. Real viewport and delivery tests
+/// exercise the adapters separately.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Pages { pub read: u8, pub picked: bool, pub sent: bool }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Gesture { Start, Middle, End, Glance, Hide, Pick, Old, Inactive, Confirm }
+
+@derive(Copy)
+pub struct ReaderSpec {}
+
+impl verify.Named<Gesture> for ReaderSpec {
+    fn action_name(_m: Self, g: Gesture) -> str {
+        match g {
+            .Start => "start", .Middle => "middle", .End => "end", .Glance => "glance",
+            .Hide => "hide", .Pick => "pick", .Old => "old", .Inactive => "inactive",
+            .Confirm => "confirm",
+        }
+    }
+}
+
+impl verify.Model<Pages, Gesture> for ReaderSpec {
+    fn init(_m: Self, mut out: Vec<Pages>) {
+        out.push(Pages { read: 0, picked: false, sent: false })
+    }
+    fn actions(_m: Self, _p: Pages, mut out: Vec<Gesture>) {
+        out.push(.Start)
+        out.push(.Middle)
+        out.push(.End)
+        out.push(.Glance)
+        out.push(.Hide)
+        out.push(.Pick)
+        out.push(.Old)
+        out.push(.Inactive)
+        out.push(.Confirm)
+    }
+    fn step(_m: Self, p: Pages, g: Gesture) -> Option<Pages> {
+        if p.sent { return .Some(p) }
+        let next = p
+        match g {
+            .Start => if p.read == 0 { next.read = 1 },
+            .Middle => if p.read == 1 { next.read = 2 },
+            .End => if p.read == 2 { next.read = 3 },
+            .Hide => next.read = 0,
+            .Pick => { next.read = 0; next.picked = true },
+            .Confirm => next.sent = p.picked && p.read == 3,
+            _ => {},
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, p: Pages, mut broken: Vec<verify.FailureId>) {
+        if p.sent && (!p.picked || p.read < 3) {
+            broken.push(verify.FailureId.invariant("reader", .Custom("incomplete")))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ReaderHost { pub prefix: u32, pub choice: bool, pub done: bool, pub stale: bool }
+
+impl verify.Sut<Pages, Gesture> for ReaderHost {
+    fn reset(mut r: Self) { r.prefix = 0; r.choice = false; r.done = false }
+    fn apply(mut r: Self, g: Gesture) fails { verify.Refused } {
+        if r.done { return }
+        if g is Gesture.Hide || g is Gesture.Pick {
+            r.prefix = 0
+            if g is Gesture.Pick { r.choice = true }
+            return
+        }
+        if g is Gesture.Old || g is Gesture.Inactive || g is Gesture.Confirm {
+            let caps = (if g is Gesture.Inactive { 2u8 } else { 3u8 }) |
+                (if r.prefix == 120 && r.choice { 8u8 } else { 0u8 })
+            let displayed = if g is Gesture.Old && !r.stale { 3u64 } else { 4u64 }
+            r.done = check_control(4, displayed, 4, caps) == 2
+            return
+        }
+        let top = match g { .Middle => 37u32, .End => 79u32, _ => 0u32 }
+        let bottom = match g { .Middle => 80u32, .Start => 40u32, _ => 120u32 }
+        let now = if g is Gesture.Glance { 409u64 } else { 410u64 }
+        let seen = steady_prefix(r.prefix, top, bottom, 120, 10, now)
+        assert seen > 0 && seen <= 121
+        r.prefix = (seen - 1).to_u32()
+    }
+    fn observe(r: Self) -> Pages {
+        assert r.prefix % 40 == 0
+        Pages { read: (r.prefix / 40).to_u8(), picked: r.choice, sent: r.done }
+    }
+}
+
+test "[screen.guard] real disclosure and control checks follow every reader edge" {
+    let spec = verify.spec<ReaderSpec, Pages, Gesture>(ReaderSpec {})
+    let graph = spec.try_explore(.{ name: "reader" })
+    graph.verdict.assert_proved()
+    let host = ReaderHost { prefix: 0, choice: false, done: false, stale: false }
+    let good = spec.try_conform(graph.space, mut host, .{ name: "reader" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = good
+    assert states == 9 && edges == 81
+    let old = ReaderHost { prefix: 0, choice: false, done: false, stale: true }
+    let drift = spec.try_conform(graph.space, mut old, .{ name: "reader" })
+    verify.breaks("old-control", drift, op: .Some("old"), kind: .Some(.ConformDrift)).assert_caught()
+}
+
+
+test "[screen.guard] replay skipped disclosure" (seed: u64, mut t: std.Tape) {
+    let seen = t.pick(10000).to_u32()
+    let top = seen + t.pick(4).to_u32()
+    let height = top + t.pick(500).to_u32() + 1
+    let start = t.pick(100000)
+    let elapsed = t.pick(800)
+    let result = read_to(seen, top, height, height, start, start + elapsed)
+    assert (result == height.to_u64() + 1) == (top == seen && elapsed >= 400)
+}

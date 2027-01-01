@@ -2,7 +2,7 @@
 # Copyright 2027 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Run every registered Blood test and replay a fault in a private copy."""
+"""Run every registered Blood test and replay named faults in private copies."""
 import json
 import os
 from pathlib import Path
@@ -11,8 +11,25 @@ import subprocess
 import tempfile
 
 POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
+# Each fault must produce a failing tape for one named test, and that
+# exact tape must pass against the unmodified package.
+FAULTS = (
+    ("presented boundary", "policy.blood", "at - first >= 400u64", "at - first > 400u64"),
+    ("replay interrupted restart", "turn.blood", "if flags != 1 { return CHECKPOINT }",
+     "if (flags & 1u8) == 0 { return CHECKPOINT }"),
+    ("replay hidden paint", "turn.blood", "if yes { RECEIPT } else { PUBLISH }", "RECEIPT"),
+    ("replay skipped disclosure", "navigation.blood", "top <= seen && bottom > seen", "bottom > seen"),
+)
+TAPES = {"vaporpolicy.[screen.guard] " + title for title, *_ in FAULTS}
 TESTS = {
+    *TAPES,
+    "vaporpolicy.[screen.guard] real disclosure and control checks follow every reader edge",
     "vaporpolicy.[screen.guard] only steady views can extend the uninterrupted review",
+    "vaporpolicy.[screen.select] an interrupted paste starts a separate undo step",
+    "vaporpolicy.[screen.fast] equal rows write nothing and changed graphemes redraw their tails",
+    "vaporpolicy.[screen.guard] the event loop publishes only after effects settle",
+    "vaporpolicy.[screen.guard] a pending paste blocks restart at every boundary",
+    "vaporpolicy.[screen.tap] only a printed link can be followed",
     "vaporpolicy.[sessions.open] queueing never implies steering or a new session",
     "vaporpolicy.[screen.guard] navigation never promotes an answer or a draft on its own",
     "vaporpolicy.[screen.guard] a control belongs to its displayed version and active host",
@@ -23,7 +40,6 @@ TESTS = {
     "vaporpolicy.search ranks the current chapter above the summary and initials below both",
     "vaporpolicy.search preserves each matched Unicode scalar and refuses incomplete marks",
     "vaporpolicy.[screen.guard] pending rows and backward time cannot arm a click",
-    "vaporpolicy.[screen.guard] presented boundary",
     "vaporpolicy.[shepherd.disk] both sides of the watch threshold must be exercised",
     "vaporpolicy.[shepherd.disk] watch comparisons across 64 bit samples",
     "vaporpolicy.[shepherd.disk] watch port conforms on every model edge, and loses its streak on gaps",
@@ -33,7 +49,6 @@ TESTS = {
     "vaporpolicy.one logical review stays safe and reconciles if lookup eventually answers",
     "vaporpolicy.refuse an early click, an old review and a reset after a lost reply",
 }
-TAPE = "vaporpolicy.[screen.guard] presented boundary"
 DISK = "vaporpolicy.a feed checkpoint must tie its cursor and rows together"
 
 
@@ -77,30 +92,32 @@ def suite(expected, *args):
     return data
 
 
-def fault(path, *args):
+def fault(path, name, *args):
     data = test("--engine", "vm", *args, cwd=path, code=1)
     require(data["failed"] == data["executed"] == len(data["choices"]) == 1
-            and not data["refused"] and data["choices"][0]["name"] == TAPE, "wrong fault")
+            and not data["refused"] and data["choices"][0]["name"] == name, "wrong fault for " + name)
     obs = data["choices"][0]["observation"]
-    require(obs["stop"] == "Failed" and obs["detail"] == "assertion_failed: false != true",
-            "expected failure at 400 ms")
+    require(obs["stop"] == "Failed" and obs["detail"] in {
+        "assertion_failed: false != true", "assertion_failed: true != false",
+    }, f"expected failed assertion in {name}, got {obs}")
     return obs
 
 
 def exercise_faults(directory):
-    bad = directory / "broken"
-    shutil.copytree(POLICY, bad)
-    src = bad / "policy.blood"
-    text = src.read_text()
-    before = "at - first >= 400u64"
-    require(text.count(before) == 1, "apply timing fault exactly once")
-    src.write_text(text.replace(before, "at - first > 400u64"))
-    obs = fault(bad, "-k", "presented boundary", "--fuzz", "128")
-    token = obs["reduced"] or obs["original"]
-    require(token.startswith("bt1_") and "presented boundary" in token, "missing replay")
-    require(fault(bad, "--replay", token)["original"] == token, "wrong replay")
-    repaired = suite({TAPE}, "--engine", "vm", "--replay", token)
-    require(repaired["choices"][0]["observation"]["ran"] == 1, "missing repaired replay")
+    for index, (title, filename, before, after) in enumerate(FAULTS):
+        name = "vaporpolicy.[screen.guard] " + title
+        bad = directory / f"broken-{index}"
+        shutil.copytree(POLICY, bad)
+        src = bad / filename
+        text = src.read_text()
+        require(text.count(before) == 1, "apply fault exactly once for " + name)
+        src.write_text(text.replace(before, after))
+        obs = fault(bad, name, "-k", title, "--fuzz", "128")
+        token = obs["reduced"] or obs["original"]
+        require(token.startswith("bt1_") and name in token, "missing replay for " + name)
+        require(fault(bad, name, "--replay", token)["original"] == token, "wrong replay for " + name)
+        repaired = suite({name}, "--engine", "vm", "--replay", token)
+        require(repaired["choices"][0]["observation"]["ran"] == 1, "missing repaired replay for " + name)
 
     denied = directory / "denied"
     shutil.copytree(POLICY, denied)
@@ -119,13 +136,15 @@ def main():
     require(listed["listing"] and {row["name"] for row in listed["choices"]} == TESTS,
             "update TESTS when the suite changes")
     suite(TESTS - {DISK}, "--engine", "vm", "--skip-tag", "crash")
-    seeds = suite({TAPE}, "--engine", "vm", "-k", "presented boundary", "--seeds", "0:128")
-    require(seeds["choices"][0]["observation"]["ran"] == 128, "missing seeds")
+    for title, *_ in FAULTS:
+        name = "vaporpolicy.[screen.guard] " + title
+        seeds = suite({name}, "--engine", "vm", "-k", title, "--seeds", "0:128")
+        require(seeds["choices"][0]["observation"]["ran"] == 128, "missing seeds for " + name)
     for options in ([], ["--release"], ["--guard"]):
         suite(TESTS, "--engine", "native", *options)
     with tempfile.TemporaryDirectory() as tmp:
         exercise_faults(Path(tmp))
-    print("Verified the timing fault, its repair, and capability refusal.")
+    print(f"Verified {len(FAULTS)} faults, their repairs, and capability refusal.")
 
 
 if __name__ == "__main__":

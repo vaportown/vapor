@@ -150,6 +150,9 @@ jobs:
           # file system, and a test reads that error.
           mkdir /dev/shm/tests
           export TMPDIR=/dev/shm/tests GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+          # Let other tests run while the CLI and daemon wait on child processes and sockets.
+          export RUST_TEST_THREADS=8
+          echo "Workspace tests use $RUST_TEST_THREADS threads on $(nproc) CPUs."
           python3 -I - <<'PY'
           import json, subprocess, time
 

@@ -1,0 +1,55 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Shared keyboard history and incremental terminal drawing.
+namespace vaporpolicy
+
+/// Adjacent insertions and backward deletions form one undo item. Only
+/// the host keeps the original words, pasted marks and folded ranges.
+/// Return 1 for a separate item, 2 to append, 3 to prepend a deletion.
+@budget(max_heap_allocs: 0)
+@export("vapor_join_v1")
+pub fn join_edits(flags: u8, start: u64, added: u64, next: u64, removed: u64) -> u8 {
+    if flags > 31 { return 0 }
+    let continuous = (flags & 1u8) != 0
+    let first_insert = (flags & 2u8) != 0
+    let next_delete = (flags & 4u8) != 0
+    let was_space = (flags & 8u8) != 0
+    let now_space = (flags & 16u8) != 0
+    if !continuous { return 1 }
+    if (first_insert || added > 0) && removed == 0 && next >= start && next - start == added &&
+        (!was_space || now_space) {
+        return 2
+    }
+    if added == 0 && next_delete && start >= next && start - next == removed { return 3 }
+    1
+}
+
+/// The host compares its own glyphs, colors, links and styles, one bit
+/// for each fact. A row carries no text or platform pointers. In place,
+/// produce the cells to rewrite and the optional erase-to-end column.
+/// A changed multi-scalar glyph invalidates later terminal positions.
+@budget(max_heap_allocs: 0)
+@export("vapor_paint_v1")
+pub fn paint_row(mut cells: [u8]) -> u32 {
+    if cells.len() > 65535 { return 0 }
+    let end = cells.len()
+    let erase = false
+    while end > 0 {
+        let c = cells[end-1]
+        if c > 15 { return 0 }
+        if (c & 2u8) != 0 { break }
+        erase = erase || (c & 4u8) != 0
+        end -= 1
+    }
+    let again = false
+    for i in 0u64..end {
+        let c = cells[i]
+        if c > 15 { return 0 }
+        let draw = again || (c & 1u8) != 0
+        if draw && (c & 8u8) != 0 { again = true }
+        cells[i] = if draw { 1u8 } else { 0u8 }
+    }
+    let clear = erase || (again && end < cells.len())
+    (end.to_u32() + 1u32) | (if clear { 0x20000u32 } else { 0u32 })
+}

@@ -1,0 +1,82 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] the event loop publishes only after effects settle" {
+    for at in 0u64..18u64 {
+        assert turn(2, 0, at, 8) == (if at < 8 { 3u8 } else { 4u8 })
+        assert turn(2, 1, at, 8) == 4
+        assert turn(5, 0, at, 8) == (if at < 8 { 6u8 } else { 7u8 })
+        assert turn(13, 0, at, 8) == 15
+        assert turn(13, 1, at, 8) == (if at < 8 { 15u8 } else { 14u8 })
+    }
+    let state = turn(7, 0, 0, 0)
+    assert state == 8
+    state = turn(state, 1, 0, 0)
+    for _ in 0..8 {
+        assert state == 9
+        state = turn(state, 1, 0, 0)
+    }
+    state = turn(state, 0, 0, 0)
+    assert state == 8 && turn(state, 0, 0, 0) == 10
+    assert turn(15, 0, 0, 0) == 18
+    assert turn(15, 1, 0, 0) == 16
+    assert turn(16, 0, 0, 0) == 18
+    assert turn(16, 1, 0, 0) == 17
+    assert turn(17, 0, 0, 0) == 18 && turn(18, 0, 0, 0) == 1
+    assert turn(0, 1, 0, 0) == 0 && turn(12, 0, 0, 0) == 0
+}
+
+test "[screen.guard] a pending paste blocks restart at every boundary" {
+    for flags in 0u8..8u8 {
+        for at in 0u64..11u64 {
+            let result = turn(10, flags, at, 5)
+            if flags == 1 {
+                assert result == (if at >= 5 { 12u8 } else { 11u8 })
+            } else {
+                assert result == 13
+            }
+        }
+    }
+    assert turn(10, 8, 0, 0) == 0
+}
+
+test "[screen.tap] only a printed link can be followed" {
+    for column in 0u16..48u16 {
+        for flags in 0u8..8u8 {
+            let hit = reach(flags, column, 12, 8)
+            if (flags & 2u8) != 0 {
+                assert (hit > 0) == ((flags & 4u8) != 0 && column >= 12 && column < 20)
+                assert reach(flags, column, 12, 0) == 0
+            } else if (flags & 1u8) != 0 {
+                assert (hit > 0) == (column >= 10 && column < 22)
+            } else {
+                assert (hit > 0) == (column >= 12 && column < 20)
+            }
+        }
+    }
+    assert reach(7, 65535, 65535, 65535) == 1
+    assert reach(8, 0, 0, 1) == 0
+}
+
+
+/// A replay tape records the parser and draft barriers independently.
+test "[screen.guard] replay interrupted restart" (seed: u64, mut t: std.Tape) {
+    let flags = t.pick(8).to_u8()
+    let due = t.pick(100000)
+    let now = t.pick(100000)
+    let result = turn(10, flags, now, due)
+    let request = (flags & 1u8) != 0
+    let safe = (flags & 6u8) == 0
+    let restart = request && safe && now >= due
+    assert (result == 12) == restart
+}
+
+test "[screen.guard] replay hidden paint" (seed: u64, mut t: std.Tape) {
+    let terminal = t.pick(2).to_u8()
+    let visible = t.pick(2).to_u8()
+    let next = turn(15, terminal, 0, 0)
+    let finish = if next == 16 { turn(next, visible, 0, 0) } else { next }
+    assert (finish == 17) == (terminal == 1 && visible == 1)
+}
