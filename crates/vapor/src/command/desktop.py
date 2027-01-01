@@ -574,8 +574,8 @@ class Overview:
         self.compact = True
         self.narrow_reader = False
         self.collapsed = False
-        self.last_split = 0
-        self.preferred_split = self.pane_width = None
+        self.last_split = self.split_position = 0
+        self.preferred_split = None
         self.receipt = self.visible = self.last_style = None
         self.commit_source = self.report_source = None
         self.root = None
@@ -689,7 +689,8 @@ class Overview:
             if window.get_width() and self.width != window.get_width():
                 self.metrics()
             elif self.last_split:
-                self.pane_width = self.panes.get_width()
+                # A squeeze and return between ticks needs no new Home frame.
+                self.layout_split(self.last_split)
             self.fit_prompt()
         return True
 
@@ -874,12 +875,7 @@ class Overview:
         self.resume = button(bar, "Terminal", self.show_terminal)
         # A click must not take focus away from the draft before we read its selection.
         self.resume.set_focus_on_click(False)
-        self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
-        self.panes.connect("notify::position", self.split_changed)
-        self.panes.set_resize_start_child(False)
-        self.panes.set_shrink_start_child(False)
-        self.panes.set_shrink_end_child(False)
-        self.panes.set_wide_handle(True)
+        self.build_panes()
         self.root.append(self.panes)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.list.update_property([Gtk.AccessibleProperty.LABEL], ["Sessions"])
@@ -1663,12 +1659,33 @@ class Overview:
         if any(page["page"] == number for page in controls.get("toolbar", [])):
             self.open_reader({"op": "browse", "frame": self.packet["frame"], "page": number})
 
+    def build_panes(self):
+        self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        self.panes.connect("notify::position", self.split_changed)
+        self.panes.set_resize_start_child(False)
+        self.panes.set_shrink_start_child(False)
+        self.panes.set_shrink_end_child(False)
+        self.panes.set_wide_handle(True)
+
+    def bounded_split(self, position):
+        return max(self.panes.props.min_position, min(position, self.panes.props.max_position))
+
     def split_changed(self, panes, _):
-        # GTK clamps the divider during allocation before Home can switch
-        # to one pane. Only a change at a stable width is a preference.
-        if (self.last_split and panes.get_width() and self.pane_width in (None, panes.get_width())
-                and self.width == self.window_size()[0]):
-            self.preferred_split = panes.get_position()
+        # Only the reader resizes. GTK may clamp the previous position to
+        # a new limit before Home receives the resize. A drag or keyboard
+        # move can arrive on either side of that notification.
+        previous, self.split_position = self.split_position, panes.get_position()
+        if self.last_split and self.split_position != self.bounded_split(previous):
+            self.preferred_split = self.split_position
+
+    def layout_split(self, width):
+        # Restore a temporarily constrained divider even if the wider
+        # layout still uses the same default. Ignore our own notification.
+        target = self.preferred_split or width
+        if width and (width != self.last_split or self.panes.get_position() != self.bounded_split(target)):
+            self.last_split = 0
+            self.panes.set_position(target)
+        self.last_split = width
 
     def flow(self):
         width = self.view["style"][6]
@@ -1735,16 +1752,9 @@ class Overview:
                                           [value["client"] + " weekly usage remaining"])
                     column.append(gauge)
                 self.balances.append(column)
-        # Set the initial position once per breakpoint. Repainting the reader
-        # or receiving a heartbeat must not undo a drag.
         self.sidebar.set_size_request(200 if split else -1, -1)
         self.reading.set_size_request(300 if split else -1, -1)
-        if not split:
-            self.last_split = 0
-        elif self.last_split != width:
-            self.last_split = 0
-            self.panes.set_position(self.preferred_split or width)
-            self.last_split = width
+        self.layout_split(width if split else 0)
         self.sidebar.set_hexpand(narrow)
         self.back.set_visible(panes["back"])
         self.show_pages(split, not detail and (narrow or self.view["selected"] is not None))
