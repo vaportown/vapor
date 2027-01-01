@@ -292,10 +292,13 @@ async fn git_uses_only_project_refs_and_never_treats_a_ref_as_an_option() {
         s.test = Test::Eq;
         s.value = git(&["rev-parse", "HEAD"]);
         assert_eq!(local::observe(root, &s).unwrap().matched, Some(true));
-        for invalid in ["--help", "HEAD:secret", "HEAD~1", "absent"] {
+        for invalid in ["--help", "HEAD:secret", "HEAD~1"] {
             s.target = invalid.into();
-            assert!(local::observe(root, &s).is_err());
+            assert_eq!(local::observe(root, &s).unwrap_err(), local::READ);
         }
+        // A timeout cannot stand in for Git rejecting a missing ref.
+        s.target = "absent".into();
+        assert_eq!(local::observe(root, &s).unwrap_err(), local::REF);
     })
     .await
     .unwrap();

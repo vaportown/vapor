@@ -13,10 +13,10 @@ use tokio::{io::AsyncWriteExt, process::Command, time::Instant};
 use vapor_os::private_file::{entries_below, open_regular_below, verified_script};
 use vapor_proto::watches::allowed_file_name;
 
-const READ: &str = "Cannot read this project path.";
+pub(super) const READ: &str = "Cannot read this project path.";
 const SCRIPT: &str = "The approved script changed or is unavailable.";
 const FAILED: &str = "The probe failed or exceeded its limits.";
-const REF: &str = "Cannot resolve this project ref.";
+pub(super) const REF: &str = "Cannot resolve this project ref.";
 const TIMED_OUT: &str = "The probe reached its time limit. The result is unknown.";
 
 pub(super) fn observe(root: &Path, s: &Source) -> Reading {
