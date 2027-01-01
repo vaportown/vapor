@@ -3,6 +3,16 @@
 
 import AppKit
 
+extension NSWindow {
+    /// Login and update launches stay in the menu bar until the person opens a window.
+    func presentVaporWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        NSApp.activate()
+        if isMiniaturized { deminiaturize(nil) }
+        makeKeyAndOrderFront(nil)
+    }
+}
+
 /// Each host has its own identity. A late dismissal can only close the host it came from.
 @MainActor
 final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
@@ -16,10 +26,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     init(
         screen: VaporPopoverController,
         presentPopover: @escaping @MainActor (NSPopover) -> Void,
-        presentWindow: @escaping @MainActor (NSWindow) -> Void = { window in
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
-        }
+        presentWindow: @escaping @MainActor (NSWindow) -> Void = { $0.presentVaporWindow() }
     ) {
         self.screen = screen
         self.presentPopover = presentPopover
@@ -36,6 +43,8 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
             self?.window?.setContentSize(preset.size)
         }
     }
+
+    var hasScreen: Bool { window != nil || popover != nil }
 
     var isFrontmost: Bool {
         popover?.isShown == true || window?.isKeyWindow == true

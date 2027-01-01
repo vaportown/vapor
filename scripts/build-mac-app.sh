@@ -280,8 +280,6 @@ cat > "$app_stage/Contents/Info.plist" <<PLIST
     <string>Turn speech into a prompt on this Mac when you press F2.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
