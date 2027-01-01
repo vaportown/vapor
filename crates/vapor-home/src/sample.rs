@@ -28,6 +28,15 @@ const fn on(day: Secs, hour: Secs) -> Secs {
     MIDNIGHT + day * DAY + hour * HOUR
 }
 
+#[cfg(test)]
+pub(crate) fn form_heading(client: Client) -> &'static str {
+    match client {
+        Client::Codex => "1 of 2",
+        Client::Claude | Client::Antigravity => "Question 1 of 2",
+        Client::OpenCode => "Target · 1 of 2",
+    }
+}
+
 /// Everything at once: four questions, twelve sessions, five missions beside two archived ones,
 /// and eight logins.
 pub fn busy() -> Home {
@@ -741,6 +750,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     launch: None,
                     cut_off: false,
                     turn_end: None,
+                    summary_at: None,
                     uses_current_settings: false,
                     archive_revision: (state == Done && !group.is_empty()).then_some(i as u64),
                     // The one that has most to do.
@@ -799,6 +809,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 launch: None,
                 cut_off: false,
                 turn_end: None,
+                summary_at: None,
                 uses_current_settings: false,
                 archive_revision: None,
                 ultra: false,

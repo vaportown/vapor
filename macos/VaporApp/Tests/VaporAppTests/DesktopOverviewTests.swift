@@ -912,6 +912,56 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertFalse(view.model.unsaved)
     }
 
+    // [queue.changed] [screen.select] [missions.list]
+    func testInlineNavigationUsesOnlyTheDisplayedFrameAndKeepsTheTextBlockSeparate() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        var intents = [[String: Any]]()
+        view.model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { intents.append(intent) }
+        }
+        func display(_ frame: Int, paragraph: Int = 0) throws {
+            var data = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Draft", frame: frame)) as? [String: Any])
+            var overview = try XCTUnwrap(data["overview"] as? [String: Any])
+            overview["controls"] = ["page": 4, "action": 0, "terminal": "missions",
+                                    "choices": [["page": 4, "label": "Missions"]]]
+            overview["reader"] = [["role": 2, "gap": 6, "text": "Check uploads 🧪"],
+                                  ["role": 1, "gap": 6, "text": "Details in a report"]]
+            overview["links"] = [["paragraph": paragraph, "label": "Details"]]
+            data["overview"] = overview
+            view.model.receive(try JSONSerialization.data(withJSONObject: data))
+        }
+        try display(1)
+        let reader = view.reader
+        let source = reader.string as NSString
+        let link = source.range(of: "Details")
+        let old = try XCTUnwrap(reader.attributedString().attribute(.link, at: link.location, effectiveRange: nil))
+        XCTAssertNil(reader.attributedString().attribute(.link, at: source.range(of: "Details in").location, effectiveRange: nil))
+        XCTAssertNil(reader.block(containing: link))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        reader.copyDestination = board
+        XCTAssertTrue(reader.copyBlock(try XCTUnwrap(reader.block(containing: source.range(of: "uploads")))))
+        XCTAssertEqual(board.string(forType: .string), "Check uploads 🧪")
+        try display(2)
+        try display(3, paragraph: 9)
+        XCTAssertEqual(view.model.packet?.frame, 2)
+        intents.removeAll()
+        reader.clicked(onLink: old, at: link.location)
+        reader.clicked(onLink: "Details", at: 0)
+        XCTAssertTrue(intents.isEmpty)
+        let current = try XCTUnwrap(reader.attributedString().attribute(.link, at: link.location, effectiveRange: nil))
+        reader.clicked(onLink: current, at: link.location)
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["follow"])
+        XCTAssertEqual(intents.first?["index"] as? Int, 0)
+        XCTAssertEqual(intents.first?["frame"] as? Int, 2)
+        XCTAssertEqual(view.editor.string, "Draft")
+    }
+
     // [screen.select]
     func testCopyingAnEntireReaderBlockKeepsItsSpacingAndRejectsAnOldMenu() throws {
         _ = NSApplication.shared

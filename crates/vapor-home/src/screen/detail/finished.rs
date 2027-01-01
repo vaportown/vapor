@@ -5,7 +5,6 @@
 //! reopens the session. Both actions belong to the displayed revision.
 
 use super::*;
-use vapor_proto::home::MomentKind;
 
 #[derive(Default)]
 pub(super) struct Finished {
@@ -13,6 +12,7 @@ pub(super) struct Finished {
     request: Option<u64>,
     note: String,
     stamp: Option<(u64, u16)>,
+    summary: String,
     fuel: Option<vapor_proto::home::FuelHistory>,
     rows: Vec<Line>,
 }
@@ -139,19 +139,20 @@ impl Screen {
         let recent = session.and_then(|s| self.home.recent(&s.id));
         let stamp = recent.map(|r| (r.seq, width));
         let fuel = session.and_then(|s| crate::fuel::session(&self.home.fuel, &s.id));
-        if stamp != done.stamp || fuel != done.fuel.as_ref() {
+        let summary = session.map_or("", |s| tiles::report(s, recent));
+        if stamp != done.stamp || fuel != done.fuel.as_ref() || summary != done.summary {
             done.stamp = stamp;
+            summary.clone_into(&mut done.summary);
             done.fuel = fuel.cloned();
             done.rows.clear();
-            if let Some(recent) = recent
-                && !recent.more
-                && let [answer] = recent.moments.as_slice()
-                && answer.kind == MomentKind::Said
-                && !answer.open
-                && !answer.text.trim().is_empty()
-            {
-                done.rows =
-                    crate::markdown::lines(&answer.text, usize::from(width.saturating_sub(1)));
+            if let Some(answer) = recent.and_then(tiles::finished_answer) {
+                // [sessions.open] Only a verified answer can have a lead-in.
+                let room = usize::from(width.saturating_sub(1));
+                if !tiles::opens_with(&answer.text, summary) {
+                    done.rows.extend(crate::markdown::lines(summary, room));
+                    done.rows.push(Line::blank());
+                }
+                done.rows.extend(crate::markdown::lines(&answer.text, room));
                 if let Some(h) = fuel {
                     done.rows.push(Line::blank());
                     done.rows.extend(crate::fuel::lines(

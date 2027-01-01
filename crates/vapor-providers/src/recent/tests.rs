@@ -1303,6 +1303,80 @@ fn only_a_finished_claude_message_supplies_the_reply() {
     assert_eq!(bench.record.last_reply().unwrap().text, "Finished.");
 }
 
+// [sessions.live] A tile can lose its current answer without gaining a message.
+#[test]
+fn a_hidden_request_changes_the_preview_without_changing_history() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let answer = json!({"type":"assistant","message":{"id":"one","stop_reason":"end_turn","content":"Sent."}});
+    bench.add(&lines(&[asks("Send it"), answer.clone()]));
+    let history = bench.read();
+    assert!(bench.record.last_reply().is_some());
+    assert!(!bench.record.read(true).unwrap());
+    bench.add(&lines(&[asks("Vapor: Session messages are waiting.")]));
+    assert!(bench.record.read(true).unwrap());
+    assert_eq!(bench.read(), history);
+    assert!(bench.record.last_reply().is_none());
+    assert!(!bench.record.read(true).unwrap());
+    bench.add(&lines(&[calls(
+        "t",
+        "Read",
+        json!({"file_path":"Cargo.toml"}),
+    )]));
+    bench.read();
+    assert_eq!(bench.record.recent_turn().start, history.len());
+    assert!(!bench.record.recent_turn().answered);
+    bench.add(&lines(&[answer]));
+    assert!(bench.record.read(true).unwrap());
+    assert!(bench.record.last_reply().is_some());
+}
+
+// [sessions.live] A long log can retain an earlier answer before the new work.
+#[test]
+fn a_hidden_request_keeps_its_boundary_through_trimming_and_agent_updates() {
+    let mut shelf = Shelf::default();
+    shelf.words(MomentKind::Asked, "First");
+    shelf.words(MomentKind::Said, "Finished.");
+    shelf.agent("a", "First agent", true);
+    shelf.now = 123;
+    shelf.words(MomentKind::Asked, "Vapor: Session messages are waiting.");
+    assert_eq!(shelf.first, 3);
+    shelf.agent("a", "First agent", false);
+    assert_eq!(shelf.first, 2);
+    for _ in 0..2 * MOMENTS {
+        shelf.add("", MomentKind::Read, "file");
+    }
+    shelf.trim();
+    assert_eq!(shelf.asked_at, Some(123));
+    assert_eq!(shelf.first, 2);
+    assert_eq!(shelf.entries[1].moment.kind, MomentKind::Said);
+    assert!(
+        shelf
+            .entries
+            .iter()
+            .skip(shelf.first)
+            .all(|entry| entry.moment.kind != MomentKind::Said)
+    );
+}
+
+// [sessions.live] A plan belongs to this request but cannot finish the turn.
+#[test]
+fn a_codex_plan_is_current_without_being_a_final_answer() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let item = |value| json!({"type":"event_msg","payload":{"type":"item_completed","item":value}});
+    bench.add(&lines(&[
+        item(json!({"type":"UserMessage","content":[{"type":"text","text":"Plan the release"}]})),
+        item(json!({"type":"Plan","text":"Run the smoke tests."})),
+    ]));
+    bench.read();
+    assert_eq!(
+        bench.record.moments().last().unwrap().text,
+        "Run the smoke tests."
+    );
+    assert!(bench.record.last_reply().is_none());
+    assert_eq!(bench.record.recent_turn().start, 0);
+    assert!(!bench.record.recent_turn().answered);
+}
+
 // [sessions.live] A new request can have no visible item at all.
 #[test]
 fn codex_turn_boundaries_retire_the_reply_without_showing_hidden_input() {

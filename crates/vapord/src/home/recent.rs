@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::{Family, Moment, Now, Recent, Secs, Session};
+use vapor_proto::home::{Family, Moment, Now, Recent, RecentTurn, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 use vapor_store::locks::Mutex;
@@ -207,6 +207,8 @@ pub(super) struct Eyes {
     lines: Lines,
     /// The last words sent stay available while the worker owns the records.
     visible: HashMap<String, Option<Recent>>,
+    /// Completion times in the session list this screen has received.
+    finished: HashMap<String, Secs>,
     // The screen keeps words after a tile leaves view. Keep only their source here.
     published: HashMap<String, Place>,
     seq: u64,
@@ -250,6 +252,7 @@ impl Eyes {
             feed,
             lines: Lines::default(),
             visible: HashMap::new(),
+            finished: HashMap::new(),
             published: HashMap::new(),
             seq: 0,
             reading: None,
@@ -348,7 +351,14 @@ impl Eyes {
             let look = self.look.borrow();
             // What the screen dropped during this read comes again from the start.
             let kept = |id: &String| !look.tiles.contains(id) || self.visible.contains_key(id);
-            seen.retain(|id, seen| seen.stays(id, &look) && kept(id));
+            // [sessions.open] A read can finish on either side of the
+            // session change. Retry it if the screen has a different
+            // receipt, so the transition to Done cannot erase its answer.
+            seen.retain(|id, seen| {
+                seen.stays(id, &look)
+                    && kept(id)
+                    && seen.finished.map(|(at, _)| at) == self.finished.get(id).copied()
+            });
         }
         let mut news = Vec::new();
         for (id, recent, mut facts) in found {
@@ -397,6 +407,18 @@ impl Eyes {
     /// so that both travel together.
     pub(super) fn sessions(&mut self, sessions: &[Session]) -> Vec<Now> {
         self.keep_visible();
+        let finished: HashMap<_, _> = sessions
+            .iter()
+            .filter(|s| s.finished())
+            .map(|s| (s.id.clone(), s.updated))
+            .collect();
+        // A full refresh can include the last words even during a read.
+        for (id, recent) in &mut self.visible {
+            if self.finished.get(id) != finished.get(id) {
+                *recent = None;
+            }
+        }
+        self.finished = finished;
         self.lines.sessions(sessions);
         self.live()
     }
@@ -428,6 +450,7 @@ impl Eyes {
                 seq: self.next_seq(),
                 moments: Vec::new(),
                 more: false,
+                turn: None,
             })
             .collect()
     }
@@ -489,6 +512,7 @@ impl PaneAnswer {
         let Some(last) = self.read(state, &session.id, expanded) else {
             return false;
         };
+        session.summary_at = None;
         session.summary = if expanded {
             last.text
         } else {
@@ -805,12 +829,12 @@ impl Seen {
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
         let record = self.place.as_ref()?.find(state)?;
-        Some(if self.detail.is_none() {
-            record
-        } else if self.finished.is_some() {
+        Some(if self.finished.is_some() {
             record.for_receipt()
-        } else {
+        } else if self.detail.is_some() {
             record.for_detail()
+        } else {
+            record
         })
     }
 
@@ -838,6 +862,12 @@ impl Seen {
             self.again = self.last;
             self.place = Place::at(state, session);
         }
+        // [sessions.open] A saved result cannot change under the same
+        // receipt. Read only the latest window when its card comes into
+        // view. Opening the reader starts a separate, full read.
+        if self.finished.is_some() && self.detail.is_none() && !opened {
+            return None;
+        }
         if let Some(place) = self.place.as_ref().filter(|p| p.opencode.is_some()) {
             if !tile {
                 self.open_words.clear();
@@ -853,6 +883,7 @@ impl Seen {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
+                turn: None,
                 moments,
             });
         }
@@ -860,12 +891,13 @@ impl Seen {
             self.again = self.last + MISSING;
             self.record = self.find(state);
         }
-        if self.finished.is_some() && self.detail.is_some() && self.record.is_none() && opened {
+        if self.finished.is_some() && self.record.is_none() && opened {
             return Some(Recent {
                 session: session.to_owned(),
                 seq: 0,
                 moments: vec![],
                 more: false,
+                turn: None,
             });
         }
         let record = self.record.as_mut()?;
@@ -883,21 +915,39 @@ impl Seen {
             }
             _ => return None,
         };
+        let turn = self.record.as_ref().map(Record::recent_turn);
         if let Some((_, digest)) = self.finished {
-            self.detail?;
             // Never substitute a summary or a newer turn for this result.
-            let last = moments.into_iter().rev().find(|m| matches_final(m, digest));
-            return Some(Recent {
+            let last = moments
+                .into_iter()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| matches_final(m, digest));
+            let pinned = last.as_ref().map(|(i, _)| RecentTurn {
+                start: 0,
+                asked_at: turn.filter(|t| t.start <= *i).and_then(|t| t.asked_at),
+                answered: true,
+            });
+            let mut recent = Recent {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
-                moments: last.into_iter().collect(),
-            });
+                turn: pinned,
+                moments: last.into_iter().map(|(_, m)| m).collect(),
+            };
+            if self.detail.is_none() {
+                // Compare the whole answer before shortening it. Keep
+                // neither the full reply nor the request for a card.
+                self.record = None;
+                recent.keep_preview();
+            }
+            return Some(recent);
         }
         Some(Recent {
             session: session.to_owned(),
             seq: 0,
             more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
+            turn,
             moments,
         })
     }

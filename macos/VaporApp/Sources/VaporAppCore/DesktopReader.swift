@@ -15,6 +15,27 @@ final class DesktopReader: NSTextView {
     var copyDestination: NSPasteboard = .general
     private var version: UInt64 = 0
     private var ranges: [NSRange] = []
+    var onNavigate: ((String, UInt64, Int) -> Void)?
+    private var source: (epoch: String, frame: UInt64)?
+    private var links = [String]()
+
+    // [queue.changed] The attributed string contains only local handles.
+    // Replacing a request with identical words also replaces its handle.
+    func link(epoch: String, frame: UInt64, index: Int) -> String {
+        if source?.epoch != epoch || source?.frame != frame {
+            source = (epoch, frame)
+            links.removeAll()
+        }
+        while links.count <= index { links.append(UUID().uuidString) }
+        return links[index]
+    }
+
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        guard let token = link as? String, let source, let index = links.firstIndex(of: token),
+              charIndex >= 0, charIndex < string.utf16.count,
+              textStorage?.attribute(.link, at: charIndex, effectiveRange: nil) as? String == token else { return }
+        onNavigate?(source.epoch, source.frame, index)
+    }
 
     func display(_ body: NSAttributedString, blocks: [NSRange]) {
         version &+= 1

@@ -1445,18 +1445,20 @@ impl Queue {
                     && matches!(&need.reply, Reply::One { answers } if answers.is_empty())),
             on: None,
         };
+        let mut resume = draft(need).is_some();
         // Keep Other as the way back into the editor. A second tap on
         // that same button must never submit the draft.
         if !self.below
             && matches!(need.reply, Reply::One { .. })
-            && !self.hears(need)
             && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
-            && self
-                .written
-                .get(&version(need))
-                .is_some_and(|field| !field.text().trim().is_empty())
+            && let Some(field) = self.written.get(&version(need))
         {
-            shown.choices.insert(i + 1, Choice::Send);
+            // Keep Other selected even if dictation retracts its last
+            // words between drawing the choices and pressing Enter.
+            resume = true;
+            if !self.hears(need) && !field.text().trim().is_empty() {
+                shown.choices.insert(i + 1, Choice::Send);
+            }
         }
         let mut needs_choice = need.care || need.unchecked;
         if self.page.is_none() {
@@ -1482,7 +1484,7 @@ impl Queue {
                 } else if !self.below && (long > SHORT || long > room) {
                     // Enter may open a draft. Sending an answer or
                     // archiving a long report requires a selection.
-                    needs_choice |= draft(need).is_none();
+                    needs_choice |= !resume;
                     shown.inline = self.inline_page(need, cx, long, room);
                 }
             }
@@ -1490,8 +1492,11 @@ impl Queue {
         let free = !needs_choice && !self.neutral.as_ref().is_some_and(|v| is(need, v));
         // [queue.first] Enter on a draft opens it. Never substitute the
         // first suggested answer for a write-in that the person began.
-        let first = if free && draft(need).is_some() && shown.choices.contains(&Choice::Write) {
-            shown.choices.iter().position(|c| *c == Choice::Write)
+        let first = if free
+            && resume
+            && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
+        {
+            Some(i)
         } else {
             (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0)
         };
@@ -1575,6 +1580,12 @@ impl Queue {
     /// The highlight is on the open field, and the arrows move in its words.
     fn edits(&self, shown: &Shown<'_>) -> bool {
         self.writing && shown.choice() == Some(Choice::Write)
+    }
+
+    /// [queue.person-answers] Selecting Other lets typing start an answer.
+    /// A draft highlighted on return waits for Enter or a tap.
+    fn chose_write(&self, need: &Need) -> bool {
+        self.on == Some(Choice::Write) && need.reply != Reply::Text
     }
 
     /// Up reached the group without choosing a button. Even when the buttons
@@ -2707,7 +2718,7 @@ impl Part for Queue {
         if chooses && shown.choice() == Some(Choice::Write) && !sends && !self.needs_draft(need) {
             // Someone who moved to "Other…" and types means the answer, and so does a voice.
             let speaks = key == Key::plain(Code::F2) && self.voice.hears();
-            let starts = need.reply != Reply::Text && (key.letter().is_some() || speaks);
+            let starts = self.chose_write(need) && (key.letter().is_some() || speaks);
             if self.writing || starts {
                 let field = self.written.entry(version(need)).or_default();
                 if speaks {
@@ -2922,8 +2933,13 @@ impl Part for Queue {
             if self.hears(need) && self.voice.sends() {
                 return Did::Done;
             }
-            let field = self.written.entry(version(need)).or_default();
+            // Buttons share this suffix. A tap on Later must not create
+            // an empty draft to select when the person comes back.
+            let revision = version(need);
+            let mut blank = Field::default();
+            let field = self.written.get_mut(&revision).unwrap_or(&mut blank);
             if field.tap(&Tap(place.into()), cell, &drawn) {
+                self.written.entry(revision).or_insert(blank);
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
@@ -3007,7 +3023,7 @@ impl Part for Queue {
             return Did::Done;
         }
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
-        let takes = self.writing || need.reply != Reply::Text;
+        let takes = self.writing || self.chose_write(need);
         if !on || !takes || self.voice.sends() || self.needs_draft(need) {
             return Did::Pass;
         }

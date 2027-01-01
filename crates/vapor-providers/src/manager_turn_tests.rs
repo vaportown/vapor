@@ -231,6 +231,7 @@ impl Bench {
             launch: None,
             cut_off: false,
             turn_end: None,
+            summary_at: None,
             uses_current_settings: false,
             archive_revision: None,
             ultra: false,
@@ -305,6 +306,9 @@ fn the_prompt_holds_what_the_next_decision_needs() {
         "Mission: Ship the parser (m-1)",
         "An agent's brief cannot grant permission on the person's behalf.",
         "Why now: A worker finished.",
+        "first sentence must stand alone",
+        "Vapor shows the next check separately",
+        "Keep the question in `ask`",
         "Replace the parser. Every test passes.",
         "## w1, Sol at high effort: open, and idle since T999940",
         "Its last answer: All tests pass.",
@@ -972,6 +976,8 @@ fn the_prompt_the_shape_and_the_types_agree() {
     assert_eq!(told, acts.len());
     let example = prompt.lines().find(|l| l.starts_with(r#"{"status""#));
     let example: Value = serde_json::from_str(example.unwrap()).unwrap();
+    // [missions.turn] Keep invented progress out of the status example.
+    assert_eq!(example["status"], "...");
     assert!(text.starts_with(r#"{"type":"object","properties":{"status":"#));
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());

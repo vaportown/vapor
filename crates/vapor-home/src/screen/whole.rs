@@ -374,26 +374,106 @@ fn the_first_live_frame_already_has_the_final_scrollbar() {
     assert_eq!(screen.frame().thumbs, first);
 }
 
-// [screen.guard] [screen.rows] Dropping an unseen update on the first
-// request used to leave the scrollbar at the old height.
-#[test]
-fn dropping_an_offscreen_update_keeps_the_scrollbar_in_step() {
-    let here = Here {
+fn no_clients(startup: Startup) -> Here {
+    Here {
         rex: Rex::Connected,
-        startup: Startup::Manual,
+        startup,
         login: false,
         clients: vec![
             (Client::Claude, Found::NotInstalled),
             (Client::Codex, Found::NotInstalled),
             (Client::Antigravity, Found::NotInstalled),
         ],
-    };
+    }
+}
+
+// [screen.guard] [screen.rows] Dropping an unseen update on the first
+// request used to leave the scrollbar at the old height.
+#[test]
+fn dropping_an_offscreen_update_keeps_the_scrollbar_in_step() {
+    let here = no_clients(Startup::Manual);
     let day = Day {
         home: 0,
         words: vec![(1, 1), (1, 1), (5, 1), (0, 1), (0, 1)],
         counts: [7, 4, 6, 0],
     };
     walk(1, Just((here, day, vec![Act::Wait(0)], false)));
+}
+
+// [screen.rows] A folded group can be the only card left in a narrow
+// grid before the next update fills it with sessions.
+#[test]
+fn the_first_draw_after_a_resize_measures_the_visible_cards() {
+    let here = no_clients(Startup::Manual);
+    let first = Day {
+        home: 0,
+        words: vec![(0, 1); 3],
+        counts: [0; 4],
+    };
+    let next = Day {
+        home: 0,
+        words: vec![(2, 18), (5, 1)],
+        counts: [12, 2, 4, 7],
+    };
+    let acts = vec![Act::Resize(69, 43), Act::Day(next)];
+    walk(1, Just((here, first, acts, false)));
+}
+
+// [screen.rows] Moving the selection after scrolling must leave the
+// visible cards and their scrollbar in agreement on the first draw.
+#[test]
+fn selecting_after_a_wheel_scroll_keeps_the_scrollbar_in_step() {
+    let first = Day {
+        home: 0,
+        words: vec![(1, 21)],
+        counts: [0; 4],
+    };
+    let next = Day {
+        home: 0,
+        words: vec![],
+        counts: [7, 0, 1, 0],
+    };
+    let acts = vec![
+        Act::Resize(110, 14),
+        Act::Day(next),
+        Act::Wheel(3, 56, 0),
+        Act::Key(Key::plain(Code::Tab)),
+        Act::Key(Key {
+            shift: true,
+            ..Key::plain(Code::Down)
+        }),
+        // Also cross the end of the list, then return to the top.
+        Act::Wheel(9, 56, 0),
+        Act::Wheel(9, 56, 0),
+        Act::Wheel(-9, 56, 0),
+        Act::Wheel(-9, 56, 0),
+    ];
+    walk(
+        1,
+        Just((no_clients(Startup::Automatic), first, acts, false)),
+    );
+}
+
+// [screen.rows] [queue.changed] Expanding a scrolled reader can put
+// the question back in view. Review must move with it on the first frame.
+#[test]
+fn a_taller_session_reader_brings_review_back_to_the_question() {
+    let day = Day {
+        home: 0,
+        words: vec![],
+        counts: [3, 2, 0, 0],
+    };
+    let acts = vec![
+        Act::Resize(120, 3),
+        Act::Wait(400),
+        Act::Tap(56, 1),
+        Act::Key(Key {
+            alt: true,
+            ..Key::plain(Code::Down)
+        }),
+        Act::Resize(25, 27),
+    ];
+    walk(1, Just((no_clients(Startup::Automatic), day, acts, false)));
 }
 
 /// Now and then the few days above miss something, and somebody else finds it.
@@ -1784,8 +1864,8 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
 
 // [screen.widths]
 #[test]
-fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
-    for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
+fn one_heading_spans_the_tiles_and_search_takes_space_only_while_open() {
+    for (cols, rows, heading) in [(360, 93, 3), (219, 60, 3), (219, 24, 1)] {
         let mut screen = opened(sample::busy(), true, cols, rows);
         for finds in [false, true] {
             if finds {
@@ -1795,14 +1875,19 @@ fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
                 };
                 screen.input(Input::Key(find), 1_000);
             }
+            let top = heading + u16::from(finds && heading == 1);
             let rows = screen.frame().rows.iter();
             let rows = rows.filter(|row| row.region == Region::Tiles);
             let (above, tiles): (Vec<&Row>, Vec<&Row>) = rows.partition(|row| row.y < top);
             let from = tiles.iter().map(|row| row.margins.across().start).min();
             let end = tiles.iter().map(|row| row.margins.across().end).max();
             let above = above.into_iter();
-            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.y + 1 < top);
-            assert_eq!(head.len(), usize::from(top - 1), "{cols} columns");
+            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.key == HEAD);
+            assert_eq!(
+                head.len(),
+                usize::from(top) - usize::from(finds),
+                "{cols} columns"
+            );
             for row in &head {
                 assert_eq!(row.margins.across(), from.unwrap()..end.unwrap());
             }
