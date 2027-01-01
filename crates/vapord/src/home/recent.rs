@@ -472,14 +472,59 @@ impl Eyes {
     }
 }
 
-/// OpenCode has no saved chapter summaries. Only use the latest reply
-/// from its own database. A new unanswered request hides the last reply.
-pub(super) fn opencode_answer(state: &DaemonState, id: &str, expanded: bool) -> Option<String> {
-    use vapor_proto::home::MomentKind;
-    let place = Place::at(state, id)?;
-    let last = opencode::latest(&state.effective_home_dir(), &place, expanded)?;
-    (matches!(last.kind, MomentKind::Said | MomentKind::Update) && place.current(state, id))
-        .then_some(last.text)
+/// One held pane request. Keep the file position through unrelated Home
+/// changes and drop the record with the request.
+#[derive(Default)]
+pub(super) struct PaneAnswer(Option<(Place, Record)>);
+
+impl PaneAnswer {
+    /// [sessions.live] Only the current conversation's last public reply can
+    /// stand in for a missing summary. Never search past an unanswered request.
+    pub(super) fn read(&mut self, state: &DaemonState, id: &str, expanded: bool) -> Option<Moment> {
+        use vapor_proto::home::MomentKind;
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(place, _)| !place.current(state, id))
+        {
+            self.0 = None;
+        }
+        if self.0.is_none() {
+            let place = Place::at(state, id)?;
+            if place.opencode.is_some() {
+                let last = opencode::latest(&state.effective_home_dir(), &place, expanded)?;
+                return (matches!(last.kind, MomentKind::Said | MomentKind::Update)
+                    && !last.open
+                    && !last.text.trim().is_empty()
+                    && place.current(state, id))
+                .then_some(last);
+            }
+            let record = place.find(state)?;
+            self.0 = Some((
+                place,
+                if expanded {
+                    record.for_detail()
+                } else {
+                    record
+                },
+            ));
+        }
+        let (place, record) = self.0.as_mut()?;
+        record.follow_rollout(|| place.find(state));
+        if record.read(false).is_err() {
+            self.0 = None;
+            return None;
+        }
+        if record.doing().is_some_and(|run| run.ended.is_none()) || record.beside() > 0 {
+            return None;
+        }
+        let last = record.moments().pop()?;
+        (last.kind == MomentKind::Said
+            && !last.open
+            && !last.text.trim().is_empty()
+            && place.current(state, id))
+        .then_some(last)
+    }
 }
 
 /// The local companion reads one bounded transcript without leaving a screen open.

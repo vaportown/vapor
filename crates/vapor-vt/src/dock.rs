@@ -34,6 +34,10 @@ pub struct Dock {
     /// The terminal's rows and columns.
     size: (u16, u16),
     kept: Option<Kept>,
+    /// Kitty images survive some text erases. The wrapper owns one image
+    /// and the client can own any number of others on the same screen.
+    icon: Option<u32>,
+    shown_icon: Option<u32>,
     /// The first row with a line of these, on the main and on the alternate screen, or
     /// [`BELOW`]. A screen out of sight shows its old ones until the client goes back to it.
     drawn: [Option<u16>; 2],
@@ -177,6 +181,28 @@ fn put(out: &mut Vec<u8>, text: std::fmt::Arguments<'_>) {
 }
 
 impl Dock {
+    /// Identify the image in the next set of rows. No terminal command
+    /// goes out until it is safe to replace the text as well.
+    pub fn icon(&mut self, id: Option<u32>) {
+        self.icon = id.filter(|n| *n != 0);
+    }
+
+    pub fn shown_icon(&self) -> Option<u32> {
+        self.shown_icon
+    }
+
+    pub fn remove_icon(out: &mut Vec<u8>, id: u32) {
+        if id != 0 {
+            put(out, format_args!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\"));
+        }
+    }
+
+    fn clear_icon(&mut self, out: &mut Vec<u8>) {
+        if let Some(id) = self.shown_icon.take() {
+            Self::remove_icon(out, id);
+        }
+    }
+
     /// How many rows the client doesn't get.
     #[must_use]
     pub fn rows(&self) -> u16 {
@@ -286,6 +312,7 @@ impl Dock {
     /// The terminal has had another size, with this many rows and columns, and has moved the kept
     /// ones, also if it has its old size again. Of several sizes since then, this is the lowest.
     pub fn moved(&mut self, size: (u16, u16), below: u16, out: &mut Vec<u8>) {
+        self.clear_icon(out);
         let old = std::mem::replace(&mut self.size, size);
         // The client may not draw its picture again. So only the old lines go.
         let screen = usize::from(self.client.alternate);
@@ -390,6 +417,9 @@ impl Dock {
     /// Puts back what the client has undone, and what the screen lacks that it went to. Only
     /// while the client lends its cursor.
     fn mend(&mut self, out: &mut Vec<u8>) {
+        if self.room_due.is_some() || self.lines_due && !self.client.link {
+            self.clear_icon(out);
+        }
         let (all, first) = (self.size.0, self.last() + 1);
         let drawn = &mut self.drawn[usize::from(self.client.alternate)];
         if let Some(below) = self.room_due.take() {
@@ -423,6 +453,7 @@ impl Dock {
             for (row, line) in (first..).zip(&kept.lines) {
                 put(out, format_args!("\x1b[{row};1H\x1b[0m\x1b[2K{line}"));
             }
+            self.shown_icon = self.icon;
             self.drawn[usize::from(self.client.alternate)] = Some(first);
             self.blank[usize::from(self.client.alternate)] = false;
             self.drew = true;
@@ -660,6 +691,7 @@ impl Dock {
     /// Takes the lines off the screen that the client is about to leave. Nobody can say where
     /// they stand there once the terminal gets another size.
     fn leave(&mut self, out: &mut Vec<u8>) {
+        self.clear_icon(out);
         let screen = usize::from(self.client.alternate);
         if self.kept.is_some()
             && !self.client.saved[screen]
@@ -1041,6 +1073,41 @@ mod tests {
             screen.feed(b"\x1b[10;1Hend\n");
             assert_eq!(screen.visible_lines()[8], "end", "{begun:?}");
         }
+    }
+
+    // [sessions.live] [terminal.safe] The client can have its own pictures.
+    // Clear only the wrapper's, also when leaving the alternate screen.
+    #[test]
+    fn the_dock_removes_its_own_icon_with_its_rows() {
+        let mut dock = Dock::default();
+        let mut out = Vec::new();
+        let lines = vec!["icon".to_owned()];
+        let clear = "\x1b_Ga=d,d=I,i=1234,q=2\x1b\\";
+        dock.icon(Some(1234));
+        dock.keep((24, 80), 0, &lines, false, &mut out);
+        assert_eq!(dock.shown_icon(), Some(1234));
+        out.clear();
+        dock.draw(&lines, false, &mut out);
+        assert!(out.is_empty());
+        for control in ["\x1b[?1049h", "\x1b[?1049l"] {
+            out.clear();
+            dock.pass(control.as_bytes(), &mut out);
+            let text = std::str::from_utf8(&out).unwrap();
+            assert!(text.contains(clear) && text.contains(control));
+            assert!(!text.contains("d=A"));
+        }
+        out.clear();
+        dock.moved((24, 60), 0, &mut out);
+        assert!(out.starts_with(clear.as_bytes()));
+        dock.keep((24, 60), 0, &lines, false, &mut out);
+        out.clear();
+        dock.icon(None);
+        dock.draw(&["text".into()], false, &mut out);
+        assert!(out.starts_with(clear.as_bytes()));
+        assert_eq!(dock.shown_icon(), None);
+        out.clear();
+        dock.keep((24, 60), 0, &[], false, &mut out);
+        assert!(!out.windows(3).any(|w| w == b"\x1b_G"));
     }
 
     /// The terminal of a client that has drawn seven rows, with its cursor in the last one.

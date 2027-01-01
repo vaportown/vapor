@@ -10,13 +10,13 @@ use super::{
 };
 use crate::{
     doing, fit, markdown, missions, tiles,
-    view::{CellWidth, Code, cut, flow},
+    view::{CellWidth, Code, cut},
     work,
 };
 use vapor_core::usage_outlook::when;
 use vapor_proto::{
     below::Details,
-    home::{Live, LogKind, Mission, Role, Session, SessionState},
+    home::{Live, LogKind, Mission, Role, SessionState},
 };
 
 const OPEN: &str = "details.open";
@@ -252,14 +252,9 @@ impl Panel {
     }
 
     pub fn tick(&mut self) {
-        // Relative times in the details and the next mission check change by the minute.
+        // The same relative age appears on the card in Home.
         self.document = None;
-        self.dirty |= self.open
-            || self.data.as_ref().is_some_and(|d| {
-                self.height >= 3 && d.mission.is_some()
-                    || self.height >= 2
-                        && matches!(d.session.state, SessionState::WaitingForUsage { .. })
-            });
+        self.dirty |= self.height > 0;
     }
 
     fn scroll(&mut self, by: isize) {
@@ -359,26 +354,33 @@ impl Panel {
     }
 }
 
-fn state(state: SessionState) -> (Tone, &'static str, &'static str) {
+fn state(state: SessionState) -> (Tone, &'static str) {
     match state {
-        SessionState::Working => (Tone::Good, "●", "Working"),
-        SessionState::Done => (Tone::Dim, "○", "Idle"),
-        SessionState::NeedsYou => (Tone::NeedsYou, "!", "Needs you"),
-        SessionState::WaitingForUsage { .. } => (Tone::Caution, "%", "Waiting for usage"),
-        SessionState::Closed => (Tone::Dim, "○", "Closed"),
+        SessionState::Working => (Tone::Good, "Working"),
+        SessionState::Done => (Tone::Dim, "Idle"),
+        SessionState::NeedsYou => (Tone::NeedsYou, "Needs you"),
+        SessionState::WaitingForUsage { .. } => (Tone::Caution, "Waiting for usage"),
+        SessionState::Closed => (Tone::Dim, "Closed"),
     }
 }
 
-fn status(session: &Session) -> &'static str {
+fn status(data: &Details) -> &'static str {
+    let session = &data.session;
     if session.id.is_empty() {
         return "Open";
     }
-    if let SessionState::Done = session.state
-        && let Some(end) = session.turn_end
-    {
-        return end.label();
+    if session.state == SessionState::Done {
+        if session.finished() {
+            return "Done";
+        }
+        if let Some(end) = session.turn_end {
+            return end.label();
+        }
+        if data.answered {
+            return "Turn done";
+        }
     }
-    state(session.state).2
+    state(session.state).1
 }
 
 fn mission_status(mission: &Mission, cx: &Cx) -> String {
@@ -393,88 +395,108 @@ fn mission_status(mission: &Mission, cx: &Cx) -> String {
 
 fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     let s = &data.session;
-    let (tone, sign, _) = state(s.state);
-    let label = status(s);
-    let title = if s.role == Some(Role::Chat) {
-        data.mission.as_ref().map_or(&s.title, |m| &m.title)
-    } else {
-        &s.title
+    let sign = tiles::sign_with(s, home, &data.live);
+    let tone = match sign {
+        Piece::Text {
+            tone: Tone::Spin(_),
+            ..
+        } => Tone::Working,
+        Piece::Text { tone, .. } => tone,
+        _ => Tone::Text,
     };
-    let hint = if cx.width < 36 { 4 } else { 12 };
-    let least = usize::from(Head::room(cx.width).saturating_sub(hint));
-    let mut left = vec![
-        Token::new(tone, label).or(3, ""),
-        Token::title(Tone::Title, title, title.width().min(least)),
+    let label = status(data);
+    let chat = data.mission.as_ref().filter(|_| s.role == Some(Role::Chat));
+    let title = chat.map_or(&s.title, |m| &m.title);
+    let waiting =
+        matches!(s.state, SessionState::WaitingForUsage { .. }).then(|| tiles::doing(s, home, cx));
+    let change = doing::changing_in(&data.live, home);
+    let activity = data.live.iter().find_map(|item| match item {
+        Live::Doing(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let words = [
+        waiting.as_deref(),
+        change.as_deref(),
+        chat.map(|m| m.status.as_str()),
+        Some(s.summary.as_str()),
+        data.chapters.first().map(|c| c.summary.as_str()),
+        activity,
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|t| {
+        !t.is_empty() && *t != title.trim() && *t != label && Some(*t) != s.branch.as_deref()
+    });
+    // A question or a short split leaves just one row. Keep the latest
+    // work there, with the full title one click away.
+    let compact = words.filter(|_| rows < 14).map(markdown::plain);
+    let name = compact.as_deref().unwrap_or(title);
+    // Preserve more of the title as soon as the project, client and F6
+    // can stay beside it. Age and the long form of F6 give way first.
+    let minimum = usize::from(cx.width.saturating_sub(30)).max(10);
+    let left = vec![
+        Token::new(tone, label).or(4, ""),
+        Token::title(Tone::Text, name, name.width().min(minimum)),
     ];
+    let mut right = Vec::new();
     if let Some(project) = s.project().or_else(|| s.folder_name()) {
-        left.push(Token::new(Tone::Dim, project).or(1, ""));
+        let (color, badge) = tiles::project(project, 12);
+        right.push(Token::new(color, badge).or(6, ""));
     }
-    let model = tiles::model_label(s, home, true);
-    left.push(Token::new(Tone::Dim, model).or(2, ""));
-    let right = vec![Token::new(Tone::Text, "F6 Details").or(4, "F6")];
-    let mut lines = Head::about(Piece::new(tone, sign), left)
+    right.push(tiles::client_badge(s.client, cx).gap(" ").or(5, ""));
+    if !s.id.is_empty() && s.updated > 0 && s.turn_end.is_none() && !s.finished() {
+        let (tone, age) = tiles::updated(s, &data.live, cx);
+        right.push(Token::new(tone, age).gap(" ").or(1, ""));
+    }
+    right.push(Token::new(Tone::Text, "F6 Details").or(2, "F6"));
+    let mut lines = Head::about(sign, left)
         .right(right)
         .tap(OPEN)
         .rows(cx.width, false, false);
-    let width = usize::from(cx.width.saturating_sub(2));
-    let mut row = |words: String| {
-        lines.push(Line {
-            indent: 2,
-            tap: Some(Tap(OPEN.into())),
-            ..Line::new(OPEN, vec![Piece::new(Tone::Text, words)])
-        });
+    let width = cx.width.saturating_sub(2);
+    let mut row = |mut line: Line| {
+        line.indent = 2;
+        line.tap = Some(Tap(OPEN.into()));
+        // A preview opens this reader. No link or command inside it
+        // can replace the click target for part of the row.
+        for piece in &mut line.left {
+            if let Piece::Text { tap, .. } = piece {
+                *tap = None;
+            }
+        }
+        lines.push(line);
     };
     if rows >= 14 {
-        let latest = data.chapters.first().map(|c| c.summary.as_str());
-        let doing = data.live.iter().find_map(|l| match l {
-            Live::Doing(text) => Some(text.as_str()),
-            _ => None,
-        });
-        let progress = data
-            .mission
-            .as_ref()
-            .filter(|_| s.role == Some(Role::Chat))
-            .map(|m| m.status.as_str());
-        let waiting = matches!(s.state, SessionState::WaitingForUsage { .. })
-            .then(|| tiles::doing(s, home, cx));
-        let words = [
-            waiting.as_deref(),
-            progress,
-            Some(s.summary.as_str()),
-            latest,
-            doing,
-            s.branch.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|t| !t.trim().is_empty() && *t != title)
-        .unwrap_or(&s.folder);
-        let text = markdown::plain(words)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if rows >= 30 && text.width() > width {
-            let wrapped = flow(&text, width, 0);
-            row(wrapped[0].0.clone());
-            let rest = text
-                .strip_prefix(&wrapped[0].0)
-                .unwrap_or(&text)
-                .trim_start();
-            row(cut(rest, width));
-        } else {
-            row(cut(&text, width));
+        let show_activity = (rows >= 30 || words.is_none() || words == activity)
+            && change.is_none()
+            && !data.live.is_empty();
+        let live = show_activity
+            .then(|| doing::above_in(s, &data.live, home, width))
+            .flatten();
+        let most = if rows >= 30 && live.is_none() { 2 } else { 1 };
+        if let Some(text) = words.filter(|_| live.is_none() || words != activity) {
+            for line in markdown::preview(text, width.into(), most, Tone::Text) {
+                row(line);
+            }
+        }
+        if let Some(line) = live {
+            row(line);
         }
     }
     if rows >= 24
         && let Some(m) = &data.mission
     {
         let status = mission_status(m, cx);
-        let words = if s.role == Some(Role::Chat) {
+        let words = if chat.is_some() {
             format!("Mission chat · {status}")
         } else {
             format!("Worker · {status} · {}", m.title)
         };
-        row(cut(&words, width));
+        row(Line::new(
+            OPEN,
+            vec![Piece::new(Tone::Text, cut(&words, width.into()))],
+        ));
     }
     lines
 }
@@ -533,7 +555,7 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
             let s = &data.session;
             add(&mut lines, Tone::Title, &s.title);
             let model = tiles::model_label(s, home, true);
-            let mut facts = vec![status(s), s.client.name()];
+            let mut facts = vec![status(data), s.client.name()];
             if model != s.client.name() {
                 facts.push(&model);
             }
@@ -664,7 +686,7 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
         Page::Team => {
             for member in &data.members {
                 let who = if member.chat { "Chat" } else { "Worker" };
-                let (tone, _, state) = state(member.state);
+                let (tone, state) = state(member.state);
                 add(
                     &mut lines,
                     tone,

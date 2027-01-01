@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch};
 use vapor_home::keys::{Input, Parser};
 use vapor_home::queue::below::{Below, CHORD, DETAILS};
-use vapor_home::theme::Depth;
+use vapor_home::theme::{Colors, Depth, Rgb};
 use vapor_home::view::{Code, Key};
 use vapor_proto::below::{Asks, Details};
 use vapor_proto::home::{HomeReply, HomeRequest};
@@ -65,12 +65,16 @@ pub(crate) struct Card {
     /// Zero for the empty one that a session starts with.
     pub(crate) version: u64,
     pub(crate) lines: Vec<String>,
+    pub(crate) icon: Option<u32>,
     /// The person's keys go here, and not to the client.
     pub(crate) keys: bool,
 }
 
 struct State {
     card: Below,
+    icon: Option<u32>,
+    ink: Option<Rgb>,
+    paper: Option<Rgb>,
     /// Rises with each change that can show in a row.
     version: u64,
     now: u64,
@@ -102,11 +106,31 @@ enum Side {
 
 impl Default for Rows {
     fn default() -> Self {
+        let var = |name| std::env::var(name).unwrap_or_default();
+        let direct = var("TMUX").is_empty() && var("STY").is_empty();
+        let pictures = direct
+            && (matches!(var("TERM_PROGRAM").as_str(), "rex" | "kitty")
+                || var("TERM") == "xterm-kitty");
+        Self::terminal(Depth::from_env(), pictures)
+    }
+}
+
+impl Rows {
+    fn terminal(depth: Depth, pictures: bool) -> Self {
         let offset = vapor_os::terminal::utc_offset(vapor_os::time::now_secs());
         let (requests, asked) = mpsc::unbounded_channel();
+        // The client shares this terminal. Keep away from its small image
+        // numbers and remove only the one image this wrapper puts there.
+        let icon = (pictures && depth == Depth::Full)
+            .then(|| 0x5600_0000 | (std::process::id() & 0x00ff_ffff));
+        let mut card = Below::new(depth, offset.unwrap_or(0));
+        card.terminal(None, icon);
         Self(Arc::new(Shared {
             state: Mutex::new(State {
-                card: Below::new(Depth::from_env(), offset.unwrap_or(0)),
+                card,
+                icon,
+                ink: None,
+                paper: None,
                 version: 0,
                 now: 0,
                 size: (0, 0),
@@ -212,10 +236,14 @@ impl Rows {
     /// What has to stand below the client, unless that is still this version.
     pub(crate) fn card(&self, has: u64) -> Option<Card> {
         let state = self.state();
-        (has != state.version).then(|| Card {
-            version: state.version,
-            lines: state.card.print(),
-            keys: state.card.here(),
+        (has != state.version).then(|| {
+            let (lines, icon) = state.card.render();
+            Card {
+                version: state.version,
+                lines,
+                icon,
+                keys: state.card.here(),
+            }
         })
     }
 
@@ -387,10 +415,29 @@ impl State {
         came.is_some()
     }
 
-    /// The client gets this part. All that matters here is where a paste begins and ends, and how
-    /// large a cell is.
+    /// The client gets this part. Observe paste boundaries, cell size and
+    /// colors without requesting any new reports.
     fn passes(&mut self, part: &[u8], ms: u64) {
         self.cell = read_cell(part).or(self.cell);
+        // Listen to the client's own OSC reports without taking a byte
+        // from it or interpreting pasted text as a change of theme.
+        if self.paste.is_none()
+            && part.len() <= 64
+            && (part.starts_with(b"\x1b]10;") || part.starts_with(b"\x1b]11;"))
+        {
+            let mut reports = Vec::new();
+            Parser::default().feed(part, &mut reports);
+            match reports.as_slice() {
+                [Input::Ink(ink)] => self.ink = Some(*ink),
+                [Input::Paper(paper)] => self.paper = Some(*paper),
+                _ => {}
+            }
+            if let (Some(ink), Some(paper)) = (self.ink, self.paper)
+                && self.card.terminal(Some(Colors { ink, paper }), self.icon)
+            {
+                self.version += 1;
+            }
+        }
         self.paste = match part {
             PASTE_START => Some(ms),
             PASTE_END => None,
