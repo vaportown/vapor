@@ -1275,6 +1275,41 @@ mod tests {
             .join("\n")
     }
 
+    // [missions.wait] [sessions.count]
+    #[test]
+    fn a_worker_waiting_for_usage_is_grouped_with_work_but_described_as_waiting() {
+        use vapor_proto::home::{Role, SessionState};
+        let (mut screen, _) = open();
+        let home = &mut screen.home;
+        home.missions.truncate(1);
+        let row = &mut home.sessions[0];
+        let mission = &mut home.missions[0];
+        row.title = "Check links".into();
+        row.role = Some(Role::Worker);
+        row.mission = Some(mission.id.clone());
+        mission.workers = vec![row.id.clone()];
+        for until in [
+            None,
+            Some(sample::NOW - 1),
+            Some(sample::NOW),
+            Some(sample::NOW + 600),
+        ] {
+            screen.home.sessions[0].state = SessionState::WaitingForUsage { until };
+            assert_eq!(screen.home.sessions[0].section(), SessionSection::Working);
+            for online in [false, true] {
+                let page = page_text(&screen, 4, online);
+                assert!(page.contains("Check links  ·  Waiting for usage"), "{page}");
+                assert!(!page.contains("Check links  ·  Working"));
+            }
+        }
+        screen.home.sessions[0].state = SessionState::Working;
+        assert!(page_text(&screen, 4, true).contains("Check links  ·  Working"));
+        screen.home.sessions[0].mission = Some("another".into());
+        let page = page_text(&screen, 4, true);
+        assert!(page.contains("Worker details unavailable"));
+        assert!(!page.contains("Check links"));
+    }
+
     // [missions.wait] [missions.stop] [screen.guard]
     #[test]
     fn a_mission_shows_its_workers_and_only_a_check_it_can_still_make() {
@@ -1285,6 +1320,8 @@ mod tests {
         let row = home.sessions.first_mut().unwrap();
         row.title = "Fix the layout".into();
         let mission = &mut home.missions[0];
+        row.role = Some(vapor_proto::home::Role::Worker);
+        row.mission = Some(mission.id.clone());
         mission.workers = vec![row.id.clone(), "missing-private-identifier".into()];
         mission.waiting = vec!["Waiting on the layout".into()];
         mission.next_check = Some(sample::NOW + 3600);

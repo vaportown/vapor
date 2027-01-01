@@ -8,7 +8,8 @@ use super::{Route, Screen};
 use serde::Serialize;
 use vapor_core::presentation;
 use vapor_proto::home::{
-    ClientUse, LoginState, Mission, MissionState, Outlook, ReportPause, Secs, WakeMode,
+    ClientUse, Home, LoginState, Mission, MissionState, Outlook, ReportPause, Role, Secs, Session,
+    SessionState, WakeMode,
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -55,6 +56,21 @@ pub(super) fn mission_title(mission: &Mission, now: Secs) -> Option<String> {
         MissionState::Archived => return None,
     };
     Some(format!("{}  ·  {state}", mission.title))
+}
+
+fn member<'a>(home: &'a Home, mission: &Mission, id: &str) -> Option<&'a Session> {
+    home.session(id).filter(|s| {
+        s.role == Some(Role::Worker) && s.mission.as_deref() == Some(mission.id.as_str())
+    })
+}
+
+// The list groups a usage wait with active work. The worker itself is waiting.
+fn worker_status(session: &Session) -> &'static str {
+    if matches!(session.state, SessionState::WaitingForUsage { .. }) {
+        "Waiting for usage"
+    } else {
+        super::SECTIONS[usize::from(super::section(session))]
+    }
 }
 
 const NAMES: [&str; 8] = [
@@ -184,8 +200,8 @@ impl Screen {
                     if !mission.workers.is_empty() {
                         lines.push(format!("Workers  ·  {}", mission.workers.len()));
                         for worker in &mission.workers {
-                            if let Some(row) = home.session(worker) {
-                                let status = super::SECTIONS[usize::from(super::section(row))];
+                            if let Some(row) = member(home, mission, worker) {
+                                let status = worker_status(row);
                                 lines.push(format!("{}  ·  {status}", row.title));
                             } else {
                                 lines.push("Worker details unavailable".into());
