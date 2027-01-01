@@ -88,7 +88,10 @@ AGY = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{versio
 AGY_NEWEST = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
 PARSER = {"question": "Which parser should stay?", "header": "Parser", "multiSelect": False,
           "options": [{"label": "Old", "description": "Use the old one"}, {"label": "New", "description": "Use the new one"}]}
-CODEX_ANSWERS = " | Old | New | None of the above  Optionally, add details in notes (tab)"
+# Even at 120 columns, the words that tell these choices apart wrap.
+CODEX_OPTIONS = tuple(f"Keep the current version of the file for the next release on the development {place}"
+                      for place in ("server", "client"))
+CODEX_ANSWERS = " | " + " | ".join(CODEX_OPTIONS) + " | None of the above"
 CLAUDE_ASK = "vapor-vt/src/claude_question.rs"
 AGY_QUESTIONS = runpy.run_path(str(HERE / "test-agy-questions.py"))
 CLIENTS = {
@@ -123,7 +126,7 @@ CLIENTS = {
         [("Sign in with ChatGPT", "")],
         {"a numbered question": Dialog("Ask me", ("request_user_input", {"questions": [
             dict(id=f"q{i}", header="Scope", question=q,
-                 options=[dict(label=label, description="") for label in ("Old", "New")])
+                 options=[dict(label=label, description="Keep this copy.") for label in CODEX_OPTIONS])
             for i, q in enumerate(("Question about input/output?", "Which lexer should stay?"))]}),
             "question Question about input/output?" + CODEX_ANSWERS,
             "vapor-vt/src/question.rs", ("\x1b[C", "question Which lexer should stay?" + CODEX_ANSWERS)),

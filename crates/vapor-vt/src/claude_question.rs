@@ -21,7 +21,7 @@
 //! the client sends that draft along with any other choice. On a page of tabs or checkboxes
 //! only the prompt is public. The person finishes the form in Claude Code.
 
-use crate::question::{Control, Kind, MAX_BYTES, MAX_ROWS, Question, Submit, safe};
+use crate::question::{Control, Kind, MAX_BYTES, MAX_ROWS, Question, Submit, repeats_button, safe};
 use crate::rows::{
     above_title_rule, contains_ci, eq_norm_hint_rows, eq_norm_words, hint_clauses, is_blank,
     split_once_hint_sep, strip_prefix_norm_words, text_width,
@@ -201,8 +201,13 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<Question>
         original.push_str(&joined(option, &joints));
         let label = format!("{}{}", option[0], if goes_on { "…" } else { "" });
         // Nobody could tell which of two buttons with the same words is which.
-        if labels.contains(&label) {
-            return None;
+        if repeats_button(&labels, &label) {
+            original.truncate(prompt_end);
+            return Some(Question::preview(
+                Kind::Claude,
+                original,
+                question.join("\n"),
+            ));
         }
         labels.push(label);
     }

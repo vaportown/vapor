@@ -67,6 +67,9 @@ fn only_the_active_queue_can_supply_a_page_number() {
                 }
             }
             for part in [
+                "1  of 2",
+                "1 of  2",
+                "1 OF 2",
                 "2 of …",
                 "2 of 2…",
                 "2 of 1",
@@ -113,6 +116,8 @@ fn a_wrapped_position_cannot_make_a_short_list_look_complete() {
                 }
         );
         for position in [
+            "Option 3/4",
+            "OPTION 3/4",
             "option",
             "option 3/",
             "option 3/4",
@@ -701,6 +706,81 @@ fn only_the_visible_cursors_own_binding_can_be_offered() {
     assert!(read(&notes.replace("Add notes", "private note")).is_none());
 }
 
+// [queue.unsure] The last line of a paste can spell a complete hint.
+// The editor indents its continuation. Only the client's shortcut
+// starts at the same margin as the counter, without an intervening gap.
+#[test]
+fn an_editor_cannot_supply_the_first_line_of_the_shortcuts() {
+    for more in ["", "    2. Another line\n"] {
+        for gap in ["", "\n", "   \n"] {
+            for draft in [
+                "tab to add notes",
+                "tab  to add notes",
+                "tab to add no\n    tes",
+                "option 1/4 | tab to add notes",
+            ] {
+                let form = format!(
+                    "  Question 1/1 (1 unanswered)\n  Which target?\n\n  › 1. Private draft\n{more}    {draft}\n{gap}  enter to submit answer | esc to interrupt"
+                );
+                assert!(read(&form).is_none(), "exported a draft in {form:?}");
+                for cols in [40, 60, 80, 120] {
+                    let mut screen = VtScreen::new(24, cols, 0);
+                    screen.feed(form.replace('\n', "\r\n").as_bytes());
+                    let live = vapor_vt::question::read_live_question(
+                        ProviderKind::Codex,
+                        &screen,
+                        &screen.visible_lines(),
+                    );
+                    assert!(live.is_none(), "exported a draft in {form:?} at {cols}");
+                }
+            }
+        }
+    }
+    // A multiline paste can include its own matching counter and margin.
+    // The actual submit shortcut still starts to the left of that paste.
+    for first in [
+        "tab to add notes",
+        "tab to add no\n    tes",
+        "option 1/4 | tab to add notes",
+    ] {
+        let fake = format!(
+            "  Question 1/1 (1 unanswered)\n  Which build?\n  › Draft\n    Question 1/1 (1 unanswered)\n    Private?\n    › 1. Red\n      2. Blue\n    {first}\n  enter to submit answer | esc to interrupt"
+        );
+        assert!(read(&fake).is_none());
+        assert!(read(&fake.replace("  enter to submit", "  en\n  ter to submit")).is_none());
+    }
+    let narrow = TARGET.replace(" | ", "\n");
+    assert!(read(&narrow.replace("notes\nenter", "notes\n\nenter")).is_none());
+    assert!(read(&narrow.replace("  2. Phone\n", "")).is_none());
+}
+
+// [queue.first] [queue.unsure] Keep the asynchronous page, but do not
+// authorize a key when a hard wrap has cut one of the client's words.
+#[test]
+fn a_wrapped_queue_hint_can_identify_a_question_without_enabling_input() {
+    for (counter, navigation) in [
+        ("", "⇧→ main prompt"),
+        ("1 of 2\n", "⇧→ main prompt ⇧← next question"),
+        ("2 of 2\n", "⇧→ prev question"),
+        ("2 of 3\n", "⇧→ prev question ⇧← next question"),
+    ] {
+        let hint = format!("enter submit ⌃] skip {navigation}");
+        for (cut, _) in hint.char_indices().skip(1) {
+            let (left, right) = hint.split_at(cut);
+            let form = format!(
+                "1 of 2\nOld?\n\n• Queued follow-up inputs\n\n{counter}Which target?\n\n› 1. Alpha\n  2. Other\n{left}\n{right}"
+            );
+            let panel = read(&form).unwrap_or_else(|| panic!("lost {hint:?} at {cut}"));
+            assert!(vapor_vt::question::codex_prompt(&panel.original).starts_with("Which target?"));
+            let draft = read(&form.replace("2. Other", "2. Private draft")).unwrap();
+            assert!(!draft.original.contains("Private") && !draft.body.contains("Private"));
+            if left.ends_with(char::is_alphabetic) && right.starts_with(char::is_alphabetic) {
+                assert!(panel.control == Control::Preview && draft.control == Control::Preview);
+            }
+        }
+    }
+}
+
 #[test]
 fn numbered_drafts_are_never_options_or_part_of_the_preview() {
     let editor = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. private draft\nenter to submit answer | esc to interrupt";
@@ -1094,6 +1174,78 @@ fn expanded_forms_hide_history_and_free_text_at_wide_sizes() {
     assert!(q.control == Control::Recover(Recovery::Expand));
     assert!(!q.original.contains("directory"));
     assert!(!q.original.contains("reverse-i-search"));
+}
+
+// [queue.first] [queue.unsure] Codex wraps each of the two columns
+// independently. The rows of the description stay in the open form.
+#[test]
+fn numbered_buttons_keep_the_words_under_the_label() {
+    let options = "  › 1. Keep the current    Use the
+       version of the      selected
+       file on the server  version of
+                           the file.
+    2. Keep the current    Use the
+       version of the      selected
+       file on the client  version of
+                           the file.
+    3. None of the above   Optionally,
+                           add details
+                           in notes
+                           (tab)";
+    let form = format!(
+        "  Question 1/1 (1 unanswered)\n  Which target?\n\n{options}\n\n  tab to add notes\n  enter to submit answer\n  esc to interrupt"
+    );
+    let no_description = form
+        .replace("    Use the", "")
+        .replace("      selected", "")
+        .replace("  version of\n                           the file.", "");
+    for (text, names) in [
+        (&form, ["server", "client"]),
+        (&no_description, ["server", "client"]),
+        (
+            &form.replace("server", "サーバ").replace("client", "端末  "),
+            ["サーバ", "端末"],
+        ),
+    ] {
+        for at in [1, 2] {
+            let text = match at {
+                1 => text.clone(),
+                _ => text.replace("  › 1.", "    1.").replace("    2.", "  › 2."),
+            };
+            let mut screen = VtScreen::new(24, 40, 0);
+            screen.feed(text.replace('\n', "\r\n").as_bytes());
+            let panel = vapor_vt::question::read_live_question(
+                ProviderKind::Codex,
+                &screen,
+                &screen.visible_lines(),
+            )
+            .unwrap();
+            let Control::Choices { labels, selected } = panel.control else {
+                panic!("lost the choice at {at}");
+            };
+            assert_eq!(selected, at);
+            assert_eq!(
+                labels,
+                [
+                    format!("Keep the current version of the file on the {}", names[0]),
+                    format!("Keep the current version of the file on the {}", names[1]),
+                    "None of the above".to_owned(),
+                ]
+            );
+            assert!(panel.original.contains("Optionally,"));
+            assert!(panel.body.contains("add details"));
+        }
+    }
+    // Spaces in an option are not, by themselves, a column delimiter.
+    let literal = read(&TARGET.replace("Desktop", "Keep  both")).unwrap();
+    assert!(matches!(literal.control, Control::Choices {labels,..} if labels[0] == "Keep  both"));
+    // Equal choices cannot be distinguished even after reassembly.
+    let same = read(&form.replace("client", "server")).unwrap();
+    assert!(same.control == Control::Preview);
+    assert!(same.original.contains("Which target?"));
+    let menu =
+        "Which target?\n\n› 1. Keep\n  2. Keep\n  3. Other\nenter submit ⌃] skip ⇧→ main prompt";
+    assert!(read(menu).unwrap().control == Control::Preview);
 }
 
 // [queue.unsure] The first row alone can be identical for two labels.

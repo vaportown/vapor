@@ -65,6 +65,15 @@ fn valid(s: &str, lines: bool) -> bool {
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
 }
+// A wrap in Home can turn any gap between words into the same line break.
+fn distinct(labels: &[String]) -> bool {
+    labels.iter().enumerate().all(|(i, label)| {
+        labels[..i]
+            .iter()
+            .all(|other| other.split_whitespace().ne(label.split_whitespace()))
+    })
+}
+
 impl Form {
     pub fn valid(&self) -> bool {
         self.id > 0
@@ -78,8 +87,21 @@ impl Form {
                 _ => true,
             }
     }
+
+    /// [queue.unsure] An older wrapper can send identical first rows for
+    /// different choices. Keep the original offer for renewal checks, but
+    /// use the same controls to display and accept an answer.
+    pub fn controls(&self) -> &Input {
+        match &self.input {
+            Input::Choices(labels) | Input::WithOther(labels) if !distinct(labels) => {
+                &Input::InPane
+            }
+            input => input,
+        }
+    }
+
     pub fn accepts(&self, value: &Value) -> bool {
-        match (&self.input, value) {
+        match (self.controls(), value) {
             (Input::Choices(labels) | Input::WithOther(labels), Value::Choice(i)) => {
                 (1..=labels.len()).contains(i)
             }
@@ -123,8 +145,8 @@ impl Field {
             && self
                 .labels
                 .iter()
-                .enumerate()
-                .all(|(i, s)| s.len() <= 512 && valid(s, false) && !self.labels[..i].contains(s))
+                .all(|s| s.len() <= 512 && valid(s, false))
+            && distinct(&self.labels)
     }
 }
 /// An OpenCode answer is complete when its private form API accepts it.
@@ -146,6 +168,24 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // [queue.unsure] Options from a client hook or the OpenCode broker
+    // must stay distinct even when whitespace falls at the end of a row.
+    #[test]
+    fn choices_cannot_differ_only_in_the_spacing_between_words() {
+        for many in [false, true] {
+            let mut field = Field {
+                prompt: "Which copy?".into(),
+                labels: vec!["Keep the client".into(), "Keep the server".into()],
+                many,
+            };
+            assert!(field.valid());
+            for duplicate in ["Keep the client", "Keep  the client", " Keep the client "] {
+                field.labels[1] = duplicate.into();
+                assert!(!field.valid(), "{duplicate:?}");
+            }
+        }
+    }
+
     #[test]
     fn input_is_data_for_one_field_only() {
         let form = Form {

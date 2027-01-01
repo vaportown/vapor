@@ -110,14 +110,15 @@ impl Questions {
             return;
         }
         need.text = live.form.original.clone();
-        need.reply = match &live.form.input {
+        let controls = live.form.controls();
+        need.reply = match controls {
             Input::Choices(labels) | Input::WithOther(labels) => wire::Reply::One {
                 answers: labels
                     .iter()
                     .enumerate()
                     .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
                     .chain(
-                        matches!(live.form.input, Input::WithOther(_))
+                        matches!(controls, Input::WithOther(_))
                             .then(|| say(OTHER, "Write an answer…")),
                     )
                     .collect(),
@@ -143,7 +144,7 @@ impl Questions {
                 wire::Reply::Pane
             }
         };
-        if live.form.input != Input::Preview {
+        if *controls != Input::Preview {
             need.kind = NeedKind::Question;
         }
     }
@@ -477,10 +478,25 @@ fn a_read_only_question_shows_the_current_prompt_without_accepting_input() {
         "since":1, "reply":{"with":"pane"}, "seen":"1"
     }))
     .unwrap();
-    for (id, prompt) in [(1, "Which build?"), (2, "Which platform?")] {
+    // Older wrappers could send only the first physical row of each
+    // choice. A space at a wrap can also disappear in the narrower view.
+    for (id, prompt, input) in [
+        (1, "Which build?", json!("in_pane")),
+        (2, "Which platform?", json!("in_pane")),
+        (
+            3,
+            "Which copy?",
+            json!({"choices":["Keep the", "Keep the"]}),
+        ),
+        (
+            4,
+            "Which file?",
+            json!({"with_other":["Keep it", "Keep  it"]}),
+        ),
+    ] {
         let report: Report = serde_json::from_value(json!({
             "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
-            "form":{"id":id, "original":prompt, "input":"in_pane"}
+            "form":{"id":id, "original":prompt, "input":input}
         }))
         .unwrap();
         let ready = PollReady::default();

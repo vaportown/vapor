@@ -6,7 +6,7 @@
 //! The question at the bottom of the active screen. A footer is evidence of a
 //! dialog, never authority to type. Only a complete, known control yields input.
 
-use crate::rows::{is_decorative, strip_box_frame};
+use crate::rows::{indent, is_decorative, strip_box_frame, text_width};
 use crate::{ProviderKind, claude_question, codex_screen, dialog};
 
 pub(crate) const MAX_ROWS: usize = 80;
@@ -193,6 +193,36 @@ pub(super) fn option(line: &str) -> Option<(usize, &str)> {
     Some((position(number.as_bytes())?, label.trim()))
 }
 
+// Codex lines up the descriptions with its own final option. Only
+// remove text in that column from buttons. The full form keeps both.
+fn description_column(rows: &[String]) -> Option<usize> {
+    let label = rows.iter().rev().find_map(|line| {
+        let row = strip_box_frame(line);
+        option(row.strip_prefix("› ").unwrap_or(row)).map(|(_, label)| label)
+    })?;
+    let right = label.strip_prefix("None of the above  ")?.trim_start();
+    right
+        .starts_with("Optionally,")
+        .then(|| text_width(label) - text_width(right))
+}
+
+fn button_part(row: &str, column: Option<usize>) -> &str {
+    if let Some(column) = column
+        && let Some((label, description)) = row.split_once("  ")
+        && text_width(row) == column + text_width(description.trim_start())
+    {
+        return label;
+    }
+    row
+}
+
+// In a narrower pane the entire gap may be replaced by a line break.
+pub(crate) fn repeats_button(labels: &[String], label: &str) -> bool {
+    labels
+        .iter()
+        .any(|old| old.split_whitespace().eq(label.split_whitespace()))
+}
+
 fn remaining(time: &str) -> Option<u32> {
     let (minutes, seconds) = time.split_once("m ").unwrap_or(("0", time));
     let seconds = seconds.strip_suffix('s')?;
@@ -218,24 +248,28 @@ fn async_position(line: &str) -> Option<(u32, u32)> {
 // A partial "2 of 3" is also a boundary, never permission to search
 // past the active page. Only async_position can establish the count.
 fn async_boundary(row: &str) -> bool {
-    let row = row.trim_end_matches('…').trim_end();
-    let (number, rest) = row.split_once(' ').unwrap_or((row, ""));
-    !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && (matches!(rest, "" | "o" | "of")
-            || rest
-                .strip_prefix("of ")
-                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit() || c == '…')))
+    let mut words = row.trim_end_matches('…').split_whitespace();
+    let number = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    if !words.next().is_some_and(number) {
+        return false;
+    }
+    match (words.next(), words.next(), words.next()) {
+        (None, _, _) => true,
+        (Some(word), None, _) => word.eq_ignore_ascii_case("o") || word.eq_ignore_ascii_case("of"),
+        (Some(word), Some(n), None) => word.eq_ignore_ascii_case("of") && number(n),
+        _ => false,
+    }
 }
 
+const ASYNC_KEYS: [&str; 4] = [
+    "enter submit ⌃] skip ⇧→ main prompt",
+    "enter submit ⌃] skip ⇧→ main prompt ⇧← next question",
+    "enter submit ⌃] skip ⇧→ prev question",
+    "enter submit ⌃] skip ⇧→ prev question ⇧← next question",
+];
+
 fn async_hints(binding: &str) -> bool {
-    matches!(
-        binding,
-        "enter submit ⌃] skip ⇧→ main prompt"
-            | "enter submit ⌃] skip ⇧→ main prompt ⇧← next question"
-            | "enter submit ⌃] skip ⇧→ prev question"
-            | "enter submit ⌃] skip ⇧→ prev question ⇧← next question"
-    )
+    ASYNC_KEYS.contains(&binding)
 }
 
 const REQUEST_ENDINGS: [&str; 6] = [
@@ -248,7 +282,8 @@ const REQUEST_ENDINGS: [&str; 6] = [
 ];
 
 #[derive(Clone, Copy, PartialEq)]
-enum RequestFocus {
+enum WrappedHint {
+    Queue(&'static str),
     Choices,
     Text,
     Notes,
@@ -264,8 +299,8 @@ fn key_letters<'a>(rows: &'a [&str]) -> impl Iterator<Item = char> + Clone + 'a 
 // words may limit answers to the visible option or identify an editor.
 fn preceding_hint(rows: &[&str]) -> bool {
     (0..rows.len()).rev().any(|i| {
-        let mut keys = key_letters(&rows[i..]);
-        match rows[i].as_bytes().first() {
+        let mut keys = key_letters(&rows[i..]).map(|c| c.to_ascii_lowercase());
+        match rows[i].as_bytes().first().map(u8::to_ascii_lowercase) {
             Some(b'o') => {
                 keys.by_ref().take(6).eq("option".chars())
                     && keys.all(|c| c.is_ascii_digit() || c == '/')
@@ -281,7 +316,7 @@ fn preceding_hint(rows: &[&str]) -> bool {
 // [queue.unsure] A terminal can break a word at the right edge. Match
 // the entire shortcut row, longest first, so the editor hint cannot be
 // mistaken for part of the question. Only the ordinary parser grants keys.
-fn wrapped_request(rows: &[&str]) -> Option<(usize, RequestFocus)> {
+fn wrapped_hint(rows: &[&str]) -> Option<(usize, WrappedHint)> {
     for start in 0..rows.len().saturating_sub(1) {
         if !rows[start].starts_with(['t', 'e']) || rows[start..].contains(&"") {
             continue;
@@ -293,15 +328,18 @@ fn wrapped_request(rows: &[&str]) -> Option<(usize, RequestFocus)> {
                 .chain(suffix.chars())
                 .filter(|c| !c.is_whitespace()))
         };
+        if let Some(keys) = ASYNC_KEYS.into_iter().find(|keys| matches(keys, "")) {
+            return Some((start, WrappedHint::Queue(keys)));
+        }
         if matches("tab or esc to clear notes", "enter to submit answer") {
-            return Some((start, RequestFocus::Notes));
+            return Some((start, WrappedHint::Notes));
         }
         for suffix in REQUEST_ENDINGS {
             if matches("tab to add notes enter to submit", suffix) {
-                return Some((start, RequestFocus::Choices));
+                return Some((start, WrappedHint::Choices));
             }
             if matches("enter to submit", suffix) {
-                return Some((start, RequestFocus::Text));
+                return Some((start, WrappedHint::Text));
             }
         }
     }
@@ -641,10 +679,17 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let end: Vec<_> = tail.iter().map(|s| strip_box_frame(s)).collect();
     let normal = footer(&end);
     let wrapped = match normal {
-        None | Some((Kind::Request, _, false)) => wrapped_request(&end),
+        None | Some((_, _, false)) => wrapped_hint(&end),
         _ => None,
     };
-    let (kind, index, known) = wrapped.map(|(i, _)| (Kind::Request, i, false)).or(normal)?;
+    let (kind, index, known) = match wrapped {
+        Some((i, WrappedHint::Queue(_))) => (Kind::Async, i, false),
+        Some((i, _)) => (Kind::Request, i, false),
+        None => normal?,
+    };
+    if end[index..].contains(&"") {
+        return None;
+    }
     let binding = end[index..]
         .iter()
         .flat_map(|s| s.split_whitespace())
@@ -655,14 +700,20 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let notes_key =
         kind == Kind::Request && binding == "tab or esc to clear notes enter to submit answer";
     let focus = wrapped.map(|(_, focus)| focus);
-    let notes = notes_key || focus == Some(RequestFocus::Notes);
+    let notes = notes_key || focus == Some(WrappedHint::Notes);
     let submit = match (kind, binding.as_str()) {
         (Kind::Request, "⌃j to submit answer esc to interrupt") => Submit::ControlJ,
         (Kind::Async, b) if window.is_some() && b.starts_with("f9 submit ") => Submit::F9,
         _ => Submit::Enter,
     };
     let stop = visible.len() - tail.len() + index;
-    let navigation = binding.contains("next question") || binding.contains("prev question");
+    // Only use the recovered words to locate a page. Input checks below
+    // still require the actual binding on the screen.
+    let hints = match focus {
+        Some(WrappedHint::Queue(keys)) => keys,
+        _ => binding.as_str(),
+    };
+    let navigation = hints.contains("next question") || hints.contains("prev question");
     // [queue.changed] A new queue cuts off both kinds of Codex counter.
     let queue = visible[..stop].iter().rposition(|s| s.trim() == QUEUE);
     let floor = queue.map_or(0, |i| i + 1);
@@ -682,15 +733,15 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let pending = match (kind, start) {
         (Kind::Async, Some(i)) => {
             let (page, total) = async_position(strip_box_frame(&visible[i]))?;
-            if (page == 1 && binding.contains("prev question"))
-                || (page > 1 && binding.contains("main prompt"))
-                || (page == total && binding.contains("next question"))
+            if (page == 1 && hints.contains("prev question"))
+                || (page > 1 && hints.contains("main prompt"))
+                || (page == total && hints.contains("next question"))
             {
                 return None;
             }
             Some(total)
         }
-        (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some(1),
+        (Kind::Async, None) if !navigation && hints.ends_with("main prompt") => Some(1),
         _ => None,
     };
     // With no options the freeform editor has no pointer. Never infer
@@ -789,9 +840,30 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     // empty placeholder at the end, with no continuation below it.
     let editor = kind == Kind::Request
         && !binding.contains("tab to add notes ")
-        && focus != Some(RequestFocus::Choices);
+        && focus != Some(WrappedHint::Choices);
+    // [queue.unsure] A numbered draft followed by "tab to add notes"
+    // can imitate a menu. Its continuation sits under the editor text.
+    // The client's own shortcut begins at the counter's left margin.
+    if kind == Kind::Request {
+        let margin = |s: &str| s.find(strip_box_frame(s));
+        let left = margin(&region[0]);
+        if margin(&visible[stop]) != left {
+            return None;
+        }
+        // A paste can also include a counter. Check the real submit
+        // shortcut when it starts a new row after the notes hint.
+        for i in index + 1..end.len() {
+            if margin(&tail[i]) < left {
+                let prefix: String = key_letters(&end[index..i]).collect();
+                if prefix.ends_with("tabtoaddnotes") || prefix.ends_with("taboresctoclearnotes") {
+                    return None;
+                }
+            }
+        }
+    }
+    let content = &region[..stop - start];
     if editor {
-        let last = region[..stop - start]
+        let last = content
             .iter()
             .rev()
             .find(|s| !s.trim().is_empty() && !is_decorative(s))?;
@@ -805,7 +877,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
     }
     let request = if kind == Kind::Request {
-        Some(request_header(&region[..stop - start])?)
+        Some(request_header(content)?)
+    } else {
+        None
+    };
+    let details = if kind == Kind::Request && !editor {
+        description_column(content)
     } else {
         None
     };
@@ -825,7 +902,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let mut column = None;
     let mut ambiguous_rows = false;
     let mut sequence_valid = true;
-    for (index, line) in region[..stop - start].iter().enumerate() {
+    for (index, line) in content.iter().enumerate() {
         if let Some(header) = &request
             && index < header.rows
         {
@@ -850,15 +927,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         {
             // Codex also omits the gap when a title fills the pane.
             // Request more space without copying the ambiguous text.
-            if !known
-                || index == 0
-                || region[index + 1..stop - start]
-                    .iter()
-                    .any(|s| !s.trim().is_empty())
-            {
+            if !known || index == 0 || content[index + 1..].iter().any(|s| !s.trim().is_empty()) {
                 return None;
             }
-            let mut clipped = expansion(&region[..stop - start], false)?;
+            let mut clipped = expansion(content, false)?;
             clipped.body = format!("{row}\n{binding}");
             return Some(clipped);
         }
@@ -886,13 +958,14 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             if pointed && selected.replace(n).is_some() {
                 return None;
             }
+            // A continuation can start with a number. Only count
+            // options in the client's numbered column.
+            let col = line.chars().take_while(|c| !c.is_ascii_digit()).count();
+            if *column.get_or_insert(col) != col {
+                ambiguous_rows = true;
+                valid = false;
+            }
             if kind == Kind::Async {
-                // A continuation indented farther than the actual option
-                // column can itself begin with a number. Treat it as a draft.
-                let col = line.chars().take_while(|c| !c.is_ascii_digit()).count();
-                if *column.get_or_insert(col) != col {
-                    ambiguous_rows = true;
-                }
                 // Only a following option proves the preceding label
                 // isn't a write-in field. Keep wrapped actions distinct.
                 if !ambiguous_rows
@@ -912,7 +985,20 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 }
             }
             last_option = Some(index);
-            labels.push(label.to_owned());
+            let mut action = button_part(label, details).to_owned();
+            if kind == Kind::Request && !editor {
+                // The two columns wrap independently. A continuation
+                // of "1. " starts three cells beyond the number.
+                let under = col + 3 + usize::from(n >= 10);
+                for row in &content[index + 1..] {
+                    if indent(row) != under || row.trim().is_empty() {
+                        break;
+                    }
+                    action.push(' ');
+                    action.push_str(button_part(strip_box_frame(row), details));
+                }
+            }
+            labels.push(action);
         } else if pointed && literal == "Add notes" && notes && !notes_visible {
             notes_visible = true;
         } else if pointed {
@@ -928,6 +1014,14 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
         body.push(literal);
         original.push(row);
+    }
+    if kind == Kind::Request
+        && !editor
+        && window.is_none()
+        && labels.len() < 2
+        && index + 1 < end.len()
+    {
+        return None;
     }
     if !has_prompt || (selected.is_none() && !text) {
         return None;
@@ -953,7 +1047,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         } else {
             i
         };
-        let draft = &region[private..stop - start];
+        let draft = &content[private..];
         if sequence_valid
             && !ambiguous_rows
             && pending.is_some()
@@ -1041,7 +1135,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
     } else if text && labels.is_empty() {
         Control::Text
-    } else if let Some(selected) = selected.filter(|_| !text && !labels.is_empty()) {
+    } else if let Some(selected) = selected.filter(|_| !text && !labels.is_empty())
+        && labels
+            .iter()
+            .enumerate()
+            .all(|(i, label)| !repeats_button(&labels[..i], label))
+    {
         Control::Choices { labels, selected }
     } else {
         Control::Preview
