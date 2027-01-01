@@ -381,18 +381,20 @@ class Home:
         file = self.x / f"logs/{name}.log"
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
-    def front(self, *words, within=20, picture=None, vapor=False):
+    def front(self, *words, within=20, picture=None, vapor=False, ready=None):
         """Waits until the pane in front of the person shows these words, and returns all of its text. Vapor's own screen
-        counts only with `vapor`, because its preview repeats what a session said."""
+        counts only with `vapor`, because its preview repeats what a session said. `ready` sees the original rows."""
         own = set() if vapor else {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
 
         def shown():
-            text = " ".join(self.app.text().split())
-            return text if self.app.front_tab() not in own and all(w in text for w in words) else None
-        text = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
+            frame = self.app.text()
+            text = " ".join(frame.split())
+            if text and self.app.front_tab() not in own and all(w in text for w in words) and (ready is None or ready(frame)):
+                return text, frame
+        text, frame = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
         self.say("sees in front", *words)
         if picture:
-            self.picture(picture, self.app.text())
+            self.picture(picture, frame)
         return text
 
     def none_panicked(self):

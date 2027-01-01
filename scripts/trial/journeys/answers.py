@@ -289,6 +289,15 @@ def session_details(home):
     home.front("Keep this draft", "F6 Details")
 
 
+def expanded_at(frame, cols):
+    """The rule above the answers spans the pane. Both widths show the same words during a resize."""
+    for line in reversed(frame.splitlines()):
+        rule = line.strip()
+        if rule.startswith("━━ ? Question "):
+            return len(rule) == cols and "F6 fold" in rule and "↵ send" in rule and rule.endswith("Esc back ━━")
+    return False
+
+
 @journey("queue.first", "queue.answer-once", limit=200, classic=True)
 def below_its_client(home):
     """Each client's session asks something. The person opens it from Vapor's screen, finds the question below the client, and answers there."""
@@ -308,13 +317,16 @@ def below_its_client(home):
         home.front(ASKED, *OPTIONS, "F6 fold", picture=f"{client}-expanded")
         # The pane can reach its final width only after the person has
         # expanded the question. All of it still fits, with its choices.
-        home.app.resize(80, 24)
-        home.front(ASKED, *OPTIONS, "F6 fold", "↵ send", picture=f"{client}-resized")
-        time.sleep(0.5)  # What was drawn a moment ago takes no answer.
+        cols = 80
+        home.app.resize(cols, 24)
+        home.front(ASKED, *OPTIONS, "F6 fold", "↵ send", ready=lambda frame: expanded_at(frame, cols), picture=f"{client}-resized")
+        time.sleep(0.5)  # The reading interval starts with the new layout.
         home.app.key("right")
-        home.front("↵ send", "Esc back")
+        home.front("↵ send", "Esc back", ready=lambda frame: expanded_at(frame, cols))
+        home.check(len(home.calls("program ended")) == count - 1, f"{client} got an answer before Enter")
         home.app.key("enter")
-        home.check("Preferences" in said(home, count)[-1], f"{client} got {said(home, count)[-1]}")
+        answer = said(home, count)[-1]
+        home.check("Preferences" in answer, f"{client} got {answer}")
         text = home.front("It has a name.", picture=f"{client}-answered")
         home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
         home.app.resize(*home.window)
