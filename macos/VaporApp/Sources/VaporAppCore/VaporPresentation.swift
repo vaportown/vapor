@@ -19,16 +19,20 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let screen: VaporPopoverController
     private let presentPopover: @MainActor (NSPopover) -> Void
     private let presentWindow: @MainActor (NSWindow) -> Void
+    private let preferences: UserDefaults?
     private var savedFrame: NSRect?
     private(set) var popover: NSPopover?
     private(set) var window: NSWindow?
 
     init(
         screen: VaporPopoverController,
+        preferences: UserDefaults? = nil,
         presentPopover: @escaping @MainActor (NSPopover) -> Void,
         presentWindow: @escaping @MainActor (NSWindow) -> Void = { $0.presentVaporWindow() }
     ) {
         self.screen = screen
+        self.preferences = preferences
+        self.savedFrame = Self.loadFrame(from: preferences)
         self.presentPopover = presentPopover
         self.presentWindow = presentWindow
         super.init()
@@ -44,6 +48,57 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         }
     }
 
+    static let frameKey = "town.vapor.app.windowFrame"
+
+    static func loadFrame(from preferences: UserDefaults?) -> NSRect? {
+        guard let values = preferences?.array(forKey: frameKey) as? [Double],
+              values.count == 4, values.allSatisfy(\.isFinite),
+              values[2] > 0, values[3] > 0 else { return nil }
+        let frame = NSRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        return frame.maxX.isFinite && frame.maxY.isFinite ? frame : nil
+    }
+
+    // Keep the window on the display containing most of it. If that
+    // display was unplugged, center the window on the main display.
+    static func fit(_ frame: NSRect, to displays: [NSRect], minimum: NSSize) -> NSRect {
+        guard var screen = displays.first else { return frame }
+        var largest: CGFloat = 0
+        for display in displays {
+            let part = display.intersection(frame)
+            let area = part.width * part.height
+            if area > largest {
+                screen = display
+                largest = area
+            }
+        }
+        let width = min(screen.width, max(minimum.width, frame.width))
+        let height = min(screen.height, max(minimum.height, frame.height))
+        let x = largest > 0 ? frame.minX : screen.midX - width / 2
+        let y = largest > 0 ? frame.minY : screen.midY - height / 2
+        return NSRect(x: max(screen.minX, min(x, screen.maxX - width)),
+                      y: max(screen.minY, min(y, screen.maxY - height)),
+                      width: width, height: height)
+    }
+
+    private func remember(_ desktop: NSWindow) {
+        guard !desktop.isMiniaturized, !desktop.styleMask.contains(.fullScreen) else { return }
+        let frame = desktop.frame
+        guard !frame.isEmpty, savedFrame != frame else { return }
+        savedFrame = frame
+        preferences?.set([frame.minX, frame.minY, frame.width, frame.height].map { Double($0) },
+                         forKey: Self.frameKey)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window, !window.inLiveResize else { return }
+        remember(window)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window else { return }
+        remember(window)
+    }
+
     var hasScreen: Bool { window != nil || popover != nil }
 
     var isFrontmost: Bool {
@@ -54,7 +109,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         if window != nil && screen.desktopView.hasComposition { return }
         if let popover {
             popover.contentViewController?.view.window?.makeKey()
-            screen.view.window?.makeFirstResponder(screen.screenResponder)
+            if let panel = screen.view.window { screen.restoreScreenFocus(in: panel) }
             return
         }
         // Show an empty container first. AppKit can decline to show a popover
@@ -78,7 +133,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         popover = panel
         attach(to: container.view, desktop: nil)
         if let previous {
-            savedFrame = previous.frame
+            remember(previous)
             previous.close()
         }
         panelWindow.makeKey()
@@ -88,7 +143,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         if popover != nil && screen.desktopView.hasComposition { return }
         if let window {
             presentWindow(window)
-            window.makeFirstResponder(screen.screenResponder)
+            screen.restoreScreenFocus(in: window)
             return
         }
         let desktop = NSWindow(
@@ -103,19 +158,14 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         desktop.contentMinSize = NSSize(width: PopoverSizePreset.narrow.size.width, height: 320)
         desktop.delegate = self
         desktop.acceptsMouseMovedEvents = true
-        if let savedFrame {
-            desktop.setFrame(savedFrame, display: false)
-        } else {
-            desktop.center()
-        }
-        if let visible = desktop.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
-            var frame = desktop.frame
-            frame.size.width = min(frame.width, visible.width)
-            frame.size.height = min(frame.height, visible.height)
-            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
-            frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - frame.height))
-            desktop.setFrame(frame, display: false)
-        }
+        if savedFrame == nil { desktop.center() }
+        let screens = NSScreen.screens
+        let primary = NSScreen.main ?? screens.first
+        let displays = [primary?.visibleFrame].compactMap { $0 }
+            + screens.filter { $0 !== primary }.map(\.visibleFrame)
+        let minimum = desktop.frameRect(forContentRect: NSRect(origin: .zero, size: desktop.contentMinSize))
+        let frame = Self.fit(savedFrame ?? desktop.frame, to: displays, minimum: minimum.size)
+        desktop.setFrame(frame, display: false)
         guard let container = desktop.contentView else { return }
         let previous = popover
         popover = nil
@@ -127,6 +177,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     private func attach(to container: NSView, desktop: NSWindow?) {
         // A transfer keeps focus in Vapor. Do not send a terminal blur and focus pair.
+        let restoreFocus = screen.desktopView.focusAfterMove()
         screen.terminalView.movingBetweenHosts = screen.view.window != nil
         defer { screen.terminalView.movingBetweenHosts = false }
         screen.view.window?.makeFirstResponder(nil)
@@ -135,6 +186,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
         screen.view.autoresizingMask = [.width, .height]
         container.addSubview(screen.view)
         screen.screenDidOpen(in: desktop)
+        restoreFocus?()
     }
 
     func close() {
@@ -153,7 +205,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let closed = notification.object as? NSWindow, closed === window else { return }
-        savedFrame = closed.frame
+        remember(closed)
         window = nil
         detach()
     }

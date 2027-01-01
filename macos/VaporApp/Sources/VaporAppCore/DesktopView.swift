@@ -28,7 +28,7 @@ struct ReviewArea: Equatable {
 
 /// Tracking an AppKit button runs a nested event loop. The row, layout or
 /// action may have changed by the time the button sends its selector.
-final class DesktopActionButton: NSButton {
+final class DesktopActionButton: DesktopButton {
     struct Target: Equatable {
         let epoch: String
         let frame: UInt64
@@ -66,6 +66,18 @@ final class DesktopEditor: NSTextView {
     var onCommit: ((Bool) -> Void)?
     var onHistory: ((Bool) -> Void)?
     var onPaths: (([URL]) -> Bool)?
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { enclosingScrollView?.superview?.needsDisplay = true }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { enclosingScrollView?.superview?.needsDisplay = true }
+        return accepted
+    }
+
     private var pasting = false
     var pasteSource: NSPasteboard = .general
 
@@ -87,6 +99,7 @@ final class DesktopEditor: NSTextView {
     override func didChangeText() {
         super.didChangeText()
         needsDisplay = true
+        enclosingScrollView?.superview?.needsLayout = true
         if !hasMarkedText() { onCommit?(!pasting) }
     }
 
@@ -266,37 +279,38 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private(set) lazy var findBar = ReaderFindBar(reader: reader)
     let table = NSTableView()
     let search = NSSearchField()
-    let filterButton = NSButton(title: "", target: nil, action: nil)
+    let filterButton = DesktopButton(title: "", target: nil, action: nil)
     let emptyList = NSTextField(labelWithString: "")
-    let clearButton = NSButton(title: "", target: nil, action: nil)
-    private let sidebar = NSScrollView()
+    let clearButton = DesktopButton(title: "", target: nil, action: nil)
+    private let sidebar = DesktopScrollView(frame: .zero)
     private let divider = SidebarDivider()
-    private let collapse = NSButton(title: "Hide", target: nil, action: nil)
+    private let collapse = DesktopButton(title: "Hide", target: nil, action: nil)
     private var collapsed = false
     private var preferredWidth: CGFloat?
     private let balances = NSStackView()
     private var readings: [DesktopPacket.Balance] = []
-    private let transcript = NSScrollView()
-    private let compose = NSScrollView()
+    private let transcript = DesktopScrollView(frame: .zero)
+    private let compose = DesktopScrollView(frame: .zero)
     private let info = NSTextField(labelWithString: "")
     private let status = NSTextField(labelWithString: "")
-    private let smaller = NSButton(title: "A−", target: nil, action: nil)
-    private let larger = NSButton(title: "A+", target: nil, action: nil)
-    private let density = NSButton(title: "Compact", target: nil, action: nil)
-    private let open = NSButton(title: "Terminal", target: nil, action: nil)
+    private let smaller = DesktopButton(title: "A−", target: nil, action: nil)
+    private let larger = DesktopButton(title: "A+", target: nil, action: nil)
+    private let density = DesktopButton(title: "Compact", target: nil, action: nil)
+    private let open = DesktopButton(title: "Terminal", target: nil, action: nil)
     private let action = DesktopActionButton(title: "Review in terminal", target: nil, action: nil)
-    private let unread = NSButton(title: "Show unread text", target: nil, action: nil)
-    private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
-    private let answers = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let unread = DesktopButton(title: "Show unread text", target: nil, action: nil)
+    private let cancel = DesktopButton(title: "Cancel", target: nil, action: nil)
+    let palette = DesktopPalette(frame: .zero)
+    private let answers = DesktopButton(title: "Choose an answer…", target: nil, action: nil)
     private var document: String?
-    private let workers = NSButton(title: "Workers…", target: nil, action: nil)
-    private let respond = NSButton(title: "Reply…", target: nil, action: nil)
-    private let steer = NSButton(title: "Steer…", target: nil, action: nil)
+    private let itemPicker = DesktopButton(title: "Workers…", target: nil, action: nil)
+    private let respond = DesktopButton(title: "Reply…", target: nil, action: nil)
+    private let steer = DesktopButton(title: "Steer…", target: nil, action: nil)
     private var reviewing: String?
     private var exposure: (UInt64, ReviewArea?)?
-    private let back = NSButton(title: "Sessions", target: nil, action: nil)
-    private let destination = NSButton(title: "Model…", target: nil, action: nil)
-    private let section = NSButton(title: "Go to…", target: nil, action: nil)
+    private let back = DesktopButton(title: "Sessions", target: nil, action: nil)
+    private let destination = DesktopButton(title: "Model…", target: nil, action: nil)
+    private let section = DesktopButton(title: "Go to…", target: nil, action: nil)
     private var rows: [DesktopPacket.Row] = []
     private var listQuery = ""
     private var listFilter = 0
@@ -326,6 +340,17 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             NSColor.textBackgroundColor.setFill()
             transcript.frame.fill()
         }
+        if !compose.isHidden {
+            let focus = window?.firstResponder === editor && editor.isEditable
+            let shape = NSBezierPath(roundedRect: compose.frame.insetBy(dx: -1, dy: -1), xRadius: 10, yRadius: 10)
+            NSColor.textBackgroundColor.setFill()
+            shape.fill()
+            let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let stroke = contrast ? NSColor.secondaryLabelColor : NSColor.separatorColor
+            (focus ? NSColor.controlAccentColor : stroke).setStroke()
+            shape.lineWidth = focus ? 2 : 1
+            shape.stroke()
+        }
         NSColor.separatorColor.setFill()
         NSRect(x: 0, y: sidebar.frame.minY - 1, width: bounds.width, height: 1).fill()
         if !balances.isHidden {
@@ -337,8 +362,39 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
     }
 
-    var hasComposition: Bool { editor.hasMarkedText() || findBar.composing || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+    var hasComposition: Bool { palette.composing || editor.hasMarkedText() || findBar.composing || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+    func focusedField(in window: NSWindow) -> NSTextField? {
+        guard let responder = window.firstResponder else { return nil }
+        return [search, findBar.field, palette.search].first {
+            !$0.isHiddenOrHasHiddenAncestor && $0.currentEditor() === responder
+        }
+    }
+
+    // A field editor belongs to its window. Move the field and reselect
+    // its text in the new editor, never move the old editor itself.
+    func focusAfterMove() -> (@MainActor () -> Void)? {
+        guard !isHidden, let window, let responder = window.firstResponder else { return nil }
+        if let field = focusedField(in: window), let editor = field.currentEditor() {
+            let text = editor.string
+            let range = editor.selectedRange
+            return {
+                guard field.isEnabled, !field.isHiddenOrHasHiddenAncestor,
+                      field.window?.makeFirstResponder(field) == true,
+                      let next = field.currentEditor(), next.string == text,
+                      range.location != NSNotFound, NSMaxRange(range) <= text.utf16.count else { return }
+                next.selectedRange = range
+            }
+        }
+        guard let target = responder as? NSView, target === reader || target === editor || target === table else {
+            return nil
+        }
+        return {
+            if !target.isHiddenOrHasHiddenAncestor { target.window?.makeFirstResponder(target) }
+        }
+    }
+
     var preferredResponder: NSResponder {
+        if !palette.isHidden { return palette.search }
         if reviewing != nil || (document != nil && !editor.isEditable) { return reader }
         return editor.isEditable ? editor : search
     }
@@ -349,6 +405,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         zoom = max(100, min(200, defaults.integer(forKey: "VaporTextZoom")))
         compact = !defaults.bool(forKey: "VaporComfortableRows")
         isHidden = true
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         setAccessibilityLabel("Vapor overview")
 
         if let icon = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil) {
@@ -420,9 +478,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         editor.registerForDraggedTypes([.fileURL, .string])
         editor.onPaths = { [weak self] urls in self?.receivePaths(urls) == true }
         editor.onHistory = { [weak self] in self?.model.history(redo: $0) }
-        compose.borderType = .bezelBorder
-        compose.drawsBackground = true
-        compose.backgroundColor = .textBackgroundColor
+        action.emphasis = .primary
+        for button in [respond, itemPicker, steer, unread, back, clearButton, open] { button.emphasis = .outlined }
+        compose.verticalScrollElasticity = .none
         for (button, selector, label) in [
             (smaller, #selector(decrease), "Decrease text size"),
             (larger, #selector(increase), "Increase text size"),
@@ -433,7 +491,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             (open, #selector(terminal), "Show terminal"),
             (action, #selector(review), "Review the prompt"),
             (destination, #selector(chooseDestination), "Choose a model, effort, login, or folder"),
-            (workers, #selector(chooseWorker), "Read a mission worker"),
+            (itemPicker, #selector(chooseItem), "Read a mission worker"),
             (respond, #selector(beginReply), "Reply to this session"),
             (steer, #selector(reviewSteer), "Review a change to the current turn"),
             (cancel, #selector(cancelReview), "Cancel review"),
@@ -442,7 +500,6 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         ] {
             button.target = self
             button.action = selector
-            button.bezelStyle = .rounded
             button.setAccessibilityLabel(label)
             button.toolTip = label
         }
@@ -453,15 +510,15 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             return .init(epoch: packet.epoch, frame: packet.frame, key: packet.overview?.review?.key,
                          label: action.title, bounds: rect, area: reviewing == nil ? nil : reviewArea)
         }
-        workers.isHidden = true
+        itemPicker.isHidden = true
         respond.isHidden = true
         steer.isHidden = true
         cancel.isHidden = true
         answers.isHidden = true
+        answers.emphasis = .outlined
         answers.target = self
         answers.action = #selector(chooseAnswer)
         answers.setAccessibilityLabel("Choose an answer")
-        section.bezelStyle = .rounded
         section.target = self
         section.action = #selector(chooseRoute)
         section.setAccessibilityLabel("Go to")
@@ -480,7 +537,17 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.setAccessibilityLabel("Weekly usage remaining")
         for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, findBar, transcript, compose, search, filterButton, section, destination,
                             smaller, larger, density,
-                            open, back, action, info, status, cancel, answers, respond, workers, steer, unread] { addSubview(item) }
+                            open, back, action, info, status, cancel, answers, respond, itemPicker, steer, unread] { addSubview(item) }
+        palette.picked = { [weak self] source, choice in self?.pick(source, choice) }
+        palette.changed = { [weak self] in
+            guard let self else { return }
+            if !palette.isHidden && reviewing != nil {
+                action.isEnabled = false
+                exposure = nil
+            }
+            reportVisible()
+        }
+        addSubview(palette)
         model.render = { [weak self] in self?.refresh() }
         model.onConnect = { [weak self] in self?.connected() }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
@@ -504,6 +571,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func disconnect() {
+        palette.dismiss(restore: false)
         resetReader()
         lastActive = nil
         receipt = nil
@@ -524,7 +592,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         action.isEnabled = true
         open.isEnabled = false
         section.isEnabled = false
-        workers.isEnabled = false
+        itemPicker.isEnabled = false
         respond.isEnabled = false
         steer.isEnabled = false
         destination.isEnabled = false
@@ -558,6 +626,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         lastActive = active
         receipt = nil
         exposure = nil
+        if !active { palette.dismiss() }
         if !active, reviewing != nil { action.isEnabled = false }
         model.request(["op": "visible", "active": active])
         if active { reportVisible() }
@@ -621,7 +690,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     @objc func review() {
-        guard action.stillCurrent else { return }
+        guard palette.isHidden, action.stillCurrent else { return }
         if model.refused {
             model.restore()
             if model.packet == nil { onPresentation?(false) }
@@ -649,10 +718,43 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     @objc private func cancelReview() { model.cancelReview() }
 
-    @objc private func chooseAnswer() {
-        guard !updating, answers.indexOfSelectedItem > 0 else { return }
-        action.isEnabled = false
-        model.choose(answers.indexOfSelectedItem - 1)
+    private typealias Choice = DesktopPalette.Choice
+
+    private func offer(_ title: String, _ choices: [Choice], _ packet: DesktopPacket) {
+        guard !hasComposition, !model.refused, !model.switching else { return }
+        let source = DesktopPalette.Source(epoch: packet.epoch, frame: packet.frame, question: packet.overview?.review?.key)
+        palette.show(title, choices: choices, from: source, size: style[2])
+    }
+
+    private func pick(_ source: DesktopPalette.Source, _ choice: Choice) {
+        guard source.matches(model.packet), !hasComposition, !model.refused, !model.switching else { return }
+        switch choice.target {
+        case let .section(page):
+            if model.browse(frame: source.frame, page: page) { showReader() }
+        case let .request(index):
+            if model.selectRequest(epoch: source.epoch, frame: source.frame, index: index) { showReader() }
+        case let .worker(index):
+            if model.inspectWorker(epoch: source.epoch, frame: source.frame, index: index) { showReader() }
+        case let .filter(index):
+            model.filter(epoch: source.epoch, frame: source.frame, section: index)
+        case let .destination(index):
+            if model.pick(frame: source.frame, index: index) { window?.makeFirstResponder(editor) }
+        case .all:
+            if model.canRefreshEditor { handOff("prompt") }
+        case let .answer(index):
+            guard let panel = model.packet?.overview?.review, panel.options.indices.contains(index),
+                  panel.options[index] == choice.title else { return }
+            action.isEnabled = false
+            model.choose(index)
+        }
+    }
+
+    @objc func chooseAnswer() {
+        guard !updating, let packet = model.packet, let panel = packet.overview?.review else { return }
+        let choices = panel.options.enumerated().map { index, label in
+            Choice(title: label, group: "Option \(index + 1)", selected: index == panel.picked, target: .answer(index))
+        }
+        offer("Choose an answer", choices, packet)
     }
 
     private func handOff(_ route: String) {
@@ -660,50 +762,14 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         model.terminal(route: route, text: editor.string, selection: editor.selectedRange())
     }
 
-    private struct MenuChoice {
-        let epoch: String
-        let frame: UInt64
-        let index: Int
-    }
-
     @objc private func chooseDestination() {
-        guard !hasComposition, model.canRefreshEditor, let packet = model.packet,
+        guard model.canRefreshEditor, let packet = model.packet,
               let items = packet.overview?.destinations, !items.isEmpty else { return }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        var previous: String?
-        var submenu = menu
-        for (index, option) in items.enumerated() {
-            if option.group != previous {
-                let item = NSMenuItem(title: option.group, action: nil, keyEquivalent: "")
-                submenu = NSMenu(title: option.group)
-                submenu.autoenablesItems = false
-                item.submenu = submenu
-                menu.addItem(item)
-                previous = option.group
-            }
-            let item = NSMenuItem(title: option.label, action: #selector(pickDestination(_:)), keyEquivalent: "")
-            item.target = self
-            item.toolTip = option.label
-            item.state = option.selected ? .on : .off
-            item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: index)
-            submenu.addItem(item)
+        var choices = items.enumerated().map { index, option in
+            Choice(title: option.label, group: option.group, selected: option.selected, target: .destination(index))
         }
-        menu.addItem(.separator())
-        let all = menu.addItem(withTitle: "All choices in terminal", action: #selector(allDestinations), keyEquivalent: "")
-        all.target = self
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: destination.bounds.height), in: destination)
-    }
-
-    @objc private func allDestinations() { handOff("prompt") }
-
-    @objc private func pickDestination(_ sender: NSMenuItem) {
-        guard let choice = sender.representedObject as? MenuChoice, choice.epoch == model.packet?.epoch, !hasComposition,
-              model.pick(frame: choice.frame, index: choice.index) else {
-            info.stringValue = "Reopen the menu to see the latest choices."
-            return
-        }
-        window?.makeFirstResponder(editor)
+        choices.append(Choice(title: "All choices in terminal", group: "", selected: false, target: .all))
+        offer("Prompt settings", choices, packet)
     }
 
     @objc func clearResults() {
@@ -721,72 +787,45 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard !hasComposition, model.canChooseSession, let packet = model.packet,
               let view = packet.overview, let filters = view.filters else { return }
         if filterButton.isHidden { focusSearch() }
-        let menu = NSMenu()
-        for entry in filters {
-            let title = "\(entry.label) (\(entry.count))"
-            let item = menu.addItem(withTitle: title, action: #selector(pickFilter(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: entry.index)
-            item.state = view.filter == entry.index ? .on : .off
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: filterButton.bounds.height), in: filterButton)
+        offer("Filter sessions", filters.map { item in
+            Choice(title: item.label, group: String(item.count), selected: view.filter == item.index, target: .filter(item.index))
+        }, packet)
     }
 
-    @objc private func pickFilter(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? MenuChoice, !hasComposition,
-              model.filter(epoch: item.epoch, frame: item.frame, section: item.index) else {
-            info.stringValue = "Reopen the filter to see the latest counts."
+    private func workerChoices(_ packet: DesktopPacket) -> [Choice] {
+        (packet.overview?.workers ?? []).enumerated().map { index, entry in
+            Choice(title: entry.label, group: "Worker", selected: false, target: .worker(index))
+        }
+    }
+
+    private func requestChoices(_ packet: DesktopPacket) -> [Choice] {
+        (packet.overview?.requests ?? []).enumerated().map { index, entry in
+            Choice(title: entry.label, group: "Request", selected: entry.selected, target: .request(index))
+        }
+    }
+
+    @objc private func chooseItem() {
+        guard !hasComposition, let packet = model.packet, let view = packet.overview else { return }
+        if view.requests?.isEmpty == false {
+            offer("Requests", requestChoices(packet), packet)
             return
         }
-    }
-
-    private func addWorkers(to menu: NSMenu, packet: DesktopPacket) {
-        guard let entries = packet.overview?.workers, !entries.isEmpty else { return }
-        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
-        for (index, entry) in entries.enumerated() {
-            let item = menu.addItem(withTitle: entry.label, action: #selector(inspectWorker(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: index)
-        }
-    }
-
-    @objc private func chooseWorker() {
-        guard !hasComposition, let packet = model.packet, let view = packet.overview else { return }
         if view.worker != nil {
             if model.browse(frame: packet.frame, page: 4) { showReader() }
             return
         }
-        let menu = NSMenu()
-        addWorkers(to: menu, packet: packet)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: workers.bounds.height), in: workers)
-    }
-
-    @objc private func inspectWorker(_ sender: NSMenuItem) {
-        guard !hasComposition, let item = sender.representedObject as? MenuChoice,
-              model.inspectWorker(epoch: item.epoch, frame: item.frame, index: item.index) else { return }
-        showReader()
+        offer("Mission workers", workerChoices(packet), packet)
     }
 
     @objc private func chooseRoute() {
         if document != nil { changeDocument(replying: false); return }
-        guard !hasComposition, let packet = model.packet, let controls = packet.overview?.controls else { return }
-        let menu = NSMenu()
-        for entry in controls.choices {
+        guard let packet = model.packet, let controls = packet.overview?.controls else { return }
+        let pages = controls.choices.map { entry in
             let returning = entry.page == 4 && packet.overview?.worker != nil
-            let item = menu.addItem(withTitle: returning ? "Back to Missions" : entry.label,
-                                    action: #selector(visit(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: entry.page)
-            item.state = !returning && controls.page == entry.page ? .on : .off
+            return Choice(title: returning ? "Back to Missions" : entry.label, group: "",
+                          selected: !returning && controls.page == entry.page, target: .section(entry.page))
         }
-        addWorkers(to: menu, packet: packet)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: section.bounds.height), in: section)
-    }
-
-    @objc private func visit(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? MenuChoice, item.epoch == model.packet?.epoch, !hasComposition,
-              model.browse(frame: item.frame, page: item.index) else { return }
-        showReader()
+        offer("Go to", pages + requestChoices(packet) + workerChoices(packet), packet)
     }
 
     private func showReader() {
@@ -893,7 +932,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        guard !isHidden, !hasComposition, model.packet?.overview != nil else { return false }
+        guard !isHidden, palette.isHidden, !hasComposition, model.packet?.overview != nil else { return false }
         switch menuItem.action {
         case #selector(enlargeText(_:)): return zoom < 200
         case #selector(shrinkText(_:)): return zoom > 100
@@ -940,6 +979,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !palette.isHidden {
+            return palette.handle(event) || super.performKeyEquivalent(with: event)
+        }
         if !isHidden, !findBar.isHidden, flags.isEmpty, event.keyCode == 53, !hasComposition {
             findBar.close(returnFocus: true)
             return true
@@ -965,9 +1007,28 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         return true
     }
 
+    private func promptHeight(width: CGFloat, height: CGFloat) -> CGFloat {
+        guard let limits = model.packet?.overview?.composer else {
+            return height < 430 ? 53 : min(height * 0.31, 162) - 44
+        }
+        let cap = min(CGFloat(limits[1]), floor(height * (height < 430 ? 0.23 : 0.32)))
+        let base = min(CGFloat(limits[0]), cap)
+        guard let storage = editor.textStorage, storage.length > 0 else { return base }
+        // Avoid measuring an entire long paste to decide if it needs a scrollbar.
+        guard storage.length < 8192, let container = editor.textContainer,
+              let manager = editor.layoutManager else { return cap }
+        if compose.frame.width != width {
+            compose.setFrameSize(NSSize(width: width, height: max(1, compose.frame.height)))
+        }
+        manager.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: width, height: cap), in: container)
+        let end = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentUsedRect.maxY)
+        return min(cap, max(base, ceil(end + 2 * editor.textContainerInset.height + 2)))
+    }
+
     override func layout() {
         super.layout()
         guard !isHidden, bounds.width > 0, bounds.height > 0 else { return }
+        palette.frame = bounds
         let w = bounds.width, h = bounds.height
         let panel = model.packet?.overview?.review
         let reviewing = panel != nil
@@ -981,12 +1042,15 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let top: CGFloat = 42
         let hasChoices = panel?.options.isEmpty == false
         let contentWidth = split ? w-side : w
-        let composeHeight: CGFloat = h < 430 ? 97 : min(h * 0.31, 162)
+        let inset = NSSize(width: 10, height: h < 430 ? 3 : 8)
+        if editor.textContainerInset != inset { editor.textContainerInset = inset }
+        let editorWidth = max(1, contentWidth - 2 * pad)
+        let composeHeight: CGFloat = reviewing ? 0 : promptHeight(width: editorWidth, height: h)
         let sectionWidth: CGFloat = replying ? 114 : 85
         let narrowLabel = contentWidth - pad - sectionWidth - (replying || model.packet?.overview?.destinations?.isEmpty == false ? 94 : 0) - 175
         let extraLine: CGFloat = !reviewing && info.intrinsicContentSize.width > narrowLabel
             ? max(23, ceil(info.intrinsicContentSize.height) + 4) : 0
-        let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44) : composeHeight + extraLine
+        let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44) : composeHeight + 44 + extraLine
         let origin = split ? side : 0
         let listOnly = panes.map { !$0.reader } ?? (!split && !narrowReader && !reviewing && !replying)
         let showList = panes?.list ?? (split || listOnly)
@@ -1008,7 +1072,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
         respond.isHidden = !canReply
         steer.isHidden = !canSteer
-        workers.isHidden = panes?.workers != true
+        itemPicker.isHidden = panes?.showsPicker != true
         density.isHidden = !(panes?.density ?? (!reviewing && !canReply && !replying))
         answers.isHidden = !hasChoices
         let lineup = (split ? side : w - 270) - 2 * pad
@@ -1021,7 +1085,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         open.frame = NSRect(x: w-89, y: 7, width: 82, height: 28)
         density.frame = NSRect(x: w-190, y: 7, width: 98, height: 28)
         respond.frame = density.frame
-        workers.frame = density.frame
+        itemPicker.frame = density.frame
         larger.frame = NSRect(x: w-230, y: 7, width: 39, height: 28)
         smaller.frame = NSRect(x: w-270, y: 7, width: 39, height: 28)
         status.isHidden = !split && !reviewing && !replying
@@ -1042,7 +1106,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.frame = NSRect(x: origin+18, y: top+9, width: max(1, contentWidth-36), height: max(0, bar-9))
         findBar.frame = NSRect(x: origin, y: top+bar, width: contentWidth, height: findHeight)
         transcript.frame = NSRect(x: origin, y: top+bar+findHeight, width: contentWidth, height: max(1,h-top-bar-findHeight-footer))
-        compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: max(1,contentWidth-2*pad), height: composeHeight-44)
+        if !reviewing {
+            compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: editorWidth, height: composeHeight)
+        }
         section.frame = NSRect(x: origin+pad, y: h-36, width: sectionWidth, height: 30)
         action.frame = NSRect(x: w-165, y: h-36, width: 158, height: 30)
         destination.frame = NSRect(x: section.frame.maxX+2, y: h-36, width: 92, height: 30)
@@ -1065,7 +1131,6 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             info.isHidden = !unread.isHidden || info.frame.width < 140
             answers.frame = NSRect(x: pad, y: h-footer+4, width: max(1, w-2*pad), height: 30)
         }
-        editor.textContainerInset = NSSize(width: 10, height: h < 430 ? 3 : 8)
         needsDisplay = true
         if Int(w.rounded()) != lastWidth { requestMetrics() }
         DispatchQueue.main.async { [weak self] in self?.reportVisible() }
@@ -1103,6 +1168,20 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private func reportVisible() {
         guard !isHidden, active, !updating, let packet = model.packet, let view = packet.overview,
               view.connected, view.rows == rows else { return }
+        if !palette.isHidden {
+            if view.review != nil {
+                if exposure?.0 != packet.frame || exposure?.1 != nil {
+                    exposure = (packet.frame, nil)
+                    model.exposeReview(nil)
+                }
+                action.isEnabled = false
+            }
+            if receipt?.0 != packet.frame || receipt?.1.isEmpty == false || receipt?.2 != nil {
+                receipt = (packet.frame, [], nil)
+                model.presented(frame: packet.frame, rows: [], reader: nil)
+            }
+            return
+        }
         if let panel = view.review {
             let area = reviewArea
             if exposure?.0 != packet.frame || exposure?.1 != area {
@@ -1200,6 +1279,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     private func refresh() {
         guard let packet = model.packet else { return }
+        if packet.overview == nil {
+            palette.dismiss(restore: false)
+        } else if let source = palette.source, !source.matches(packet) || model.refused {
+            palette.expire()
+        }
         if packet.overview == nil || readerEpoch != packet.epoch { resetReader() }
         if packet.overview == nil && model.refused { keepDraft(); return }
         let changed = isHidden == (packet.overview != nil)
@@ -1304,17 +1388,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             action.title = panel.confirm
             info.stringValue = replying ? "Review your message" : (panel.options.isEmpty ? "Review your prompt" : "Review your answer")
             info.toolTip = info.stringValue
-            if changedReview {
-                answers.removeAllItems()
-                answers.addItem(withTitle: "Choose an answer")
-                answers.lastItem?.isEnabled = false
-                for (n, title) in panel.options.enumerated() {
-                    answers.addItem(withTitle: "\(n + 1). \(title)")
-                }
-            }
-            answers.selectItem(at: (panel.picked ?? -1) + 1)
+            answers.title = panel.picked.map { "\($0 + 1). \(panel.options[$0])" } ?? "Choose an answer…"
+            answers.toolTip = answers.title
+            answers.setAccessibilityLabel(answers.title)
         } else {
-            let names = ["Review", "Review in terminal", "Review prompt…", "Review answer…", "Open requests"]
+            let names = ["Review prompt…", "Review in terminal", "Review prompt…", "Review answer…", "Open in terminal"]
             action.title = model.refused ? "Restore saved draft" : names[view.controls?.action ?? (view.launch == true ? 2 : 1)]
         }
         if replying && reviewing == nil && !model.refused {
@@ -1328,10 +1406,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         section.title = replying ? "New prompt" : "Go to…"
         section.setAccessibilityLabel(replying ? "Return to the new prompt" : "Go to")
         section.isEnabled = available && (replying ? buttons?.back == true : view.controls?.choices.isEmpty == false)
-        workers.isEnabled = model.canChooseSession && view.connected && view.workers?.isEmpty == false
-        workers.title = view.worker == nil ? "Workers…" : "Missions"
-        workers.toolTip = view.worker == nil ? "Read a mission worker" : "Back to Missions"
-        workers.setAccessibilityLabel(workers.toolTip)
+        let requests = view.requests?.isEmpty == false
+        itemPicker.isEnabled = model.canChooseSession && view.connected && (requests || view.workers?.isEmpty == false)
+        itemPicker.title = requests ? "Requests…" : (view.worker == nil ? "Workers…" : "Missions")
+        itemPicker.toolTip = requests ? "Select a request" : (view.worker == nil ? "Read a mission worker" : "Back to Missions")
+        itemPicker.setAccessibilityLabel(itemPicker.toolTip)
         respond.isEnabled = available && buttons?.enter == true
         steer.isEnabled = available && buttons?.steer == true
         destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && available && !hasComposition
@@ -1422,7 +1501,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for item in view.reader {
             line(item.text, fonts[item.role], secondary: item.role == 3, gap: CGFloat(item.gap))
         }
-        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.reading ?? "")"
+        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
         let changed = previousReader != identity
         previousReader = identity
         if !changed, reader.attributedString().isEqual(to: body) { return }

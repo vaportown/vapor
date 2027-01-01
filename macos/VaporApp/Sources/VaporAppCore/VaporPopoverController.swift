@@ -593,9 +593,9 @@ public final class VaporPopoverController: NSViewController {
     func restoreScreenFocus(in window: NSWindow) {
         guard !desktopView.hasComposition else { return }
         if !desktopView.isHidden, let focused = window.firstResponder as? NSView,
-           !focused.isHiddenOrHasHiddenAncestor,
-           focused.isDescendant(of: desktopView) || focused === desktopView.search.currentEditor() {
-            return
+           !focused.isHiddenOrHasHiddenAncestor {
+            // Search fields share AppKit's field editor, outside the desktop view.
+            if focused.isDescendant(of: desktopView) || desktopView.focusedField(in: window) != nil { return }
         }
         window.makeFirstResponder(screenResponder)
     }

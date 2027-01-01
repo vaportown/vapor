@@ -14,6 +14,15 @@ use vapor_proto::home::{
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct RequestChoice {
+    pub label: String,
+    pub selected: bool,
+    // Compare even an identical-looking replacement when checking the frame.
+    #[serde(skip)]
+    pub version: (String, String),
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct Balance {
     client: &'static str,
     pub label: String,
@@ -141,7 +150,7 @@ pub(super) struct Controls {
 }
 
 impl Controls {
-    pub fn new(page: u8, caps: [bool; 6]) -> Option<Self> {
+    pub fn new(page: u8, caps: [bool; 7]) -> Option<Self> {
         let plan = presentation::navigation(page, caps)?;
         let choices = (0..8u8)
             .filter(|i| plan.menu & (1 << i) != 0)
@@ -209,23 +218,52 @@ impl Screen {
         &self,
         section: u8,
         connected: bool,
+        requests: &mut Vec<RequestChoice>,
     ) -> Option<Vec<presentation::Paragraph>> {
         let home = &self.home;
         let time = |at: Secs| crate::tiles::time(at, self.now, self.utc_offset);
         let mut entries = Vec::<(String, String)>::new();
         let summary = match section {
             3 => {
-                for item in &home.needs {
+                let inbox =
+                    self.parts[Which::Queue as usize].desktop_inbox(home, &self.cx(Which::Queue));
+                // Even a lone request needs its version in the checked frame.
+                // A replacement can have exactly the same visible wording.
+                let selectable = connected && inbox.can_select;
+                for (index, item) in inbox.items.iter().enumerate() {
+                    let selected = inbox.selected == index;
+                    if selectable {
+                        let first = item
+                            .text
+                            .lines()
+                            .find(|line| !line.trim().is_empty())
+                            .unwrap_or("");
+                        let title: String = first.trim().chars().take(120).collect();
+                        requests.push(RequestChoice {
+                            label: format!("{}. {}  ·  {title}", index + 1, item.from),
+                            selected,
+                            version: crate::queue::version(item),
+                        });
+                    }
                     let mut body = vec![item.text.as_str()];
                     body.extend(item.detail.as_deref());
                     body.extend(item.held.as_deref());
+                    let marker = if selected { "Selected  ·  " } else { "" };
                     entries.push((
-                        format!("{}  ·  {}", item.from, time(item.since)),
+                        format!(
+                            "{marker}{}. {}  ·  {}",
+                            index + 1,
+                            item.from,
+                            time(item.since)
+                        ),
                         body.join("\n"),
                     ));
                 }
                 if entries.is_empty() {
                     "You're caught up."
+                } else if requests.len() > 1 {
+                    entries[..=inbox.selected].rotate_right(1);
+                    "Use Requests to switch. Review the selected request before answering. Open Terminal for approvals."
                 } else {
                     "Review each request before you answer. Open Terminal for approvals and other actions."
                 }

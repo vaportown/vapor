@@ -443,6 +443,8 @@ pub struct Panes {
     pub reader: bool,
     pub back: bool,
     pub reply: bool,
+    pub picker: bool,
+    // v1 hosts that predate request picking only know the Workers control.
     pub workers: bool,
     pub density: bool,
     pub balances: bool,
@@ -450,7 +452,7 @@ pub struct Panes {
 }
 
 impl Panes {
-    fn decode(bits: u8) -> Option<Self> {
+    fn decode(bits: u8, workers: bool) -> Option<Self> {
         if bits & 3 == 0 || (bits & 56).count_ones() > 1 {
             return None;
         }
@@ -459,7 +461,8 @@ impl Panes {
             reader: bits & 2 != 0,
             back: bits & 4 != 0,
             reply: bits & 8 != 0,
-            workers: bits & 16 != 0,
+            picker: bits & 16 != 0,
+            workers: workers && bits & 16 != 0,
             density: bits & 32 != 0,
             balances: bits & 64 != 0,
             editor: bits & 128 != 0,
@@ -474,8 +477,9 @@ pub struct Layout {
     pub collapsed: Panes,
 }
 
-pub fn layout(caps: [bool; 6]) -> Option<Layout> {
-    let flags = caps
+pub fn layout(caps: [bool; 7]) -> Option<Layout> {
+    let [wide, review, reply, enter, workers, requests, balances] = caps;
+    let flags = [wide, review, reply, enter, workers || requests, balances]
         .into_iter()
         .rev()
         .fold(0u8, |bits, bit| (bits << 1) | u8::from(bit));
@@ -489,9 +493,9 @@ pub fn layout(caps: [bool; 6]) -> Option<Layout> {
         return None;
     }
     Some(Layout {
-        sessions: Panes::decode(plan[0])?,
-        reading: Panes::decode(plan[1])?,
-        collapsed: Panes::decode(plan[2])?,
+        sessions: Panes::decode(plan[0], workers)?,
+        reading: Panes::decode(plan[1], workers)?,
+        collapsed: Panes::decode(plan[2], workers)?,
     })
 }
 
@@ -504,7 +508,7 @@ pub struct Navigation {
     pub terminal: u8,
 }
 
-pub fn navigation(section: u8, caps: [bool; 6]) -> Option<Navigation> {
+pub fn navigation(section: u8, caps: [bool; 7]) -> Option<Navigation> {
     let bits = caps
         .into_iter()
         .rev()
@@ -616,15 +620,16 @@ impl Reader<'_> {
     }
 }
 
-/// Heading, body, row, secondary, code, padding, sidebar, and row height in logical points.
-pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 8]> {
-    let mut sizes = [0; 8];
+/// Heading, body, row, secondary, code, padding, sidebar, row height,
+/// and the minimum and maximum composer heights in logical points.
+pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 10]> {
+    let mut sizes = [0; 10];
     // SAFETY: the entire array is initialized and the export borrows it exclusively.
     let (result, trap) = unsafe {
         let result = vapor_style_v1(width, zoom, compact.into(), sizes.as_mut_ptr(), sizes.len());
         (result, vaporpolicy_rt_last_trap_code())
     };
-    (result == 1 && trap == 0).then_some(sizes)
+    (result == 1 && trap == 0 && sizes[8] > sizes[1] && sizes[8] < sizes[9]).then_some(sizes)
 }
 
 #[cfg(test)]
@@ -635,26 +640,25 @@ mod tests {
     // [screen.widths]
     #[test]
     fn the_reader_keeps_its_context_when_the_sidebar_moves() {
-        let yes = [true, false, false, false, false, true];
+        let yes = [true, false, false, false, false, false, true];
         let wide = layout(yes).unwrap();
         assert_eq!(wide.sessions, wide.reading);
         assert!(wide.sessions.balances && wide.sessions.list && wide.sessions.reader);
         assert!(!wide.collapsed.list && wide.collapsed.balances && wide.collapsed.back);
-        for caps in 0..64 {
+        for caps in 0..128 {
             let bits = std::array::from_fn(|i| caps & (1 << i) != 0);
             let layout = layout(bits).unwrap();
             for mode in [&layout.sessions, &layout.reading, &layout.collapsed] {
                 assert!(mode.reader || mode.list);
                 assert_eq!(mode.editor, !bits[1]);
+                assert_eq!(mode.workers, mode.picker && bits[4]);
                 if bits[1] || bits[2] {
-                    assert!(
-                        mode.reader && !mode.list && !mode.back && !mode.workers && !mode.reply
-                    );
+                    assert!(mode.reader && !mode.list && !mode.back && !mode.picker && !mode.reply);
                 }
             }
         }
-        assert!(Panes::decode(0).is_none());
-        assert!(Panes::decode(26).is_none());
+        assert!(Panes::decode(0, false).is_none());
+        assert!(Panes::decode(26, true).is_none());
     }
 
     #[test]
@@ -671,9 +675,12 @@ mod tests {
         assert_eq!(replace("", 0, 0, "x", 32).as_deref(), Some("x"));
         assert_eq!(
             style(1164, 100, false),
-            Some([21, 15, 14, 12, 13, 9, 376, 42])
+            Some([21, 15, 14, 12, 13, 9, 376, 42, 58, 168])
         );
-        assert_eq!(style(480, 200, true), Some([42, 30, 28, 24, 26, 4, 0, 60]));
+        assert_eq!(
+            style(480, 200, true),
+            Some([42, 30, 28, 24, 26, 4, 0, 60, 88, 336])
+        );
         assert_eq!(style(480, 201, true), None);
     }
 
