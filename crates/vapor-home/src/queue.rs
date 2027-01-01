@@ -436,6 +436,14 @@ fn words(need: &Need, answer: usize) -> &str {
     &answers(need)[answer].label
 }
 
+fn line_count(rows: usize) -> String {
+    if rows == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{rows} lines")
+    }
+}
+
 fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
     let word = match choice {
         Choice::Answer(n) => {
@@ -446,7 +454,7 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
             };
             return format!("{tick}{}", words(need, n));
         }
-        Choice::ShowAll(rows) => return format!("Show all ({rows} lines)"),
+        Choice::ShowAll(rows) => return format!("Show all ({})", line_count(rows)),
         Choice::ShowActions => "Show actions",
         Choice::ShowAnswers if need.reply == Reply::Text => "Answer",
         Choice::ShowAnswers => "Show answers",
@@ -1832,11 +1840,13 @@ impl Part for Queue {
         // A wheel or a tap can be several pages away from the keyboard highlight.
         // The pager reports the range that is actually on screen.
         if !self.can_choose(&shown, cx) && !self.hears(need) {
+            let review = if all == 1 {
+                "Review this line".to_owned()
+            } else {
+                format!("Review all {all} lines")
+            };
             return Foot {
-                left: vec![
-                    Token::new(Tone::Text, format!("Review all {all} lines"))
-                        .or(1, format!("{all} lines")),
-                ],
+                left: vec![Token::new(Tone::Text, review).or(1, line_count(all))],
                 right: vec![
                     dim("↑↓ pages and choices").or(1, "↑↓ move").or(2, ""),
                     dim("Esc back").or(3, "Back").tap("Esc"),
@@ -1844,8 +1854,8 @@ impl Part for Queue {
             };
         }
         let (does, enter) = match shown.choice() {
-            Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
-            Some(Choice::ShowActions) => (format!("{all} lines"), "↵ show actions"),
+            Some(Choice::ShowAll(rows)) => (line_count(rows), "↵ show all"),
+            Some(Choice::ShowActions) => (line_count(all), "↵ show actions"),
             Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];

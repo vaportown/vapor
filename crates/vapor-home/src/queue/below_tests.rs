@@ -815,6 +815,66 @@ fn permission() -> Need {
     ask
 }
 
+// [queue.person-answers] [screen.guard] Rex may finish sizing a new
+// pane after the person has already opened and expanded its question.
+#[test]
+fn a_short_expanded_question_keeps_the_choices_through_a_resize() {
+    for (from, to) in [(80, 99), (120, 99), (99, 80), (99, 42)] {
+        let mut pane = Pane::new(from, 24, vec![store()]);
+        pane.below.take(Some("store"), pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(pane.types(F6).is_empty());
+        pane.cols = to;
+        pane.below.resize(to, 60, pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(
+            pane.text().contains("▸   Redis"),
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+        // The new layout gets its own reading interval.
+        assert!(pane.types("\r").is_empty());
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer("store", Given::One("1".into()))],
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+    }
+}
+
+// [queue.show-all] [queue.person-answers]
+#[test]
+fn a_resize_keeps_reject_and_never_gives_credit_for_hidden_text() {
+    let mut ask = permission();
+    ask.detail = Some((1..=10).map(|n| format!("Change {n}\n")).collect());
+    for rows in [8, 32] {
+        let mut pane = Pane::new(99, 60, vec![ask.clone()]);
+        assert!(pane.types(&format!("{CTRL_Q}{F6}{RIGHT}")).is_empty());
+        pane.cols = 80;
+        pane.below.resize(80, rows, pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        if rows == 8 {
+            assert!(!pane.text().contains("Change 10"), "{}", pane.text());
+            assert!(pane.types("\r").is_empty());
+            assert!(pane.types("\x1b[F").is_empty());
+            assert!(pane.types(&format!("{DOWN}\r")).is_empty());
+        } else {
+            assert!(pane.text().contains("Change 10"), "{}", pane.text());
+            assert_eq!(pane.types("\r"), [answer("edit", Given::One("1".into()))]);
+        }
+    }
+}
+
+// [queue.show-all]
+#[test]
+fn reading_a_single_line_uses_the_singular() {
+    let mut pane = Pane::new(99, 60, vec![store()]);
+    assert!(pane.types(&format!("{CTRL_Q}{F6}{DOWN}")).is_empty());
+    assert!(pane.text().contains("Review this line"), "{}", pane.text());
+}
+
 #[test]
 fn a_long_permission_uses_available_rows_and_can_be_read_by_mouse() {
     let mut ask = permission();

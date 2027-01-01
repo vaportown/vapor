@@ -19,6 +19,7 @@ mod details;
 use super::{
     CLOSE_FINISHED, Choice, Left, Queue, called, is, pills, sign, ticks, under, version, wait,
 };
+use crate::controls::PageFocus;
 use crate::cursor::Field;
 use crate::fit::Token;
 use crate::keys::Input;
@@ -149,9 +150,17 @@ impl Below {
     /// The size of the whole terminal.
     pub fn resize(&mut self, cols: u16, rows: u16, ms: u64) {
         if (cols, rows) != (self.cols, self.rows) {
+            let before = self.cx();
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
             let here = self.here();
+            if self.here && self.queue.page.is_some() && self.room_for_questions() {
+                let after = Cx {
+                    rows: self.most(),
+                    ..self.cx()
+                };
+                self.queue.fit_choices(&self.home, &before, &after);
+            }
             // Other answers can come into view, and nobody has read them yet.
             self.again();
             if here && !self.here() {
@@ -1262,6 +1271,30 @@ impl Queue {
         let at = self.current(&items);
         let need = items.get(at).copied();
         (need.filter(|_| self.finished().is_none()), at, items.len())
+    }
+
+    /// Rex can finish sizing the pane just after F6. Keep the selected
+    /// answer if all the words and choices fit at the new width. Otherwise
+    /// the reader starts at the first line, as on any change of width.
+    fn fit_choices(&mut self, home: &Home, before: &Cx, after: &Cx) {
+        if before.width == after.width {
+            return;
+        }
+        let Some(need) = self.opened(home, before).0 else {
+            return;
+        };
+        let before = under(before);
+        if !self.can_choose(&self.shown(need, home, &before), &before) {
+            return;
+        }
+        let after = under(after);
+        let old = self.page.replace(PageFocus::Above {
+            row: 0,
+            width: after.width,
+        });
+        if self.alone(need, home, &after).len() > usize::from(after.rows) {
+            self.page = old;
+        }
     }
 
     /// What is selected shows only in the field that somebody writes in. In any other one, the

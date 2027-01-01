@@ -306,13 +306,18 @@ def below_its_client(home):
         home.front(ASKED, *OPTIONS, "Esc back", picture=f"{client}-asks")
         home.app.key("f6")
         home.front(ASKED, *OPTIONS, "F6 fold", picture=f"{client}-expanded")
+        # The pane can reach its final width only after the person has
+        # expanded the question. All of it still fits, with its choices.
+        home.app.resize(80, 24)
+        home.front(ASKED, *OPTIONS, "F6 fold", "↵ send", picture=f"{client}-resized")
         time.sleep(0.5)  # What was drawn a moment ago takes no answer.
         home.app.key("right")
-        home.front("Esc back")
+        home.front("↵ send", "Esc back")
         home.app.key("enter")
         home.check("Preferences" in said(home, count)[-1], f"{client} got {said(home, count)[-1]}")
         text = home.front("It has a name.", picture=f"{client}-answered")
         home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
+        home.app.resize(*home.window)
         me.misses(ASKED, cols=54)
 
 
