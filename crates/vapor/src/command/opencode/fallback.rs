@@ -38,10 +38,14 @@ pub(crate) struct Ready {
     home: PathBuf,
     // Keep the file for this conversation. Dropping an uncommitted
     // preparation removes the handoff without sending the prompt.
-    _handoff: stage::OpenCodeHandoff,
+    handoff: stage::OpenCodeHandoff,
 }
 
 impl Ready {
+    pub(crate) fn handoff_current(&self) -> bool {
+        self.handoff.unchanged()
+    }
+
     pub(crate) fn live(&mut self) -> bool {
         self.server.live()
     }
@@ -54,7 +58,7 @@ impl Ready {
             self.client,
             self.native,
             running,
-            true,
+            task::FirstTurn::Handoff(self.handoff.path()),
         )
         .await
     }
@@ -209,7 +213,7 @@ pub(super) async fn prepare_with(
         folder: request.cwd,
         client,
         home: home.to_owned(),
-        _handoff: handoff,
+        handoff,
     })
 }
 

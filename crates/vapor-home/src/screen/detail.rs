@@ -847,9 +847,7 @@ impl Screen {
                     }
                     return true;
                 }
-                if !self.replies.finished()
-                    && (self.view_tap(&hit.tap.0) || self.selection_tap(&hit.tap.0, arrived))
-                {
+                if !self.replies.finished() && self.selection_tap(&hit.tap.0, arrived) {
                     return true;
                 }
                 let cx = self.reply_cx();

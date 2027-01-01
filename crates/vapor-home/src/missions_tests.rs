@@ -1971,34 +1971,6 @@ fn required_checks_and_their_status_fit_narrow_and_wide_details() {
     }
 }
 
-#[test]
-fn the_view_action_preserves_open_chat_and_follows_the_mission() {
-    let mut home = home();
-    let subject = vapor_proto::views::Subject::Mission("ship".into());
-    home.views.push(crate::views::proposal(subject.clone()));
-    let cx = tall(40, 5);
-    let mut part = entered(&home, &cx);
-    assert_eq!(
-        press(&mut part, &home, &[Code::Enter, Code::Enter]),
-        open_session("ship")
-    );
-    let mut keys = vec![Code::Right; 5];
-    keys.push(Code::Enter);
-    assert_eq!(
-        press(&mut part, &home, &keys),
-        Did::And(Then::View(subject.clone()))
-    );
-    home.missions[3].state = MissionState::Paused;
-    part.changed(&home, &cx);
-    assert_eq!(
-        press(&mut part, &home, &[Code::Enter]),
-        Did::And(Then::View(subject))
-    );
-    home.views.clear();
-    part.changed(&home, &cx);
-    assert_eq!(part.action, Action::Open);
-}
-
 // [work.request] The same name on a session cannot lend its work to a mission.
 #[test]
 fn mission_work_leaves_the_list_and_actions_alone() {

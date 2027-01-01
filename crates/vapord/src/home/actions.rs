@@ -1685,17 +1685,19 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     // has only the wrapper's registration, or the last resume from an older wrapper.
     let mut options = saved_options(task).cloned();
     if let Some(provider) = subscription_provider(task)
-        && provider != task.provider
         && let Some((_, login)) = conversation(task)
+        && !login.is_empty()
+        && (provider != task.provider || task.account_id.as_ref().is_none_or(|id| id.0 != login))
     {
         task.account_id = Some(vapor_proto::AccountId(login.to_owned()));
-        task.provider = provider;
         task.tier = None;
-        task.model = None;
-        // The replacement's model name won't work here. Keep the person's
-        // choice, effort, and restrictions, including unfamiliar options.
-        if let Some(Value::Object(saved)) = &mut options {
-            saved.remove("model");
+        if provider != task.provider {
+            task.provider = provider;
+            task.model = None;
+            // Only a different client needs a different model name.
+            if let Some(Value::Object(saved)) = &mut options {
+                saved.remove("model");
+            }
         }
     }
     if let Some(options) = &options {

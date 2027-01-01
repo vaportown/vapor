@@ -202,13 +202,14 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "history" => "history",
         "field" | "board" => "field",
         "work" => "work",
-        "view" => "view",
         "msg" | "message" => "msg",
         "pr" | "prs" => "prs",
         "guide" => "guide",
         "settings" => "settings",
         "completions" => "completions",
-        "approve-hook" | "grid" | "desktop" | "layout" | "bug" => "passive",
+        // Reject retired commands without opening the telemetry state.
+        "layout" | "view" => "passive",
+        "approve-hook" | "grid" | "desktop" | "bug" => "passive",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
         "event" | "events" => "event",
@@ -544,6 +545,8 @@ mod tests {
     fn command_names_are_enumerated_and_never_carry_argument_values() {
         assert!(passive(name(&["doctor", "codex", "--invalid"])));
         assert!(passive(name(&["shepherd", "check", "--invalid"])));
+        assert!(passive(name(&["layout", "preview"])));
+        assert!(passive(name(&["view", "sample"])));
         assert_eq!(name(&["field", "find", "sensitive"]), "field");
         assert_eq!(name(&["opencode", "private"]), "opencode");
         assert_eq!(name(&["local", "pull", "private-model"]), "local");

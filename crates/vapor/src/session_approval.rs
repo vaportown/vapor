@@ -236,12 +236,12 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     }
     let request = Command::parse(operation, &input)?;
     let body = match &request {
-        Command::Read(subject) => serde_json::to_value(subject),
-        Command::Set(change) => serde_json::to_value(change),
+        Command::Read(subject) => serde_json::to_vec(subject),
+        Command::Set(change) => serde_json::to_vec(change),
     }
     .map_err(|_| "Invalid Vapor Approve request")?;
     let reply =
-        crate::shared::person_view_request(&format!("/v2/session-approval/{operation}"), &body)
+        crate::shared::person_session_request(&format!("/v2/session-approval/{operation}"), &body)
             .await?;
     if reply.len() > 4096 {
         return Err("Invalid Vapor Approve response".into());
@@ -344,13 +344,13 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
         return Err("The session request exceeds 4096 bytes".into());
     }
     if operation == "snapshot" {
-        let reply = crate::shared::person_view_bytes("/v1/home/sessions", &body).await?;
+        let reply = crate::shared::person_session_request("/v1/home/sessions", &body).await?;
         let text = std::str::from_utf8(&reply).map_err(|_| "Cannot read the conversation")?;
         println!("{text}");
         return Ok(0);
     }
     let path = format!("/v2/session-input/{operation}");
-    let reply = crate::shared::person_view_bytes(&path, &body).await?;
+    let reply = crate::shared::person_session_request(&path, &body).await?;
     println!("{}", checked_input(operation, &body, &reply)?);
     Ok(0)
 }

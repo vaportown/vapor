@@ -80,15 +80,6 @@ pub(crate) fn desktop() -> Result<String, String> {
     )
 }
 
-pub(crate) fn session_sample() -> Result<vapor_proto::home::Home, String> {
-    let sample = decode(
-        include_bytes!(concat!(env!("OUT_DIR"), "/sessions.z")),
-        include!(concat!(env!("OUT_DIR"), "/sessions.len")),
-    )?;
-    serde_json::from_slice(sample.as_bytes())
-        .map_err(|_| "Cannot read the sample sessions. Reinstall Vapor.".into())
-}
-
 pub(crate) fn completion(shell: Shell) -> Result<String, String> {
     match shell {
         Shell::Bash => generated_text!("bash"),
@@ -113,11 +104,6 @@ mod tests {
                 crate::completions::generate(shell)
             );
         }
-    }
-
-    #[test]
-    fn embedded_sessions_match_the_terminal_fixture() {
-        assert_eq!(session_sample().unwrap(), vapor_home::sample::busy());
     }
 
     #[test]

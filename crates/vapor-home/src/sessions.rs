@@ -42,7 +42,6 @@ enum Item {
     /// The name of a folded group, or the last row.
     Head(String),
     Session(String),
-    View(String),
     /// A chapter of a session, by its number.
     Chapter(String, u32),
 }
@@ -134,16 +133,6 @@ const fn does(session: &Session) -> &'static str {
         (_, SessionState::Closed) => "open again",
         _ => "details",
     }
-}
-
-pub(crate) fn attachment<'a>(home: &'a Home, id: &str) -> Option<&'a vapor_proto::views::Card> {
-    home.views
-        .iter()
-        .find(|c| matches!(&c.subject,vapor_proto::views::Subject::Session(name) if name==id))
-}
-
-fn open_view(id: String) -> Did {
-    Did::And(Then::View(vapor_proto::views::Subject::Session(id)))
 }
 
 pub(crate) fn readable(session: &Session) -> bool {
@@ -358,7 +347,7 @@ impl Sessions {
             Item::Count => true,
             Item::Head(head) if head == GONE => self.has_history(home),
             Item::Head(_) => !list.outside.is_empty(),
-            Item::Session(id) | Item::View(id) | Item::Chapter(id, _) => {
+            Item::Session(id) | Item::Chapter(id, _) => {
                 list.main.iter().chain(&list.outside).any(|s| s.id == *id)
             }
         }
@@ -413,7 +402,7 @@ impl Sessions {
         self.told.clear();
         self.field.take();
         (self.query, self.found) = Default::default();
-        if let Item::Chapter(id, _) | Item::View(id) = &self.at {
+        if let Item::Chapter(id, _) = &self.at {
             self.at = Item::Session(id.clone());
         }
         self.settle(true, home, cx);
@@ -456,7 +445,7 @@ impl Sessions {
             self.typed(home, cx);
         } else if !self.told.is_empty() {
             self.told.clear();
-            if let Item::Chapter(id, _) | Item::View(id) = &self.at {
+            if let Item::Chapter(id, _) = &self.at {
                 self.at = Item::Session(id.clone());
             }
             self.settle(true, home, cx);
@@ -522,17 +511,13 @@ impl Sessions {
                 }
             }
             (Code::Enter, Item::Session(id) | Item::Chapter(id, _)) => return open(home, &id),
-            (Code::Enter, Item::View(id)) => return open_view(id),
             (Code::Enter | Code::Right, Item::Head(head)) => self.press_head(&head, home, cx),
             (Code::Enter, Item::Count) if self.show != Show::All => {
                 self.show(Show::All, home, cx);
             }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
-                if !self.has_chapters(&id, home)
-                    && !self.inline(&id, home, cx)
-                    && attachment(home, &id).is_none()
-                {
+                if !self.has_chapters(&id, home) && !self.inline(&id, home, cx) {
                     return Did::And(Then::Say("This session has no chapters so far.".into()));
                 }
                 self.told.insert(id);
@@ -547,7 +532,7 @@ impl Sessions {
                     self.press_head(OUTSIDE, home, cx);
                 }
             }
-            (Code::Left, Item::Session(id) | Item::View(id) | Item::Chapter(id, _)) => {
+            (Code::Left, Item::Session(id) | Item::Chapter(id, _)) => {
                 self.told.remove(&id);
                 self.at = Item::Session(id);
                 self.settle(true, home, cx);
@@ -637,13 +622,6 @@ impl Part for Sessions {
                 }
                 (left, enter(does(session)))
             }
-            Item::View(id) => {
-                let left = attachment(home, id)
-                    .map(|c| whole(Tone::Dim, &c.finding))
-                    .into_iter()
-                    .collect();
-                (left, enter("open view"))
-            }
             Item::Chapter(id, number) => {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);
@@ -689,14 +667,9 @@ impl Part for Sessions {
                 self.back(home, cx);
             }
             ("head", head) => self.press_head(head, home, cx),
-            ("chapters", id)
-                if self.has_chapters(id, home)
-                    || self.inline(id, home, cx)
-                    || attachment(home, id).is_some() =>
-            {
+            ("chapters", id) if self.has_chapters(id, home) || self.inline(id, home, cx) => {
                 self.turn_chapters(id, home)
             }
-            ("view", id) if attachment(home, id).is_some() => return open_view(id.into()),
             ("open" | "chapters", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);

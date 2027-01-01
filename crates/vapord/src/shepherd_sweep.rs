@@ -770,8 +770,13 @@ fn collect_with(
         let mut handoff_unconfirmed = waiting.is_some_and(|a| match a.kind {
             vapor_proto::AttentionKind::Error => {
                 a.message.starts_with(vapor_proto::HANDOFF_TIMEOUT)
+                    || a.message == vapor_proto::HANDOFF_WAITING
             }
-            vapor_proto::AttentionKind::Limit => a.message.contains(vapor_proto::HANDOFF_NOT_SHOWN),
+            vapor_proto::AttentionKind::Limit => {
+                // A running wrapper can still send the Codex-only notice after an update.
+                const PREVIOUS: &str = "Codex didn't confirm the handoff draft. The session stayed on its original login.";
+                a.message.contains(vapor_proto::HANDOFF_NOT_SHOWN) || a.message.contains(PREVIOUS)
+            }
             _ => false,
         });
         // Older wrappers also used this error for ordinary messages. Require
@@ -1735,10 +1740,15 @@ mod tests {
         assert!(item.next_step.contains("draft"));
         assert_eq!(db.session_limits(None, seen, now).unwrap(), before);
         // A queued message can time out on that very same login before a reply.
-        let mut queued = waiting.clone();
-        queued.attention.as_mut().unwrap().message = vapor_proto::MESSAGE_TIMEOUT.into();
-        state.hold_tasks().upsert(queued);
-        assert!(sweep().findings.is_empty());
+        for message in [
+            vapor_proto::MESSAGE_TIMEOUT,
+            "Text that Vapor typed waits in the editor. Press Enter to send it.",
+        ] {
+            let mut queued = waiting.clone();
+            queued.attention.as_mut().unwrap().message = message.into();
+            state.hold_tasks().upsert(queued);
+            assert!(sweep().findings.is_empty());
+        }
         state.hold_tasks().upsert(waiting.clone());
         progress.first_answer_at_secs = Some(now);
         db.observe_session_limit(
@@ -1758,6 +1768,21 @@ mod tests {
         );
 
         // A new wrapper can tell a handoff from other messages directly.
+        // OpenCode has no subscription lease or HandoffCommitted event.
+        waiting.account_id = Some(AccountId("opencode".into()));
+        waiting.provider = ProviderKind::Claude;
+        waiting.session_id = Some(SessionId("paid".into()));
+        waiting.attention.as_mut().unwrap().message =
+            "Handoff timed out. OpenCode hasn't sent the request.".into();
+        state.hold_tasks().upsert(waiting.clone());
+        let report = sweep();
+        assert_eq!(report.findings[0].kind.as_str(), "stalled_handoff");
+        assert_eq!(report.findings[0].severity, SweepSeverity::High);
+        waiting.account_id = Some(AccountId("antigravity:first".into()));
+        waiting.provider = ProviderKind::Antigravity;
+        waiting.attention.as_mut().unwrap().message = vapor_proto::HANDOFF_WAITING.into();
+        state.hold_tasks().upsert(waiting.clone());
+        assert_eq!(sweep().findings[0].kind.as_str(), "stalled_handoff");
         waiting.attention.as_mut().unwrap().message =
             "Handoff timed out. Vapor didn't press Enter. Check the draft. If missing, ask for a recap of /private/data.json".into();
         waiting.session_id = Some(SessionId("vapor-new".into()));
@@ -1770,11 +1795,16 @@ mod tests {
                 .contains("/private/data.json")
         );
         // The original stays at its limit when no private draft can be verified.
-        let attention = waiting.attention.as_mut().unwrap();
-        attention.kind = AttentionKind::Limit;
-        attention.message = format!("Weekly limit. {}", vapor_proto::HANDOFF_NOT_SHOWN);
-        state.hold_tasks().upsert(waiting.clone());
-        assert_eq!(sweep().findings[0].kind.as_str(), "stalled_handoff");
+        for notice in [
+            vapor_proto::HANDOFF_NOT_SHOWN,
+            "Codex didn't confirm the handoff draft. The session stayed on its original login.",
+        ] {
+            let attention = waiting.attention.as_mut().unwrap();
+            attention.kind = AttentionKind::Limit;
+            attention.message = format!("Weekly limit. {notice}");
+            state.hold_tasks().upsert(waiting.clone());
+            assert_eq!(sweep().findings[0].kind.as_str(), "stalled_handoff");
+        }
         waiting.state = TaskState::Idle;
         waiting.attention = None;
         state.hold_tasks().upsert(waiting);

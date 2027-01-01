@@ -1572,6 +1572,75 @@ pub fn handoff_progress(
     if worked && !submitted { Advanced } else { last }
 }
 
+/// A fresh handoff needs a saved turn before it can replace the last
+/// conversation. Check bounded windows on the same open file.
+/// A large history snapshot can put the request past the first window.
+pub fn has_saved_turn(provider: vapor_proto::ProviderKind, file: fs::File, id: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    use vapor_proto::ProviderKind;
+    const WINDOW: u32 = 256 * 1024;
+    let mut reader = BufReader::new(file);
+    if provider == ProviderKind::Codex {
+        let mut line = Vec::new();
+        if reader
+            .by_ref()
+            .take(512 * 1024)
+            .read_until(b'\n', &mut line)
+            .is_err()
+            || !line.ends_with(b"\n")
+            || !serde_json::from_slice::<Value>(&line).is_ok_and(|row| {
+                crate::conversation::is_primary_codex_record(&row) && row["payload"]["id"] == id
+            })
+        {
+            return false;
+        }
+    }
+    let is_turn = |row: &Value| match provider {
+        ProviderKind::Claude => {
+            matches!(row["type"].as_str(), Some("user" | "assistant"))
+                && row["sessionId"]
+                    .as_str()
+                    .is_none_or(|session| session == id)
+                && crate::claude::parse_claude_turn(row).is_some()
+        }
+        ProviderKind::Codex => {
+            matches!(row["type"].as_str(), Some("event_msg" | "response_item"))
+                && crate::codex::parse_codex_turn(row).is_some()
+        }
+        ProviderKind::Antigravity => matches!(
+            agy_handoff_step(row),
+            Some(AgyStep::Request(_) | AgyStep::Answer)
+        ),
+    };
+    let has_turn = |reader: &mut BufReader<fs::File>, cut: bool| {
+        let mut rows = reader.take(u64::from(WINDOW));
+        if cut && rows.skip_until(b'\n').is_err() {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if !matches!(rows.read_until(b'\n', &mut bytes), Ok(n) if n > 0)
+                || !bytes.ends_with(b"\n")
+            {
+                return false;
+            }
+            if let Ok(row) = serde_json::from_slice::<Value>(&bytes)
+                && is_turn(&row)
+            {
+                return true;
+            }
+        }
+    };
+    has_turn(&mut reader, false)
+        || (reader
+            .get_ref()
+            .metadata()
+            .is_ok_and(|m| m.len() > u64::from(WINDOW))
+            && reader.seek(SeekFrom::End(-i64::from(WINDOW))).is_ok()
+            && has_turn(&mut reader, true))
+}
+
 enum AgyStep<'a> {
     Ignore,
     Request(&'a str),

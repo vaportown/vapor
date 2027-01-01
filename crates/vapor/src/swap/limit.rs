@@ -674,6 +674,7 @@ mod tests {
             agy: None,
             session_access: None,
             native_id: None,
+            waiting_for_record: false,
             trail_source: None,
             conversation_source: None,
             master: pair.master,

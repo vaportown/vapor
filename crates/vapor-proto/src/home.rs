@@ -1750,9 +1750,6 @@ pub struct Home {
     pub update: Update,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
-    /// Only a short preview travels with the screen.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub views: Vec<crate::views::Card>,
     /// Open work, oldest first. A session and a mission can share an id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<crate::work::Card>,
@@ -1806,8 +1803,6 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub views: Option<Vec<crate::views::Card>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<Vec<crate::work::Card>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_status: Option<WorkStatus>,
@@ -1853,7 +1848,6 @@ impl Home {
             update: Update::Quiet,
             needs: Vec::new(),
             missions: Vec::new(),
-            views: Vec::new(),
             work: Vec::new(),
             work_status: WorkStatus::Current,
             usage: Usage {
@@ -1945,7 +1939,6 @@ impl Home {
         put(&mut self.update, change.update);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
-        put(&mut self.views, change.views);
         put(&mut self.work, change.work);
         put(&mut self.work_status, change.work_status);
         put(&mut self.usage, change.usage);
@@ -1998,7 +1991,6 @@ impl Home {
             update: new(&self.update, &next.update),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
-            views: new(&self.views, &next.views),
             work: new(&self.work, &next.work),
             work_status: new(&self.work_status, &next.work_status),
             usage: new(&self.usage, &next.usage),
@@ -2130,11 +2122,6 @@ pub enum SessionInput {
 pub enum HomeRequest {
     Input {
         action: SessionInput,
-    },
-    /// Read an attachment or change the exact version the person reviewed.
-    View {
-        subject: crate::views::Subject,
-        edit: Option<(u64, crate::views::Edit)>,
     },
     Reclaim {
         action: crate::reclaim::Action,
@@ -2327,9 +2314,6 @@ pub enum HomeReply {
     Delivery {
         receipt: Receipt,
     },
-    View {
-        item: Box<crate::views::View>,
-    },
     Reclaim {
         report: Box<crate::reclaim::Report>,
     },
@@ -2366,6 +2350,25 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [screen.restart] A screen may reconnect before the other end updates.
+    #[test]
+    fn old_view_attachments_cannot_block_the_feed_or_enable_edits() {
+        let mut old = serde_json::to_value(Home::empty()).unwrap();
+        old["views"] = serde_json::json!([{"unreadable": true}]);
+        let mut home: Home = serde_json::from_value(old).unwrap();
+        let mut next = home.clone();
+        next.recently_closed = 3;
+        let mut delta = serde_json::to_value(home.change_to(&next).unwrap()).unwrap();
+        delta["views"] = serde_json::json!([null]);
+        home.apply(serde_json::from_value(delta).unwrap()).unwrap();
+        assert_eq!(home.recently_closed, 3);
+        assert!(serde_json::to_value(home).unwrap().get("views").is_none());
+        let request = serde_json::json!({
+            "do": "view", "subject": {"session": "s"}, "edit": [1, "accept"]
+        });
+        assert!(serde_json::from_value::<HomeRequest>(request).is_err());
+    }
 
     // [usage.line] The screen can reconnect to a daemon that sends only samples.
     #[test]

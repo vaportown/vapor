@@ -194,6 +194,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             0,
         )?
         else {
+            if !ready.handoff_current() {
+                self.note_miss("OpenCode".into(), SwitchMiss::DraftNotShown);
+            }
             return Ok(false);
         };
         let commit = report.can_continue()

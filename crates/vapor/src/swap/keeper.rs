@@ -9,7 +9,7 @@ use crate::autopilot::{TEXT_WAITS, enter_pause};
 use vapor_providers::interrupted::{HandoffProgress, handoff_progress, handoff_queued};
 
 const SECOND: Duration = Duration::from_secs(1);
-pub(super) const DEADLINE: Duration = Duration::from_secs(600);
+pub(super) use crate::shared::HANDOFF_DEADLINE as DEADLINE;
 const PERSON_QUIET: Duration = Duration::from_millis(crate::autopilot::INBOX_PERSON_QUIET_MS);
 const TAKEN_OVER: &str = "You took over the editor. Check the draft before continuing.";
 
@@ -135,7 +135,7 @@ impl Keeper {
     }
 
     fn matches_editor(&self, client: &LivePty) -> bool {
-        if self.kind == Kind::Handoff && client.provider == ProviderKind::Codex {
+        if self.kind == Kind::Handoff {
             client.shows_complete_prompt(&self.line)
         } else {
             client.shows_prompt(&self.line)
@@ -161,13 +161,7 @@ impl Keeper {
             return detail;
         };
         let path = stage::handoff_json_path(dir, id);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let file = home
-            .as_ref()
-            .and_then(|home| path.strip_prefix(home).ok())
-            .map(|relative| Path::new("~").join(relative))
-            .unwrap_or(path);
-        let file = label(&file.to_string_lossy());
+        let file = crate::shared::handoff_label(&path);
         if self.pasted_on.is_some() {
             format!("{detail} If missing, ask for a recap of {file}")
         } else {
@@ -551,8 +545,12 @@ impl LivePty {
         }
         // A question that covers the editor comes first. The look below says again that the text
         // waits there.
-        self.blocked_handoff
-            .take_if(|notice| notice.message == TEXT_WAITS);
+        self.blocked_handoff.take_if(|notice| {
+            matches!(
+                notice.message.as_str(),
+                TEXT_WAITS | vapor_proto::HANDOFF_WAITING
+            )
+        });
         if (pending.expired && !unsent)
             || working
             || !complete
@@ -640,7 +638,11 @@ impl LivePty {
                 self.blocked_handoff = Some(BlockedHandoff {
                     since: Instant::now(),
                     kind: AttentionKind::Error,
-                    message: TEXT_WAITS.into(),
+                    message: if kind == Kind::Handoff {
+                        vapor_proto::HANDOFF_WAITING.into()
+                    } else {
+                        TEXT_WAITS.into()
+                    },
                 });
             }
         }

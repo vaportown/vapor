@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::markdown::WebLink;
-use crate::view::CellWidth;
+use crate::view::{CellWidth, Tap};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -22,17 +22,24 @@ pub(super) struct Links {
     addresses: Vec<WebLink>,
     at: usize,
     browser: Browser,
-    stopped: bool,
+    pub(super) stopped: bool,
+    top: usize,
+    total: usize,
 }
 
-impl Panel {
-    pub(in crate::screen) fn paste_stopped(&self) -> bool {
-        self.links.as_ref().is_some_and(|links| links.stopped)
-    }
+fn line(key: &str, tone: Tone, text: impl Into<String>) -> Line {
+    Line::new(key, vec![Piece::new(tone, text)])
 }
 
 impl Links {
-    pub(super) fn heading(&self) -> Piece {
+    fn scroll(&mut self, by: isize, room: usize) {
+        self.top = self
+            .top
+            .saturating_add_signed(by)
+            .min(self.total.saturating_sub(room));
+    }
+
+    fn heading(&self) -> Piece {
         let count = self.addresses.len();
         if count == 1 {
             Piece::new(Tone::Dim, "Web link")
@@ -45,7 +52,7 @@ impl Links {
         }
     }
 
-    pub(super) fn content(&self, width: usize) -> Vec<Line> {
+    fn content(&self, width: usize) -> Vec<Line> {
         let mut lines = Vec::new();
         let address = self.addresses[self.at].as_str();
         // If the path fits on its own line, don't leave the last digit of
@@ -61,16 +68,15 @@ impl Links {
             lines.push(line("address/0", Tone::Text, origin));
             lines.push(line("address/1", Tone::Text, path).joined(Join::Word));
         } else {
-            paragraph(&mut lines, "address", Tone::Text, address, width);
+            lines.extend(Line::flow("address", Tone::Text, address, width.max(2)));
         }
         if self.stopped {
-            paragraph(
-                &mut lines,
+            lines.extend(Line::flow(
                 "stopped",
                 Tone::Caution,
                 "Paste stopped. Esc goes back.",
                 width,
-            );
+            ));
             return lines;
         }
         if width < "Open link".len() {
@@ -85,13 +91,12 @@ impl Links {
             Browser::Ready => lines.push(action("link.open", "Open link", "Enter")),
             Browser::Opening(_) => lines.push(line("opening", Tone::Dim, "Opening…")),
             Browser::Opened => lines.push(line("opened", Tone::Dim, "Opened in browser")),
-            Browser::Failed => paragraph(
-                &mut lines,
+            Browser::Failed => lines.extend(Line::flow(
                 "failed",
                 Tone::Caution,
                 "Couldn’t open the browser.",
                 width,
-            ),
+            )),
         }
         lines.push(action("link.copy", "Copy link", "Ctrl+C"));
         lines
@@ -99,7 +104,7 @@ impl Links {
 }
 
 impl Screen {
-    pub(super) fn preview_link(&mut self, input: &Input, arrived: u64) -> bool {
+    fn preview_link(&mut self, input: &Input, arrived: u64) -> bool {
         let (frame, targets) = self.seen(arrived);
         let tapped = match input {
             Input::Key(key)
@@ -133,8 +138,7 @@ impl Screen {
             }
             _ => return false,
         };
-        if self.is_busy() || self.paste_notice.is_some() || self.help.is_some() || self.reviewing()
-        {
+        if self.is_busy() || self.paste_notice.is_some() || self.help.is_some() {
             return true;
         }
         // Tab visits each address once, even when a long caption spans several rows.
@@ -161,17 +165,100 @@ impl Screen {
         }
         if !links.addresses.is_empty() {
             self.idle.cancel();
-            self.panel = Some(Panel {
-                links: Some(links),
-                ..Panel::default()
-            });
-            self.reset_layout_targets();
+            self.links = Some(links);
+            self.reset_link_targets();
         }
         true
     }
 
+    fn reset_link_targets(&mut self) {
+        self.targets = Targets::default();
+        self.shown_at = None;
+        self.before = None;
+        self.by_daemon = true;
+        self.stale = true;
+    }
+
+    fn link_room(&self) -> usize {
+        usize::from(self.rows.saturating_sub(2)).max(1)
+    }
+
+    pub(super) fn link_frame(&mut self) -> Frame {
+        let room = self.link_room();
+        let links = self.links.as_mut().expect("link preview open");
+        let mut frame = Frame::empty(self.cols);
+        if self.rows == 0 || self.cols < 4 {
+            return frame;
+        }
+        let m = Margins::of(self.cols);
+        let mut place = |y, line| frame.foot(Region::Main, m, y, (Which::Usage, line));
+        let mut head = line("back", Tone::Title, "‹ Back");
+        head.tap = Some(Tap("back".into()));
+        head.right.push(links.heading());
+        place(0, head);
+        if self.rows < 3 {
+            return frame;
+        }
+        let mut lines = links.content(m.width.into());
+        let total = lines.len();
+        links.total = total;
+        links.top = links.top.min(total.saturating_sub(room));
+        let top = links.top;
+        let shown = top..total.min(top + room);
+        let ends = layout::beyond(&shown, total, |nth| Line {
+            nth: Some(nth),
+            ..lines[nth].clone()
+        });
+        layout::complete(lines.get_mut(shown).into_iter().flatten(), ends);
+        // Space the actions apart while keeping each address together.
+        let spaced = total + lines.iter().filter(|l| l.join == Join::Line).count() <= room;
+        let mut gap = 0;
+        for (i, mut row) in lines.into_iter().enumerate().skip(top).take(room) {
+            row.nth = Some(i);
+            if spaced && row.join == Join::Line {
+                gap += 1;
+            }
+            place((i - top + 1) as u16 + gap, row);
+        }
+        let copied = self.selection.note();
+        if total <= room {
+            if let Some(copied) = copied {
+                place(self.rows - 1, line("copied", Tone::Dim, copied));
+            }
+            return frame;
+        }
+        let tone = copied.as_ref().map_or(Tone::Dim, |_| Tone::Text);
+        let note = if let Some(copied) = copied {
+            copied
+        } else if self.away.is_some() || self.missed {
+            "Offline".into()
+        } else if !self.home.needs.is_empty() {
+            format!("{} need you", self.home.needs.len())
+        } else {
+            format!("{}/{}", top + 1, total)
+        };
+        let mut foot = Line::new(
+            "pages",
+            vec![
+                Piece::tap(
+                    Tone::Title,
+                    if m.width < 28 { "↑ Up" } else { "↑ Prev" },
+                    "prev",
+                ),
+                Piece::new(tone, format!("  {note}")),
+            ],
+        );
+        foot.right.push(Piece::tap(Tone::Title, "Next ↓", "next"));
+        place(self.rows - 1, foot);
+        frame
+    }
+
     pub(super) fn link_input(&mut self, input: &Input, arrived: u64) -> bool {
-        let command = match input {
+        let room = self.link_room();
+        let Some(links) = &mut self.links else {
+            return self.preview_link(input, arrived);
+        };
+        let action = match input {
             Input::Key(k) if *k == Key::plain(Code::Enter) => "link.open",
             Input::Key(k)
                 if k.code == Code::Copy || k.ctrl && !k.alt && k.code == Code::Char('c') =>
@@ -179,25 +266,63 @@ impl Screen {
                 "link.copy"
             }
             Input::Key(k) if k.code == Code::Tab && k.shift => "link.prev",
-            Input::Key(k) if k.code == Code::Tab => "link.next",
-            Input::PasteStopped(_) | Input::Paste(_) | Input::PasteEnd => {
-                if let Some(links) = self.panel.as_mut().and_then(|p| p.links.as_mut()) {
-                    links.stopped = matches!(input, Input::PasteStopped(_));
-                }
-                self.reset_layout_targets();
+            Input::Key(k) => match k.code {
+                Code::Tab => "link.next",
+                Code::Esc => "back",
+                Code::PageUp => "prev",
+                Code::PageDown => "next",
+                Code::Up => "up",
+                Code::Down => "down",
+                Code::Home => "home",
+                Code::End => "end",
+                _ => return true,
+            },
+            Input::Tap { col, row } => {
+                let Some(hit) = targets::hit(&self.frame, *col, *row).filter(|hit| {
+                    self.shown_at.is_some_and(|at| at <= arrived)
+                        && self.targets.settled(hit.row, arrived)
+                }) else {
+                    return true;
+                };
+                self.link_command(&hit.tap.0, arrived);
                 return true;
             }
-            _ => return false,
+            Input::Wheel { by, .. } => {
+                links.scroll(isize::from(*by), room);
+                return true;
+            }
+            Input::PasteStopped(_) | Input::Paste(_) | Input::PasteEnd => {
+                links.stopped = matches!(input, Input::PasteStopped(_));
+                self.reset_link_targets();
+                return true;
+            }
+            _ => return true,
         };
-        self.link_command(command, arrived);
+        self.link_command(action, arrived);
         true
     }
 
-    pub(super) fn link_command(&mut self, command: &str, arrived: u64) {
-        let Some(panel) = &mut self.panel else { return };
-        let Some(links) = &mut panel.links else {
-            return;
-        };
+    fn link_command(&mut self, command: &str, arrived: u64) {
+        let room = self.link_room();
+        let Some(links) = &mut self.links else { return };
+        match command {
+            "back" => {
+                self.links = None;
+                self.reset_link_targets();
+                // Enter can arrive before the restored draft has been drawn.
+                self.pressed = Some(arrived);
+                self.prompt_returned = Some(Since::Pending);
+                self.replies.restored();
+                return;
+            }
+            "prev" => return links.scroll(-(room as isize), room),
+            "next" => return links.scroll(room as isize, room),
+            "up" => return links.scroll(-1, room),
+            "down" => return links.scroll(1, room),
+            "home" => return links.scroll(isize::MIN, room),
+            "end" => return links.scroll(isize::MAX, room),
+            _ => {}
+        }
         if links.stopped {
             return;
         }
@@ -206,9 +331,8 @@ impl Screen {
             let step = if command == "link.next" { 1 } else { count - 1 };
             links.at = (links.at + step) % count;
             links.browser = Browser::Ready;
-            panel.top = 0;
-            panel.selected.clear();
-            self.reset_layout_targets();
+            links.top = 0;
+            self.reset_link_targets();
             return;
         }
         // A key may have been on its way before the person saw the address.
@@ -239,7 +363,7 @@ impl Screen {
     }
 
     pub(crate) fn link_opened(&mut self, id: u64, ok: bool) {
-        if let Some(links) = self.panel.as_mut().and_then(|p| p.links.as_mut())
+        if let Some(links) = self.links.as_mut()
             && matches!(links.browser, Browser::Opening(n) if n == id)
         {
             links.browser = if ok { Browser::Opened } else { Browser::Failed };

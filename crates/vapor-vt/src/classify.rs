@@ -446,23 +446,31 @@ fn folded(provider: ProviderKind, label: &str, prompt: &str) -> bool {
     const LONG: usize = 400;
     let long = prompt.chars().count();
     let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
-    let number = |text: &str| text.parse::<u32>().is_ok();
+    let number = |text: &str| {
+        if text.starts_with(['+', '0']) {
+            None
+        } else {
+            text.parse::<usize>().ok()
+        }
+    };
     // Antigravity counts, too. Whether it counts letters or bytes isn't documented.
     let counted = |text: &str| {
         text.split_once(' ').is_some_and(|(pasted, count)| {
-            number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
+            number(pasted).is_some()
+                && number(count).is_some_and(|n| n == long || n == prompt.len())
         })
     };
     if long <= LONG {
         return false;
     }
-    // Only Codex's own character count can stand in for its hidden draft.
-    if let Some(count) = between("[Pasted Content ", " chars]") {
-        return count.parse::<usize>() == Ok(long);
+    // Each editor has its own receipt for the single paste.
+    match provider {
+        ProviderKind::Codex => {
+            between("[Pasted Content ", " chars]").and_then(number) == Some(long)
+        }
+        ProviderKind::ClaudeCode => between("[Pasted text #", "]").and_then(number).is_some(),
+        ProviderKind::Antigravity => between("[Pasted text #", " chars]").is_some_and(counted),
     }
-    provider != ProviderKind::Codex
-        && (between("[Pasted text #", "]").is_some_and(number)
-            || between("[Pasted text #", " chars]").is_some_and(counted))
 }
 
 fn prompt_rows(
@@ -1633,6 +1641,33 @@ mod tests {
         }
         screen.feed(b"!");
         assert!(prompt_progress(provider, &screen, line).is_none());
+    }
+
+    #[test]
+    fn only_the_clients_own_label_confirms_a_folded_paste() {
+        use ProviderKind::{Antigravity, ClaudeCode, Codex};
+        let prompt = "x".repeat(1_200);
+        for (owner, label) in [
+            (ClaudeCode, "[Pasted text #1]"),
+            (Antigravity, "[Pasted text #1 1200 chars]"),
+            (Codex, "[Pasted Content 1200 chars]"),
+        ] {
+            for client in [ClaudeCode, Antigravity, Codex] {
+                assert_eq!(
+                    folded(client, label, &prompt),
+                    client == owner,
+                    "{client:?} {label}"
+                );
+            }
+        }
+        for (client, label) in [
+            (ClaudeCode, "[Pasted text #+1]"),
+            (ClaudeCode, "[Pasted text #0]"),
+            (Antigravity, "[Pasted text #1 +1200 chars]"),
+            (Codex, "[Pasted Content +1200 chars]"),
+        ] {
+            assert!(!folded(client, label, &prompt), "{client:?} {label}");
+        }
     }
 
     #[test]

@@ -164,10 +164,6 @@ class Desktop(Gtk.Application):
         self.window.set_default_size(1104, 740)
         bar = Gtk.HeaderBar()
         self.window.set_titlebar(bar)
-        self.preview = Gtk.Button(label="Session rows", sensitive=False)
-        self.preview.set_tooltip_text("Preview session rows (Ctrl+O)")
-        self.preview.connect("clicked", self.open_preview)
-        bar.pack_start(self.preview)
         self.search = Gtk.Button(icon_name="system-search-symbolic", sensitive=False)
         self.search.set_tooltip_text("Find a session (Ctrl+F)")
         self.search.connect("clicked", lambda *_: self.send(b"\x06"))
@@ -246,7 +242,6 @@ class Desktop(Gtk.Application):
             self.quit()
             return
         self.pid = pid
-        self.preview.set_sensitive(True)
         self.search.set_sensitive(True)
 
     def child_exited(self, term, status):
@@ -259,9 +254,6 @@ class Desktop(Gtk.Application):
         if self.pid:
             self.terminal.grab_focus()
             self.terminal.feed_child(data)
-
-    def open_preview(self, *_):
-        self.send(b"\x0f")
 
     def shortcut(self, controller, key, code, state):
         mods = state & Gtk.accelerator_get_default_mod_mask()
