@@ -35,8 +35,9 @@ fn pass(screen: &mut Screen, ms: u64) {
     screen.shown(ms + 2);
 }
 
-/// The end of a session's title, which a list also shows when it shortens the title.
-const TITLE: &str = "upload test";
+/// A working session that fits above the fold even when titles wrap.
+const TITLE: &str = "Cut the cold";
+const SESSION: &str = "s10";
 
 /// The message behind the first request.
 fn message(cols: u16, rows: u16) -> Screen {
@@ -86,7 +87,7 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
         ("a mission", mission(80), side, "places read the"),
         ("one beside others", mission(164), side, "places read the"),
         ("a request", busy(80), page, "staging --dry-run"),
-        ("a list", found, page, TITLE),
+        ("a list", found, page, "upload test"),
         ("a card", busy(80), tile, TITLE),
         ("a tile", busy(164), tile, "flaky upload"),
         ("the updates", updates, side, "First update"),
@@ -268,7 +269,11 @@ fn wrapped_words_are_copied_as_the_lines_they_were() {
         let lines = format!("Copied {} lines", ANSWER.lines().count());
         assert!(text(screen).contains(&lines), "{cols}\n{}", text(screen));
         let lit = lit(screen);
-        assert!(lit.contains("||"), "an empty line shows, too: {lit}");
+        // A column to the right can leave a space on the empty line.
+        assert!(
+            lit.split('|').any(|row| row.trim().is_empty()),
+            "an empty line shows, too: {lit}"
+        );
 
         // Three clicks take a line, however many rows it has. Two take a word or a path.
         let (at, _) = cells(screen, region, "lock");
@@ -928,7 +933,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     screen.settle(2_600);
     assert_eq!(cells(&mut screen, Region::Tiles, TITLE).0, at);
     up(&mut screen, at, 2_700);
-    assert_eq!(opens(&mut screen).as_deref(), Some("s0"));
+    assert_eq!(opens(&mut screen).as_deref(), Some(SESSION));
 
     // Nobody holds it down for that long. The rows moved, so this opens nothing.
     let (mut screen, at) = made();
@@ -942,7 +947,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     assert_eq!(state(&mut screen).0, Vec::<String>::new());
 
     // Those rows were on their way when the person clicked, so it still opens the same session.
-    for (released, opens_then) in [(2_100, Some("s0")), (2_500, None)] {
+    for (released, opens_then) in [(2_100, Some(SESSION)), (2_500, None)] {
         let (mut screen, (col, row)) = made();
         screen.daemon(all(fewer.clone()), 2_000);
         screen.prepare();
@@ -953,7 +958,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     }
 
     // Holding it on a row that has just come gives nobody the time to read it.
-    for (pressed, opens_then) in [(3_100, None), (3_500, Some("s0"))] {
+    for (pressed, opens_then) in [(3_100, None), (3_500, Some(SESSION))] {
         let (mut screen, _) = made();
         screen.daemon(all(fewer.clone()), 3_000);
         let (at, _) = cells(&mut screen, Region::Tiles, TITLE);
@@ -996,7 +1001,7 @@ fn a_button_that_nobody_saw_go_up_copies_nothing() {
     assert_eq!(screen.reading_session(), None);
 
     // A click whose end comes as a move still counts. One that nobody ended does not.
-    for (moved, opens) in [(20_200, Some("s0")), (21_000, None)] {
+    for (moved, opens) in [(20_200, Some(SESSION)), (21_000, None)] {
         let mut screen = opened(sample::busy(), true, 80, 48);
         let (at, _) = cells(&mut screen, Region::Tiles, TITLE);
         down(&mut screen, at, 20_000);
@@ -1137,7 +1142,7 @@ fn a_click_that_slips_still_opens_the_row() {
     let (col, row) = words.0;
     screen.input_at(Input::Press { col, row }, 12_000, 12_000);
     screen.input_at(Input::Release { col, row }, 12_000, 12_000);
-    assert_eq!(screen.reading_session(), Some("s0"));
+    assert_eq!(screen.reading_session(), Some(SESSION));
     assert_eq!(lit(screen), "");
 }
 

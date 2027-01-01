@@ -60,6 +60,65 @@ pub fn busy() -> Home {
     }
 }
 
+/// Ten conversations above eighteen missions, each sharing a column with
+/// another card. Long updates should use the space the metadata leaves.
+pub fn packed() -> Home {
+    let mut home = busy();
+    home.needs.clear();
+    home.live.clear();
+    home.recent.clear();
+    home.chapters.clear();
+    home.recently_closed = 0;
+    let mut left = 10;
+    home.sessions.retain_mut(|session| {
+        if session.mission.is_some() {
+            return true;
+        }
+        if left == 0 {
+            return false;
+        }
+        session.updated = NOW - left * MINUTE;
+        left -= 1;
+        session.state = SessionState::Working;
+        session.archive_revision = None;
+        true
+    });
+    home.sessions[0].title = "Keep two upload workers from writing the same part twice".into();
+    let reset_reports = |mission: &mut Mission| {
+        mission.brief = format!("{}.", mission.title);
+        mission.summary = Default::default();
+        mission.log.clear();
+    };
+    home.missions[0].title = "Check every draft release on the supported platforms".into();
+    home.missions[0].status = "The Linux tests passed. Two workers are checking macOS.".into();
+    reset_reports(&mut home.missions[0]);
+    for language in [
+        "Dutch",
+        "Polish",
+        "Greek",
+        "Danish",
+        "German",
+        "Finnish",
+        "Romanian",
+        "Italian",
+        "Portuguese",
+        "Swedish",
+        "Japanese",
+        "Turkish",
+        "Norwegian",
+    ] {
+        let mut mission = home.missions[2].clone();
+        mission.id = format!("guide-{language}");
+        mission.chat = None;
+        mission.title = format!("Review the latest installation guide in {language}");
+        mission.status = "The new commands match the examples.".into();
+        mission.every = None;
+        reset_reports(&mut mission);
+        home.missions.push(mission);
+    }
+    home
+}
+
 /// The busy day of somebody with nine logins: four on one client, two of them empty, three on
 /// another, and two on one that allows a single sign-in at a time.
 pub fn nine() -> Home {
@@ -1190,6 +1249,7 @@ fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
             speed,
             usual_speed: speed.map(|s| s / 2),
             sessions,
+            agents: Some(sessions),
             read: Some(NOW - 2 * MINUTE),
             trouble: None,
             to_claim: used_most.into(),

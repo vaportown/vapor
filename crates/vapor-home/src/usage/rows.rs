@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 //! A bar shows what is left of a login, and a few words say what comes next for it. Its speed
-//! and its open sessions stand at the right edge. Every column keeps its place while values
-//! change. Short panes use the same order and spell out the session count on each row.
+//! and its working agents stand at the right edge. Every column keeps its place while values
+//! change. Short panes use the same order and spell out the agent count on each row.
 //!
 //! ```text
-//! Login            At its own pace   Rate Sessions
+//! Login                             Rate Agents
 //! Cld ale ━━╾───── empty ~4pm       12%/h        4
 //!     kim ━━━━━━━━ next up                       0
-//!     2×0 ──────── back Thu 9am                  0
+//!     2×0 ──────── ready Thu 9am                 0
 //! ```
 
 use super::head::{half, without_hour};
@@ -27,7 +27,7 @@ const LONG: u8 = 15;
 
 // What has the lowest rank gives way first. The count and the reason why a login can't take
 // work stay as long as possible.
-/// `empty ~Sat 11am` becomes `~Sat 11am`.
+/// `empty ~Sat 11am` becomes `empty Sat`.
 const STATUS: u8 = 4;
 const RATE: u8 = 7;
 const CLIENT: u8 = 11;
@@ -105,7 +105,7 @@ pub(super) fn level(group: &[Login], clients: &[ClientUse]) -> u8 {
         return u8::MAX;
     };
     match login.state {
-        _ if group.iter().any(|login| login.sessions > 0) => 0,
+        _ if group.iter().any(|login| login.agents() > 0) => 0,
         _ if is_next(login, clients) => 1,
         // The person can do something about these.
         LoginState::SignedOut | LoginState::Unknown => 2,
@@ -206,12 +206,12 @@ impl Status {
             return Self::new(tone, [long, short]);
         }
         let same = |words: &str| [words.to_owned(), words.to_owned()];
-        let works = login.sessions > 0 || login.speed.is_some_and(|speed| speed > 0);
+        let works = login.agents() > 0 || login.speed.is_some_and(|speed| speed > 0);
         match limit(login).map(|window| forecast::limit(login, window, cx.now).lasts) {
             // The last reading says so before the client itself does.
             Some(Lasts::Empty(Some(at))) => Self::new(Tone::Text, returns(at, cx)),
             Some(Lasts::Empty(None)) => Self::new(Tone::Low, same("empty")),
-            Some(Lasts::Until(at)) if works => Self::new(Tone::Text, empties(at, cx)),
+            Some(Lasts::Until(at)) if works => Self::new(Tone::Text, estimate("empty", at, cx)),
             Some(Lasts::PastReset) if works => Self::new(Tone::Quiet, reaches(resets, cx)),
             _ if login.antigravity.is_some_and(|agy| agy.default) => {
                 Self::new(Tone::Text, same("default"))
@@ -227,7 +227,7 @@ impl Status {
     /// The same for the five hours of a login. Their reset is so close that it needs no day.
     fn of_five(five: &Limit<'_>, cx: &Cx) -> Self {
         if let Lasts::Until(at) = five.lasts {
-            return Self::new(Tone::Text, empties(at, cx));
+            return Self::new(Tone::Text, estimate("empty", at, cx));
         }
         let resets = five.window.resets.filter(|at| *at > cx.now);
         resets.map_or_else(Self::none, |at| {
@@ -256,39 +256,59 @@ fn roughly(at: Secs, cx: &Cx) -> String {
     }
 }
 
-/// `empty ~Sat 11am` and `~Sat 11am`, or `empty in 44m` and `~44m`.
-pub(super) fn empties(at: Secs, cx: &Cx) -> [String; 2] {
-    let at = roughly(at, cx);
-    match at.strip_prefix("in ") {
-        Some(minutes) => [format!("empty {at}"), format!("~{minutes}")],
-        None => [format!("empty ~{at}"), format!("~{at}")],
+/// Keep the event even when the day and hour don't both fit.
+pub(super) fn estimate(event: &str, at: Secs, cx: &Cx) -> [String; 2] {
+    let time = roughly(at, cx);
+    match time.strip_prefix("in ") {
+        Some(minutes) => [format!("{event} {time}"), format!("{event} {minutes}")],
+        None => {
+            let short = if at.saturating_sub(cx.now) >= WEEK {
+                format!("{} left", forecast::roughly(at - cx.now))
+            } else {
+                format!("{event} {}", half(without_hour(&time)))
+            };
+            [format!("{event} ~{time}"), short]
+        }
     }
 }
 
-/// `back Mon 7pm` and `back Mon`, or `back 7:30pm` and `back 8pm` within the day.
-pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
+/// The short column has nine cells. Keep the event and the scheduled
+/// day. A date more than a week away has room only for the date.
+fn scheduled(verb: &str, at: Secs, label: &str, cx: &Cx) -> String {
+    let time = roughly(at, cx);
+    if at.saturating_sub(cx.now) >= WEEK {
+        return time;
+    }
     let day = |at| forecast::day(at, cx.utc_offset);
-    let exact = format!("back {}", forecast::when(at, cx.now, cx.utc_offset));
-    let long = match exact.len() > LONG.into() {
-        true => half(&exact).to_owned(),
-        false => exact,
+    let word = if let Some(minutes) = time.strip_prefix("in ") {
+        minutes
+    } else if day(at) == day(cx.now) {
+        time.rsplit(' ').next().unwrap_or(&time)
+    } else {
+        without_hour(label)
     };
-    let about = roughly(at, cx);
-    let short = match about.strip_prefix("in ") {
-        Some(minutes) => format!("back {minutes}"),
-        // A date says enough.
-        None if about == day(at) => about,
-        // Shortly before midnight, the nearest hour belongs to the next day.
-        None if day(at) == day(cx.now) => {
-            format!("back {}", about.rsplit(' ').next().unwrap_or(&about))
-        }
-        // The same day as in the long form.
-        None => {
-            let time = forecast::when(at, cx.now, cx.utc_offset);
-            format!("back {}", without_hour(&time))
-        }
+    let word = if word.len() > 3 { half(word) } else { word };
+    format!("{verb} {word}")
+}
+
+/// `ready Mon 7pm` and `ready Mon`, or `ready 7:30pm` and `ready 8pm` today.
+pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
+    let time = forecast::when(at, cx.now, cx.utc_offset);
+    let room = usize::from(LONG) - "ready ".len();
+    let label = if time.len() > room {
+        half(&time)
+    } else {
+        &time
     };
-    [long, short]
+    // A two-digit hour with minutes needs one more cell on the next day.
+    let long = if label.len() > room
+        && let Some((day, hour)) = label.split_once(' ')
+    {
+        format!("ready {day:.2} {hour}")
+    } else {
+        format!("ready {label}")
+    };
+    [long, scheduled("ready", at, &time, cx)]
 }
 
 /// At this speed the login reaches its reset. Use the scheduled day,
@@ -298,13 +318,13 @@ fn reaches(resets: Option<Secs>, cx: &Cx) -> [String; 2] {
         return Default::default();
     };
     let time = forecast::when(at, cx.now, cx.utc_offset);
-    let long = if time.starts_with("in ") || !time.contains(' ') {
-        format!("resets {time}")
+    let day = forecast::clock(at, cx.now, cx.utc_offset);
+    let reset = if time.starts_with("in ") || !time.contains(' ') {
+        &time
     } else {
-        let day = forecast::clock(at, cx.now, cx.utc_offset);
-        format!("to {} reset", without_hour(&day))
+        without_hour(&day)
     };
-    [long, "to reset".into()]
+    [format!("resets {reset}"), scheduled("reset", at, &day, cx)]
 }
 
 pub(super) fn speed(login: &Login, now: Secs) -> Option<String> {
@@ -318,16 +338,15 @@ fn count_tone(n: u64) -> Tone {
     if n == 0 { Tone::Dim } else { Tone::Text }
 }
 
-pub(super) fn session_label(login: &Login) -> Piece {
-    let n = u64::from(login.sessions);
-    Piece::new(count_tone(n), session_count(n))
+pub(super) fn count_label(login: &Login) -> Piece {
+    let n = u64::from(login.agents());
+    Piece::new(count_tone(n), labeled(n, login.agents.is_some()))
 }
 
-fn session_count(n: u64) -> String {
-    match n {
-        1 => "1 session".into(),
-        _ => format!("{n} sessions"),
-    }
+fn labeled(n: u64, agents: bool) -> String {
+    let noun = if agents { "agent" } else { "session" };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{plural}")
 }
 
 /// The time work can resume takes precedence over the ordinary reset when the
@@ -379,13 +398,14 @@ fn rate_cell(tone: Tone, value: impl Into<String>) -> Token {
     Token::new(tone, value).cells(5).ends().or(RATE, "")
 }
 
-fn sessions(group: &[Login], columns: bool) -> Token {
-    let count: u64 = group.iter().map(|l| u64::from(l.sessions)).sum();
+fn count_cell(group: &[Login], columns: bool, agents: bool) -> Token {
+    let value = |l: &Login| if agents { l.agents() } else { l.sessions };
+    let count: u64 = group.iter().map(value).map(u64::from).sum();
     let tone = count_tone(count);
     if columns {
-        Token::new(tone, count.to_string()).cells(8)
+        Token::new(tone, count.to_string()).cells(if agents { 6 } else { 8 })
     } else {
-        Token::new(tone, session_count(count)).cells(11)
+        Token::new(tone, labeled(count, agents)).cells(if agents { 9 } else { 11 })
     }
     .ends()
     .or(COUNT, "")
@@ -414,18 +434,16 @@ pub(super) fn list(
 ) -> (Option<Line>, Vec<(usize, Line)>) {
     let cells = usize::from(tag(width, cx));
     let mut rows = Vec::new();
+    // Earlier daemons know only open sessions. Never add those to a
+    // working agent count or display them under an Agents heading.
+    let mut logins = groups.iter().copied().flatten();
+    let agents = logins.clone().all(|login| login.agents.is_some());
     if columns {
-        let mut logins = groups.iter().copied().flatten();
         let rates = logins.any(|login| speed(login, cx.now).is_some());
-        let sessions = Token::new(Tone::Dim, "Sessions").or(COUNT, "");
+        let title = if agents { "Agents" } else { "Sessions" };
+        let count = Token::new(Tone::Dim, title).ends().or(COUNT, "");
         let rate = rate_cell(Tone::Dim, if rates { "Rate" } else { "" });
-        let pace = Token::new(Tone::Dim, "At its own pace")
-            .or(STATUS, "Own pace")
-            .or(BRIEF, "");
-        rows.push((
-            vec![Token::none(), Token::none(), Token::none(), pace],
-            vec![rate, sessions],
-        ));
+        rows.push((Vec::new(), vec![rate, count]));
     }
     let mut of = Vec::new();
     for (n, group) in groups.iter().enumerate() {
@@ -459,7 +477,7 @@ pub(super) fn list(
             ],
             vec![
                 rate_cell(Tone::Quiet, speed(login, cx.now).unwrap_or_default()),
-                sessions(group, columns),
+                count_cell(group, columns, agents),
             ],
         ));
         of.push(n);
@@ -481,18 +499,7 @@ pub(super) fn list(
     // One cell between the two ends is enough, as between any other two columns.
     let mut rows = fit::table(rows, width + 1).into_iter();
     let header = if columns { rows.next() } else { None }.map(|line| {
-        // "Login" spans the client mark and the code. The pace label starts
-        // above the estimate, wherever the bar ends. [usage.login]
-        let mut label = line.left;
-        match label.first_mut() {
-            Some(space) if space.width() > 5 => {
-                *space = Piece::new(
-                    Tone::Dim,
-                    format!("{:<width$}", "Login", width = space.width()),
-                );
-            }
-            _ => label = vec![Piece::new(Tone::Dim, "Login")],
-        }
+        let label = vec![Piece::new(Tone::Dim, "Login")];
         Line {
             stick: Stick::Heading,
             ..joined(label, line.right, width)

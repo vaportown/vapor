@@ -36,6 +36,17 @@ const STATE_SINCE: &str = "vapor.state_since_secs";
 /// A login switch can return to the owner of the last saved turn before
 /// any replacement saves its own. Keep this through daemon restarts.
 const WAITING_FOR_CONVERSATION: &str = "vapor.waiting_for_conversation";
+/// [usage.login] A copied transcript keeps old calls, but the new process
+/// can't have started any of its helpers before it took over.
+const HELPERS_SINCE: &str = "vapor.helpers_since_secs";
+
+pub(crate) fn helpers_since(task: &TaskRecord) -> u64 {
+    task.facets
+        .get(HELPERS_SINCE)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default()
+        .max(task.created_at_secs)
+}
 
 /// What Home showed at dispatch when another client starts in place of the default.
 /// The wrapper needs the original choice to return to it after a switch.
@@ -162,10 +173,11 @@ fn refresh_connection(task: &mut TaskRecord, account: &AccountId, native: Option
 
 /// Either the registration or the handoff can arrive first. Clear the
 /// previous login's question and tier only once.
-fn switched_to(task: &mut TaskRecord, account: &AccountId) {
+fn switched_to(task: &mut TaskRecord, account: &AccountId, at: u64) {
     if task.account_id.as_ref() == Some(account) {
         return;
     }
+    task.facets.insert(HELPERS_SINCE.into(), at.into());
     if task.facets.contains_key(NATIVE_SESSION_FACET) {
         task.facets
             .insert(WAITING_FOR_CONVERSATION.into(), true.into());
@@ -182,8 +194,13 @@ fn switched_to(task: &mut TaskRecord, account: &AccountId) {
 
 /// [queue.changed] A replacement wrapper can register on the same login
 /// before the daemon notices the old process exited. Its prompt ended too.
-fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>) {
-    switched_to(task, account);
+fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>, at: u64) {
+    switched_to(task, account, at);
+    // A new local process may resume the same conversation. A retry or
+    // a registration without a known local PID proves no replacement.
+    if task.pid.zip(pid).is_some_and(|(old, new)| old != new) {
+        task.facets.insert(HELPERS_SINCE.into(), at.into());
+    }
     if task.pid != pid
         && task.attention.is_some()
         && matches!(task.state, TaskState::Working | TaskState::Waiting)
@@ -247,8 +264,14 @@ fn note_registration(
 
 /// A lost wrapper may have selected a new login without saving a turn.
 /// Keep the client and login that own the verified recovery record together.
-pub(crate) fn restore_login(task: &mut TaskRecord, provider: ProviderKind, account: &AccountId) {
-    switched_to(task, account);
+pub(crate) fn restore_login(
+    task: &mut TaskRecord,
+    provider: ProviderKind,
+    account: &AccountId,
+    at: u64,
+) {
+    switched_to(task, account, at);
+    task.facets.insert(HELPERS_SINCE.into(), at.into());
     if task.provider != provider {
         task.provider = provider;
         task.model = None;
@@ -540,8 +563,11 @@ impl TaskStore {
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
         let pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         if registering_again {
-            register_again(task, &req.account_id, pid);
+            register_again(task, &req.account_id, pid, now_secs);
         } else {
+            if task.facets.contains_key(NATIVE_SESSION_FACET) {
+                task.facets.insert(HELPERS_SINCE.into(), now_secs.into());
+            }
             task.account_id = Some(req.account_id.clone());
             task.pid = pid;
         }
@@ -690,7 +716,7 @@ impl TaskStore {
             let previous = registration(task);
             task.title = title;
             let pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
-            register_again(task, &req.account_id, pid);
+            register_again(task, &req.account_id, pid, now_secs);
             task.provider = req.provider;
             note_registration(
                 task,
@@ -777,7 +803,7 @@ impl TaskStore {
             // The reaper checked this exact conversation under the task lock.
             // Without a saved ID, only the active login could have matched.
             let provider = task.conversation_provider().unwrap_or(task.provider);
-            restore_login(task, provider, &account);
+            restore_login(task, provider, &account, now_secs);
             note_conversation(task, provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
             task.facets.remove(crate::home::actions::ENDED);
@@ -1027,7 +1053,7 @@ impl TaskStore {
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
                 let before = state_of(task);
-                switched_to(task, &receipt.to_account);
+                switched_to(task, &receipt.to_account, receipt.committed_at_secs);
                 task.provider = receipt.to_provider;
                 record_update(task, before, receipt.committed_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
@@ -1566,6 +1592,7 @@ mod tests {
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
         assert_eq!(again.tier, Some(ModelTier::Frontier));
         assert_eq!(again.updated_at_secs, switched.updated_at_secs);
+        assert_eq!(helpers_since(&again), 108);
         assert_eq!(again.pid, Some(4321));
         assert_eq!(again.headline, "Switched to claude:b");
         assert_eq!(store.list().len(), 1);
