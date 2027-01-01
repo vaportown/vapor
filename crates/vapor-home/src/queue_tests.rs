@@ -2856,6 +2856,111 @@ fn menu_with_notes() -> Need {
     }
 }
 
+fn editor_refused() -> HomeReply {
+    HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "The editor did not open.".into(),
+    }
+}
+
+// [queue.changed] A refusal can arrive after Home stopped showing the
+// old menu. It ends the wait even if the highlight moved in the meantime.
+#[test]
+fn a_refused_redraw_stops_waiting_during_a_gap() {
+    let start = home([hidden_question(), store()]);
+    let cx = cx(WIDE);
+    for gap in [home([]), home([store()])] {
+        let mut queue = entered(&start);
+        let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Enter]) else {
+            panic!("expected a reveal");
+        };
+        queue.changed(&gap, &cx);
+        queue.reply_to(&to, editor_refused(), &gap, &cx);
+        if gap.needs.is_empty() {
+            assert!(queue.head(&gap, &cx).is_none());
+        } else {
+            assert!(!foot(&queue, &gap, WIDE).contains(WAITING));
+            assert!(!matches!(
+                press(&mut queue, &gap, &[Code::Enter]),
+                Did::And(Then::Ask(_))
+            ));
+            queue.changed(&home([store(), client_question()]), &cx);
+            assert!(queue.is_at(&store()));
+        }
+    }
+}
+
+// [queue.changed] Two sessions can be opening editors at once. The
+// refusal of the first must not cancel the handoff to the second.
+#[test]
+fn a_refused_redraw_cannot_cancel_another_session() {
+    let first = menu_with_notes();
+    let second = Need {
+        id: "second".into(),
+        session: Some("second-session".into()),
+        seen: vapor_proto::below::menu_version(2, 1, 1),
+        ..menu_with_notes()
+    };
+    let start = home([first.clone(), second.clone()]);
+    let cx = cx(WIDE);
+    let mut queue = entered(&start);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Right, Code::Enter]) else {
+        panic!("expected the first editor");
+    };
+    assert!(matches!(
+        press(&mut queue, &start, &[Code::Down, Code::Right, Code::Enter]),
+        Did::And(Then::Ask(HomeRequest::Answer { need, .. })) if need == second.id
+    ));
+    let gap = home([first.clone()]);
+    queue.changed(&gap, &cx);
+    queue.reply_to(&to, editor_refused(), &gap, &cx);
+    let editor = Need {
+        id: "editor".into(),
+        session: second.session,
+        ..client_question()
+    };
+    queue.changed(&home([first, editor.clone()]), &cx);
+    assert!(queue.is_at(&editor));
+}
+
+// [queue.changed] A retry sends the same request after the wait expired.
+// The two workers can return in either order.
+#[test]
+fn a_refused_redraw_only_ends_the_attempt_that_was_refused() {
+    for retry_first in [false, true] {
+        let mut screen = at_the_queue((61, 30), feed([hidden_question()]));
+        let reveal = |screen: &mut Screen, ms| {
+            screen.input(pressed(Code::Enter), ms);
+            screen.frame();
+            screen
+                .effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Ask(n, HomeRequest::Answer { .. }) => Some(n),
+                    _ => None,
+                })
+                .expect("expected a reveal")
+        };
+        let first = reveal(&mut screen, 3_000);
+        screen.clock(NOW + HIDE, 0);
+        screen.frame();
+        screen.settle(14_000);
+        let retry = reveal(&mut screen, 15_000);
+        let order = if retry_first {
+            [retry, first]
+        } else {
+            [first, retry]
+        };
+        let refuse = |number| FromDaemon::Reply(number, editor_refused());
+        screen.daemon(refuse(order[0]), 15_500);
+        screen.daemon(feed([]), 16_000);
+        let waiting = place(screen.frame(), WAITING).is_some();
+        assert_eq!(waiting, !retry_first, "retry refused first: {retry_first}");
+        screen.daemon(refuse(order[1]), 16_500);
+        assert!(place(screen.frame(), WAITING).is_none());
+    }
+}
+
 // [queue.answer-once] Both key pairs can arrive before Home sends
 // the first request to the daemon. Only the editor should open.
 #[test]
@@ -2920,11 +3025,7 @@ fn a_pending_editor_blocks_only_its_own_menu_until_it_resolves() {
     queue.changed(&home([]), &cx);
     queue.changed(&start, &cx);
     assert_eq!(tap(&mut queue, &start, "Desktop"), Did::Done);
-    let refused = HomeReply::Refused {
-        why: Refusal::Failed,
-        say: "The editor did not open.".into(),
-    };
-    queue.reply_to(&to, refused, &start, &cx);
+    queue.reply_to(&to, editor_refused(), &start, &cx);
     let picked = ask(HomeRequest::Answer {
         need: start.needs[0].id.clone(),
         seen: start.needs[0].seen.clone(),

@@ -363,6 +363,7 @@ pub struct Screen {
 struct Asked {
     part: Which,
     request: HomeRequest,
+    at: Secs,
 }
 
 impl Screen {
@@ -3310,7 +3311,7 @@ impl Screen {
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
-        let Some(Asked { part, request }) = self.asked.remove(&number) else {
+        let Some(Asked { part, request, at }) = self.asked.remove(&number) else {
             return;
         };
         if self.finished_reply(number, &reply) {
@@ -3371,7 +3372,7 @@ impl Screen {
         let part = if draft { Which::Prompt } else { part };
         let was_starting = self.starting();
         let cx = self.cx(part);
-        let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        let did = self.parts[part as usize].reply_to_at(&request, Some(at), reply, &self.home, &cx);
         if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
             self.return_to_prompt();
             return;
@@ -3446,6 +3447,7 @@ impl Screen {
         let asked = Asked {
             part,
             request: request.clone(),
+            at: self.now,
         };
         self.asked.insert(self.asked_so_far, asked);
         self.effects.push(Effect::Ask(self.asked_so_far, request));

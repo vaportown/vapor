@@ -1043,6 +1043,19 @@ pub trait Part {
         self.reply(reply, home, cx)
     }
 
+    /// Concurrent workers can return identical requests out of order.
+    /// The screen knows when it sent each one. Serial callers need no time.
+    fn reply_to_at(
+        &mut self,
+        to: &HomeRequest,
+        _at: Option<Secs>,
+        reply: HomeReply,
+        home: &Home,
+        cx: &Cx,
+    ) -> Did {
+        self.reply_to(to, reply, home, cx)
+    }
+
     /// What to keep when Vapor restarts, such as an unsent prompt.
     fn save(&self) -> serde_json::Value {
         serde_json::Value::Null

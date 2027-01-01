@@ -150,10 +150,17 @@ enum Action {
 #[derive(Debug)]
 struct Redraw {
     session: String,
+    version: (String, String),
     until: Secs,
 }
 
 impl Redraw {
+    // The highlight may have moved while the client was opening the editor.
+    // After a timeout even the same button has a different deadline.
+    fn started_by(&self, sent: &Sent) -> bool {
+        sent.action == Action::Control && self.version == sent.version && self.until == sent.until
+    }
+
     // The session can have unrelated requests with the very same title.
     // Only a single live client form is a destination for the highlight.
     fn question(&self, items: &[&Need]) -> Option<usize> {
@@ -1507,22 +1514,24 @@ impl Queue {
             true => 0,
             false => self.full(shown, true, home, cx).len(),
         };
+        let until = cx.now + HIDE;
+        if redraw {
+            self.redraw = need.session.clone().map(|session| Redraw {
+                session,
+                version: version.clone(),
+                until,
+            });
+        }
         self.sent.push(Sent {
             version,
             from: need.from.clone(),
-            until: cx.now + HIDE,
+            until,
             action,
             given: given.clone(),
             words,
             taken: false,
             field: None,
         });
-        if redraw {
-            self.redraw = need.session.clone().map(|session| Redraw {
-                session,
-                until: cx.now + HIDE,
-            });
-        }
         if action == Action::Answer {
             let last = self.items(home, cx).is_empty();
             self.clear = last.then_some((cx.now + CLEAR, rows));
@@ -2850,8 +2859,9 @@ impl Part for Queue {
         // Arrows on the old buttons still belong to that form. An
         // explicit choice on another item ends the wait.
         let redraw = self.redraw.take().filter(|r| {
-            let old = |s: &Sent| s.changing_form(cx) && self.at.as_ref() == Some(&s.version);
-            cx.now < r.until && !self.writing && (self.on.is_none() || self.sent.iter().any(old))
+            cx.now < r.until
+                && !self.writing
+                && (self.on.is_none() || self.at.as_ref() == Some(&r.version))
         });
         if let Some(index) = redraw.as_ref().and_then(|r| r.question(&items))
             && !self.is_sent(items[index], Action::Control, cx)
@@ -2893,12 +2903,24 @@ impl Part for Queue {
         back.chain(ends).chain(clear).filter(|at| *at > now).min()
     }
 
-    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        self.reply_to_at(to, None, reply, home, cx)
+    }
+
+    fn reply_to_at(
+        &mut self,
+        to: &HomeRequest,
+        at: Option<Secs>,
+        reply: HomeReply,
+        home: &Home,
+        _cx: &Cx,
+    ) -> Did {
         let sent = match to {
             HomeRequest::Answer { need, seen, given } => self.sent.iter().position(|sent| {
                 (&sent.version.0, &sent.version.1) == (need, seen)
                     && !sent.taken
                     && sent.given == *given
+                    && (sent.action != Action::Control || at.is_none_or(|t| sent.until == t + HIDE))
             }),
             _ => None,
         };
@@ -2935,7 +2957,7 @@ impl Part for Queue {
         let say = if let Some(index) = sent {
             let message = says(&self.sent[index].from);
             let mut sent = self.sent.remove(index);
-            if sent.action == Action::Control && self.at.as_ref() == Some(&sent.version) {
+            if self.redraw.as_ref().is_some_and(|r| r.started_by(&sent)) {
                 self.redraw = None;
             }
             // The words of a question that is gone go on to the next answer that is on its way.
