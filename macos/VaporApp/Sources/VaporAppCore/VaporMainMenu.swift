@@ -49,6 +49,8 @@ struct VaporMainMenu {
     static func reading() -> NSMenu {
         let view = NSMenu(title: "View")
         view.addItem(withTitle: "Find Sessions…", action: #selector(DesktopView.findSessions(_:)), keyEquivalent: "f")
+        view.addItem(withTitle: "Filter Sessions…", action: #selector(DesktopView.filterSessions(_:)), keyEquivalent: "f")
+            .keyEquivalentModifierMask = [.command, .option]
         view.addItem(withTitle: "Hide Sidebar", action: #selector(DesktopView.toggleSessions(_:)), keyEquivalent: "s")
             .keyEquivalentModifierMask = [.control, .command]
         view.addItem(withTitle: "Narrower Sidebar", action: #selector(DesktopView.narrowerSidebar(_:)), keyEquivalent: "")
@@ -76,6 +78,8 @@ struct VaporMainMenu {
         edit.addItem(.separator())
         edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Copy Text Block", action: #selector(DesktopView.copyTextBlock(_:)), keyEquivalent: "c")
+            .keyEquivalentModifierMask = [.command, .option]
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         return edit

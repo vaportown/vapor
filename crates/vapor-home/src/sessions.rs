@@ -337,11 +337,14 @@ impl Sessions {
         }
         let items = self.items(home, cx);
         let is_session = |item: &Item| matches!(item, Item::Session(_));
-        let to = match items.iter().position(|item| *item == self.at) {
-            Some(here) => here,
-            None if by_key => items.iter().position(is_session).unwrap_or_default(),
-            None => self.index,
+        let here = items.iter().position(|item| *item == self.at);
+        let first = if by_key && here.is_none() {
+            items.iter().position(is_session)
+        } else {
+            None
         };
+        let to =
+            vapor_core::presentation::session_focus(by_key, here, first, self.index, items.len());
         self.go(to, &items);
     }
 

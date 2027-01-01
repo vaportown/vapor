@@ -25,6 +25,8 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[sessions.search] a section keeps ranking and counts across filters",
+    "vaporpolicy.[sessions.search] a key and a background update recover a missing row differently",
     "vaporpolicy.[queue.changed] every notification edge matches the inbox model",
     "vaporpolicy.[queue.answer-once] a later action cannot reopen the first resolution",
     "vaporpolicy.the first timer wins and expiry takes precedence over a reminder",
@@ -55,6 +57,10 @@ TESTS = {
     "vaporpolicy.refuse an early click, an old review and a reset after a lost reply",
 }
 DISK = "vaporpolicy.a feed checkpoint must tie its cursor and rows together"
+SURFACES = {
+    "surfaces.[screen.guard] a handoff retires the previous surface and keeps one selection",
+    "surfaces.[sessions.search] both renderers hit the first remaining session after filtering",
+}
 
 
 def require(condition, message):
@@ -112,8 +118,8 @@ def exercise_faults(directory):
     for index, (title, filename, before, after) in enumerate(FAULTS):
         name = "vaporpolicy." + title
         bad = directory / f"broken-{index}"
-        shutil.copytree(POLICY, bad)
-        src = bad / filename
+        shutil.copytree(POLICY.parent, bad)
+        src = bad / "policy" / filename
         text = src.read_text()
         require(text.count(before) == 1, "apply fault exactly once for " + name)
         src.write_text(text.replace(before, after))
@@ -125,8 +131,8 @@ def exercise_faults(directory):
         require(repaired["choices"][0]["observation"]["ran"] == 1, "missing repaired replay for " + name)
 
     denied = directory / "denied"
-    shutil.copytree(POLICY, denied)
-    manifest = denied / "package.blood"
+    shutil.copytree(POLICY.parent, denied)
+    manifest = denied / "policy" / "package.blood"
     manifest.write_text(manifest.read_text().replace("test_caps: [.Fs]", "test_caps: []"))
     result = test("--engine", "native", "--tag", "crash", cwd=denied, code=2)
     require(result["refused"] == 1 and not result["executed"]
@@ -138,15 +144,15 @@ def main():
     run("check")
     run("lint")
     listed = test("--list")
-    require(listed["listing"] and {row["name"] for row in listed["choices"]} == TESTS,
+    require(listed["listing"] and {row["name"] for row in listed["choices"]} == TESTS | SURFACES,
             "update TESTS when the suite changes")
-    suite(TESTS - {DISK}, "--engine", "vm", "--skip-tag", "crash")
+    suite(TESTS - {DISK}, "vaporpolicy", "--engine", "vm", "--skip-tag", "crash")
     for title, *_ in FAULTS:
         name = "vaporpolicy." + title
         seeds = suite({name}, "--engine", "vm", "-k", title, "--seeds", "0:128")
         require(seeds["choices"][0]["observation"]["ran"] == 128, "missing seeds for " + name)
     for options in ([], ["--release"], ["--guard"]):
-        suite(TESTS, "--engine", "native", *options)
+        suite(TESTS | SURFACES, "--engine", "native", *options)
     with tempfile.TemporaryDirectory() as tmp:
         exercise_faults(Path(tmp))
     print(f"Verified {len(FAULTS)} faults, their repairs, and capability refusal.")

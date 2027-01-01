@@ -24,7 +24,7 @@ def identity(fd):
 
 
 class Window:
-    def __init__(self, terminal, profile, width, role="busy"):
+    def __init__(self, terminal, profile, width, role="history"):
         self.effects = Path(profile) / "saved.effects"
         intents, self.writer = os.pipe()
         self.reader, views = os.pipe()
@@ -180,11 +180,21 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         view = self.packet["overview"]
         assert len(view["rows"]) == 13 and not view["style"][6]
+        assert sum(f["count"] for f in view["filters"][1:]) == len(view["rows"])
+        first = self.packet["frame"]
+        for choice in view["filters"][1:]:
+            shown = self.ask("filter", frame=self.packet["frame"], section=choice["index"])
+            assert shown["rows"] == [r for r in view["rows"] if r["status"] == choice["label"]]
+            assert shown["filter"] == choice["index"] and len(shown["rows"]) == choice["count"]
+        self.ask("filter", frame=first, section=0, error="stale")
+        assert self.ask("filter", frame=self.packet["frame"], section=0)["rows"] == view["rows"]
         old_frame = self.packet["frame"]
         # Lose the middle snapshots. The latest reply still carries the entire view.
         self.send("search", query="fl")
         self.send("search", query="flak")
         result = self.ask("search", query="flaky")
+        if result["waiting"]:
+            result = self.receive(lambda p: not p["overview"]["waiting"])["overview"]
         assert result["query"] == "flaky"
         item = next(r for r in result["rows"] if r["title"] == "Fix the flaky upload test")
         self.ask("read", frame=old_frame, session=item["id"], error="stale")

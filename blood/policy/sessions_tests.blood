@@ -1,0 +1,42 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[sessions.search] a section keeps ranking and counts across filters" {
+    for f in 0u8..7u8 {
+        let original: Vec<u8> = [3, 1, 2, 1, 6, 4, 5, 2, 1]
+        let rows = original.clone()
+        let counts: Vec<u32> = [5, 5, 5, 5, 5, 5, 5]
+        assert sections(f, mut rows, mut counts) == 1
+        let expected: Vec<u32> = [9, 3, 2, 1, 1, 1, 1]
+        let shown = 0u32
+        for i in 0u64..7u64 { assert counts[i] == expected[i] }
+        for i in 0u64..rows.len() {
+            assert (rows[i] == 1) == (f == 0 || f == original[i])
+            shown += rows[i].to_u32()
+        }
+        assert shown == counts[f.to_u64()]
+    }
+    let counts: Vec<u32> = [0, 0, 0, 0, 0, 0, 0]
+    let rows: Vec<u8> = [1, 7]
+    assert sections(0, mut rows, mut counts) == 0
+    assert sections(7, mut rows, mut counts) == 0
+}
+
+test "[sessions.search] a key and a background update recover a missing row differently" {
+    for key in 0u8..2u8 {
+        for size in 0u64..32u64 {
+            for old in 0u64..35u64 {
+                let n = focus(key, 0, size, old, size)
+                if size == 0 { assert n == 1 }
+                else if key == 1 { assert n == size }
+                else { assert n == (if old + 1 < size { old + 1 } else { size }) }
+                if size > 0 { assert focus(key, size, 1, old, size) == size }
+            }
+        }
+    }
+    assert focus(0, 0, 0, std.u64.MAX, 5) == 5
+    assert focus(2, 1, 1, 0, 5) == 0
+    assert focus(0, 7, 1, 0, 5) == 0
+}

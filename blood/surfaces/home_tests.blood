@@ -1,0 +1,44 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Two synthetic sessions from the Home fixture. The two hosts bind
+/// their targets at draw time, then deliver clicks in a different order.
+namespace surfaces
+
+@derive(Eq, Copy)
+pub enum RowId { Settings, Maps }
+
+@derive(Eq, Copy)
+pub struct Intent { pub generation: u64, pub row: RowId }
+
+@derive(Eq, Copy)
+pub struct Home {
+    pub generation: u64 = 1,
+    pub filter: u8 = 0,
+    pub active: bool = true,
+    pub selected: RowId = .Settings,
+    pub accepted: u64 = 0,
+    pub refused: u64 = 0,
+}
+
+pub fn title(row: RowId) -> str {
+    match row { .Settings => "Name the new settings page", .Maps => "Compare the two map libraries" }
+}
+
+pub fn bind(h: Home, row: RowId) -> Intent { Intent { generation: h.generation, row } }
+
+pub fn handoff(mut h: Home) { h.generation += 1 }
+
+pub fn shown(h: Home, row: RowId) -> bool {
+    vaporpolicy.keep_session(h.filter, if row == RowId.Settings { 1u8 } else { 2u8 })
+}
+
+pub fn select(mut h: Home, tap: Intent) {
+    let caps = if h.active { 3u8 } else { 2u8 }
+    if shown(h, tap.row) && vaporpolicy.check_control(1, tap.generation, h.generation, caps) == 2 {
+        h.selected = tap.row
+        h.accepted += 1
+    } else {
+        h.refused += 1
+    }
+}

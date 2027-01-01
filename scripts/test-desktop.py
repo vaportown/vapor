@@ -375,7 +375,7 @@ def reopen(binary):
 def native(binary, reviewing=False):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
-    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "busy"
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "history"
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]
@@ -385,6 +385,11 @@ def native(binary, reviewing=False):
     assert host["plain_paths"](refs + [Gio.File.new_for_uri("https://example.test/demo")]) is None
     assert host["plain_paths"](refs + [Gio.File.new_for_path("/demo/bad\nname")]) is None
     assert host["plain_paths"](refs * 17) is None
+    command = "  echo café\n\t👩🏽‍💻  "
+    paragraphs = [{"text": "更新"}, {"text": command}]
+    assert host["reader_block"](paragraphs, 4, 8) == command
+    assert host["reader_block"](paragraphs, 1, 5) is None
+    assert host["reader_block"](paragraphs, 3, 3) is None
     snippet = "draft 123 👩🏽‍💻\ncafé 更新"
 
     def focus(app):
@@ -435,18 +440,75 @@ def native(binary, reviewing=False):
         home.enqueue({"op": "visible", "active": True})
         assert [i["active"] for i in home.queue[-2:]] == [False, True]
 
+    def filter_sessions(app):
+        home = app.home
+        assert home.filter.get_visible()
+        ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        assert home.shortcut(None, Gdk.KEY_F, 0, ctrl_shift)
+        menu = home.filter.get_popover().get_child()
+        needs = menu.get_first_child().get_next_sibling()
+        assert needs.get_label().startswith("Needs you (")
+        needs.emit("clicked")
+
+    def all_sessions(app):
+        home = app.home
+        rows = home.rows
+        assert rows and all(r["status"] == "Needs you" for r in rows)
+        assert len(rows) == home.view["filters"][1]["count"]
+        assert home.view["draft"]["text"] == snippet
+        home.pick_filter(None, "old", home.packet["frame"], 0)
+        assert not any(i and i["op"] == "filter" for i in [home.waiting, *home.queue])
+        home.pick_filter(None, home.packet["epoch"], home.packet["frame"], 0)
+
+    def empty_search(app):
+        home = app.home
+        home.sessions()
+        home.find.set_text("no such session 723489")
+
+    def clear_search(app):
+        home = app.home
+        assert not home.rows and home.clear_button.get_visible()
+        assert home.clear_button.get_label() == "Clear search"
+        home.clear_button.emit("clicked")
+        assert home.view["draft"]["text"] == snippet
+
+    def find_session(app):
+        home = app.home
+        assert len(home.rows) == 13
+        search_while_refreshing(app)
+        # The text changed but the corresponding rows have not arrived yet.
+        home.find.emit("activate")
+        assert not any(i and i["op"] == "read" for i in [home.waiting, *home.queue])
+
     def select_result(app):
+        # Home has accepted the query, but history can still replace the first match.
+        home = app.home
+        settled = home.packet
+        provisional = {**home.rows[0], "id": "previous-match"}
+        home.receive({**settled, "overview": {**home.view, "waiting": True, "rows": [provisional]}})
+        assert home.current_results() and home.rows[0]["id"] == "previous-match"
+        home.find.emit("activate")
+        home.find.emit("next-match")
+        assert not any(i and i["op"] == "read" for i in [home.waiting, *home.queue])
+        home.receive(settled)
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
-        row = app.home.row_widgets[0][0]
-        app.home.list.select_row(row)
+        app.home.find.emit("activate")
 
     def copy_title(app):
         buf = app.home.reader.get_buffer()
         title = app.home.rows[0]["title"]
         assert title == "Fix the flaky upload test"
-        buf.select_range(buf.get_start_iter(), buf.get_iter_at_offset(len(title)))
+        buf.select_range(buf.get_start_iter(), buf.get_iter_at_offset(3))
         assert buf.get_selection_bounds()
         buf.copy_clipboard(app.window.get_clipboard())
+
+    def copy_paragraph(app):
+        buf = app.home.reader.get_buffer()
+        assert app.home.copy_block.get_enabled()
+        assert not app.home.copy_selected_block(app.home.reader_version - 1)
+        app.home.reader.grab_focus()
+        assert app.home.shortcut(None, Gdk.KEY_c, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK)
+        assert tuple(p.get_offset() for p in buf.get_selection_bounds()) == (0, 3)
 
     def pick_emoji(app):
         buf = app.home.editor.get_buffer()
@@ -553,10 +615,16 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_text),
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
-            (has_text(snippet), search_while_refreshing),
-            (lambda app, _: app.home.current_results() and app.home.view["query"] == "flaky"
+            (has_text(snippet), filter_sessions),
+            (lambda app, _: app.home.view["filter"] == 1, all_sessions),
+            (lambda app, _: app.home.view["filter"] == 0, empty_search),
+            (lambda app, _: app.home.view["query"] == "no such session 723489", clear_search),
+            (lambda app, _: not app.home.view["query"] and app.home.rows, find_session),
+            (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
+                            and app.home.view["query"] == "flaky"
                             and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
             (lambda app, _: app.home.view["selected"] is not None, copy_title),
+            (copied("Fix"), copy_paragraph),
             (copied("Fix the flaky upload test"), lambda app: app.home.scale(10)),
             (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),
             (copied("👩🏽‍💻"), verify_zoom),
