@@ -10,6 +10,7 @@ python3 -IB scripts/spec.py
 python3 -IB scripts/test-blood.py
 python3 -IB scripts/check-docs.py
 python3 -IB scripts/test-check-tracked-files.py
+python3 -IB scripts/test-ci-times.py
 python3 -IB scripts/check-tracked-files.py
 python3 -IB scripts/test-check-test-hygiene.py
 python3 -IB scripts/check-test-hygiene.py
