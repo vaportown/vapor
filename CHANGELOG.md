@@ -9,13 +9,12 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Open Vapor from Applications on Linux.** Run `vapor desktop --install-launcher` once in your own terminal to add the launcher and icon for your account.
 - **Find a session without leaving the reader.** Press Command+K on Mac or Ctrl+K on Linux. Type a title or folder from the current results. Switch between the latest answer and activity, find text in the reader, and copy one block.
 - **Review before sending.** Choose a request in Needs you. Read the full text before confirming an answer. For an agent already at work, you can queue a reply or review a change to the current turn.
-- **Check a mission’s progress.** See when the next check is due and read a worker’s latest answer. A worker that has run out of quota shows **Waiting for usage**.
+- **Check a mission’s progress.** Read new reports, see why a mission is waiting, and check when Vapor will look again. You can also read a worker’s latest answer. A worker that has run out of quota shows **Waiting for usage**.
 - **Plan around usage limits.** See how much quota remains and when Vapor last checked it. In the terminal, open a session or mission to see its fuel use over time.
 - **Work from the terminal or the window.** The two views share Home, including search, draft history, and review checks. Blood now drives the order of work, terminal updates, and notification decisions in release builds.
 - **Catch up after a break.** The rows below a session show its latest work or saved answer. Delayed messages from other sessions can share one notice. Messages you send stay separate.
 - **Answer in Needs you.** See the available answers as soon as you select a request. Scroll through long questions with the mouse wheel or Page Up and Page Down. Review a command or file change in full before you decide.
 - **Refine a session search.** Home reuses the text of unchanged rows as you type. Clearing the filter releases the saved text.
-- **Find unread reports.** A mission can have a new report while it waits for its next check. Read the report and see why the mission is waiting. Only a completed manager turn can change the plan.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
 - **Recover a switch between logins.** Vapor can recognize a Codex handoff that stayed in the editor. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
