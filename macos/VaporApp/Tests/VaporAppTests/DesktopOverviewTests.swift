@@ -610,8 +610,9 @@ final class DesktopOverviewTests: XCTestCase {
             if let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let intent = msg["intent"] as? [String: Any], let op = intent["op"] as? String { calls.append(op) }
         }
-        func show(_ frame: Int, _ page: Int, _ content: String) throws {
-            var packet = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("keep me", frame: frame)) as? [String: Any])
+        func show(_ frame: Int, _ page: Int, _ content: String, epoch: String = "host") throws {
+            let data = try packet("keep me", frame: frame, epoch: epoch)
+            var packet = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             var body = try XCTUnwrap(packet["overview"] as? [String: Any])
             var controls = try XCTUnwrap(body["controls"] as? [String: Any])
             controls["page"] = page
@@ -633,7 +634,9 @@ final class DesktopOverviewTests: XCTestCase {
         }
         let first = (body as NSString).range(of: "café")
         let second = (body as NSString).range(of: "CAFÉ")
-        query("café")
+        query("💻")
+        XCTAssertEqual(view.reader.selectedRange(), (body as NSString).range(of: "👩🏽‍💻"))
+        query("cafe\u{301}")
         XCTAssertEqual(view.reader.selectedRange(), first)
         view.findNext(nil)
         XCTAssertEqual(view.reader.selectedRange(), second)
@@ -653,6 +656,25 @@ final class DesktopOverviewTests: XCTestCase {
         try show(3, 3, "unrelated")
         XCTAssertTrue(bar.isHidden)
         XCTAssertEqual(bar.field.stringValue, "")
+
+        // [screen.restart] A different Home can begin on the very same page.
+        try show(4, 0, body)
+        view.findInReader(nil)
+        query("茶")
+        XCTAssertFalse(bar.isHidden)
+        try show(1, 0, body, epoch: "new")
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertEqual(bar.field.stringValue, "")
+        XCTAssertEqual(bar.result.stringValue, "")
+        XCTAssertEqual(view.reader.selectedRange().length, 0)
+        view.findInReader(nil)
+        query("private")
+        XCTAssertEqual(bar.result.stringValue, "No match")
+        view.disconnect()
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertEqual(bar.field.stringValue, "")
+        try show(1, 0, body, epoch: "restored")
+        XCTAssertTrue(bar.isHidden)
         XCTAssertEqual(view.editor.string, "keep me")
         XCTAssertEqual(view.search.stringValue, "")
         XCTAssertFalse(calls.contains(where: { ["search", "edit", "choose", "confirm"].contains($0) }))

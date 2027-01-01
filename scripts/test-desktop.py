@@ -390,7 +390,11 @@ def native(binary, reviewing=False):
     assert host["reader_block"](paragraphs, 4, 8) == command
     assert host["reader_block"](paragraphs, 1, 5) is None
     assert host["reader_block"](paragraphs, 3, 3) is None
-    match = host["reader_match"]
+    def match(text, query, *args):
+        buffer = Gtk.TextBuffer()
+        buffer.set_text(text)
+        return host["reader_match"](buffer, query, *args)
+
     text = "👩🏽‍💻 a+b\n茶 A+B"
     first = (text.index("a"), text.index("a") + 3)
     last = (len(text) - 3, len(text))
@@ -401,6 +405,9 @@ def native(binary, reviewing=False):
     assert match(text, "a+b", last, True) == (first, False)
     assert match(text, "[unknown]") == (None, False)
     assert match(text, "") == (None, False)
+    assert match(text, "💻") == ((0, len("👩🏽‍💻")), False)
+    assert match("cafe\u0301", "CAFÉ") == ((0, 5), False)
+    assert match("CAFÉ", "cafe\u0301", None, True) == ((0, 4), False)
     snippet = "draft 123 👩🏽‍💻\ncafé 更新"
 
     def focus(app):
@@ -560,18 +567,28 @@ def native(binary, reviewing=False):
         home = app.home
         ctrl = Gdk.ModifierType.CONTROL_MASK
         start = home.view["selected"]
+        buffer = home.reader.get_buffer()
+        primary = app.window.get_primary_clipboard()
+        previous = primary.get_content()
+        assert tuple(p.get_offset() for p in buffer.get_selection_bounds()) == (0, 3)
         assert home.shortcut(None, Gdk.KEY_f, 0, ctrl | Gdk.ModifierType.ALT_MASK)
         search = home.reader_find
         assert search.bar.get_visible()
         search.field.set_text("unknown-part-5507")
         assert search.result.get_text() == "No match"
         search.field.set_text("FLAKY")
-        buffer = home.reader.get_buffer()
-        assert buffer.get_text(*buffer.get_selection_bounds(), True) == "flaky"
+        a, b = (buffer.get_iter_at_offset(n) for n in search.match)
+        tag = buffer.get_tag_table().lookup("reader-find")
+        assert a.has_tag(tag) and not b.has_tag(tag)
+        assert buffer.get_text(a, b, True) == "flaky"
+        assert home.shortcut(None, Gdk.KEY_f, 0, ctrl | Gdk.ModifierType.ALT_MASK)
         assert home.shortcut(None, Gdk.KEY_g, 0, ctrl)
         assert home.shortcut(None, Gdk.KEY_G, 0, ctrl | Gdk.ModifierType.SHIFT_MASK)
         assert home.shortcut(None, Gdk.KEY_Escape, 0, 0)
         assert not search.bar.get_visible() and search.field.get_text() == ""
+        assert search.match is None and not a.has_tag(tag)
+        assert tuple(p.get_offset() for p in buffer.get_selection_bounds()) == (0, 3)
+        assert primary.get_content() == previous
         assert home.view["selected"] == start and home.find.get_text() == "flaky"
         assert home.view["draft"]["text"] == snippet
         home.scale(10)

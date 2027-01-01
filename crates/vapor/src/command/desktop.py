@@ -5,7 +5,6 @@
 import json
 import math
 import os
-import re
 import sys
 import unicodedata
 
@@ -238,33 +237,35 @@ def text_of(buffer):
     return buffer.get_text(*buffer.get_bounds(), True)
 
 
-def reader_match(text, query, current=None, previous=False):
-    """Literal, case-insensitive search in GtkTextBuffer character offsets."""
+def reader_match(buffer, query, current=None, previous=False):
+    """Search the original text with GTK's Unicode folding and cursor boundaries."""
     if not query:
         return None, False
-    pattern = re.compile(re.escape(query), flags=re.IGNORECASE)
-    if previous:
-        # Keep at most one match, even for a long activity log full of hits.
-        last = None
-        for match in pattern.finditer(text):
-            if current and match.end() > current[0]:
-                break
-            last = match
-        if last:
-            return last.span(), False
-        for match in pattern.finditer(text):
-            last = match
-        return (last.span(), current is not None) if last else (None, False)
-    match = pattern.search(text, current[1] if current else 0)
-    if match:
-        return match.span(), False
-    if current and (match := pattern.search(text)):
-        return match.span(), True
-    return None, False
+
+    def search(span):
+        flags = Gtk.TextSearchFlags.CASE_INSENSITIVE
+        if previous:
+            at = buffer.get_iter_at_offset(span[0]) if span else buffer.get_end_iter()
+            return at.backward_search(query, flags, None)
+        at = buffer.get_iter_at_offset(span[1]) if span else buffer.get_start_iter()
+        return at.forward_search(query, flags, None)
+
+    found = search(current)
+    wrapped = not found and current is not None
+    if wrapped:
+        found = search(None)
+    if not found:
+        return None, False
+    start, end = found
+    if not start.is_cursor_position():
+        start.backward_cursor_position()
+    if not end.is_cursor_position():
+        end.forward_cursor_position()
+    return (start.get_offset(), end.get_offset()), wrapped
 
 
 class ReaderFind:
-    """Local to the visible reader. Queries never go to Home or the clipboard."""
+    """Find within the visible reader without changing Home or the user's selection."""
 
     def __init__(self, reader):
         self.reader = reader
@@ -302,8 +303,11 @@ class ReaderFind:
 
     def open(self):
         self.bar.set_visible(True)
-        self.field.grab_focus()
-        self.field.select_region(0, -1)
+        delegate = self.field.get_delegate()
+        if isinstance(delegate, Gtk.Text):
+            delegate.grab_focus_without_selecting()
+        else:
+            self.field.grab_focus()
 
     def close(self, focus=False):
         if not self.bar.get_visible() or (focus and self.composing):
@@ -315,8 +319,20 @@ class ReaderFind:
         self.field.set_text("")
         self.invalidate()
 
+    def highlight(self, match):
+        # A programmatic selection can replace the user's PRIMARY on Linux.
+        buffer = self.reader.get_buffer()
+        tag = buffer.get_tag_table().lookup("reader-find")
+        if tag and self.match:
+            buffer.remove_tag(tag, *(buffer.get_iter_at_offset(n) for n in self.match))
+        self.match = match
+        if match:
+            if tag is None:
+                tag = buffer.create_tag("reader-find", background="#ffdc74", foreground="#201900")
+            buffer.apply_tag(tag, *(buffer.get_iter_at_offset(n) for n in match))
+
     def invalidate(self):
-        self.match = None
+        self.highlight(None)
         self.result.set_text("")
         for button in (self.previous, self.next):
             button.set_sensitive(bool(self.field.get_text()))
@@ -331,16 +347,14 @@ class ReaderFind:
         if not query or not self.bar.get_visible() or self.composing:
             return
         buffer = self.reader.get_buffer()
-        bounds = tuple(i.get_offset() for i in buffer.get_selection_bounds())
-        current = self.match if self.match == bounds else None
-        self.match, wrap = reader_match(text_of(buffer), query, current, previous)
+        match, wrap = reader_match(buffer, query, self.match, previous)
+        self.highlight(match)
         for button in (self.previous, self.next):
             button.set_sensitive(self.match is not None)
         if self.match is None:
             self.result.set_text("No match")
             return
-        start, end = (buffer.get_iter_at_offset(n) for n in self.match)
-        buffer.select_range(end, start)
+        start = buffer.get_iter_at_offset(self.match[0])
         self.reader.scroll_to_iter(start, 0.08, False, 0.0, 0.0)
         self.result.set_text("Wrapped" if wrap else "Found")
 
@@ -455,7 +469,13 @@ class Overview:
                 GLib.source_remove(tag)
         self.channel.close()
 
+    def reset_reader(self):
+        self.reader_key = self.reader_id = None
+        if self.root:
+            self.reader_find.close()
+
     def disconnect(self):
+        self.reset_reader()
         interrupted = self.unsaved()
         self.packet = self.view = self.waiting = None
         self.queue.clear()
@@ -582,8 +602,8 @@ class Overview:
             self.waiting = None
         previous = self.view
         self.view = packet["overview"]
-        if self.root and (fresh or self.view is None):
-            self.reader_find.close()
+        if fresh or self.view is None:
+            self.reset_reader()
         self.app.overview.set_visible(self.view is None)
         if self.view is not None:
             if self.root is None:
@@ -1510,6 +1530,8 @@ class Overview:
         elif text_of(old) != text_of(buffer):
             self.reader_find.invalidate()
         self.reader.set_buffer(buffer)
+        if self.reader_find.match:
+            self.reader_find.highlight(self.reader_find.match)
         self.reader_version += 1
         menu = Gio.Menu()
         copy = Gio.MenuItem.new("Copy Text Block", None)

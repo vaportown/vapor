@@ -304,6 +304,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var updating = false
     private var narrowReader = false
     private var editorEpoch: String?
+    private var readerEpoch: String?
     private var previousReader: String?
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
@@ -503,6 +504,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func disconnect() {
+        resetReader()
         lastActive = nil
         receipt = nil
         lastWidth = 0
@@ -1190,15 +1192,21 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         model.request(["op": "read", "frame": packet.frame, "session": selected])
     }
 
+    private func resetReader() {
+        findBar.close()
+        previousReader = nil
+        readerEpoch = nil
+    }
+
     private func refresh() {
         guard let packet = model.packet else { return }
+        if packet.overview == nil || readerEpoch != packet.epoch { resetReader() }
         if packet.overview == nil && model.refused { keepDraft(); return }
         let changed = isHidden == (packet.overview != nil)
         if changed {
             onPresentation?(packet.overview != nil)
             receipt = nil
             if packet.overview == nil {
-                findBar.close()
                 DispatchQueue.main.async { [weak self] in
                     self?.window?.displayIfNeeded()
                     self?.sendVisibility(force: true)
@@ -1352,6 +1360,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             editor.typingAttributes = [.font: NSFont.systemFont(ofSize: style[1]), .foregroundColor: NSColor.textColor]
         }
         if readings != (view.balances ?? []) || reflow { setBalances(view.balances ?? []) }
+        readerEpoch = packet.epoch
         populateReader(view)
         needsLayout = true
         if changed || changedReview || changedDocument { window?.makeFirstResponder(preferredResponder) }

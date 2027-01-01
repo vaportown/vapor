@@ -122,6 +122,7 @@ final class ReaderFindBar: NSView, NSSearchFieldDelegate {
     func close(returnFocus: Bool = false) {
         guard !isHidden else { return }
         if returnFocus { window?.makeFirstResponder(reader) }
+        else { _ = field.abortEditing() }
         isHidden = true
         field.stringValue = ""
         invalidateMatch()
@@ -167,6 +168,7 @@ final class ReaderFindBar: NSView, NSSearchFieldDelegate {
         let wrap = found.location == NSNotFound && current != nil
         if wrap { found = value.range(of: field.stringValue, options: options) }
         if found.location != NSNotFound && found.length > 0 {
+            found = value.rangeOfComposedCharacterSequences(for: found)
             match = found
             reader.setSelectedRange(found)
             reader.scrollRangeToVisible(found)
