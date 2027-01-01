@@ -1288,13 +1288,19 @@ impl Queue {
         self.writing && shown.choice() == Some(Choice::Write)
     }
 
+    /// Up reached the group without choosing a button. Even when the buttons
+    /// wrap, Down returns to the text instead of selecting the first answer.
+    fn unselected_above(&self, shown: &Shown<'_>) -> bool {
+        shown.on.is_none() && matches!(self.page, Some(PageFocus::Above { .. }))
+    }
+
     /// The choice in another row that Up or Down leads to. Without one, the key isn't about the
     /// choices. Both the key and the words that name it ask here, so they agree.
     fn arrow(&self, shown: &Shown<'_>, code: Code, cx: &Cx) -> Option<Choice> {
         let need = shown.need;
         let sends = self.hears(need) && self.voice.sends();
         // Show all can hide a draft. Keep it for the reader without taking its arrows.
-        if sends || self.edits(shown) {
+        if sends || self.edits(shown) || self.unselected_above(shown) {
             return None;
         }
         let enters = !self.can_choose(shown, cx);
@@ -1307,11 +1313,11 @@ impl Queue {
             }
         }
         let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
-        let rows = ChoiceRows::new(&lines);
         // A text-only reply has a field in place of its first pill.
         let tap = if enters {
-            rows.bottom_left()?
+            ChoiceRows::bottom_left(&lines)?.1
         } else {
+            let rows = ChoiceRows::new(&lines);
             rows.tap(rows.step(code)?)
         };
         let mut choices = shown.choices.iter().copied();
@@ -1657,8 +1663,12 @@ impl Queue {
         let here = cx.focused && at == shown.text.len();
         let mut answers = self.answers(&shown, &format!("{name} choices"), here, &reading(cx));
         if here {
-            let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
-            let on = answers.iter().position(|line| line.left.iter().any(lit));
+            let on = if self.unselected_above(&shown) {
+                ChoiceRows::bottom_left(&answers).map(|(row, _)| row)
+            } else {
+                let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
+                answers.iter().position(|line| line.left.iter().any(lit))
+            };
             answers[on.unwrap_or(0)].marked = true;
         }
         let size = page(answers.len(), cx);
