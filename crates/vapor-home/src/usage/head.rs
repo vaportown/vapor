@@ -37,7 +37,18 @@ fn five_only(login: &Login, cx: &Cx) -> Option<Token> {
     }
     let five = super::five_hours(login)?;
     let short = format!("5h {}%", five.left);
-    if let Some(age) = super::late(login, cx.now) {
+    let age = super::late(login, cx.now);
+    if super::unread_limit(login) {
+        // The client stopped a turn while the meter still showed room.
+        // Its routine reset cannot tell us when work can resume.
+        let status = match age {
+            Some(age) => Token::new(Tone::Caution, format!("at limit, {short} read {age} ago")),
+            None => Token::new(Tone::Caution, format!("at limit, {short} left"))
+                .or(RETURN, format!("at limit, {short}")),
+        };
+        return Some(status.or(WORD, "at limit"));
+    }
+    if let Some(age) = age {
         return Some(
             Token::new(Tone::Caution, format!("{short} left, read {age} ago"))
                 .or(WORD, format!("{short} old")),

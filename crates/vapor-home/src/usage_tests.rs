@@ -1568,18 +1568,24 @@ fn an_old_client_balance_keeps_its_age_in_the_heading() {
     }
 }
 
-// [usage.line] Some clients report only a five-hour allowance. Show which
-// window we know, without making it the week's remaining balance.
-#[test]
-fn a_five_hour_reading_stays_visible_without_a_week() {
+fn five_hour_reading() -> Home {
     let mut home = one(|login| {
         login.windows.remove(0);
         login.windows[0].left = 35;
+        login.windows[0].resets = Some(NOW + HOUR);
         login.read = Some(NOW);
     });
     home.usage.clients.retain(|c| c.client == Client::Claude);
     home.usage.clients[0].outlook = Outlook::NotRead;
     home.usage.clients[0].left = None;
+    home
+}
+
+// [usage.line] Some clients report only a five-hour allowance. Show which
+// window we know, without making it the week's remaining balance.
+#[test]
+fn a_five_hour_reading_stays_visible_without_a_week() {
+    let mut home = five_hour_reading();
     let shown = |home: &Home| heading(&Usage::default(), home, 60);
     let words = shown(&home);
     assert!(
@@ -1588,13 +1594,35 @@ fn a_five_hour_reading_stays_visible_without_a_week() {
     );
     let login = &mut home.usage.logins[0];
     login.windows[0].left = 0;
-    login.windows[0].resets = Some(NOW + HOUR);
     login.state = LoginState::Empty;
     let words = shown(&home);
     assert!(
         words.contains("0%") && words.contains("5h") && words.contains("reset"),
         "{words}"
     );
+}
+
+// [usage.line] A client may stop a turn before the five-hour meter
+// catches up. Its ordinary reset says nothing about that interruption.
+#[test]
+fn a_session_limit_overrides_a_positive_five_hour_reading_without_a_week() {
+    let mut home = five_hour_reading();
+    home.usage.logins[0].state = LoginState::Empty;
+    for width in [40, 60] {
+        let words = heading(&Usage::default(), &home, width);
+        assert!(
+            words.contains("5h 35%") && words.contains("at limit"),
+            "{words}"
+        );
+        assert!(!words.contains("reset"), "{words}");
+    }
+    home.usage.logins[0].read = Some(NOW - 10 * HOUR);
+    let words = heading(&Usage::default(), &home, 60);
+    assert!(
+        words.contains("at limit") && !words.contains("reset"),
+        "{words}"
+    );
+    assert!(!words.contains("35%") || words.contains("10h"), "{words}");
 }
 
 #[test]

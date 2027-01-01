@@ -196,6 +196,11 @@ fn switched_to(task: &mut TaskRecord, account: &AccountId, at: u64) {
 /// before the daemon notices the old process exited. Its prompt ended too.
 fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>, at: u64) {
     switched_to(task, account, at);
+    // A new local process may resume the same conversation. A retry or
+    // a registration without a known local PID proves no replacement.
+    if task.pid.zip(pid).is_some_and(|(old, new)| old != new) {
+        task.facets.insert(HELPERS_SINCE.into(), at.into());
+    }
     if task.pid != pid
         && task.attention.is_some()
         && matches!(task.state, TaskState::Working | TaskState::Waiting)

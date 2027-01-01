@@ -96,26 +96,40 @@ fn working_agents_count_each_live_role_once_and_follow_the_login() {
 // running helpers from the previous wrapper. Registration can arrive first.
 #[test]
 fn copied_helper_starts_wait_for_activity_on_the_new_login() {
+    assert_helpers_after_registration("codex:second", 1);
+}
+
+// [usage.login] The same login and conversation can reopen in another
+// wrapper before the daemon notices that the original process has exited.
+#[test]
+fn a_replacement_pid_leaves_the_old_wrappers_helpers_behind() {
+    assert_helpers_after_registration("codex:first", 2);
+}
+
+fn assert_helpers_after_registration(account: &str, pid: u32) {
     use vapor_proto::{AdoptSessionRequest, SessionId};
     let state = DaemonState::new(Default::default(), None, None);
     let now = 1_000_000;
+    let host = Some(state.host_id().clone());
     let mut request = AdoptSessionRequest {
         session_id: SessionId("wrapper".into()),
         account_id: AccountId("codex:first".into()),
         native_session_id: Some("conversation".into()),
         provider: ProviderKind::Codex,
         pid: 1,
-        host_id: None,
+        host_id: host.clone(),
         cwd: "/test".into(),
         rex_session: None,
         rex_block: None,
     };
-    let login = AccountId("codex:second".into());
+    let login = AccountId(account.into());
     let mut tasks = state.hold_tasks();
-    tasks.adopt(&request, None, None, now - 300);
+    tasks.adopt(&request, host.clone(), None, now - 300);
     request.account_id = login.clone();
-    tasks.adopt(&request, None, None, now - 60);
-    let task = tasks.adopt(&request, None, None, now);
+    request.pid = pid;
+    tasks.adopt(&request, host.clone(), None, now - 60);
+    // A retry by that wrapper must keep the helper it actually started.
+    let task = tasks.adopt(&request, host, None, now);
     drop(tasks);
     let mut counts = Counts::new();
     let mut helpers = Helpers::from([(
