@@ -4,13 +4,34 @@
 //! Local requests shared between a session and a mission. The daemon supplies the actor.
 
 use crate::verification::Requirement;
-pub use crate::views::Subject;
 use serde::{Deserialize, Serialize};
 
 pub const ROUTE: &str = "/v1/work";
 pub const FOLLOWUPS: &str = "/v1/work/followups";
 pub const COMPLETE: &str = "/v1/work/complete";
 pub const MAX_FINAL_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    Session(String),
+    Mission(String),
+}
+
+impl Subject {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Session(id) | Self::Mission(id) => id,
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            Self::Session(id) => format!("session/{id}"),
+            Self::Mission(id) => format!("mission/{id}"),
+        }
+    }
+}
 
 /// Only fingerprints cross the socket. The daemon checks both sides of the
 /// exchange in the native conversation before closing its pane.

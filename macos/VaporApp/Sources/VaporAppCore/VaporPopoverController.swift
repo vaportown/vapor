@@ -99,7 +99,6 @@ public final class VaporPopoverController: NSViewController {
     private let defaults: UserDefaults
 
     private let headerView = ScreenHeader()
-    var layoutButton: NSButton { headerView.layoutButton }
     public let terminalView = TerminalCanvasView(frame: .zero, fontSize: 12.5)
     private let bannerContainer = NSView()
     private let bannerLabel = NSTextField(labelWithString: "")
@@ -173,8 +172,6 @@ public final class VaporPopoverController: NSViewController {
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         bannerContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        layoutButton.target = self
-        layoutButton.action = #selector(layoutClicked)
         headerView.menuButton.target = self
         headerView.menuButton.action = #selector(showOptionsMenu(_:))
         headerView.recoveryButton.target = self
@@ -249,10 +246,6 @@ public final class VaporPopoverController: NSViewController {
         }
         terminalView.onRequestMove = { [weak self] in
             self?.onRequestMove?()
-        }
-        terminalView.onCompositionChange = { [weak self] composing in
-            guard let self else { return }
-            self.layoutButton.isEnabled = self.isTerminalRunning && !composing
         }
         terminalView.onRequestSizePreset = { [weak self] index in
             self?.applySizePreset(index == 0 ? .narrow : .wide)
@@ -372,7 +365,6 @@ public final class VaporPopoverController: NSViewController {
         pty = nil
         engine?.close()
         engine = nil
-        layoutButton.isEnabled = false
     }
 
     // MARK: - Terminal Startup
@@ -453,7 +445,6 @@ public final class VaporPopoverController: NSViewController {
             DispatchQueue.main.async { terminalView?.copyToClipboard(text) }
         }
         terminalView.attach(engine: newEngine)
-        layoutButton.isEnabled = true
         newPTY.start()
         telemetry?.record(.terminalStarted)
     }
@@ -515,11 +506,6 @@ public final class VaporPopoverController: NSViewController {
 
     @objc private func moveClicked() {
         onRequestMove?()
-    }
-
-    @objc private func layoutClicked() {
-        view.window?.makeFirstResponder(terminalView)
-        terminalView.previewLayout()
     }
 
     @objc private func openInRexClicked() {

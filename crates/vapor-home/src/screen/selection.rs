@@ -954,7 +954,7 @@ impl Screen {
         let reading = self.selection.reading.as_ref();
         let most = reading.map_or(0, |reading| reading.scrolls(&self.frame).min(MOST)) as i32;
         let mut pull = None;
-        if beyond != 0 && most != 0 && !feed && self.panel.is_none() {
+        if beyond != 0 && most != 0 && !feed && self.links.is_none() {
             // However much the pointer moves out there, the rows come at their own pace.
             if let Some((_, due)) = press.pull.filter(|(_, due)| self.ms < *due) {
                 pull = Some((cell, due));

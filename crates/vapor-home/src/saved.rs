@@ -240,7 +240,7 @@ impl Saved {
         Self::replace(path, &bytes)
     }
 
-    pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let mut new = std::ffi::OsString::from(".");
         new.push(name);

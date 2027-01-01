@@ -244,18 +244,6 @@ pub const LIST: &str = "list";
 /// none of its own rows is marked.
 pub const HEAD: &str = "head";
 
-/// Where an optional label may go without moving the other words.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Metadata {
-    #[default]
-    Fixed,
-    /// Only the gap between the two ends of a row.
-    Gap,
-    /// The gap, or this word. The index counts from the start of
-    /// `Line::right` before layout and of `Row::spots` after it.
-    Word(usize),
-}
-
 /// How a row goes on from the one above it. A column breaks the lines of a text, and a copy has
 /// the lines without the breaks. Blanks at the start of a row that goes on only show that it does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -285,7 +273,6 @@ impl Join {
 pub struct Line {
     pub left: Vec<Piece>,
     pub right: Vec<Piece>,
-    pub metadata: Metadata,
     /// Cells of space before `left`.
     pub indent: u16,
     /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row
@@ -651,8 +638,6 @@ pub enum Then {
         session: String,
         request: (String, String),
     },
-    Views,
-    View(vapor_proto::views::Subject),
     /// Send this. The reply comes back to the same part.
     Ask(HomeRequest),
     /// Move the highlight.

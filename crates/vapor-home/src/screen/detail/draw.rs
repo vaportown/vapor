@@ -4,8 +4,6 @@
 use super::*;
 use crate::dictation::Taps;
 use crate::markdown::{self, WebLink};
-use crate::screen::panels::OPEN;
-use crate::view::Tap;
 use vapor_proto::home::{Live, Moment, MomentKind, PullState, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
@@ -389,22 +387,7 @@ impl Screen {
         let session = self.home.session(&reader.id);
         let narrow = margin.width < 46;
         let mut header = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
-        let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
         let mut rex = Vec::new();
-        if let Some(card) = attachment {
-            let label = if narrow {
-                " View "
-            } else if card.offer {
-                " Ctrl+T Proposal "
-            } else {
-                " Ctrl+T View "
-            };
-            rex.push(Piece::tap(
-                Tone::Changed,
-                label,
-                format!("{OPEN}{}", card.subject.key()),
-            ));
-        }
         let mut head = vec![];
         if let Some(s) = session {
             header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
@@ -510,22 +493,6 @@ impl Screen {
         }
         for (y, line) in (top..bottom).zip(rows) {
             add(y, line);
-        }
-        // The reply field stays mounted. Only use rows left after the conversation.
-        if let Some(card) = attachment {
-            let visible = reader
-                .lines
-                .saturating_sub(reader.offset)
-                .min(reader.height);
-            let free = reader.height - visible;
-            let room = crate::views::conversation_room(free);
-            let rows = crate::views::compact(card, margin.width.into(), room);
-            let start = bottom.saturating_sub(rows.len() as u16);
-            for (y, mut line) in (start..bottom).zip(rows) {
-                line.tap = Some(Tap(format!("{OPEN}{}", card.subject.key())));
-                line.key = format!("{OPEN}{}/{}", card.subject.key(), line.key);
-                add(y, line);
-            }
         }
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);

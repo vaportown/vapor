@@ -19,7 +19,7 @@
 //! one form and one place in all of them. Numbers get the cells of their longest value, so no
 //! word moves and none gets shorter when 9% becomes 10%.
 
-use crate::view::{CellWidth, Line, Metadata, Piece, Tap, Tone, cut};
+use crate::view::{CellWidth, Line, Piece, Tap, Tone, cut};
 
 /// One word or number of a row, or a bar, in all of its forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +29,6 @@ pub struct Token {
     later: Vec<Form>,
     gap: Option<&'static str>,
     ends: bool,
-    optional: bool,
     tap: Option<Tap>,
 }
 
@@ -69,16 +68,8 @@ impl Token {
             later: Vec::new(),
             gap: None,
             ends: false,
-            optional: false,
             tap,
         }
-    }
-
-    /// The host may use the cells of this word for another label once layout finishes.
-    #[must_use]
-    pub(crate) fn optional(mut self) -> Self {
-        self.optional = true;
-        self
     }
 
     /// Holds the place of a word that this row of a table doesn't have.
@@ -246,16 +237,13 @@ fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
         spare -= more;
     }
     let lines = rows.into_iter().map(|row| {
-        let (start, _, _) = left.pieces(row.0, level, table);
-        let (mut end, blank, metadata) = right.pieces(row.1, level, table);
+        let (start, _) = left.pieces(row.0, level, table);
+        let (mut end, blank) = right.pieces(row.1, level, table);
         // The loop puts the end of these words at the edge, so what is empty there counts.
         if blank > 0 && !end.is_empty() {
             end.push(space(blank));
         }
-        Line {
-            metadata,
-            ..Line::new("", start).right(end)
-        }
+        Line::new("", start).right(end)
     });
     lines.collect()
 }
@@ -319,8 +307,7 @@ impl End {
 
     /// The words of one row, and the empty cells after the last one. In a table, spaces put
     /// each word at the place of its column.
-    fn pieces(&self, tokens: Vec<Token>, level: u8, table: bool) -> (Vec<Piece>, usize, Metadata) {
-        let mut metadata = Metadata::Fixed;
+    fn pieces(&self, tokens: Vec<Token>, level: u8, table: bool) -> (Vec<Piece>, usize) {
         // Each word can have a space before it.
         let mut pieces = Vec::with_capacity(2 * tokens.len());
         let mut tokens = tokens.into_iter();
@@ -332,7 +319,6 @@ impl End {
                 continue;
             };
             let (before, ends) = (token.before(table), token.ends);
-            let optional = token.optional;
             let piece = token.piece(level, column.cells);
             let width = piece.width();
             let mut rest = 0;
@@ -349,16 +335,11 @@ impl End {
                 if blank > 0 {
                     pieces.push(space(std::mem::take(&mut blank)));
                 }
-                if optional {
-                    metadata = Metadata::Word(pieces.len());
-                }
                 pieces.push(piece);
-            } else if optional {
-                metadata = Metadata::Gap;
             }
             blank += rest;
         }
-        (pieces, blank, metadata)
+        (pieces, blank)
     }
 }
 
