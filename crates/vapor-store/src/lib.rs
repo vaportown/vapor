@@ -335,6 +335,9 @@ pub struct VaporStore {
     // BEFORE `inner` so the read-write connection closes last and finalizes
     // and checkpoints the WAL on drop.
     reader: Option<Arc<Mutex<SqliteConn>>>,
+    // A literal scan must not hold the reader used by a file lookup. Open
+    // one extra read-only connection on demand, shared across all clones.
+    field_scans: Arc<Mutex<Option<SqliteConn>>>,
     checkpointer: Arc<std::sync::Mutex<Option<SqliteConn>>>,
     inner: Arc<Mutex<StoreInner>>,
     gate: Arc<StoreGate>,
@@ -342,6 +345,7 @@ pub struct VaporStore {
     path: Option<Arc<PathBuf>>,
     commits: Arc<AtomicU64>,
     append_queue: Arc<events::AppendQueue>,
+    field_stats: Arc<field::stats::Buffer>,
 }
 
 impl std::fmt::Debug for VaporStore {
@@ -410,6 +414,7 @@ impl VaporStore {
         });
         Self {
             reader: reader.map(|r| Arc::new(Mutex::new(r))),
+            field_scans: Arc::default(),
             checkpointer: Arc::new(std::sync::Mutex::new(None)),
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
@@ -420,6 +425,7 @@ impl VaporStore {
             path: path.map(Arc::new),
             commits: Arc::new(AtomicU64::new(0)),
             append_queue: Arc::new(events::AppendQueue::new()),
+            field_stats: Arc::default(),
         }
     }
 

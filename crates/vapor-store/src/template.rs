@@ -23,7 +23,7 @@ pub(super) fn in_memory(device_id: &str) -> Result<VaporStore, String> {
         .map_err(Clone::clone)?;
     let conn = SqliteConn::open_in_memory()?;
     let conn = conn.copy_from(&empty.lock().unwrap_or_else(|e| e.into_inner()))?;
-    own_event_log(&conn)?;
+    assign_identities(&conn)?;
     Ok(VaporStore::with_conn(conn, device_id))
 }
 
@@ -39,7 +39,7 @@ pub(super) fn file(path: &Path, device_id: &str) -> Result<VaporStore, String> {
         return VaporStore::from_file(path, device_id);
     }
     let conn = SqliteConn::open_existing_unsynced(path)?;
-    own_event_log(&conn)?;
+    assign_identities(&conn)?;
     conn.exec_batch("PRAGMA synchronous=FULL; PRAGMA journal_size_limit=8388608;")?;
     VaporStore::with_file_conn(conn, path, device_id)
 }
@@ -61,14 +61,21 @@ fn empty_file() -> Result<Vec<u8>, String> {
     file
 }
 
-/// Each database needs an event log of its own.
-fn own_event_log(conn: &SqliteConn) -> Result<(), String> {
+/// Only fresh test stores get new identities. Reopening preserves both.
+fn assign_identities(conn: &SqliteConn) -> Result<(), String> {
     let changed = conn.execute(
         "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id'",
         &[],
     )?;
     if changed != 1 {
         return Err("the empty database has no event log".into());
+    }
+    let changed = conn.execute(
+        "UPDATE field_edit_ids SET event=randomblob(16) WHERE seq=0",
+        &[],
+    )?;
+    if changed != 1 {
+        return Err("the empty database has no Field history identity".into());
     }
     Ok(())
 }
@@ -90,10 +97,10 @@ mod tests {
             out.push(format!("{pragma} {:?}", query(&format!("PRAGMA {pragma}"))));
         }
         for table in query("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name") {
-            let own = if table.text(0) == "_vapor_meta" {
-                " WHERE key NOT IN ('events_log_id','schema_build')"
-            } else {
-                ""
+            let own = match table.text(0) {
+                "_vapor_meta" => " WHERE key NOT IN ('events_log_id','schema_build')",
+                "field_edit_ids" => " WHERE seq<>0",
+                _ => "",
             };
             let rows = query(&format!("SELECT * FROM \"{}\"{own}", table.text(0)));
             out.extend(rows.iter().map(|row| format!("{}: {row:?}", table.text(0))));
@@ -113,11 +120,21 @@ mod tests {
         let migrated_file = VaporStore::from_conn(conn, "h").unwrap();
         let copied_file = VaporStore::open(&dir.join("copied.db"), "h").unwrap();
         assert_eq!(contents(&copied_file), contents(&migrated_file));
-        let ids = [&migrated, &copied, &migrated_file, &copied_file]
-            .map(|store| store.event_log_id().unwrap());
-        assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
-        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
-        assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+        // [field.project] Two stores seeded from the same template represent
+        // independent installations, unlike two copies of a person's backup.
+        let second = VaporStore::open_in_memory("h").unwrap();
+        let stores = [&migrated, &copied, &second, &migrated_file, &copied_file];
+        let logs = stores.map(|store| store.event_log_id().unwrap());
+        let origins = stores.map(|store| {
+            let sql = "SELECT hex(event) FROM field_edit_ids WHERE seq=0 AND typeof(event)='blob'";
+            let rows = store.lock().conn.query(sql, &[]).unwrap();
+            rows[0].get_string(0)
+        });
+        for ids in [logs, origins] {
+            assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
+            let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+        }
     }
 
     #[test]

@@ -532,7 +532,18 @@ impl SqliteConn {
         &self,
         apply: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let tx = self.try_immediate()?;
+        self.with_tx_for(Duration::ZERO, apply)
+    }
+
+    /// Override the busy timeout for acquiring this transaction only.
+    pub(crate) fn with_tx_for<T>(
+        &self,
+        wait: Duration,
+        apply: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self
+            .immediate_for(wait, self.busy_timeout()?)
+            .map_err(text)?;
         let result = apply(self)?;
         tx.commit().map_err(text)?;
         Ok(result)

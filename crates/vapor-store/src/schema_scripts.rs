@@ -21,7 +21,7 @@ pub const SCRIPTS: &[&str] = &[
     include_str!("used.sql"),
     include_str!("mission_limits.sql"),
     include_str!("mission_auto_stop.sql"),
-    include_str!("field.sql"),
+    include!("field/schema.rs"),
     include_str!("guidance.sql"),
     include_str!("verification.sql"),
     include_str!("work.sql"),
