@@ -9575,6 +9575,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if let Some(cb) = &self.on_handoff {
                                 cb(&receipt);
                             }
+                            if active.provider == ProviderKind::Codex
+                                && let Some(keep) = active.keeper.as_mut()
+                            {
+                                keep.revealed(
+                                    evidence.input_at_detection,
+                                    Instant::now(),
+                                    &self.config.pace,
+                                );
+                            }
                             handoff_receipts.push(receipt);
                             outcome = WalkOutcome::Committed;
                         }

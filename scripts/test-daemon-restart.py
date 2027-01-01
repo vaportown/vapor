@@ -79,6 +79,44 @@ while IFS= read -r line; do
       dd bs=1 count=1 of="$HOME/confirm" 2>/dev/null
       stty -raw -echo
       screen=idle ;;
+    editdraft|picknamed)
+      stty raw -echo
+      small=$(stty size)
+      if [ "$line" = editdraft ]; then
+        cat "$HOME/wrapped"
+        while [ "$(stty size)" = "$small" ]; do sleep 0.02; done
+      fi
+      cat "$HOME/own"
+      if [ "$line" = editdraft ]; then
+        # Editing in Home can take longer than a temporary resize.
+        # Return to the pane, then verify the whole line again on submit.
+        while [ "$(stty size)" != "$small" ]; do sleep 0.02; done
+        printf '\\033[1;1HWorking (7s)\\033[8;18H'
+        while [ ! -e "$HOME/refresh" ]; do sleep 0.02; done
+        printf '\\033[2J\\033[1;1H'
+        while [ ! -e "$HOME/redraw" ]; do sleep 0.02; done
+        cat "$HOME/wrapped"
+        while [ "$(stty size)" = "$small" ]; do sleep 0.02; done
+        cat "$HOME/own"
+        dd bs=1 count=1 of="$HOME/erase" 2>/dev/null
+        cat "$HOME/empty"
+        dd bs=1 count=17 of="$HOME/revised" 2>/dev/null
+        cat "$HOME/edited"
+      else
+        dd bs=1 count=3 of="$HOME/named" 2>/dev/null
+        cat "$HOME/selected"
+      fi
+      dd bs=1 count=1 of="$HOME/$line-enter" 2>/dev/null
+      if [ "$line" = editdraft ]; then
+        # [queue.changed] Show the next question at the size of the
+        # person's pane, even if the next question also waits for input.
+        cat "$HOME/last"
+        while [ "$(stty size)" != "$small" ]; do sleep 0.02; done
+        cat "$HOME/last"
+        dd bs=1 count=1 of="$HOME/local" 2>/dev/null
+      fi
+      stty -raw -echo
+      screen=idle ;;
     replace) screen=first ;;
     change) screen=replacement ;;
     lost)
@@ -147,6 +185,15 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "search").write_text(draft + "\r\n       reverse-i-search: p  enter accept · esc cancel\r\n\r\n" + submit)
     (home / "draft").write_text(draft + "\r\n\r\n" + submit)
     (home / "pointed").write_text(prompt + "  › 1. Phone\r\n    2. private\r\n\r\n" + submit)
+    write_in = (prompt.replace(queued, queued + "  1 of 2\r\n")
+                + "    1. Phone\r\n    2. Desktop\r\n  \x1b[1m› 3. \x1b[mNorth wind\r\n\r\n"
+                + submit.replace("enter", "\x1b[1menter\x1b[m") + "   ⇧← next question")
+    (home / "wrapped").write_text(write_in.replace("North wind", "North\r\n       wind") + "\x1b[9;12H")
+    (home / "own").write_text(write_in + "\x1b[8;18H")
+    (home / "empty").write_text(write_in.replace("North wind", "\x1b[2mOther\x1b[m") + "\x1b[8;8H")
+    (home / "edited").write_text(write_in.replace("North wind", "South") + "\x1b[8;13H")
+    (home / "selected").write_text(write_in.replace("    2.", "  \x1b[1m› 2.\x1b[m")
+                                   .replace("  \x1b[1m› 3. \x1b[m", "    3. "))
     (home / "pair").write_text(queued + "  1 of 2\r\n  Which team?\r\n\r\n  › 1. Alpha\r\n"
                                "    2. Beta\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
@@ -385,6 +432,61 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                                    ("up", b"\x1b[A"), ("answered", b"\r")]:
                 assert (home / step).read_bytes() == expected, step
             back_at_prompt("clipped")
+
+            # [queue.first] [queue.person-answers] Only the screen that asks
+            # for the draft gets it. Reading it sends no key to the client.
+            os.write(terminal, b"editdraft\r")
+            narrow = until("a wrapped answer", question_item)
+            assert "North" not in str(narrow) and "wind" not in str(narrow)
+            assert [a["label"] for a in narrow["reply"]["answers"]] == ["Phone", "Desktop", "Expand question"]
+            expand = dict(do="answer", need=narrow["id"], seen=narrow["seen"], given=dict(one="pick-3"))
+            assert ask("POST", "/v1/home/act", expand)["result"] == "done"
+            unfinished = until("an unfinished answer", lambda: (n := question_item()) and
+                               n["seen"] != narrow["seen"] and n["reply"].get("answers") and n)
+            assert "North" not in str(unfinished)
+            assert [a["label"] for a in unfinished["reply"]["answers"]] == ["Phone", "Desktop", "Edit draft…"]
+            edit = dict(do="read_answer", need=unfinished["id"], seen=unfinished["seen"])
+            before = len(shown)
+            assert ask("POST", "/v1/home/act", edit) == dict(result="answer_draft", text="North wind", room=[6, 190])
+            # [queue.changed] A status change can reach the old grid,
+            # then a clear screen, then the question at its new width.
+            until("the timer", lambda: b"Working (7s)" in shown[before:])
+            (home / "refresh").touch()
+            until("the empty pane", lambda: b"\x1b[2J\x1b[1;1H" in shown[before:])
+            (home / "redraw").touch()
+            until("the draft back in the pane during editing", lambda: b"North\r\n       wind" in shown[before:])
+            assert not (home / "erase").exists() or not (home / "erase").stat().st_size
+            pending = question_item()
+            assert pending and pending["seen"] == unfinished["seen"] and "North" not in str(pending)
+            # [queue.changed] A refusal before Ctrl+U must leave the same
+            # revision open so the person can correct their edit in Home.
+            for invalid in ["North  wind", "Other", "Other (write an answer)", "x" * 220, "abc " * 249 + "abcd"]:
+                refused = ask("POST", "/v1/home/act", dict(edit, do="answer", given=dict(text=invalid)))
+                assert refused["result"] == "refused" and "Open" in refused["say"], refused
+                retry = until("the original draft", lambda: (n := question_item()) and n["reply"].get("answers") and n)
+                assert retry["seen"] == unfinished["seen"], (retry["seen"], unfinished["seen"])
+                assert not (home / "erase").exists() or not (home / "erase").stat().st_size
+            revised = dict(edit, do="answer", given=dict(text="South"))
+            before = len(shown)
+            assert ask("POST", "/v1/home/act", revised)["result"] == "done"
+            assert (home / "erase").read_bytes() == b"\x15"
+            assert (home / "revised").read_bytes() == b"\x1b[200~South\x1b[201~"
+            assert (home / "editdraft-enter").read_bytes() == b"\r"
+            until("the next question in the pane", lambda: b"Which name?" in shown[before:])
+            os.write(terminal, b"z")
+            back_at_prompt("editdraft")
+            assert (home / "local").read_bytes() == b"z"
+
+            # [queue.changed] The same screen can return for a new question.
+            os.write(terminal, b"picknamed\r")
+            again = until("another unfinished answer", question_item)
+            assert ask("POST", "/v1/home/act", edit)["result"] == "refused"
+            assert ask("POST", "/v1/home/act", revised)["result"] == "refused"
+            named = dict(do="answer", need=again["id"], seen=again["seen"], given=dict(one="pick-2"))
+            assert ask("POST", "/v1/home/act", named)["result"] == "done"
+            assert (home / "named").read_bytes() == b"\x1b[A"
+            assert (home / "picknamed-enter").read_bytes() == b"\r"
+            back_at_prompt("picknamed")
 
             # The first submission leaves a single question with no position.
             os.write(terminal, b"queued\r")

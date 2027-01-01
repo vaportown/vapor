@@ -7590,6 +7590,404 @@ fn client_question() -> Need {
     }
 }
 
+fn answer_draft(text: &str) -> HomeReply {
+    HomeReply::AnswerDraft {
+        text: vapor_proto::home::AnswerDraft(text.into()),
+        room: (6, 70),
+    }
+}
+
+fn tap_edit_draft(screen: &mut Screen, ms: u64) -> u64 {
+    let (col, row) = place(screen.frame(), "Edit draft…").unwrap();
+    screen.input(Input::Tap { col, row }, ms);
+    screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(n, HomeRequest::ReadAnswer { .. }) => Some(n),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn unfinished() -> Need {
+    Need {
+        reply: Reply::One {
+            answers: answers(&[
+                ("pick-1", "Small"),
+                ("pick-2", "Large"),
+                ("edit-draft", "Edit draft…"),
+            ]),
+        },
+        ..client_question()
+    }
+}
+
+// [queue.first] [queue.person-answers] The first Enter opens the terminal
+// draft. Only Enter in the field or Send can submit the visible words.
+#[test]
+fn edit_draft_opens_the_current_answer_with_a_key_or_tap() {
+    let q = unfinished();
+    let home = home([q.clone()]);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+    };
+    for width in [30, 40, 60, 72, 80, 120] {
+        let cx = cx(width);
+        for mouse in [false, true] {
+            let mut queue = entered(&home);
+            read(&mut queue, &home, &cx);
+            let before = draw(&queue, &home, width);
+            assert!(
+                before.contains("Small")
+                    && before.contains("Large")
+                    && before.contains("[Edit draft…]"),
+                "{before}"
+            );
+            let start = if mouse {
+                let lines = queue.lines(&home, &cx);
+                tap_in(&mut queue, &home, &lines, "Edit draft…", &cx)
+            } else {
+                press_in(&mut queue, &home, &[Code::Enter], &cx)
+            };
+            assert_eq!(start, ask(request.clone()));
+            assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &cx), Did::Done);
+            assert!(!queue.writing && queue.sent.is_empty());
+            let answer = answer_draft("North");
+            queue.reply_to(&request, answer.clone(), &home, &cx);
+            assert!(queue.writing && draw(&queue, &home, width).contains("North"));
+            press_in(&mut queue, &home, &[Code::Char('2'), Code::Esc], &cx);
+            assert!(!queue.writing && queue.sent.is_empty());
+            queue.reply_to(&request, answer, &home, &cx);
+            queue.changed(&home, &cx);
+            assert!(!queue.save().to_string().contains("North"));
+            assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &cx), Did::Done);
+            assert!(queue.writing && draw(&queue, &home, width).contains("North2"));
+            let send = if mouse {
+                let rows = queue.lines(&home, &cx);
+                assert_eq!(
+                    tap_in(&mut queue, &home, &rows, "Edit draft…", &cx),
+                    Did::Done
+                );
+                assert!(queue.sent.is_empty());
+                tap_in(&mut queue, &home, &rows, "Send", &cx)
+            } else {
+                press_in(&mut queue, &home, &[Code::Enter], &cx)
+            };
+            assert_eq!(send, ask(said(&q, "North2")));
+        }
+    }
+}
+
+// [queue.first] Even a long menu can open its draft without sending.
+#[test]
+fn reading_a_long_question_can_start_at_the_draft() {
+    let q = Need {
+        text: wrapped_question().text,
+        ..unfinished()
+    };
+    let home = home([q.clone()]);
+    for width in [40, 60, 72, 80, 120] {
+        let mut queue = entered(&home);
+        let cx = cx(width);
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx),
+            ask(HomeRequest::ReadAnswer {
+                need: q.id.clone(),
+                seen: q.seen.clone()
+            }),
+            "{width}"
+        );
+        assert!(queue.sent.is_empty());
+    }
+}
+
+// [screen.tap] [queue.first] A tap usually holds the row under the
+// finger. The last line of a long draft needs the cursor in view.
+#[test]
+fn tapping_edit_draft_shows_the_last_line_on_a_short_phone_screen() {
+    let mut question = wrapped_question();
+    question.from = "Pick a size for the next image".into();
+    question.reply = Reply::One {
+        answers: answers(&[
+            ("pick-1", "Use the original size"),
+            ("pick-2", "Fit to the window"),
+            ("edit-draft", "Edit draft…"),
+        ]),
+    };
+    let mut screen = at_the_queue((40, 24), feed([question]));
+    let number = tap_edit_draft(&mut screen, 3_000);
+    let text = "Use the size of the first image and keep the margins flexible for a narrow window and a larger display";
+    let reply = answer_draft(text);
+    screen.daemon(FromDaemon::Reply(number, reply), 3_100);
+    let visible = |screen: &mut Screen, end| {
+        let frame = screen.frame();
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|row| row.which == Which::Queue && row.cursor.is_some())
+        );
+        assert!(in_queue(frame, end).is_some());
+    };
+    visible(&mut screen, "display");
+    assert_eq!(
+        answered(&mut screen, Input::Paste(" too".into()), 4_000),
+        NONE
+    );
+    assert_eq!(answered(&mut screen, pressed(Code::Esc), 5_000), NONE);
+    let (col, row) = place(screen.frame(), "Edit draft…").unwrap();
+    screen.input(Input::Tap { col, row }, 6_000);
+    visible(&mut screen, "display too");
+    assert!(asked(&mut screen).is_empty());
+}
+
+// [queue.show-all] [screen.widths] A page count must not include
+// rows hidden above a draft that opened under the person's finger.
+#[test]
+fn a_short_pane_shows_the_rows_it_asks_the_person_to_read() {
+    let q = Need {
+        // Codex separates its question from its first choice.
+        text: (1..=10)
+            .map(|n| {
+                if n == 6 {
+                    "\n".into()
+                } else {
+                    format!("Question line {n:02}\n")
+                }
+            })
+            .collect(),
+        from: "Pick a size for the next image".into(),
+        reply: Reply::One {
+            answers: answers(&[
+                ("pick-1", "Use the original size"),
+                ("pick-2", "Fit to the window"),
+                ("edit-draft", "Edit draft…"),
+            ]),
+        },
+        ..unfinished()
+    };
+    let mut screen = at_the_queue((40, 18), feed([q.clone()]));
+    let number = tap_edit_draft(&mut screen, 3_000);
+    let text = "Use the size of the first image and keep the margins flexible for a narrow window and a larger display";
+    screen.daemon(FromDaemon::Reply(number, answer_draft(text)), 3_100);
+    let tap = |screen: &mut Screen, label, ms| {
+        let (col, row) = place(screen.frame(), label).unwrap();
+        answered(screen, Input::Tap { col, row }, ms)
+    };
+    assert_eq!(tap(&mut screen, "Send", 4_000), NONE);
+    assert!(in_queue(screen.frame(), "Question line 07").is_some());
+    for step in 0..10 {
+        if in_queue(screen.frame(), "Question line 10").is_some() {
+            break;
+        }
+        assert_eq!(tap(&mut screen, "Next", 5_000 + step * 500), NONE);
+    }
+    assert!(in_queue(screen.frame(), "Question line 10").is_some());
+    assert_eq!(tap(&mut screen, "Send", 11_000), [q.id]);
+}
+
+// [queue.person-answers] Keys sent while the editor opens belong to
+// this draft. Enter cannot submit text the person hasn't seen.
+#[test]
+fn typing_while_a_draft_opens_never_starts_a_session() {
+    for cols in [40, 80, 120] {
+        let mut screen = at_the_queue((cols, 32), feed([unfinished()]));
+        let number = tap_edit_draft(&mut screen, 3_000);
+        screen.input(pressed(Code::Char('x')), 3_100);
+        screen.input(Input::Paste("yz".into()), 3_200);
+        screen.input(pressed(Code::Enter), 3_300);
+        screen.settle(4_000);
+        assert!(!asked(&mut screen).iter().any(|r| matches!(
+            r,
+            HomeRequest::Start { .. } | HomeRequest::Answer { .. } | HomeRequest::ReadAnswer { .. }
+        )));
+        let reply = answer_draft("North");
+        screen.daemon(FromDaemon::Reply(number, reply), 4_100);
+        assert!(in_queue(screen.frame(), "Northxyz").is_some());
+        assert!(
+            !screen
+                .frame()
+                .rows
+                .iter()
+                .any(|row| row.which != Which::Queue
+                    && row.spots.iter().any(
+                        |spot| matches!(&spot.what, What::Words(s, _) if s.as_str().contains("xyz"))
+                    ))
+        );
+    }
+}
+
+// [queue.changed] A bad edit must never move typing to the new-session
+// prompt. Keep the cursor in the same answer until it can be sent.
+#[test]
+fn correct_an_unverifiable_edit_in_the_same_field() {
+    for cols in [40, 80, 120] {
+        let question = unfinished();
+        let mut screen = at_the_queue((cols, 32), feed([question.clone()]));
+        let number = tap_edit_draft(&mut screen, 3_000);
+        let reply = answer_draft("North");
+        screen.daemon(FromDaemon::Reply(number, reply), 3_100);
+        screen.input(Input::Paste("  wind".into()), 3_200);
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);
+        assert!(in_queue(screen.frame(), "North  wind").is_some());
+        assert!(
+            screen
+                .frame()
+                .rows
+                .iter()
+                .flat_map(|row| &row.spots)
+                .any(|spot| says(&spot.what).contains("single spaces"))
+        );
+        for i in 0..4 {
+            screen.input(pressed(Code::Left), 5_000 + i * 10);
+        }
+        screen.input(pressed(Code::Backspace), 5_100);
+        assert!(in_queue(screen.frame(), "North wind").is_some());
+        screen.input(pressed(Code::Enter), 6_000);
+        assert_eq!(asked(&mut screen), vec![said(&question, "North wind")]);
+    }
+}
+
+// [queue.changed] A late response must not move the cursor back to a
+// question or put a draft on another revision of the same queue item.
+#[test]
+fn a_late_draft_cannot_take_focus_or_replace_a_choice() {
+    let q = unfinished();
+    let first = home([q.clone()]);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+    };
+    let cx = cx(WIDE);
+    for replaced in [true, false] {
+        let mut queue = entered(&first);
+        read(&mut queue, &first, &cx);
+        assert_eq!(
+            press_in(&mut queue, &first, &[Code::Enter], &cx),
+            ask(request.clone())
+        );
+        let mut next = q.clone();
+        if replaced {
+            next.seen = "question-2".into();
+        } else {
+            press_in(&mut queue, &first, &[Code::Left], &cx);
+        }
+        let next = home([next]);
+        queue.changed(&next, &cx);
+        let reply = answer_draft("North");
+        queue.reply_to(&request, reply, &next, &cx);
+        assert!(queue.written.is_empty() && !queue.writing);
+        if !replaced {
+            assert_eq!(
+                press_in(&mut queue, &next, &[Code::Enter], &cx),
+                ask(HomeRequest::Answer {
+                    need: q.id.clone(),
+                    seen: q.seen.clone(),
+                    given: Given::One("pick-2".into()),
+                })
+            );
+        }
+    }
+}
+
+// [queue.changed] Escape during the read cancels this screen's edit.
+#[test]
+fn escape_can_cancel_an_unfinished_draft_read() {
+    let q = unfinished();
+    let home = home([q.clone()]);
+    let cx = cx(WIDE);
+    let mut queue = entered(&home);
+    read(&mut queue, &home, &cx);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id,
+        seen: q.seen,
+    };
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &cx),
+        ask(request.clone())
+    );
+    assert_eq!(press_in(&mut queue, &home, &[Code::Esc], &cx), Did::Done);
+    let reply = answer_draft("North");
+    queue.reply_to(&request, reply, &home, &cx);
+    assert!(queue.written.is_empty() && !queue.writing);
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &cx),
+        ask(request)
+    );
+}
+
+// [queue.person-answers] Codex can name an answer after the draft
+// control. One tap sends the named answer. The other only reads.
+#[test]
+fn an_answer_named_edit_draft_does_not_read_the_draft() {
+    let q = Need {
+        seen: vapor_proto::below::terminal_version(5, 3, true),
+        reply: Reply::One {
+            answers: answers(&[("pick-1", "Edit draft…"), ("edit-draft", "Edit draft…")]),
+        },
+        ..client_question()
+    };
+    let home = home([q.clone()]);
+    let pick = HomeRequest::Answer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+        given: Given::One("pick-1".into()),
+    };
+    let edit = HomeRequest::ReadAnswer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+    };
+    for width in [40, 61, 120] {
+        let cx = cx(width);
+        for (label, request) in [("1. Edit draft…", &pick), ("Edit draft…", &edit)] {
+            let mut queue = entered(&home);
+            #[cfg(feature = "desktop")]
+            {
+                assert!(queue.desktop_question(&home, &cx).is_none());
+                assert!(queue.desktop_answer(&home, &cx, &q, 1).is_none());
+            }
+            read(&mut queue, &home, &cx);
+            let lines = queue.lines(&home, &cx);
+            assert_eq!(
+                tap_in(&mut queue, &home, &lines, label, &cx),
+                ask(request.clone())
+            );
+        }
+    }
+}
+
+// [queue.changed] A canceled read can still finish after the same
+// question reopens. Only the second response belongs to this edit.
+#[test]
+fn reopening_a_draft_waits_for_the_new_read() {
+    let q = unfinished();
+    let home = home([q.clone()]);
+    let cx = cx(WIDE);
+    let mut queue = entered(&home);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id,
+        seen: q.seen,
+    };
+    read(&mut queue, &home, &cx);
+    for number in [1, 2] {
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx),
+            ask(request.clone())
+        );
+        queue.request_sent(&request, number);
+        if number == 1 {
+            assert_eq!(press_in(&mut queue, &home, &[Code::Esc], &cx), Did::Done);
+        }
+    }
+    queue.reply_to_number(&request, Some(1), answer_draft("North"), &home, &cx);
+    assert!(queue.written.is_empty() && !queue.writing);
+    queue.reply_to_number(&request, Some(2), answer_draft("South"), &home, &cx);
+    assert!(queue.writing);
+    assert_eq!(queue.written.values().next().unwrap().text(), "South");
+}
+
 fn suspended(need: &Need) -> Need {
     Need {
         kind: NeedKind::CheckSession,

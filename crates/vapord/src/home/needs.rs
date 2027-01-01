@@ -15,6 +15,7 @@ mod menus;
 mod native;
 pub(crate) use native::{ask as ask_client, opencode as opencode_question};
 mod questions;
+pub(super) use questions::read_answer;
 pub(crate) use questions::report as report_question;
 mod steps;
 pub(crate) use steps::{SignIn, SignIns};

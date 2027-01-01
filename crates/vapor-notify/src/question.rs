@@ -17,6 +17,16 @@ pub struct Report {
     pub instance: String,
     pub form: Option<Form>,
     pub took: Option<Took>,
+    /// A one-time reply to ReadDraft for this form. Never part of a poll renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub issued_ms: u64,
+    pub text: String,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +50,13 @@ pub enum Input {
     },
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
+    /// These choices stay available while the person edits the last row.
+    /// The draft itself stays in the client until the person requests it.
+    WithDraft {
+        labels: Vec<String>,
+        /// Rows and columns available for checking the pasted answer.
+        room: (usize, usize),
+    },
     Text,
     Reveal,
     /// The prompt is known. Only the client's own editor can receive an answer.
@@ -52,6 +69,7 @@ pub enum Input {
 pub enum Value {
     Choice(usize),
     Text(String),
+    ReadDraft,
     Reveal,
 }
 
@@ -90,10 +108,15 @@ impl Input {
             Self::Choices(labels)
             | Self::Answers(labels)
             | Self::Menu { labels, .. }
+            | Self::WithDraft { labels, .. }
             | Self::WithOther(labels) => Some(labels),
             Self::Text | Self::Reveal | Self::InPane | Self::Preview => None,
         }
     }
+}
+
+pub fn valid_text(text: &str) -> bool {
+    text.len() <= 4000 && text.trim() == text && valid(text, false)
 }
 
 impl Form {
@@ -101,6 +124,8 @@ impl Form {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
+            && !matches!(&self.input, Input::WithDraft { room: (rows, cols), .. }
+                if !(1..=6).contains(rows) || !(8..=65_535).contains(cols))
             && !matches!(&self.input, Input::Menu { labels, answers } if *answers > labels.len())
             && self.input.labels().is_none_or(|labels| {
                 (1..=32).contains(&labels.len())
@@ -126,11 +151,12 @@ impl Form {
                 .labels()
                 .is_some_and(|labels| (1..=labels.len()).contains(i)),
             Value::Reveal => *input == Input::Reveal,
+            Value::ReadDraft => matches!(input, Input::WithDraft { .. }),
             Value::Text(s) => {
-                matches!(input, Input::Text | Input::WithOther(_))
-                    && s.len() <= 4000
-                    && s.trim() == s
-                    && valid(s, false)
+                matches!(
+                    input,
+                    Input::Text | Input::WithOther(_) | Input::WithDraft { .. }
+                ) && valid_text(s)
             }
         }
     }
@@ -228,6 +254,42 @@ mod tests {
                 assert!(!field.valid(), "{duplicate:?}");
             }
         }
+    }
+
+    // [queue.unsure] A write-in has a bounded editor, separate
+    // from the numbered answers.
+    #[test]
+    fn a_draft_needs_room_to_check_its_echo() {
+        let offer = |room| Form {
+            id: 1,
+            original: "Size?".into(),
+            input: Input::WithDraft {
+                labels: vec!["Small".into()],
+                room,
+            },
+        };
+        for room in [(0, 70), (7, 70), (1, 7), (6, 65_536)] {
+            assert!(!offer(room).valid());
+        }
+        let draft = offer((6, 70));
+        assert!(draft.valid() && draft.accepts(&Value::ReadDraft));
+        assert!(draft.accepts(&Value::Choice(1)));
+        let hidden = Form {
+            input: Input::WithDraft {
+                labels: vec!["Use mine".into(), "Use  mine".into()],
+                room: (6, 70),
+            },
+            ..draft.clone()
+        };
+        for value in [
+            Value::ReadDraft,
+            Value::Choice(1),
+            Value::Text("New".into()),
+        ] {
+            assert!(!hidden.accepts(&value));
+        }
+        assert!(!draft.accepts(&Value::Choice(2)));
+        assert!(!draft.accepts(&Value::Text("x\ny".into())));
     }
 
     #[test]

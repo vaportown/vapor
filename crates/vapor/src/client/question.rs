@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use vapor_notify::{
     menu::Took,
-    question::{Answer, Form, Input, PATH, Reply, Report},
+    question::{Answer, Draft, Form, Input, PATH, Reply, Report},
 };
 
 impl VaporClient {
@@ -43,6 +43,7 @@ struct Exchange {
     form: Option<Form>,
     answer: Option<Answer>,
     took: Option<Took>,
+    draft: Option<Draft>,
 }
 
 #[derive(Clone, Default)]
@@ -74,7 +75,29 @@ impl Link {
                 });
             s.form = form;
             s.answer = None;
+            s.draft = None;
         });
+    }
+
+    /// [queue.person-answers] Return the requested text once. Keep the
+    /// same form open for the person's eventual answer.
+    pub(crate) fn return_draft(&self, form: Form, draft: Draft) {
+        self.0.send_modify(|s| {
+            s.form = Some(form);
+            s.draft = Some(draft);
+        });
+    }
+
+    fn take_draft(&self, form: Option<&Form>) -> Option<Draft> {
+        let form = form?;
+        let mut draft = None;
+        self.0.send_if_modified(|s| {
+            if s.form.as_ref() == Some(form) {
+                draft = s.draft.take();
+            }
+            false
+        });
+        draft
     }
 
     pub(crate) fn take(&self) -> Option<Answer> {
@@ -141,7 +164,7 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
 // offering it. Retry the display once with the same prompt, ID and
 // buttons. Receipts always travel alone and are never retried here.
 fn older_form(status: u16, report: &mut Report) -> bool {
-    if status != 400 || report.took.is_some() {
+    if status != 400 || report.took.is_some() || report.draft.is_some() {
         return false;
     }
     let Some(form) = &mut report.form else {
@@ -149,7 +172,7 @@ fn older_form(status: u16, report: &mut Report) -> bool {
     };
     form.input = match &mut form.input {
         Input::InPane => Input::Preview,
-        Input::Answers(labels) | Input::Menu { labels, .. } => {
+        Input::Answers(labels) | Input::Menu { labels, .. } | Input::WithDraft { labels, .. } => {
             Input::Choices(std::mem::take(labels))
         }
         _ => return false,
@@ -168,6 +191,7 @@ fn an_older_daemon_can_show_the_page_without_retrying_answers() {
             input: Input::InPane,
         }),
         took: None,
+        draft: None,
     };
     for status in [200, 403, 404, 409, 500] {
         assert!(!older_form(status, &mut report));
@@ -178,6 +202,12 @@ fn an_older_daemon_can_show_the_page_without_retrying_answers() {
     });
     assert!(!older_form(400, &mut report));
     report.took = None;
+    report.draft = Some(Draft {
+        issued_ms: 4,
+        text: "North".into(),
+    });
+    assert!(!older_form(400, &mut report));
+    report.draft = None;
     assert!(older_form(400, &mut report));
     assert!(!older_form(400, &mut report));
     let shown = report.form.as_ref().unwrap();
@@ -187,6 +217,10 @@ fn an_older_daemon_can_show_the_page_without_retrying_answers() {
     let labels = vec!["Mac".into(), "Phone".into()];
     for input in [
         Input::Answers(labels.clone()),
+        Input::WithDraft {
+            labels: labels.clone(),
+            room: (6, 70),
+        },
         Input::Menu {
             labels: labels.clone(),
             answers: 1,
@@ -209,6 +243,36 @@ fn an_older_daemon_can_show_the_page_without_retrying_answers() {
         report.form.as_mut().unwrap().input = input;
         assert!(!older_form(400, &mut report));
     }
+}
+
+// [queue.person-answers] [queue.changed] A renewal must never repeat
+// a reply, even when a withdrawal or replacement interrupts it.
+#[test]
+fn a_question_only_returns_the_requested_draft_once() {
+    let link = Link::default();
+    let form = Form {
+        id: 7,
+        original: "Which size?".into(),
+        input: vapor_notify::question::Input::WithDraft {
+            labels: vec!["Small".into()],
+            room: (6, 70),
+        },
+    };
+    let next = Form {
+        id: 8,
+        ..form.clone()
+    };
+    let draft = Draft {
+        issued_ms: 5,
+        text: "North".into(),
+    };
+    link.return_draft(form.clone(), draft.clone());
+    assert!(link.take_draft(Some(&next)).is_none());
+    assert!(link.take_draft(Some(&form)) == Some(draft.clone()));
+    assert!(link.take_draft(Some(&form)).is_none());
+    link.return_draft(form, draft);
+    link.publish(Some(next.clone()), None);
+    assert!(link.take_draft(Some(&next)).is_none());
 }
 
 pub(super) fn watch(
@@ -244,6 +308,7 @@ pub(super) fn watch(
             let mut report = Report {
                 session_id: session.clone(),
                 instance: instance.clone(),
+                draft: link.take_draft(form.as_ref()),
                 form,
                 took,
             };

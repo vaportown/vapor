@@ -799,6 +799,64 @@ fn the_recap_of_a_new_login_after_a_wrapper_update_can_be_dismissed() {
     assert!(!pty.owns_recap(false, adopted, router.typing()));
 }
 
+// [limit.safe] The last private frame can still be visible when control
+// returns from committing the switch. A redraw can arrive on the next tick.
+#[test]
+fn a_private_echo_cannot_send_a_handoff_on_the_first_foreground_tick() {
+    use keeper::{Keeper, Kind, Update};
+    use vapor_vt::samples::CODEX_IDLE;
+    let line = "Continue the previous request";
+    let draft = CODEX_IDLE.replace("Ask Codex to do anything", line);
+    for case in ["steady", "partial", "changed", "typing"] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        pty.draw(draft.as_bytes());
+        let start = Instant::now();
+        let mut keep = Keeper::handoff(line, None, 0, start);
+        keep.wrote(Some(pty.last_change), false, start);
+        // The switch can take longer than every normal Enter delay.
+        let visible = start + Duration::from_secs(5);
+        keep.revealed(0, visible, &config.pace);
+        pty.keeper = Some(Box::new(keep));
+        let mut tick = |pty: &mut LivePty, now| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                now,
+            )
+            .unwrap()
+        };
+        assert!(tick(&mut pty, visible) == Update::Waiting, "{case}");
+        assert!(tick(&mut pty, visible + POLL_INTERVAL) == Update::Waiting);
+        assert!(written.text().is_empty(), "{case}");
+        match case {
+            "partial" => pty.draw(
+                draft
+                    .replace("← for agents · ? for shortcuts", "partial status")
+                    .as_bytes(),
+            ),
+            "changed" => pty.draw(draft.replace(line, "Someone else's draft").as_bytes()),
+            "typing" => router.forward(b"x"),
+            _ => {}
+        }
+        let update = tick(&mut pty, visible + config.pace.enter_delay);
+        assert_eq!(update == Update::Enter(Kind::Handoff), case == "steady");
+        let expected = match case {
+            "steady" => "\r",
+            "typing" => "x",
+            _ => "",
+        };
+        assert_eq!(written.text(), expected, "{case}");
+        assert_eq!(pty.enters_written.get(), u64::from(case == "steady"));
+    }
+}
+
 // [limit.safe] A visible draft can have an unreadable footer. A lost
 // resize can also leave the reader waiting for a frame that never comes.
 #[test]
@@ -3395,6 +3453,53 @@ fn a_question_preview_tracks_the_client_and_its_active_pane() {
     assert!(!second.accepts(&Value::Choice(1)));
     assert!(draw(ProviderKind::Antigravity, "").is_none());
     assert!(written.text().is_empty());
+}
+
+// [queue.first] [queue.changed] The shortcut opens the queue from the
+// main prompt. A draft can block that key while work scrolls the title away.
+#[test]
+fn a_draft_keeps_the_queued_title_without_offering_the_blocked_shortcut() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Answer, Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |above: &str, draft: &str| {
+        let frame = format!(
+            "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
+             • Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n\
+             › {draft}\n\n  GPT-6.3 Astra persistent · ~/demo"
+        );
+        pty.draw(frame.replace('\n', "\r\n").as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let view = ScreenView::read(&pty);
+        for _ in 0..2 {
+            questions.observe(&link, &mut pty, &view, router.selection());
+        }
+        link.shown().0.unwrap()
+    };
+    let (title, empty) = ("? Which build?", "Ask Codex to do anything");
+    let first = draw(title, empty);
+    assert!(first.input == Input::Reveal);
+    router.forward(b"private");
+    let held = draw(title, "private");
+    assert_eq!(held.original, "Which build?");
+    assert!(held.input == Input::InPane);
+    for id in [first.id, held.id] {
+        link.receive(Answer {
+            id,
+            value: Value::Reveal,
+            issued_ms: continuous_millis().unwrap(),
+        });
+        assert!(draw("• Ran tests", "private") == held);
+    }
+    router.forward(b"\x15");
+    let back = draw(title, empty);
+    assert!(back.input == Input::Reveal);
+    assert!(back.id > held.id);
+    assert_eq!(written.text(), "private\x15");
 }
 
 // [queue.first] [queue.changed] Work can scroll the announcement away

@@ -4,7 +4,7 @@
 use super::*;
 use crate::client::question::Link;
 use question::Questions;
-use vapor_notify::question::{Answer, Value};
+use vapor_notify::question::{Answer, Input, Value};
 use vapor_vt::samples;
 
 /// Claude Code 2.1.358 asks, with the pointer on the first choice.
@@ -127,6 +127,16 @@ fn answered(next: &str) -> (Option<bool>, bool) {
     })
 }
 
+fn codex_pages() -> (String, String) {
+    let text = frame(
+        "• Queued follow-up inputs\n\n  1 of 2\n  Which name?\n\n  \x1b[2mType your answer\x1b[22m\n\n  enter submit ⌃] skip ⇧→ main prompt ⇧← next question",
+    );
+    let menu = frame(
+        "• Queued follow-up inputs\n\n  Which target?\n\n  \x1b[1m› 1. Desktop\x1b[22m\n    2. Phone\n    3. Other\n\n  enter submit ⌃] skip ⇧→ main prompt",
+    );
+    (text, menu)
+}
+
 // [queue.changed] A text-only question has its own editor. An answer
 // typed there cannot fill in Other on the next page. A saved write-in
 // can survive a visit to that editor, though.
@@ -137,12 +147,8 @@ fn a_text_answer_in_codex_does_not_edit_the_next_menu() {
     let (link, mut questions) = (Link::default(), Questions::default());
     pty.provider = ProviderKind::Codex;
     pty.resize(TermSize { rows: 24, cols: 80 });
-    let text = frame(
-        "• Queued follow-up inputs\n\n  1 of 2\n  Which name?\n\n  \x1b[2mType your answer\x1b[22m\n\n  enter submit ⌃] skip ⇧→ main prompt ⇧← next question",
-    );
-    let menu = frame(
-        "• Queued follow-up inputs\n\n  Which target?\n\n  \x1b[1m› 1. Desktop\x1b[22m\n    2. Phone\n    3. Other\n\n  enter submit ⌃] skip ⇧→ main prompt",
-    );
+    pty.draw(b"\x1b[?2004h");
+    let (text, menu) = codex_pages();
     let mut observe = |draw: &str| {
         pty.draw(draw.as_bytes());
         let view = ScreenView::read(&pty);
@@ -169,6 +175,101 @@ fn a_text_answer_in_codex_does_not_edit_the_next_menu() {
         written.text(),
         "Alpha\rBeta\r\x1b[B\x1b[BOther\x1b[A\x1b[A\x15Gamma\r"
     );
+}
+
+// [queue.unsure] [queue.changed] A terminal can switch bracketed paste
+// off and on without changing one word of the question.
+#[test]
+fn a_question_offers_written_answers_only_while_the_client_can_take_a_paste() {
+    let (text, menu) = codex_pages();
+    for (page, buttons) in [(text, false), (menu, true)] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let (link, mut questions) = (Link::default(), Questions::default());
+        pty.draw(page.as_bytes());
+        let mut observe = |mode: &[u8]| {
+            pty.draw(mode);
+            let view = ScreenView::read(&pty);
+            questions.observe(&link, &mut pty, &view, router.selection());
+            link.shown().0.unwrap()
+        };
+        let words = Value::Text("Alpha".into());
+        let first = observe(b"\x1b[?2004h");
+        assert!(first.accepts(&words));
+        let keys = observe(b"\x1b[?2004l");
+        assert_eq!(keys.original, first.original);
+        assert_ne!(keys.id, first.id);
+        assert!(!keys.accepts(&words));
+        assert_eq!(keys.accepts(&Value::Choice(2)), buttons);
+        assert_eq!(keys.input == Input::InPane, !buttons);
+        for id in [first.id, keys.id] {
+            link.receive(Answer {
+                id,
+                value: words.clone(),
+                issued_ms: continuous_millis().unwrap(),
+            });
+            assert_eq!(observe(b"\x1b[?2004l").id, keys.id);
+        }
+        let back = observe(b"\x1b[?2004h");
+        assert!(back.input == first.input);
+        assert!(back.id > keys.id);
+        assert!(written.text().is_empty());
+    }
+}
+
+// [queue.unsure] A paste can pause after the opening marker. A named
+// answer would put Enter inside it. A write-in would start a second paste.
+#[test]
+fn an_open_paste_keeps_answers_out_of_the_client() {
+    let (text, _) = codex_pages();
+    let named = frame(
+        "  Question 1/1 (1 unanswered)\n  Which target?\n\n  › 1. Desktop\n    2. Phone\n\n  tab to add notes | enter to submit answer | esc to interrupt",
+    );
+    let queue = frame(
+        "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo",
+    );
+    for (page, value) in [
+        (text, Value::Text("Alpha".into())),
+        (named, Value::Choice(1)),
+        (queue, Value::Reveal),
+    ] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let (link, mut questions) = (Link::default(), Questions::default());
+        pty.draw(b"\x1b[?2004h");
+        pty.draw(page.as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let mut observe = || {
+            let view = ScreenView::read(&pty);
+            for _ in 0..2 {
+                questions.observe(&link, &mut pty, &view, router.selection());
+            }
+            link.shown()
+                .0
+                .unwrap_or_else(|| panic!("Missing question in {page:?}"))
+        };
+        let first = observe();
+        assert!(first.accepts(&value), "{page}");
+        router.forward(b"\x1b[200~");
+        let held = observe();
+        assert_eq!(held.original, first.original);
+        assert!(held.input == Input::InPane);
+        for id in [first.id, held.id] {
+            link.receive(Answer {
+                id,
+                value: value.clone(),
+                issued_ms: continuous_millis().unwrap(),
+            });
+            assert_eq!(observe().id, held.id);
+        }
+        router.forward(b"\x1b[201~");
+        let back = observe();
+        assert!(back.input == first.input);
+        assert!(back.id > held.id);
+        assert_eq!(written.text(), "\x1b[200~\x1b[201~");
+    }
 }
 
 // [queue.unsure] Claude Code sends the write-in with a named answer.

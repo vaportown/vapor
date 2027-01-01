@@ -628,6 +628,12 @@ impl InputRouter {
         self.empty_draft_generation().is_none()
     }
 
+    /// A paste owns the input until its closing marker. Opening the Codex
+    /// queue also uses the main prompt, where a draft can take the shortcut.
+    pub(super) fn can_answer_question(&self, from_prompt: bool) -> bool {
+        self.input_free(from_prompt).is_some()
+    }
+
     /// Antigravity leaves its live editor under the refusal. It can take
     /// text before painting it. Other clients can take keys for the picker.
     pub(super) fn can_leave_limit(&self, provider: ProviderKind) -> bool {
