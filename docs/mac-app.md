@@ -1,12 +1,12 @@
 # Vapor for macOS
 
-Move the running Vapor screen from the menu bar into a resizable window and back with Command+Return. Both views use one terminal, so you can start a draft in the small view and finish it in the window.
+Open Vapor from Finder, Spotlight, or the menu bar. Press Command+Tab to switch back to your draft. If you close the window, click Vapor in the Dock to open it again.
 
 ```sh
 vapor desktop
 ```
 
-Use this checkout’s app and CLI together. `vapor desktop` opens `/Applications/Vapor.app` at its window. Finder and Spotlight open the Vapor screen in Rex.
+Use this checkout’s app and CLI together. From your terminal, `vapor desktop` opens the same window in `/Applications/Vapor.app`.
 
 ## Ask your agent
 
@@ -20,7 +20,7 @@ On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app an
 bash scripts/build-mac-app.sh
 ```
 
-Open the app from Applications. If Vapor can’t find Rex, choose **Install Rex** to download it from Superlogical. Vapor verifies the disk image and the app before copying it to Applications. Choose **Later** to open the Vapor screen without installing Rex. From the screen, set up the service, choose a client, sign in or use a login on this Mac, and start a session.
+Open the app from Applications. If Vapor can’t find Rex, choose **Install Rex** to download it from Superlogical. Vapor verifies the disk image and the app before copying it to Applications. Choose **Later** to open the Vapor screen without installing Rex. Vapor remembers that choice until you quit. From the screen, set up the service, choose a client, sign in or use a login on this Mac, and start a session.
 
 For development, pass `--app-only` to use a separate CLI from your path or `~/.local/bin`. To override the bundled CLI for one launch, quit any other copy of the app and run
 
@@ -40,11 +40,15 @@ Local builds use an ad hoc signature and leave update checks off. Distribution b
 
 ## Use the window and menu bar
 
-Click the menu bar icon to open the small view. Press Command+Return to move the screen to a window and back. With a mouse, click **More options** (⋯) and choose **Open window** or **Menu bar**.
+Click the menu bar icon to bring the window forward. When Vapor starts at login or restarts after an update, it stays in the menu bar until you open a window.
 
-Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
+Option-click the menu bar icon for the small view. Press Command+Return to move the same draft between the two views. With a mouse, click **More options** (⋯) and choose **Open window** or **Menu bar**.
 
-Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste. Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor. Drag over any other text, such as an answer or a row of a list, to copy it when you let go.
+Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W closes the screen and leaves Vapor running. Press Command+0 in Vapor to bring the window back. Command+Q quits Vapor.
+
+Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste over the selection. You can also right-click the prompt or use the **Edit** menu. Pasting multiple lines keeps them in your draft.
+
+Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor. Drag over any other text, such as an answer or a row of a list, to copy it when you let go.
 
 Click an underlined link in an answer or summary to check the full address. In the [reader](prompt-history.md), press Ctrl+P to see the links on screen. Tab moves to the next link. Press Enter to open it, Ctrl+C to copy it, or Esc to go back.
 

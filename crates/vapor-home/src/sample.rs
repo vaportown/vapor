@@ -1172,6 +1172,16 @@ fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
             name: format!("{} {name}", client.name()),
             code: String::new(),
             plan: plan(client).map(Into::into),
+            antigravity: (client == Client::Antigravity).then_some(
+                vapor_proto::home::AntigravityLogin {
+                    slot: Some(if state == Parked {
+                        vapor_proto::ExclusiveSlotState::Parked
+                    } else {
+                        vapor_proto::ExclusiveSlotState::Active
+                    }),
+                    default: false,
+                },
+            ),
             state,
             windows,
             speed,

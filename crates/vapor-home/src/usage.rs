@@ -40,7 +40,9 @@ use vapor_proto::home::{
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::{Setting, Settings};
-use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
+use vapor_proto::{
+    BasisPoints, ExclusiveSlotState, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName,
+};
 
 pub(crate) const COMPACT: &str = "compact-usage";
 /// Cells for a trend, a five-cell value, and the unit.
@@ -200,6 +202,19 @@ enum Act {
     Leave(&'static str),
 }
 
+impl Act {
+    /// A changed sign-in can put another action under the pointer before a tap arrives.
+    fn tap_key(&self, index: usize) -> String {
+        match self {
+            Self::Do(LoginAct::SignInPrivately) => "private".into(),
+            Self::Do(LoginAct::MakeActive) => "active".into(),
+            Self::Do(LoginAct::SetDefault) => "default".into(),
+            Self::Do(LoginAct::SignIn) => "sign-in".into(),
+            _ => index.to_string(),
+        }
+    }
+}
+
 // ---- What a login says ----
 
 /// The same name as in the queue.
@@ -312,7 +327,7 @@ fn offer(login: &Login, width: usize, cx: &Cx) -> Option<String> {
 }
 
 /// What is left, and what stops the login. One fact stands alone, and several are sentences.
-fn summary(login: &Login, cx: &Cx) -> String {
+fn summary(login: &Login, all: &[Login], cx: &Cx) -> String {
     let when = |at| when(at, cx.now, cx.utc_offset);
     let until = |at| format!(" {}", until(at, cx.now, cx.utc_offset));
     let (limit, week) = (limit(login), week(login));
@@ -379,8 +394,25 @@ fn summary(login: &Login, cx: &Cx) -> String {
             [Some(why), left]
         }
         LoginState::Parked => {
-            let one = "allows one sign-in at a time, and another one is active";
-            [left, Some(format!("{} {one}", login.client.name()))]
+            let why = match login.antigravity.and_then(|agy| agy.slot) {
+                Some(ExclusiveSlotState::Switching) => "Changing the shared sign-in".into(),
+                Some(ExclusiveSlotState::Parked) => {
+                    let mut active = all.iter().filter(|other| {
+                        other.antigravity.and_then(|agy| agy.slot)
+                            == Some(ExclusiveSlotState::Active)
+                            && (is_usable(other) || other.state == LoginState::Empty)
+                    });
+                    let who = match (active.next(), active.next()) {
+                        (Some(other), None) => format!("{} uses", address(other)),
+                        _ => "Waiting for".into(),
+                    };
+                    format!(
+                        "{who} the shared sign-in. Sign in privately to use both logins at once"
+                    )
+                }
+                _ => "Waiting for the shared sign-in".into(),
+            };
+            [left, Some(why)]
         }
         LoginState::Unknown if login.trouble.is_some() => [None, None],
         LoginState::Unknown => [Some("Vapor hasn't read it yet".into()), None],
@@ -396,7 +428,7 @@ fn summary(login: &Login, cx: &Cx) -> String {
 }
 
 /// Show the number of open sessions when it differs from the number of working agents.
-fn details(login: &Login, cx: &Cx, width: usize) -> Vec<Line> {
+fn details(login: &Login, home: &Home, cx: &Cx, width: usize) -> Vec<Line> {
     let count = rows::count_label(login);
     let mut used = count.width();
     let mut lines = vec![Line::new("", vec![count])];
@@ -428,7 +460,24 @@ fn details(login: &Login, cx: &Cx, width: usize) -> Vec<Line> {
             lines.extend(words(Tone::Quiet, &value, width));
         }
     }
-    lines.extend(words(Tone::Text, &summary(login, cx), width));
+    if let Some(agy) = login.antigravity {
+        let sign_in = match agy.slot {
+            None => Some("Private sign-in"),
+            Some(ExclusiveSlotState::Active) => Some("Shared sign-in"),
+            _ => None,
+        };
+        for label in [sign_in, agy.default.then_some("Antigravity default")]
+            .into_iter()
+            .flatten()
+        {
+            lines.extend(words(Tone::Quiet, label, width));
+        }
+    }
+    lines.extend(words(
+        Tone::Text,
+        &summary(login, &home.usage.logins, cx),
+        width,
+    ));
     lines
 }
 
@@ -713,14 +762,23 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
 /// What can be done with a login. What gets it going again comes first.
 fn menu(login: &Login, now: Secs) -> Vec<Act> {
     let signed_out = login.state == LoginState::SignedOut;
+    let slot = login.antigravity.and_then(|agy| agy.slot);
+    let parked = slot == Some(ExclusiveSlotState::Parked)
+        && matches!(login.state, LoginState::Parked | LoginState::SignedOut);
+    let default = login.antigravity.is_some_and(|agy| !agy.default)
+        && slot.is_none_or(|slot| slot == ExclusiveSlotState::Active)
+        && (login.state == LoginState::Ready
+            || login.state == LoginState::Unknown && login.trouble.is_none());
     let unsure = login.state == LoginState::Unknown || late(login, now).is_some();
     let files = files(login);
     let separate = files == Some(Files::Separate);
     let has_first = login.uses.as_ref().is_some_and(|uses| uses.first.is_some());
     let first = match login.state {
+        _ if slot == Some(ExclusiveSlotState::Switching) => Act::Do(LoginAct::ReadAgain),
+        _ if parked => Act::Do(LoginAct::SignInPrivately),
         LoginState::SignedOut => Act::Do(LoginAct::SignIn),
         LoginState::OnHold { .. } => Act::Do(LoginAct::Resume),
-        LoginState::Parked => Act::Do(LoginAct::MakeActive),
+        LoginState::Parked if login.antigravity.is_none() => Act::Do(LoginAct::MakeActive),
         LoginState::Empty if login.to_claim > 0 => Act::Show(Step::Claim),
         _ if login.by_name => Act::Start,
         _ if unsure || login.trouble.is_some() => Act::Do(LoginAct::ReadAgain),
@@ -728,6 +786,8 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         _ => Act::Do(LoginAct::ReadAgain),
     };
     let rest = [
+        (parked, Act::Do(LoginAct::MakeActive)),
+        (default, Act::Do(LoginAct::SetDefault)),
         // Vapor starts none here by itself.
         (
             login.by_name || separate && login.state == LoginState::Ready,
@@ -1471,6 +1531,9 @@ impl Usage {
             history.refresh();
         }
         self.show(Some(Step::Menu));
+        if let Some(login) = self.chosen(home).filter(|l| l.antigravity.is_some()) {
+            self.on = menu(login, cx.now).into_iter().next();
+        }
     }
 
     /// Back to the short list.
@@ -1567,7 +1630,13 @@ impl Usage {
         let waits = self.is_waiting(act, login);
         let words = match act {
             Act::Views => "Views",
-            Act::Add(_) | Act::Do(LoginAct::SignIn | LoginAct::MakeActive) if waits => "Opening…",
+            Act::Add(_)
+            | Act::Do(
+                LoginAct::SignIn
+                | LoginAct::MakeActive
+                | LoginAct::SignInPrivately
+                | LoginAct::SetDefault,
+            ) if waits => "Opening…",
             Act::Do(LoginAct::ReadAgain) if waits => "Reading…",
             Act::Do(LoginAct::ClaimReset) if waits => "Claiming…",
             Act::Show(Step::Claim) => "Claim a reset…",
@@ -1580,6 +1649,8 @@ impl Usage {
             Act::Do(LoginAct::ReadAgain) => "Read again",
             Act::Do(LoginAct::ClaimReset) => "Claim it",
             Act::Do(LoginAct::SignIn) => "Sign in again…",
+            Act::Do(LoginAct::SignInPrivately) => "Sign in privately…",
+            Act::Do(LoginAct::SetDefault) => "Set default…",
             Act::Do(LoginAct::MakeActive) => "Make active…",
             Act::Do(LoginAct::Share) => "Share",
             Act::Do(LoginAct::KeepSeparate) => SEPARATE,
@@ -1612,7 +1683,11 @@ impl Usage {
                 };
                 return Piece::tap(tone, label, crate::controls::SETTINGS);
             }
-            Piece::tap(tone, self.label(act, login), format!("pill {n} {login}"))
+            Piece::tap(
+                tone,
+                self.label(act, login),
+                format!("pill {} {login}", act.tap_key(n)),
+            )
         };
         acts.iter().enumerate().map(pill).collect()
     }
@@ -1649,7 +1724,7 @@ impl Usage {
         let mut lines = Vec::new();
         if alone {
             lines.push(head::who(login, width));
-            lines.extend(details(login, cx, room));
+            lines.extend(details(login, home, cx, room));
         } else if !menu {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
@@ -2422,9 +2497,15 @@ impl Part for Usage {
                     self.find(home, cx);
                 }
                 let pills = self.pills(home, cx);
-                let act = n.parse().ok().and_then(|n: usize| pills.get(n).cloned());
-                self.on.clone_from(&act);
-                return act.map_or(Did::Done, |act| self.carry_out(act, home, cx));
+                let Some((_, act)) = pills
+                    .into_iter()
+                    .enumerate()
+                    .find(|(i, act)| act.tap_key(*i) == n)
+                else {
+                    return Did::Done;
+                };
+                self.on = Some(act.clone());
+                return self.carry_out(act, home, cx);
             }
             _ if self.step == Some(Step::Settings) => {
                 let items = self.list(home).items;
@@ -2461,6 +2542,16 @@ impl Part for Usage {
             return;
         }
         self.find(home, cx);
+        // A different login may have taken the shared sign-in since this menu opened.
+        // Losing the highlighted action must never move Enter onto a sign-in.
+        if self.step == Some(Step::Menu)
+            && let Some(on) = &self.on
+            && let Some(login) = self.chosen(home)
+            && login.client == Client::Antigravity
+            && !menu(login, cx.now).contains(on)
+        {
+            self.on = Some(Act::Do(LoginAct::ReadAgain));
+        }
         self.saved.take_if(|(was, _)| *was != home.settings);
         // The last login and connection went away, or an earlier daemon answers.
         let gone = home.settings.rows.is_empty()
@@ -2498,7 +2589,7 @@ impl Part for Usage {
         if picker::restricted(home) {
             return Vec::new();
         }
-        let says = |login: &Login| details(login, cx, cx.width.into());
+        let says = |login: &Login| details(login, home, cx, cx.width.into());
         let mut lines = match self.in_row(key, home) {
             [login] => [says(login), more(login, home, cx)].concat(),
             logins => {

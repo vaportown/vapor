@@ -38,6 +38,8 @@ with tempfile.TemporaryDirectory() as tmp:
         info = plistlib.load(f)
     urls = info["CFBundleURLTypes"]
     assert info["CFBundleIdentifier"] == "town.vapor.app"
+    assert not info.get("LSUIElement"), "Vapor must launch as a Dock app"
+    assert info["CFBundleIconFile"] == "AppIcon"
     repo = Path(__file__).resolve().parents[1]
     resources = fresh / "Contents/Resources"
     assert (resources / "LICENSE").read_bytes() == (repo / "LICENSE").read_bytes()

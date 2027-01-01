@@ -70,7 +70,9 @@ fn server(block: &str) -> Option<Server> {
 }
 
 fn profile(account: &AccountRecord) -> Option<PathBuf> {
-    if account.provider == ProviderKind::Antigravity {
+    if account.has_agy_profile() {
+        vapor_providers::agy_profile::local_config(&home()?, account).ok()
+    } else if account.provider == ProviderKind::Antigravity {
         let dir = home()?.join(".gemini/antigravity-cli");
         if let Some(config) = account.config_dir.as_ref()
             && Path::new(config).canonicalize().ok()? != dir.canonicalize().ok()?

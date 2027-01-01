@@ -3,6 +3,7 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+mod agy_profiles;
 pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
@@ -504,7 +505,12 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
 /// Besides its own fields, a login shows which one has a client's only slot, whether it shares
 /// the person's files and sessions, and which models it refused.
 fn only_shown(account: &mut AccountRecord) {
-    let own = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
+    let own = [
+        vapor_proto::EXCLUSIVE_SLOT_FACET,
+        vapor_proto::SHARING,
+        vapor_proto::AGY_PROFILE,
+        vapor_proto::AGY_DEFAULT,
+    ];
     let shown = [&own[..], &vapor_providers::model_cache::REFUSALS].concat();
     account
         .facets
@@ -2591,7 +2597,7 @@ impl DaemonState {
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
         account
             .facets
-            .retain(|name, _| name == vapor_proto::SHARING);
+            .retain(|name, _| name == vapor_proto::SHARING || name == vapor_proto::AGY_PROFILE);
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
@@ -2605,6 +2611,11 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
+            vapor_providers::onboarding::guard_agy_edit(
+                ledger,
+                &mut account,
+                matches!(&edit, LoginEdit::Save { allocate: true, .. }),
+            )?;
             let (allocate, relabel, claude) = match edit {
                 LoginEdit::Save {
                     allocate,
@@ -3649,7 +3660,7 @@ impl DaemonState {
             .filter(|id| rotation.is_none_or(|ids| ids.contains(id)))
             .filter(|_| generation.is_some() && !self.switching_antigravity());
         accounts.retain(|row| {
-            (row.provider != ProviderKind::Antigravity || owner.is_some())
+            (row.provider != ProviderKind::Antigravity || row.has_agy_profile() || owner.is_some())
                 && crate::trail::local_enrollment(row, self.host_id())
         });
         let active = accounts.iter().find(|row| Some(&row.id) == owner.as_ref());
@@ -3751,6 +3762,7 @@ impl DaemonState {
                     let native_reading = native;
                     let native_claude = native && account.provider == ProviderKind::Claude;
                     let native_agy = native && account.provider == ProviderKind::Antigravity;
+                    let private_agy = account.has_agy_profile();
                     let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
                         continue;
@@ -3771,12 +3783,14 @@ impl DaemonState {
                         .iter()
                         .find(|r| r.id == account.id)
                         .expect("probed enrollment");
-                    if account.provider == ProviderKind::Claude
+                    if (account.provider == ProviderKind::Claude || private_agy)
                         && current.readiness != before.readiness
                     {
                         continue;
                     }
-                    let clear = account.provider == ProviderKind::Claude
+                    let private_sign_in = private_agy && !native_agy;
+                    let clear = (account.provider == ProviderKind::Claude
+                        || (private_sign_in && account.readiness == AccountReadiness::SignedOut))
                         && account.usage.is_none()
                         && current.usage.is_some()
                         && current.usage == before.usage;
@@ -3805,13 +3819,14 @@ impl DaemonState {
                         && account.usage.as_ref().is_some_and(|usage| {
                             crate::probe::antigravity_windows_renewed(current, usage, now)
                         });
-                    // The host has one active Antigravity login. Its revision and
-                    // ownership were checked above. A cache or an empty reply
-                    // cannot show that the provider is serving it again.
+                    // Only a fresh meter for this login can restore it.
                     let agy_restored = native_agy
                         && (vapor_providers::interrupted::account_held(current)
                             || *vapor_core::lease::provider_readiness(current)
-                                == AccountReadiness::SignedOut)
+                                == AccountReadiness::SignedOut
+                            || (private_agy
+                                && *vapor_core::lease::provider_readiness(current)
+                                    == crate::probe::unverified_agy()))
                         && account.usage.as_ref().is_some_and(|usage| {
                             usage.five_hour.is_some() || usage.weekly.is_some()
                         });
@@ -3830,7 +3845,7 @@ impl DaemonState {
                         // Nobody gets the login back by waiting for its limit to end.
                         ledger.confirm_account_quota_reset(&account.id);
                     }
-                    let mut updated = (update_claude_readiness || left)
+                    let mut updated = (update_claude_readiness || private_sign_in || left)
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
                     let several = ledger
@@ -3868,6 +3883,7 @@ impl DaemonState {
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
                         let subscription = if native_agy
+                            && !private_agy
                             && identity.as_ref().is_none_or(|seat| seat.plan.is_none())
                         {
                             check
@@ -4694,7 +4710,7 @@ impl DaemonState {
         use_reserve: bool,
         at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false, at_work)
+        self.acquire_by(req, local, use_reserve, false, at_work, true)
             .await
     }
 
@@ -4704,16 +4720,17 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true, None).await
+        self.acquire_by(req, local, false, true, None, true).await
     }
 
-    async fn acquire_by(
+    pub(crate) async fn acquire_by(
         &self,
         mut req: AcquireLeaseRequest,
         local: bool,
         use_reserve: bool,
         at_limit: bool,
         at_work: Option<u32>,
+        agy_profiles: bool,
     ) -> io::Result<Option<Lease>> {
         self.subscription_access()?;
         if local {
@@ -4763,6 +4780,12 @@ impl DaemonState {
             let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
                 Some(self.host_id().clone())
             });
+            // An older wrapper always starts agy on the shared credential.
+            let slot = if local && agy_profiles {
+                slot
+            } else {
+                slot.without_profiles()
+            };
             let acquired = if at_limit {
                 ledger.acquire_at_limit(&req, now, &slot)
             } else {
@@ -4856,7 +4879,7 @@ impl DaemonState {
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
     pub async fn release_lease(&self, token: LeaseToken) -> io::Result<bool> {
-        let (released, shares) = {
+        let (released, shares, on_slot) = {
             let mut ledger = self.inner.ledger.write().await;
             self.local_leases().forget(token);
             let released = ledger.release(token);
@@ -4864,7 +4887,13 @@ impl DaemonState {
             let login = login.and_then(|lease| ledger.get_account(&lease.account_id));
             let shares = login
                 .is_some_and(|login| login.active_sessions == 0 && login.shared_with().is_some());
-            (released, shares)
+            // Only a lease on the shared sign-in can finish draining that slot.
+            let on_slot = login.is_some_and(|row| {
+                row.provider.concurrency_mode()
+                    == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
+                    && !row.has_agy_profile()
+            });
+            (released, shares, on_slot)
         };
         // The change of a login's files can have waited for this session.
         if shares {
@@ -4878,9 +4907,7 @@ impl DaemonState {
                 token: lease.token,
                 session_id: lease.session_id,
             });
-            if lease.provider.concurrency_mode()
-                == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
-            {
+            if on_slot {
                 self.maybe_auto_switch_exclusive_slot(Self::now_secs(), true)
                     .await;
             }
@@ -6190,6 +6217,29 @@ mod tests {
             state.account(&id).await.unwrap().readiness,
             AccountReadiness::Ready
         );
+    }
+
+    #[tokio::test]
+    async fn private_agy_enrollment_cannot_be_forged_by_a_general_account_edit() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut row = metered_account(&state, "codex:source", DaemonState::now_secs()).await;
+        row.provider = ProviderKind::Antigravity;
+        row.id = AccountId("agy:work".into());
+        row.config_dir = Some("/tmp/example/.gemini/antigravity-cli".into());
+        row.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            serde_json::json!({"email":"work@example.org", "version":"1.6.7"}),
+        );
+        row.facets
+            .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+        assert!(state.upsert_account(row.clone()).await.is_err());
+        assert!(state.account(&row.id).await.is_none());
+        state.ledger().write().await.upsert_account(row.clone());
+        let mut stale = row.clone();
+        stale.config_dir = None;
+        stale.facets.clear();
+        assert!(state.upsert_account(stale).await.is_err());
+        assert_eq!(state.account(&row.id).await.unwrap(), row);
     }
 
     #[tokio::test]

@@ -9,6 +9,37 @@ use serde_json::json;
 
 pub const NATIVE_LOGIN: &str = "vapor-native-login";
 
+/// Only a sign-in verified by the local service can give a login its own Antigravity home.
+pub const AGY_PROFILE: &str = "vapor-agy-profile";
+pub const AGY_DEFAULT: &str = "vapor-agy-default";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgyProfile {
+    pub email: String,
+    pub version: String,
+}
+
+impl AgyProfile {
+    /// Only this client release has been checked with a separate credential store.
+    pub const VERSION: &str = "1.6.7";
+}
+
+/// Finish a sign-in in a new private folder, or pick a default among ready logins.
+/// The service resolves the folder under its own profile root and checks the address itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgySignIn {
+    pub id: Option<crate::AccountId>,
+    pub folder: Option<String>,
+    pub email: String,
+    pub prefer: bool,
+}
+
+impl AgySignIn {
+    pub const CHECK: &str = "/v1/accounts/antigravity/profile/check";
+    pub const ROUTE: &'static str = "/v1/accounts/antigravity/profile";
+}
+
 /// The facet that holds a login's [`Sharing`].
 pub const SHARING: &str = "vapor-sharing";
 
@@ -61,6 +92,30 @@ pub fn login_plan_code(raw: &str) -> Option<&str> {
 }
 
 impl AccountRecord {
+    /// Even an unreadable profile must never fall back to the computer's shared credential.
+    pub fn has_agy_profile(&self) -> bool {
+        self.provider == crate::ProviderKind::Antigravity && self.facets.contains_key(AGY_PROFILE)
+    }
+
+    pub fn agy_profile(&self) -> Option<AgyProfile> {
+        if !self.has_agy_profile() || self.config_dir.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        let profile: AgyProfile =
+            serde_json::from_value(self.facets.get(AGY_PROFILE)?.clone()).ok()?;
+        login_address(&profile.email)?;
+        (profile.version == AgyProfile::VERSION).then_some(profile)
+    }
+
+    pub fn agy_default(&self) -> bool {
+        self.provider == crate::ProviderKind::Antigravity
+            && self
+                .facets
+                .get(AGY_DEFAULT)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    }
+
     /// The verified email is an aid to recognition. Commands address the harness by ID.
     pub fn login_email(&self) -> Option<&str> {
         if self.readiness == AccountReadiness::SignedOut {
@@ -71,7 +126,12 @@ impl AccountRecord {
 
     /// The address of the last sign-in, also while the login is signed out.
     pub fn last_email(&self) -> Option<&str> {
-        login_address(self.facets.get(NATIVE_LOGIN)?.get("email")?.as_str()?)
+        let source = if self.has_agy_profile() {
+            AGY_PROFILE
+        } else {
+            NATIVE_LOGIN
+        };
+        login_address(self.facets.get(source)?.get("email")?.as_str()?)
     }
 
     pub fn display_name(&self) -> &str {

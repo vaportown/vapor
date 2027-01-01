@@ -1451,13 +1451,33 @@ pub enum LoginState {
         until: Option<Secs>,
         reason: String,
     },
-    /// This client allows one signed-in login at a time, and another one is active.
+    /// This login waits for the shared sign-in.
     Parked,
     /// A mission is active, and what is left is held for its manager. A session gets this
     /// login only when a person allows it.
     Kept,
     /// Never read.
     Unknown,
+}
+
+/// [usage.actions] Antigravity can use one shared sign-in alongside private ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityLogin {
+    /// A private sign-in has no place in the shared slot, even if its files are missing.
+    pub slot: Option<crate::ExclusiveSlotState>,
+    pub default: bool,
+}
+
+impl AntigravityLogin {
+    pub fn from_record(row: &crate::AccountRecord) -> Option<Self> {
+        (row.provider == ProviderKind::Antigravity).then(|| Self {
+            slot: (!row.has_agy_profile()).then(|| {
+                crate::ExclusiveSlotMeta::from_record(row)
+                    .map_or(crate::ExclusiveSlotState::Active, |m| m.state)
+            }),
+            default: row.agy_default(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1500,10 +1520,13 @@ pub struct Login {
     /// Vapor claims them by itself when the login is empty.
     #[serde(default, skip_serializing_if = "is_false")]
     pub claims_itself: bool,
+    /// Absent for other clients and on earlier daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<AntigravityLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_expires: Option<Secs>,
-    /// Whose instructions and tools its sessions have. Nothing for the only login of a client,
-    /// and for Antigravity, which has one set of files for all of them.
+    /// Whose instructions and tools its sessions have. Absent for a client's only login and
+    /// for Antigravity, whose guidance Vapor doesn't share across profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<Uses>,
     /// Each token can cost money there, and its client has another login. A session starts on it
@@ -2090,6 +2113,10 @@ pub enum LoginAct {
     /// Opens the client's own sign-in in a pane.
     SignIn,
     MakeActive,
+    /// Opens a sign-in in its own Antigravity folder.
+    SignInPrivately,
+    /// Prefer this ready Antigravity login for new sessions.
+    SetDefault,
     /// Use the instructions and tools of the first login, and let sessions come and go.
     Share,
     /// Have its own again. No session comes here or leaves by itself.

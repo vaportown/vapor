@@ -304,13 +304,23 @@ fn why(login: &Login, cx: &Cx) -> String {
         LoginState::OnHold {
             until: Some(at), ..
         } => format!("paused {}", until(*at)),
-        LoginState::Parked => "one sign-in at a time".into(),
+        LoginState::Parked
+            if login.antigravity.and_then(|agy| agy.slot)
+                == Some(vapor_proto::ExclusiveSlotState::Switching) =>
+        {
+            "changing shared sign-in".into()
+        }
+        LoginState::Parked => "waiting for shared sign-in".into(),
         LoginState::Kept => "kept for missions".into(),
         LoginState::Empty => match super::short_limit(login) {
             Some(_) => "at its 5-hour limit".into(),
             None if super::unread_limit(login) => "at a limit".into(),
             None => String::new(),
         },
+        LoginState::Ready if login.antigravity.is_some_and(|agy| agy.default) => "default".into(),
+        LoginState::Ready if login.antigravity.is_some_and(|agy| agy.slot.is_none()) => {
+            "private".into()
+        }
         LoginState::Ready | LoginState::Unknown => String::new(),
     }
 }

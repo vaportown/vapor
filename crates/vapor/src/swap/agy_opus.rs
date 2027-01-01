@@ -111,6 +111,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && a.provider == ProviderKind::Antigravity
                 && a.host_id == active.host_id
                 && a.config_dir == active.config_dir
+                && a.has_agy_profile() == active.has_agy_profile()
+                && a.agy_profile() == active.agy_profile()
         }) else {
             return Ok(None);
         };
@@ -188,7 +190,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()));
         let model = allowance.as_ref().and_then(|a| {
             let client = pty.agy.as_ref()?;
-            a.advertised_model(&client.program, &client.cwd, client.home.as_deref())
+            a.advertised_model(
+                &account,
+                &client.program,
+                &client.cwd,
+                client.home.as_deref(),
+            )
         });
         let eligible = |model: &str, p: &mut LivePty, host: &mut W| {
             self.agy_balance(p, host, &refusal).map(|reading| {

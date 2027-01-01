@@ -317,6 +317,15 @@ pub fn admits(
     exclude: &[AccountId],
     has_queued_images: bool,
 ) -> bool {
+    // A private sign-in is bound to one installation. The local listener resolves
+    // "local" and its hostname to this ID before applying the same pin check.
+    if account.has_agy_profile()
+        && (account.host_id.as_ref() != Some(host_id)
+            || account.pinned_host.is_none()
+            || account.agy_profile().is_none())
+    {
+        return false;
+    }
     let slot = vapor_proto::ExclusiveSlotMeta::from_record(account);
     slot.is_none_or(|slot| slot.state == vapor_proto::ExclusiveSlotState::Active)
         && !exclude.contains(&account.id)
@@ -337,10 +346,20 @@ pub fn kept_apart<'a, L: IntoIterator<Item = &'a AccountRecord>>(
     host_id: &HostId,
     exclude: &[AccountId],
 ) -> impl Fn(&AccountRecord) -> bool + use<'a, L> {
+    kept_apart_where(logins, own, client, &|login| {
+        admits(login, host_id, exclude, false)
+    })
+}
+
+/// Use the same placement rules for recognizing a named login and choosing one.
+pub(crate) fn kept_apart_where<'a, L: IntoIterator<Item = &'a AccountRecord>>(
+    logins: L,
+    own: Option<&'a AccountRecord>,
+    client: ProviderKind,
+    allowed: &dyn Fn(&AccountRecord) -> bool,
+) -> impl Fn(&AccountRecord) -> bool + use<'a, L> {
     let is_choice = |login: &AccountRecord| {
-        login.provider == client
-            && login.takes_session_from(None)
-            && admits(login, host_id, exclude, false)
+        login.provider == client && login.takes_session_from(None) && allowed(login)
     };
     let is_alone = own.is_none() && !logins.into_iter().any(is_choice);
     move |login| !(login.takes_session_from(own) || is_alone && login.provider == client)

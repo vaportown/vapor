@@ -13,6 +13,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     private(set) var work: Task<Void, Never>?
     private var attempt = 0
     private var panel: NSWindow?
+    private var didProceed = false
     private let locate: () -> URL?
     private let install: Install
     private let open: (URL) async throws -> Void
@@ -39,10 +40,18 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     var busy: Bool { work != nil }
     var inProgress: Bool { busy || panel != nil }
 
+    func shouldShow(hasScreen: Bool) -> Bool {
+        if inProgress { return true }
+        // Let a person return to an open draft. Only completing setup or choosing Later lasts until quit.
+        if hasScreen || didProceed { return false }
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/town.vapor.vapord.plist")
+        return locate() == nil || !FileManager.default.fileExists(atPath: plist.path)
+    }
+
     func show() {
         if let panel {
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            panel.presentVaporWindow()
             return
         }
         if let installed = locate() {
@@ -64,8 +73,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
             panel = window
             record(.setupShown)
         }
-        panel?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        panel?.presentVaporWindow()
     }
 
     func start() {
@@ -99,8 +107,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
                 self.work = nil
                 self.record(.rexReady)
                 self.phase = .idle
-                self.panel?.close()
-                self.proceed()
+                self.finish()
             } catch {
                 guard let self, self.attempt == id else { return }
                 self.work = nil
@@ -126,6 +133,11 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
     func later() {
         record(.setupSkipped)
         stop()
+        finish()
+    }
+
+    private func finish() {
+        didProceed = true
         panel?.close()
         proceed()
     }

@@ -14,7 +14,7 @@ Compile-time audit inspired by `dafny audit`:
    (`._native.native_decide.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 2. Rejects `unsafe` definitions and native code-generation overrides
    (`@[implemented_by]`, `@[extern]`, and `@[csimp]`) in the audited namespace.
-3. Checks the names and declaration kind of 67 specification theorems and five
+3. Checks the names and declaration kind of 67 specification theorems and six
    witnesses. `Signatures` and `auditSignaturePin` independently check the 67
    expected types. The examples cover the order, selection, meter differences,
    and quota history reset accounting.
@@ -115,6 +115,32 @@ theorem witness_selectCandidate_choices :
     pick [tenth, less] [] false true = some "e" := by
   decide
 
+/-- A private profile wins despite the later reset only on its own installation and for a
+fresh Antigravity session. The shared slot can serve the other sessions. -/
+theorem witness_profile_selection :
+    let week (reset : Nat) : Option QuotaWindow :=
+      some { used := .ofNatClamped 4000, resetsAtSecs := some reset, windowSecs := 604800 }
+    let shared : AccountEntry :=
+      { id := "a", provider := .Antigravity, slot := some .Active, weekly := week 300000 }
+    let profile : AccountEntry :=
+      { id := "z", provider := .Antigravity, slot := some .Profile, weekly := week 500000,
+        origin := some "h", pinnedHost := some "h", agyDefault := true }
+    let pick (other : AccountEntry) (expires : Nat) :=
+      let req : AcquireRequest :=
+        { sessionId := "s", hostId := "h", provider := .Antigravity, tier := .Frontier,
+          ttlSecs := 60 }
+      let lease : Lease :=
+        { token := 1, sessionId := "s", hostId := "h", accountId := "a",
+          provider := .Antigravity, tier := .Frontier, acquiredAtSecs := 900, expiresAtSecs := expires }
+      let pool : PoolState := { accounts := [shared, other], leases := [lease], nextToken := 2 }
+      (selectCandidate pool req {} false 1000).map (·.id)
+    pick profile 1000 = some "z" ∧
+    pick profile 1001 = some "a" ∧
+    pick { profile with origin := some "remote" } 1000 = some "a" ∧
+    pick { profile with pinnedHost := none } 1000 = some "a" ∧
+    pick { profile with slot := some .InvalidProfile } 1000 = some "a" := by
+  decide
+
 end VaporProofs.Witnesses
 
 namespace VaporProofs.Audit
@@ -199,6 +225,7 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.Witnesses.witness_quota_history
   , ``VaporProofs.Witnesses.witness_rank_order
   , ``VaporProofs.Witnesses.witness_selectCandidate_choices
+  , ``VaporProofs.Witnesses.witness_profile_selection
   ]
 
 /-- Audits every declaration (including `private` items via `Lean.privateToUserName`)

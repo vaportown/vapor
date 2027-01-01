@@ -139,6 +139,12 @@ fn reason(login: &Login, now: Secs) -> Option<(String, Tone)> {
     let (word, tone) = match login.state {
         LoginState::SignedOut => ("sign in", Tone::Low),
         LoginState::OnHold { .. } => ("paused", Tone::Caution),
+        LoginState::Parked
+            if login.antigravity.and_then(|agy| agy.slot)
+                == Some(vapor_proto::ExclusiveSlotState::Switching) =>
+        {
+            ("changing", Tone::Quiet)
+        }
         LoginState::Parked => ("standby", Tone::Quiet),
         LoginState::Kept => ("missions", Tone::Quiet),
         LoginState::Empty if short_limit(login).is_some() => ("5h limit", Tone::Caution),
@@ -207,7 +213,13 @@ impl Status {
             Some(Lasts::Empty(None)) => Self::new(Tone::Low, same("empty")),
             Some(Lasts::Until(at)) if works => Self::new(Tone::Text, estimate("empty", at, cx)),
             Some(Lasts::PastReset) if works => Self::new(Tone::Quiet, reaches(resets, cx)),
+            _ if login.antigravity.is_some_and(|agy| agy.default) => {
+                Self::new(Tone::Text, same("default"))
+            }
             _ if is_next(login, clients) => Self::new(Tone::Text, same("next up")),
+            _ if login.antigravity.is_some_and(|agy| agy.slot.is_none()) => {
+                Self::new(Tone::Quiet, same("private"))
+            }
             _ => Self::none(),
         }
     }

@@ -86,11 +86,12 @@ impl DaemonState {
         saw: Option<u32>,
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
+        let starting_agy = ledger.starting_agy(req, now);
         let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
         // Below, each place leaves out all other logins. The pool would take that for the
         // person's choice of a separate login, so this looks at the request as it came.
         let (apart, rows): (Vec<_>, Vec<_>) = {
-            let is_apart = ledger.kept_apart(req, now);
+            let is_apart = ledger.kept_apart_for_slot(req, now, selection.slot);
             ledger.accounts().partition(|row| is_apart(row))
         };
         let apart: Vec<_> = apart.into_iter().map(|row| row.id.clone()).collect();
@@ -111,7 +112,8 @@ impl DaemonState {
             let little = (!has_room(&login, now)).then_some(Reverse(share));
             let last = row.provider == ProviderKind::Antigravity;
             let costs = some_included && ranking::per_token(row) && !ranking::unread(row);
-            let place = (costs, row.provider != req.provider, last, little);
+            let prefer = starting_agy && row.agy_default();
+            let place = (costs, row.provider != req.provider, last, !prefer, little);
             places.entry(place).or_default().push(row.id.clone());
         }
         places.values().find_map(|place| {

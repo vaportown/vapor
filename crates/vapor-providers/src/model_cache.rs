@@ -8,7 +8,7 @@
 //! never wait. Asking starts no turn, so it uses nothing.
 
 use crate::host_identity::{load_host_id, local_hostname};
-use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
+use crate::mission_routing::{capture, claude_catalog, executable};
 #[cfg(test)]
 use crate::opencode::routing::reviewed_by_id;
 use crate::opencode::routing::{GLM_5_4, KIMI_PRO, MISTRAL_FLASH};
@@ -469,7 +469,8 @@ impl Lists {
             .max_by_key(|o| version(&o.release))
     }
 
-    /// The logins with room for this, in the groups of [`Self::groups`].
+    /// Logins with room, in offer order. A new session tries an Antigravity default
+    /// on its own before a matching offer, even when only its third-party meter has room.
     pub fn takes<'a>(
         &self,
         logins: impl Iterator<Item = &'a AccountRecord>,
@@ -477,7 +478,7 @@ impl Lists {
         now: Secs,
     ) -> Vec<Vec<AccountId>> {
         let ready = logins.filter(|l| room(l, started.family, now) == Room::Ready);
-        self.groups(ready, started)
+        self.by_offer(ready, started, true)
     }
 
     /// The logins that offer the family. Those in the first group have the newest release, at
@@ -488,8 +489,20 @@ impl Lists {
         logins: impl Iterator<Item = &'a AccountRecord>,
         started: &Started,
     ) -> Vec<Vec<AccountId>> {
+        self.by_offer(logins, started, false)
+    }
+
+    fn by_offer<'a>(
+        &self,
+        logins: impl Iterator<Item = &'a AccountRecord>,
+        started: &Started,
+        starting: bool,
+    ) -> Vec<Vec<AccountId>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for offer in logins.filter_map(|login| self.offer(&login.id, started.family)) {
+        for login in logins {
+            let Some(offer) = self.offer(&login.id, started.family) else {
+                continue;
+            };
             let level = started
                 .effort
                 .and_then(|want| strength::level(want, &offer.efforts));
@@ -502,6 +515,7 @@ impl Lists {
                 level <= started.effort,
                 level,
                 switch,
+                starting && login.agy_default(),
             );
             groups.entry(Reverse(rank)).or_default().push(offer.login);
         }
@@ -668,6 +682,24 @@ fn refresh_with(home: &Path, logins: &[AccountRecord], now: Secs, find: Find<'_>
     changed
 }
 
+/// Session launches know how to start Antigravity with its own credential store.
+/// Background helpers that only support shared sign-in use mission_routing::local_catalogs.
+pub fn local_catalogs<'a>(
+    logins: &'a [AccountRecord],
+    host: Option<&vapor_proto::HostId>,
+    hostname: &str,
+) -> Vec<&'a AccountRecord> {
+    let mut available = crate::mission_routing::local_catalogs(logins, host, hostname);
+    if let Some(host) = host {
+        available.extend(
+            logins
+                .iter()
+                .filter(|row| crate::agy_profile::is_here(row, host)),
+        );
+    }
+    available
+}
+
 fn jobs<'a>(
     lists: &Lists,
     home: &Path,
@@ -739,6 +771,16 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
             codex(&codex_rpc::mission_models(
                 program, folder, &place, deadline,
             )?)
+        }
+        ProviderKind::Antigravity if job.login.has_agy_profile() => {
+            let bin = job
+                .program
+                .to_str()
+                .ok_or("Check the path to Antigravity.")?;
+            let mut command =
+                crate::agy_profile::verified_command_in(home, job.login, bin, PATIENCE)
+                    .map_err(|e| e.to_string())?;
+            agy(&capture(command.arg("models"), None, deadline)?)
         }
         ProviderKind::Antigravity => {
             command
@@ -960,6 +1002,28 @@ mod tests {
         assert_eq!(
             room(&gemini_full, Family::AntigravitySonnet, now),
             Room::Ready
+        );
+
+        // [usage.actions] A new Opus session tries the default even when
+        // that login needs the third-party path because Gemini is full.
+        let lists = Lists::default();
+        let opus = Started::new(Family::AntigravityOpus, None);
+        let mut preferred = gemini_full.clone();
+        preferred.id = AccountId("agy:work".into());
+        preferred
+            .facets
+            .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+        let mut other = gemini_full.clone();
+        other.id = AccountId("agy:personal".into());
+        other.readiness = AccountReadiness::Ready;
+        other.usage = None;
+        assert_eq!(
+            lists.takes([&other, &preferred].into_iter(), &opus, now),
+            [vec![preferred.id.clone()], vec![other.id.clone()]]
+        );
+        assert_eq!(
+            lists.groups([&other, &preferred].into_iter(), &opus),
+            [vec![other.id, preferred.id]]
         );
 
         // Gemini open, 3p exhausted.
