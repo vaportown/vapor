@@ -5,26 +5,43 @@
 //! child process tree. The caller must protect the contents independently.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod windows;
 
-/// Windows names a local pipe directly. Unix places a socket under the
-/// private runtime directory, preserving existing session link addresses.
-pub fn endpoint(address: &str) -> Option<std::path::PathBuf> {
+#[cfg(not(windows))]
+const LINKS: &str = "session-links";
+
+/// The wrapper's socket folder. Windows uses a local pipe without a folder.
+pub fn directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some(crate::paths::runtime_dir()?.join(LINKS))
+    }
+}
+
+pub fn endpoint(address: &str) -> Option<PathBuf> {
+    endpoint_in(address, None)
+}
+
+/// A client with a separate home can use its wrapper's folder. It always
+/// supplies the same validated address as a client sharing the wrapper's home.
+pub fn endpoint_in(address: &str, folder: Option<PathBuf>) -> Option<PathBuf> {
     owner_pid(address)?;
     #[cfg(windows)]
     {
+        let _ = folder;
         Some(address.into())
     }
     #[cfg(not(windows))]
     {
-        Some(
-            crate::paths::runtime_dir()?
-                .join("session-links")
-                .join(address),
-        )
+        let folder = folder.or_else(directory)?;
+        (folder.is_absolute() && folder.ends_with(LINKS)).then(|| folder.join(address))
     }
 }
 
@@ -252,6 +269,19 @@ pub async fn receive(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_a_session_link_name_can_follow_the_wrapper_folder() {
+        let name = socket_name(42, &"b".repeat(24));
+        let folder = PathBuf::from("/private/session-links");
+        assert_eq!(
+            endpoint_in(&name, Some(folder.clone())),
+            Some(folder.join(&name))
+        );
+        assert!(endpoint_in(&name, Some("relative/session-links".into())).is_none());
+        assert!(endpoint_in(&name, Some(folder.join("other"))).is_none());
+        assert!(endpoint_in("../another", Some(folder)).is_none());
+    }
 
     #[tokio::test]
     async fn only_the_live_child_gets_a_bounded_reply() {

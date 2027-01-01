@@ -790,11 +790,33 @@ struct FrameGate {
 
 struct StandbyWorker {
     choice: JudgeChoice,
-    account_id: AccountId,
+    login: StandbyLogin,
     spawned_at: Instant,
     stdin: Option<ChildStdin>,
     process: ReviewProcess,
     _dir: PrivateTempDir,
+}
+
+/// An Antigravity registration can keep its ID through a change of folder or sign-in.
+#[derive(PartialEq, Eq)]
+struct StandbyLogin {
+    id: AccountId,
+    agy_folder: Option<String>,
+    agy_email: Option<String>,
+}
+
+fn standby_login(account: &AccountRecord) -> Option<StandbyLogin> {
+    let mut login = StandbyLogin {
+        id: account.id.clone(),
+        agy_folder: None,
+        agy_email: None,
+    };
+    if account.provider == ProviderKind::Antigravity {
+        crate::antigravity::native_owner(std::iter::once(account))?;
+        login.agy_folder.clone_from(&account.config_dir);
+        login.agy_email = vapor_proto::ExclusiveSlotMeta::email_for(account);
+    }
+    Some(login)
 }
 
 impl StandbySlot<StandbyWorker> {
@@ -816,8 +838,16 @@ fn judge_harnesses<'a>(
     local: &'a impl Fn(&AccountRecord) -> bool,
 ) -> impl Iterator<Item = &'a AccountRecord> {
     let own = session.and_then(|id| accounts.iter().find(|account| account.id == *id));
+    // A background judge runs on the shared sign-in. Find it before
+    // excluding held logins, as the meter does.
+    let shared = if provider == ProviderKind::Antigravity {
+        crate::antigravity::native_owner(accounts.iter().filter(|a| local(a))).map(|a| &a.id)
+    } else {
+        None
+    };
     let ready = move |account: &&AccountRecord| {
         account.provider == provider
+            && (provider != ProviderKind::Antigravity || shared == Some(&account.id))
             && matches!(account.readiness, AccountReadiness::Ready)
             && local(account)
             && account.takes_session_from(own)
@@ -1640,6 +1670,7 @@ fn spawn_standby_with(
     spec: &vapor_core::SpawnSpec,
     stderr: Stdio,
 ) -> Result<StandbyWorker, String> {
+    let login = standby_login(account).ok_or("Antigravity needs its shared login for a review.")?;
     let args = match choice.provider {
         ProviderKind::Claude => claude_stream_argv(&choice.model),
         ProviderKind::Antigravity => agy_judge_argv(&choice.model),
@@ -1699,7 +1730,7 @@ fn spawn_standby_with(
     }
     Ok(StandbyWorker {
         choice: choice.clone(),
-        account_id: account.id.clone(),
+        login,
         spawned_at: Instant::now(),
         stdin: Some(stdin),
         process,
@@ -1981,10 +2012,10 @@ impl StandbyWorker {
     fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
         matches_standby(
             &self.choice,
-            &self.account_id,
+            &self.login,
             self.spawned_at.elapsed(),
             choice,
-            &account.id,
+            account,
         )
     }
 
@@ -1995,12 +2026,12 @@ impl StandbyWorker {
 
 fn matches_standby(
     worker: &JudgeChoice,
-    id: &AccountId,
+    login: &StandbyLogin,
     age: Duration,
     choice: &JudgeChoice,
-    account: &AccountId,
+    account: &AccountRecord,
 ) -> bool {
-    worker == choice && id == account && age < MAX_STANDBY_AGE
+    worker == choice && age < MAX_STANDBY_AGE && standby_login(account).as_ref() == Some(login)
 }
 
 fn prepare_if_current<T, W>(
@@ -3278,28 +3309,103 @@ mod tests {
             model: "gemini-4-hydrogen-low".into(),
         };
         let elevated = elevated_judges()[1].clone();
-        let first = AccountId("first".into());
-        let second = AccountId("second".into());
+        let first = account("first", fast.provider);
+        let second = account("second", fast.provider);
+        let started = standby_login(&first).unwrap();
         let age = Duration::from_millis(299_999);
-        assert!(matches_standby(&fast, &first, age, &fast, &first));
-        assert!(!matches_standby(&fast, &first, age, &fast, &second));
-        assert!(!matches_standby(&fast, &first, age, &elevated, &first));
+        assert!(matches_standby(&fast, &started, age, &fast, &first));
+        assert!(!matches_standby(&fast, &started, age, &fast, &second));
+        assert!(!matches_standby(&fast, &started, age, &elevated, &first));
         assert!(!matches_standby(
             &fast,
-            &first,
+            &started,
             Duration::from_secs(300),
             &fast,
             &first
         ));
     }
 
+    // [usage.actions]
+    #[test]
+    fn private_agy_cannot_reuse_a_judge_started_on_the_shared_login() {
+        use vapor_proto::{AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let choice = elevated_judges()[1].clone();
+        let mut row = account("agy:work", ProviderKind::Antigravity);
+        row.config_dir = Some("/example/.gemini/antigravity-cli".into());
+        row.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active","email":"work@example.org"}),
+        );
+        let started = standby_login(&row).unwrap();
+        let same = |login: &AccountRecord| {
+            matches_standby(&choice, &started, Duration::ZERO, &choice, login)
+        };
+        assert!(same(&row));
+        let mut changed = row.clone();
+        changed.config_dir = None;
+        assert!(!same(&changed));
+        changed = row.clone();
+        changed.facets.get_mut(EXCLUSIVE_SLOT_FACET).unwrap()["email"] = "other@example.org".into();
+        assert!(!same(&changed));
+        row.facets.get_mut(EXCLUSIVE_SLOT_FACET).unwrap()["state"] = "parked".into();
+        assert!(!same(&row));
+        row.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({"email":"work@example.org", "version":"1.6.7"}),
+        );
+        assert!(!same(&row));
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_agy_and_parked_logins_never_run_a_shared_judge() {
+        use vapor_proto::{AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let agy = ProviderKind::Antigravity;
+        let mut active = account("agy:shared", agy);
+        let mut parked = account("agy:standby", agy);
+        let mut private = account("agy:private", agy);
+        active.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        parked.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"parked"}),
+        );
+        private.config_dir = Some("/example/private/.gemini/antigravity-cli".into());
+        private.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({
+                "email":"private@example.org", "version":"1.6.7"
+            }),
+        );
+        let ready = |rows: &[AccountRecord]| {
+            judge_harnesses(agy, rows, None, &|_| true)
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut rows = [private, parked, active];
+        assert_eq!(ready(&rows), [rows[2].id.clone()]);
+        assert!(ready(&rows[..2]).is_empty());
+        rows[2].readiness = AccountReadiness::SignedOut;
+        assert!(ready(&rows).is_empty());
+        rows[0]
+            .facets
+            .insert(AGY_PROFILE.into(), serde_json::Value::Null);
+        assert!(ready(&rows[..1]).is_empty());
+    }
+
     #[test]
     fn prewarm_uses_the_active_judges_and_skips_unavailable_and_remote_harnesses() {
-        let accounts = [
+        let mut accounts = [
             account("remote", ProviderKind::Claude),
             account("session", ProviderKind::Antigravity),
             account("other", ProviderKind::Antigravity),
         ];
+        accounts[2].facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
         let session = Some(&accounts[1].id);
         let config = JudgeConfig::default().effective_for(OversightLevel::Elevated);
         let (choice, selected) =
@@ -5797,7 +5903,7 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             .unwrap();
         StandbyWorker {
             choice: default_judges()[0].clone(),
-            account_id: AccountId("fixture".into()),
+            login: standby_login(&account("fixture", ProviderKind::Claude)).unwrap(),
             spawned_at: Instant::now(),
             stdin: process.child.stdin.take(),
             process,

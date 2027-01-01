@@ -352,7 +352,7 @@ fn agy(
     Ok(())
 }
 
-fn read_config(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_config(path: &Path) -> io::Result<Option<String>> {
     const MAX: u64 = 1024 * 1024;
     let file = match private_file::open_regular(path) {
         Ok(file) => file,

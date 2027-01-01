@@ -17,7 +17,8 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
-    Change, ClientUse, Curve, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window,
+    AntigravityLogin, Change, ClientUse, Curve, FIVE_HOURS, Family, Login, LoginState, Secs, Usage,
+    Uses, Window,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -145,6 +146,7 @@ impl Facts {
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
+                antigravity: AntigravityLogin::from_record(row),
                 code: codes.get(row.id.0.as_str()).cloned().unwrap_or_default(),
                 plan: row.login_plan().map(str::to_owned),
                 windows: windows(
@@ -358,6 +360,9 @@ fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
             reason => reason.to_owned(),
         },
     };
+    if row.has_agy_profile() && row.agy_profile().is_none() {
+        return LoginState::SignedOut;
+    }
     match &row.readiness {
         AccountReadiness::SignedOut => return LoginState::SignedOut,
         readiness if *readiness == signed_out_of_codex() => return LoginState::SignedOut,
@@ -872,7 +877,7 @@ mod tests {
         assert_ne!(usage.outlook, empty);
     }
 
-    /// One of Antigravity's logins, of which one is signed in at a time.
+    /// One of the logins that share Antigravity's sign-in.
     fn slot(id: &str, left: u16, state: ExclusiveSlotState) -> AccountRecord {
         let mut row = row(id, ProviderKind::Antigravity, left, DAY);
         let meta = ExclusiveSlotMeta {
@@ -884,6 +889,45 @@ mod tests {
         };
         meta.apply_to_record(&mut row);
         row
+    }
+
+    // [usage.actions]
+    #[test]
+    fn antigravity_profiles_have_room_alongside_the_shared_login() {
+        use vapor_proto::{AGY_DEFAULT, AGY_PROFILE};
+        let mut private = slot("work", 9_000, ExclusiveSlotState::Parked);
+        private.config_dir = Some("/profiles/work".into());
+        private.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({
+                "email":"work@example.com", "version":vapor_proto::AgyProfile::VERSION
+            }),
+        );
+        private.facets.insert(AGY_DEFAULT.into(), true.into());
+        let mut facts = Facts {
+            rows: vec![
+                private,
+                slot("home", 5_000, ExclusiveSlotState::Active),
+                slot("other", 2_000, ExclusiveSlotState::Parked),
+            ],
+            ..Default::default()
+        };
+        let usage = facts.read(&History::new(), NOW);
+        let login = |id| usage.logins.iter().find(|l| l.id == id).unwrap();
+        assert_eq!(login("home").state, LoginState::Ready);
+        assert_eq!(login("work").state, LoginState::Ready);
+        let private = login("work").antigravity.unwrap();
+        assert!(private.slot.is_none() && private.default);
+        assert_eq!(login("other").state, LoginState::Parked);
+        assert_eq!(usage.clients[0].left, Some(70));
+        facts.rows[0]
+            .facets
+            .insert(AGY_PROFILE.into(), false.into());
+        let usage = facts.read(&History::new(), NOW);
+        let broken = usage.logins.iter().find(|l| l.id == "work").unwrap();
+        assert_eq!(broken.state, LoginState::SignedOut);
+        assert!(broken.antigravity.unwrap().slot.is_none());
+        assert_eq!(usage.clients[0].left, Some(50));
     }
 
     // [usage.forecast]
@@ -941,7 +985,7 @@ mod tests {
         assert_eq!(next(&[codex("empty"), paid.clone()], true), None);
         assert_eq!(next(&[paid], true).as_deref(), Some("paid"));
 
-        // Antigravity allows one sign-in at a time, and Vapor changes it if it may.
+        // Vapor can change the shared sign-in when switching is on.
         let mut rows = [
             slot("active", 500, ExclusiveSlotState::Active),
             slot("parked", 9_000, ExclusiveSlotState::Parked),

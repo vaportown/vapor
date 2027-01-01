@@ -17,10 +17,20 @@ use vapor_os::local_reply::Listener;
 use vapor_os::secrets::{Zeroizing, fill_random};
 
 pub(crate) const LINK_ENV: &str = "VAPOR_SESSION_LINK_CREDENTIAL";
+pub(crate) const LINK_DIR_ENV: &str = "VAPOR_SESSION_LINK_DIR";
 pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run the command again after the host connects.";
 pub(crate) const MISSING: &str = "This session started without access to the host. Delivery needs a session credential. Keep your work open and use a new Vapor session on this host for delivery.";
 const MISMATCH: &str = "Vapor could not verify this session’s connection to the host. Run the command from the original session on its host.";
 const MAX_PACKET: u64 = 256;
+
+/// [usage.actions] Only the session link follows the wrapper when the client
+/// has a private home. Never reuse a folder from an outer session.
+pub(crate) fn apply_link_folder(cmd: &mut portable_pty::CommandBuilder, private_link: bool) {
+    cmd.env_remove(LINK_DIR_ENV);
+    if private_link && let Some(folder) = vapor_os::local_reply::directory() {
+        cmd.env(LINK_DIR_ENV, folder);
+    }
+}
 
 // An ephemeral AES-256-GCM key. No access to the connection store,
 // no formatting or serialization, and no growth of a buffer holding the key.
@@ -241,7 +251,8 @@ pub(crate) async fn for_delivery(ep: &DaemonEndpoint) -> Result<Zeroizing<String
     let value = Zeroizing::new(value.into_string().map_err(|_| MISMATCH)?);
     let session = std::env::var(crate::swap::SESSION_ID_ENV).map_err(|_| MISMATCH)?;
     let link = Link::from_env_value(&value, &session, ep).ok_or(MISMATCH)?;
-    let path = link.path().ok_or(PENDING)?;
+    let folder = std::env::var_os(LINK_DIR_ENV).map(PathBuf::from);
+    let path = vapor_os::local_reply::endpoint_in(&link.address, folder).ok_or(PENDING)?;
     let token = match tokio::time::timeout(
         Duration::from_millis(500),
         vapor_os::local_reply::receive(&path, MAX_PACKET),
@@ -278,6 +289,21 @@ mod tests {
 
     fn local() -> DaemonEndpoint {
         DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap()
+    }
+
+    #[test]
+    fn link_folder_never_comes_from_a_parent_session() {
+        let mut cmd = portable_pty::CommandBuilder::new("agy");
+        cmd.env(LINK_DIR_ENV, "outer");
+        apply_link_folder(&mut cmd, true);
+        let folder = vapor_os::local_reply::directory();
+        assert_eq!(
+            cmd.get_env(LINK_DIR_ENV),
+            folder.as_deref().map(std::path::Path::as_os_str)
+        );
+        cmd.env(LINK_DIR_ENV, "outer");
+        apply_link_folder(&mut cmd, false);
+        assert!(cmd.get_env(LINK_DIR_ENV).is_none());
     }
 
     #[test]

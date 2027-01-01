@@ -57,6 +57,7 @@ VAPORD_LONG_RUN=(
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::a_limit_stays_with_the_account_that_reached_it
   probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold
+  probe::tests::private_agy_meters_confirm_the_login_before_and_after_the_reading
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently
   probe::tests::a_native_usage_drop_between_probes_is_kept_as_a_reset
@@ -68,6 +69,7 @@ VAPORD_LONG_RUN=(
   rex_client::tests::focus_reports_an_app_that_did_not_switch_and_a_closed_session
   rex_client::tests::focus_with_no_rex_server_finds_no_session
   rex_client::tests::focus_that_gets_no_answer_fails_and_starts_nothing_more
+  state::agy_profiles::tests::private_agy_verifies_both_clients_before_accepting_a_default
   state::slot_owner::only_the_named_login_gets_a_lease_across_a_restart
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
   update::tests::the_next_release_starts_in_the_place_of_the_service

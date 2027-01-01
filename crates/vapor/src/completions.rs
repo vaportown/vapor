@@ -437,6 +437,8 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--host",
             "--email",
             "--browser-profile",
+            "--private",
+            "--default",
             "--json",
             "--harness",
             "--since",

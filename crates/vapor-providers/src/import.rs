@@ -362,10 +362,27 @@ fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
 pub fn antigravity_email(bin: &str, timeout: Duration) -> io::Result<Option<String>> {
     let mut command = Command::new(bin);
     command
-        .args(["login", "--status"])
         // A question about the login must not start an update of the client.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .current_dir(std::env::temp_dir());
+    agy_status(command, timeout)
+}
+
+pub fn antigravity_email_at(
+    bin: &str,
+    home: &Path,
+    timeout: Duration,
+) -> io::Result<Option<String>> {
+    let mut command = Command::new(bin);
+    command
+        .env("HOME", home)
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(home);
+    agy_status(command, timeout)
+}
+
+pub(crate) fn agy_status(mut command: Command, timeout: Duration) -> io::Result<Option<String>> {
+    command.args(["login", "--status"]);
     let (exit, answer) = crate::native_output::read(command, timeout, 4096)?;
     if exit.code() == Some(1) {
         return Ok(None);
@@ -435,7 +452,7 @@ pub fn default_harness_id(provider: ProviderKind, email: &str) -> Option<Account
 }
 
 /// Returns `base` if unused in `used`, otherwise `base-2`, `base-3`, ...
-pub(crate) fn next_unique_account_id(base: AccountId, used: &BTreeSet<AccountId>) -> AccountId {
+pub fn next_unique_account_id(base: AccountId, used: &BTreeSet<AccountId>) -> AccountId {
     if !used.contains(&base) {
         return base;
     }
