@@ -14,7 +14,9 @@ Use this checkout’s app and CLI together. From your terminal, `vapor desktop` 
 
 ## Build and install
 
-On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app and its matching CLI, daemon, plugin host, and Trail helper together. The app runs on macOS 14 or later. Rex requires macOS 15 or later.
+The [signed app](https://vapor.town/docs/mac-app) and the native overview require Apple silicon and macOS 15 or later. A local terminal-only build can run on macOS 14. Rex requires macOS 15 or later.
+
+On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app and its matching CLI, daemon, plugin host, and Trail helper together.
 
 ```sh
 bash scripts/build-mac-app.sh

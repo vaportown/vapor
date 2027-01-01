@@ -2,6 +2,30 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.28 (prerelease)
+
+- **Keep your draft when you switch views.** On Mac, open the window from the menu bar and switch back with Command+Tab. Select, paste, and undo in the prompt. Command+Return moves the same draft between the menu bar and the window.
+- **Fit more sessions on the screen.** Prompts and replies use proportional text. Session details use smaller type. Adjust row spacing and text size separately in the overview.
+- **Open Vapor from Applications on Linux.** Run `vapor desktop --install-launcher` once in your own terminal to add the launcher and icon for your account.
+- **Find a session without leaving the reader.** Press Command+K on Mac or Ctrl+K on Linux. Type a title or folder from the current results. Switch between the latest answer and activity, find text in the reader, and copy one block.
+- **Review before sending.** Choose a request in Needs you. Read the full text before confirming an answer. For an agent already at work, you can queue a reply or review a change to the current turn.
+- **Check a mission’s progress.** Read new reports, see why a mission is waiting, and check when Vapor will look again. You can also read a worker’s latest answer. A worker that has run out of quota shows **Waiting for usage**.
+- **Plan around usage limits.** See how much quota remains and when Vapor last checked it. In the terminal, open a session or mission to see its fuel use over time. The last session chart stays visible until a refresh finishes.
+- **Work from the terminal or the window.** The two views share Home, including search, draft history, and review checks. Blood now drives the order of work, terminal updates, and notification decisions in release builds.
+- **Catch up after a break.** The rows below a session show its latest work or saved answer. Delayed messages from other sessions can share one notice. Messages you send stay separate.
+- **Answer in Needs you.** See the available answers as soon as you select a request. Scroll through long questions with the mouse wheel or Page Up and Page Down. Review a command or file change in full before you decide.
+- **Refine a session search.** Home reuses the text of unchanged rows as you type. Clearing the filter releases the saved text.
+- **Use spare weekly quota.** In the last two days before a reset, a mission manager can propose one extra task. Vapor checks expected demand and the mission’s worker limit before anyone starts.
+- **Finish signing in.** In Needs you, choose **Open browser** to return to a pending Claude renewal or Antigravity switch. Check the time left or cancel the sign-in from the same row.
+- **Resume an answer in Needs you.** Choose **Edit draft…** to finish a custom Codex reply. When you come back to a question with an **Other** draft, press Enter to edit it. Press Enter in the field or choose **Send** to submit.
+- **Keep your session list width on Linux.** Drag the divider to give the reader more room. When you narrow the window and widen it again, Vapor restores your choice.
+- **Read the latest result first.** Open a session or mission in Home to see a waiting decision, current work, or the most recent outcome at the top of the reader.
+- **Run Grok 5 Beta in Grok Build.** Sign in with a supported subscription using `vapor harness login grok`. Choose **Grok 5 Beta** in Home or run `vapor grok --effort high`.
+- **Keep the first session in view.** Scrolling over an empty column in the terminal leaves the list at the top when sessions arrive.
+- **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
+- **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
+- **Recover a switch between logins.** Vapor gives Codex time to redraw its editor before sending a handoff. If you start typing, you control when to send. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
+
 ## 0.8.27 (prerelease)
 
 - **Reach the choices above a question.** In Needs you or below a session, open Show all and press Up on the first page. If the choices wrap, Up reaches the row closest to the text. Down takes you back to the same page. You can still press Down on the last page to reach the choices.

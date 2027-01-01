@@ -248,6 +248,12 @@ SWIFT
 
 iconutil -c icns "$iconset" -o "$app_stage/Contents/Resources/AppIcon.icns"
 
+# The shared Blood runtime targets macOS 15. Match the signed update feed
+# so Finder can explain the requirement before the first launch.
+minimum_system_version=14.0
+if [[ $app_only == 0 && ( -n "${VAPOR_MAC_BUILD:-}" || "${VAPOR_BLOOD_DESKTOP:-0}" == 1 ) ]]; then
+  minimum_system_version=15.0
+fi
 cat > "$app_stage/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -287,7 +293,7 @@ cat > "$app_stage/Contents/Info.plist" <<PLIST
     <key>NSMicrophoneUsageDescription</key>
     <string>Turn speech into a prompt on this Mac when you press F2.</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>$minimum_system_version</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

@@ -1486,7 +1486,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "vapor"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-core"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "proptest",
  "serde",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-events"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "proptest",
  "serde",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-field"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "serde_json",
  "sha2",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-home"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "base64",
  "http",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-notify"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "proptest",
  "serde",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-os"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "anyhow",
  "cc",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "serde",
  "serde_json",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "libc",
  "proptest",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-runtime"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "vapor",
  "vapord",
@@ -1650,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-search"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "serde",
  "serde_json",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-sim"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "rand 0.9.5",
  "rand_chacha",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-store"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "libmimalloc-sys",
  "miniz_oxide 0.9.1",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-telemetry"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "proptest",
  "serde",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-test-support"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "libc",
  "serde",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tls"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "fips203",
  "ring",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-update"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "base64",
  "fips204",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-vt"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "proptest",
  "unicode-segmentation",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "vapord"
-version = "0.8.27"
+version = "0.8.28"
 dependencies = [
  "axum",
  "futures-util",
