@@ -134,7 +134,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
         "  GPT-6.3-Astra persistent · ~")
     (home / "announced").write_text(
-        "\x1b[2J\x1b[H› Start a new build\r\n\r\n\r\n? Which name?\r\n\r\n  Give it a short name.\r\n\r\n"
+        "\x1b[2J\x1b[H  Your 2026 Codex Recap\r\n› Watch now\r\n  Don’t ask again for 2026\r\n"
+        "  ↑↓ choose · enter select\r\n  · esc dismiss · type to continue\r\n\r\n"
+        "› Start a new build\r\n\r\n\r\n? Which name?\r\n\r\n  Give it a short name.\r\n\r\n"
         "• Working (11s • esc to interrupt)\r\n\r\n"
         "• Queued follow-up inputs\r\n  ? 1 question · 19s\r\n    ⇧← to answer\r\n\r\n"
         "› Ask Codex to do anything\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
@@ -324,7 +326,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "confirm").read_bytes() == b"\r"
             back_at_prompt("writein")
 
-            # [queue.first] The title is visible before the editor opens.
+            # [queue.first] An old recap above the queue must not hide its title.
             # The only action on the queue is to open it.
             os.write(terminal, b"reveal\r")
             hidden = until("the queue", question_item)

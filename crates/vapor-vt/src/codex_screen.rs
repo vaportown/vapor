@@ -1710,7 +1710,13 @@ fn recap_rows(lines: &[String]) -> Option<std::ops::Range<usize>> {
     let count = (1..=RECAP_HINT_ROWS.min(lines.len() - keys))
         .take_while(|n| !is_blank(&lines[keys + n - 1]))
         .find(|n| crate::rows::eq_norm_hint_rows(&lines[keys..keys + n], KEYS))?;
-    Some(top..keys + count)
+    let end = keys + count;
+    // [queue.first] A complete queue at the editor puts an earlier
+    // recap in history. A quoted shortcut alone cannot displace a card.
+    if queue(lines).is_some_and(|queue| queue.heading >= end) {
+        return None;
+    }
+    Some(top..end)
 }
 
 /// For Escape only. Require the card immediately above the focused editor,

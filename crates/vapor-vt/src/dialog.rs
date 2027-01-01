@@ -357,6 +357,42 @@ mod tests {
         }
     }
 
+    // [queue.first] [limit.safe] Enter belongs to the live card. A
+    // transcript of the same card cannot hide a later question.
+    #[test]
+    fn the_queue_and_the_recap_cannot_both_be_live() {
+        let queue = "? Which build?\r\n\r\n• Working (11s • esc to interrupt)\r\n\r\n\
+                     • Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n\r\n";
+        let recap = crate::samples::CODEX_RECAP_CARD;
+        for card in [
+            recap.to_owned(),
+            recap.replace("select · esc", "select\r\n  · esc"),
+        ] {
+            let past = card.replace("› Ask Codex", &format!("• Done.\r\n\r\n{queue}› Ask Codex"));
+            let live = card.replace("  Your", &format!("{queue}  Your"));
+            let idle = past.replace("• Working (11s • esc to interrupt)\r\n\r\n", "");
+            let incomplete = past.replace("1 question", "0 questions");
+            for width in [40, 60, 80, 120] {
+                for (frame, dialog) in [
+                    (&past, None),
+                    (&idle, Some(ClientDialog::Question)),
+                    (&live, Some(ClientDialog::Other)),
+                    (&incomplete, Some(ClientDialog::Other)),
+                ] {
+                    let mut screen = crate::VtScreen::new(30, width, 0);
+                    screen.feed(frame.as_bytes());
+                    let lines = screen.visible_lines();
+                    let prompts = client_prompts(ProviderKind::Codex, &lines);
+                    assert_eq!(prompts.working_question, dialog.is_none(), "width {width}");
+                    assert_eq!(prompts.dialog, dialog);
+                    let card = dialog == Some(ClientDialog::Other);
+                    assert_eq!(crate::codex_recap_card_lines(&lines), card);
+                    assert!(codex_screen::behind_recap(lines, width).is_none());
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_question_needs_its_own_controls_and_cannot_be_history() {
         let text = "  Question 1/2 (2 unanswered)\n  Pick one.\n› 1. One\n  2. Two\n  tab to add notes | enter to\n  submit answer | esc to interrupt";
