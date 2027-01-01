@@ -110,7 +110,7 @@ def journey(command, steps):
     timer = GLib.timeout_add_seconds(20, fail)
     # A window that hangs doesn't get to that timer.
     faulthandler.dump_traceback_later(40, exit=True)
-    status = app.run(["vapor"])
+    status = app.run([app.get_application_id()])
     faulthandler.cancel_dump_traceback_later()
     if result == ["done"]:
         GLib.source_remove(timer)
@@ -614,6 +614,9 @@ def native(binary, reviewing=False):
     check_menu_focus()
 
     def focus(app):
+        # The running window and its launcher must use the same icon.
+        identity = app.get_application_id()
+        assert identity == app.window.get_icon_name() == GLib.get_prgname()
         # Let the Wayland compositor focus each new toplevel.
         if os.environ.get("GDK_BACKEND") == "wayland":
             app.window.present()
@@ -627,9 +630,23 @@ def native(binary, reviewing=False):
         x11.XOpenDisplay.restype = c_void_p
         x11.XSetInputFocus.argtypes = c_void_p, c_ulong, c_ulong, c_ulong
         x11.XCloseDisplay.argtypes = [c_void_p]
+        x11.XGetClassHint.argtypes = c_void_p, c_ulong, c_void_p
+        x11.XFree.argtypes = [c_void_p]
         display = x11.XOpenDisplay(None)
-        x11.XSetInputFocus(display, GdkX11.X11Surface.get_xid(surface), 2, 0)
-        x11.XCloseDisplay(display)
+        assert display
+        xid = GdkX11.X11Surface.get_xid(surface)
+        # XClassHint owns two strings, the resource name and class.
+        hint = (c_void_p * 2)()
+        try:
+            assert x11.XGetClassHint(display, xid, hint)
+            names = [c_char_p(p).value for p in hint if p]
+            assert identity.encode() in names, names
+            x11.XSetInputFocus(display, xid, 2, 0)
+        finally:
+            for pointer in hint:
+                if pointer:
+                    x11.XFree(pointer)
+            x11.XCloseDisplay(display)
 
     def ready_to_type(app, _):
         home = app.home

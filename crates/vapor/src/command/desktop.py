@@ -2162,9 +2162,15 @@ class Overview:
         return False
 
 
+APP_ID = "town.vapor.Desktop"
+
+
 class Desktop(Gtk.Application):
     def __init__(self, command):
-        super().__init__(application_id="town.vapor.Desktop")
+        # X11 uses the program name for the window class. The desktop
+        # entry and Wayland toplevel use the same application ID.
+        GLib.set_prgname(APP_ID)
+        super().__init__(application_id=APP_ID)
         self.command = command
         self.window = None
         self.terminal = None
@@ -2185,6 +2191,7 @@ class Desktop(Gtk.Application):
         # Use the terminal's own background under the padding. Window controls
         # and the header follow the platform theme.
         self.window = Gtk.ApplicationWindow(application=self, title="Vapor")
+        self.window.set_icon_name(APP_ID)
         self.window.add_css_class("vapor")
         self.window.connect("close-request", self.close_request)
         self.style = Gtk.CssProvider()
@@ -2355,6 +2362,8 @@ class Desktop(Gtk.Application):
 if __name__ == "__main__":
     if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
         sys.exit("No graphical display. Run vapor --here in this terminal.")
+    GLib.set_application_name("Vapor")
+    GLib.set_application_name("Vapor")
     app = Desktop([sys.argv[1], "--here"])
-    status = app.run(["vapor"])
+    status = app.run([APP_ID])
     sys.exit(app.failure or status)
