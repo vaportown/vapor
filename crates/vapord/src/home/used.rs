@@ -312,6 +312,15 @@ enum Scan {
     Partial,
 }
 
+/// Whether the chart can use the meter's file list for this pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meter {
+    CatchingUp,
+    /// A warning or the last catch-up pass can leave discovery unfinished.
+    CheckFiles,
+    Current,
+}
+
 impl Books {
     fn look_at(
         &mut self,
@@ -341,18 +350,44 @@ impl Books {
         at: &At<'_>,
         ask: &mut Ask<'_>,
     ) -> Result<bool, String> {
-        // What fails for one mission holds back no other one.
-        let more = self.look(db, at, ask);
+        let missions = self.look(db, at, ask);
         if state.used().put(&self.shown) {
             super::touch(state);
         }
-        // Finish a mission backlog first. An error in the rate display must
-        // never change whether a mission can work under its fuel limit.
-        // A partial count can report one bad task after finishing all the
-        // others. Refresh those readers before returning the warning.
-        if !self.whole || matches!(more, Ok(true)) {
-            return more;
+        if !self.whole {
+            return missions;
         }
+        // [sessions.live] A mission warning and a session backlog can
+        // arrive together. Preserve the warning and check both counters
+        // before relying on their list of helpers.
+        let meter = if matches!(missions, Ok(true)) {
+            Meter::CatchingUp
+        } else {
+            let skipped_discovery = self.catching_up;
+            match self.count_rates(state, db, at) {
+                Ok(true) => Meter::CatchingUp,
+                Ok(false) if !skipped_discovery && missions.is_ok() => Meter::Current,
+                _ => Meter::CheckFiles,
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let time_left = || started.elapsed() < SOON;
+        if self.charts(state, db, at, meter, time_left, ask) {
+            // The reader already yielded to accounting. Resume on the
+            // next turn without adding the meter's one-second delay.
+            state.used().wake.notify_one();
+        }
+        missions.map(|_| meter == Meter::CatchingUp)
+    }
+
+    /// A failure in the rate display must never change whether a
+    /// mission can work under its fuel limit.
+    fn count_rates(
+        &mut self,
+        state: &DaemonState,
+        db: &VaporStore,
+        at: &At<'_>,
+    ) -> Result<bool, String> {
         let sessions = if self.catching_up {
             Vec::new()
         } else {
@@ -378,8 +413,9 @@ impl Books {
                 })
                 .unwrap_or_default()
         };
-        let rates = match self.count_sessions(db, at, &sessions) {
-            Ok(true) => return more.map(|_| true),
+        let more = self.count_sessions(db, at, &sessions);
+        let rates = match more {
+            Ok(true) => return more,
             Ok(false) => {
                 let files = self.sessions.iter().chain(self.files.values().flatten());
                 let records = files.flat_map(|file| {
@@ -401,8 +437,7 @@ impl Books {
         if state.used().put_rates(rates) {
             super::touch(state);
         }
-        let backlog = self.charts(state, db, at, ask);
-        more.map(|_| backlog)
+        more
     }
 
     /// [usage.line] Restore each cursor only after rediscovering its session

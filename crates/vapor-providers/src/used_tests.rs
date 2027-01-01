@@ -812,6 +812,37 @@ fn a_run_without_a_conversation_says_what_each_model_used() {
     }
 }
 
+// [sessions.live] [usage.login] The session reader needs each helper's usage.
+// Only the background meter needs to track which helpers are running.
+#[test]
+fn a_chart_follows_the_same_answers_without_tracking_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let mut file = File::create(&path).unwrap();
+    let mut meter = Reader::new(Writer::Codex, OWN);
+    let mut chart = Reader::new(Writer::Codex, OWN);
+    let header = codex_meta(OWN, Some("parent"));
+    let parent = codex_record("parent", "copy", 900, 0, 1);
+    let answer = codex_record(OWN, "first", 1_000, 800, 40);
+    write!(file, "{header}\n{parent}\n{answer}").unwrap();
+    for expected in [0, 1] {
+        let mut found = 0;
+        loop {
+            let (rows, more) = meter.read(&path, 1).unwrap();
+            found += rows.len();
+            assert_eq!(chart.read_usage(&path, 1).unwrap(), (rows, more));
+            assert_eq!(chart.at(), meter.at());
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(found, expected);
+        writeln!(file).unwrap();
+    }
+    assert_eq!(meter.agents().count(), 1);
+    assert_eq!(chart.agents().count(), 0);
+}
+
 // [usage.login] Agent counts use the same cursor as token totals. A command,
 // side message, and malformed or partly written record start no agent.
 #[test]

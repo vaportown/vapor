@@ -53,9 +53,8 @@ pub(super) struct Session {
     truncated: bool,
 }
 
-/// The token meter only follows recent Codex rollouts. An older session
-/// can still show the week leading up to its last prompt. Search just that
-/// week, keeping the extra files private to the open reader.
+/// When the meter hasn't reached a file or the session predates the
+/// token window, discover the missing files for the open reader alone.
 #[derive(Default)]
 struct Past {
     sources: Sources,
@@ -80,14 +79,15 @@ struct Cursor {
 }
 
 impl Session {
-    /// Stop at the same byte budget as the background meter. A second copy
-    /// can finish an answer, but never moves it to a later time.
+    /// Check for interruption between batches. A second copy can finish
+    /// an answer, but never moves it to a later time.
     pub(super) fn read(
         &mut self,
         files: &[Followed],
         task: &TaskRecord,
         window: std::ops::RangeInclusive<Secs>,
         budget: &mut u64,
+        mut again: impl FnMut() -> bool,
     ) -> bool {
         let since = task.created_at_secs.max(*window.start());
         let now = *window.end();
@@ -141,11 +141,14 @@ impl Session {
             let reader = &mut cursor.reader;
             loop {
                 if *budget == 0 {
-                    self.partial = true;
-                    return true;
+                    if !again() {
+                        self.partial = true;
+                        return true;
+                    }
+                    *budget = MOST;
                 }
                 let before = reader.at();
-                let Ok((answers, more)) = reader.read(&file.path, PART.min(*budget)) else {
+                let Ok((answers, more)) = reader.read_usage(&file.path, PART.min(*budget)) else {
                     self.partial = true;
                     break;
                 };
@@ -190,7 +193,9 @@ impl Session {
                         self.partial = true;
                     }
                 }
-                if !more {
+                // Stop at the length we saw on entry. A busy writer can
+                // append faster than we read. Its new stamp prompts a retry.
+                if !more || reader.at() >= meta.len() {
                     cursor.done = stamp;
                     break;
                 }
@@ -331,32 +336,46 @@ impl Board {
     }
 }
 
+fn open_readers(state: &DaemonState) -> Vec<String> {
+    let mut readers = state.home_signal().looks.readers();
+    state.used().add_panes(&mut readers);
+    readers
+}
+
 impl Books {
     pub(super) fn charts(
         &mut self,
         state: &DaemonState,
         db: &VaporStore,
         at: &At<'_>,
+        meter: Meter,
+        mut time_left: impl FnMut() -> bool,
         ask: &mut Ask<'_>,
     ) -> bool {
+        let readers = open_readers(state);
         let mut charts = Charts::default();
-        for (id, shown) in &self.shown {
-            if let Some(week) = &shown.week
-                && week.fuel() > 0
-            {
-                charts
-                    .missions
-                    .insert(id.clone(), mission(id, week, at.now));
+        let backlog = meter == Meter::CatchingUp;
+        if !backlog {
+            for (id, shown) in &self.shown {
+                if let Some(week) = &shown.week
+                    && week.fuel() > 0
+                {
+                    charts
+                        .missions
+                        .insert(id.clone(), mission(id, week, at.now));
+                }
             }
         }
-        let mut readers = state.home_signal().looks.readers();
-        state.used().add_panes(&mut readers);
         self.readers.retain(|id, _| readers.contains(id));
         if readers.is_empty() {
-            self.chart_prices.clear();
+            // Keep at most one chart's worth of rates across visits.
+            // Unknown models get another chance on the next open.
+            let keep = self.chart_prices.len() <= MAX_MODELS;
+            self.chart_prices
+                .retain(|_, price| keep && price.rates != [None; 5]);
         }
         let mut budget = MOST;
-        let mut more = false;
+        let mut pending = Vec::new();
         let mut prices = true;
         for id in readers {
             let Some(task) = state
@@ -375,30 +394,53 @@ impl Books {
                 None => &self.sessions,
             };
             let mut reader = self.readers.remove(&id).unwrap_or_default();
-            let state = super::super::sessions::state_of(&task);
+            let status = super::super::sessions::state_of(&task);
             let last = task.updated_at_secs.max(task.created_at_secs).min(at.now);
-            let closed = state == wire::SessionState::Closed
+            let closed = status == wire::SessionState::Closed
                 || super::super::finish::receipt(&task).is_some();
             let through = if closed { last } else { at.now };
             // An idle prompt also says Done. A helper can still be working.
             // Read the week before the prompt as well as anything the helper
             // added since. Only then do we know when the chart should end.
-            let idle = !closed && state == wire::SessionState::Done;
+            let idle = !closed && status == wire::SessionState::Done;
             let since = if idle { last } else { through }
                 .saturating_sub(WEEK)
                 .max(task.created_at_secs);
-            let cutoff = at.now.saturating_sub(vapor_store::token_rates::HISTORY);
-            if mission.is_none() && since < cutoff {
-                reader.past.get_or_insert_with(Past::default).watch(
-                    &task,
-                    at,
-                    since,
-                    last.min(cutoff),
-                );
+            // Look for files over the same period as the meter. A helper
+            // can answer today in a rollout it opened before this week.
+            let cutoff = if mission.is_some() {
+                0
             } else {
-                reader.past = None;
+                at.now.saturating_sub(vapor_store::token_rates::HISTORY)
+            };
+            if meter != Meter::Current || since < cutoff {
+                let past = reader.past.get_or_insert_with(Past::default);
+                if since < cutoff {
+                    past.watch(&task, at, since, last.min(cutoff));
+                }
+                // A helper can start after the last prompt. Search recent
+                // days too, skipping the gap for a long-idle session.
+                if meter != Meter::Current && through >= cutoff {
+                    past.watch(&task, at, cutoff, through);
+                }
+            } else if let Some(past) = &mut reader.past {
+                // Release the directory index. Keep the files with this
+                // reader so an interrupted helper can finish its scan.
+                past.sources = Sources::default();
             }
-            more |= reader.read(files, &task, since..=through, &mut budget);
+            // [sessions.live] Fill one chart before pricing or publishing it.
+            // Recheck demand between batches and give accounting the same
+            // chance to run as it gets during a meter backlog.
+            let again = || time_left() && open_readers(state).contains(&id);
+            let more = reader.read(files, &task, since..=through, &mut budget, again);
+            if !open_readers(state).contains(&id) {
+                continue;
+            }
+            if more {
+                self.readers.insert(id.clone(), reader);
+                pending.push(id);
+                continue;
+            }
             let end = if idle {
                 reader
                     .answers
@@ -438,12 +480,23 @@ impl Books {
             .charts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *old != charts {
-            *old = charts;
+        // Leave a finished chart in place while a long append catches up.
+        for id in &pending {
+            if let Some(previous) = old.sessions.get(id) {
+                charts.sessions.insert(id.clone(), previous.clone());
+            }
+        }
+        // During catch-up, Board::put has withdrawn missions whose
+        // totals changed. Leave every other mission chart in place.
+        if old.sessions != charts.sessions || (!backlog && old.missions != charts.missions) {
+            old.sessions = charts.sessions;
+            if !backlog {
+                old.missions = charts.missions;
+            }
             drop(old);
             super::super::touch(state);
         }
-        more
+        !pending.is_empty()
     }
 }
 
@@ -603,7 +656,7 @@ mod tests {
         };
         let mut budget = MOST;
         let mut reader = Session::default();
-        assert!(!reader.read(&[file], &task, 0..=DAY, &mut budget));
+        assert!(!reader.read(&[file], &task, 0..=DAY, &mut budget, || false));
         assert!(reader.partial);
         assert!(reader.files.is_empty());
         assert_eq!(budget, MOST);
