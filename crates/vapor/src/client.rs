@@ -1247,7 +1247,9 @@ impl VaporClient {
             "POST",
             vapor_proto::AgySignIn::ROUTE,
             login,
-            Duration::from_secs(45),
+            // The service checks the version, private identity, and shared
+            // identity in order before saving the login and replying.
+            3 * vapor_providers::LOGIN_STATUS_TIMEOUT + Duration::from_secs(15),
         )
         .await
         .map(|(row, _)| row)

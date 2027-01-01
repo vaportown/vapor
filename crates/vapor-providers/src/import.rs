@@ -383,7 +383,8 @@ pub fn antigravity_email_at(
 
 pub(crate) fn agy_status(mut command: Command, timeout: Duration) -> io::Result<Option<String>> {
     command.args(["login", "--status"]);
-    let (exit, answer) = crate::native_output::read(command, timeout, 4096)?;
+    let (exit, answer) = crate::native_output::read(command, timeout, 4096)
+        .map_err(|e| crate::agy_profile::check_error(e, "`agy login --status`"))?;
     if exit.code() == Some(1) {
         return Ok(None);
     }

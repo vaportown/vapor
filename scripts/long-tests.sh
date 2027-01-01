@@ -110,7 +110,7 @@ case "$1" in
     ;;
   wrapper)
     # Other ignored tests in the library of vapor need an installed client.
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored swap::tests:: home_link::tests::
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored swap::tests:: home_link::tests:: harness_login::tests::
     ;;
   providers)
     # Other libraries have ignored tests, too. scripts/verify-repo.sh knows the files of these.
