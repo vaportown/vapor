@@ -83,6 +83,8 @@ pub struct Queue {
     on: Option<Choice>,
     /// A request that came forward by itself takes no default answer.
     neutral: Option<(String, String)>,
+    /// A reveal or scroll can replace the whole notification.
+    redraw: Option<Redraw>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself.
@@ -142,6 +144,24 @@ enum Action {
     Answer,
     Window,
     Control,
+}
+
+#[derive(Debug)]
+struct Redraw {
+    session: String,
+    until: Secs,
+}
+
+impl Redraw {
+    // The session can have unrelated requests with the very same title.
+    // Only a single live client form is a destination for the highlight.
+    fn question(&self, items: &[&Need]) -> Option<usize> {
+        let mut matches = items.iter().enumerate().filter(|(_, need)| {
+            need.session.as_ref() == Some(&self.session) && need.seen.starts_with("question-")
+        });
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
 }
 
 #[derive(Debug)]
@@ -1205,6 +1225,7 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        self.redraw = None;
         let items = self.items(home, cx);
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
@@ -1243,6 +1264,7 @@ impl Queue {
             cut: false,
             choices: choices(need, None, home, cx),
             pending: self.is_sent(need, Action::Control, cx)
+                || (self.is_at(need) && self.redraw.as_ref().is_some_and(|r| cx.now < r.until))
                 || (need.seen.starts_with("question-")
                     && matches!(&need.reply, Reply::One { answers } if answers.is_empty())),
             on: None,
@@ -1458,6 +1480,10 @@ impl Queue {
         });
         if action == Action::Control && self.is_at(need) {
             self.on = None;
+            self.redraw = need.session.clone().map(|session| Redraw {
+                session,
+                until: cx.now + HIDE,
+            });
         }
         if action == Action::Answer {
             let last = self.items(home, cx).is_empty();
@@ -2541,6 +2567,7 @@ impl Part for Queue {
 
     fn leave(&mut self) {
         self.stop();
+        self.redraw = None;
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -2766,22 +2793,44 @@ impl Part for Queue {
         if self.finished().is_some() {
             return;
         }
+        // [queue.changed] A client can briefly report work between the queue
+        // and its editor. Carry only the highlight across this gap. A choice,
+        // keystroke or draft must never move with it.
+        let redraw = self
+            .redraw
+            .take()
+            .filter(|r| cx.now < r.until && self.on.is_none() && !self.writing);
+        if let Some(index) = redraw.as_ref().and_then(|r| r.question(&items))
+            && !self.is_sent(items[index], Action::Control, cx)
+        {
+            self.stand(index, home, cx);
+            if selected != Some(index) {
+                self.neutral = self.at.clone();
+            }
+            self.writing = false;
+            return;
+        }
         if let Some(index) = same {
             self.index = index;
             self.from.clone_from(&items[index].from);
-        } else if self.at.is_some() {
+        } else if self.at.is_some() || redraw.is_some() {
             self.stand(selected.unwrap_or(self.index), home, cx);
+            if redraw.is_some() {
+                self.neutral = self.at.clone();
+            }
             // What the person types was not meant for this item.
             self.writing = false;
         } else {
             self.open &= !items.is_empty();
         }
+        self.redraw = redraw;
     }
 
     /// An answered item comes back when the daemon has kept it until then. The time until an
     /// asker stops waiting shows minutes, and seconds once less than one is left.
     fn changes_at(&self, now: Secs) -> Option<Secs> {
         let back = self.sent.iter().map(|sent| sent.until);
+        let back = back.chain(self.redraw.as_ref().map(|r| r.until));
         let ends = self.ends.iter().filter(|end| **end > now);
         let ends = ends.map(|end| match end - now {
             0..60 => now + 1,
@@ -2833,6 +2882,9 @@ impl Part for Queue {
         let say = if let Some(index) = sent {
             let message = says(&self.sent[index].from);
             let mut sent = self.sent.remove(index);
+            if sent.action == Action::Control && self.at.as_ref() == Some(&sent.version) {
+                self.redraw = None;
+            }
             // The words of a question that is gone go on to the next answer that is on its way.
             let gone = !home.needs.iter().any(|n| is(n, &sent.version));
             let next = self.sent.iter_mut().find(|next| {

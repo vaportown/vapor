@@ -2515,6 +2515,126 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
 
+// [queue.changed] Opening the editor can briefly leave only the other
+// request in Home. The editor gets a new notification and a new version.
+fn hidden_question() -> Need {
+    Need {
+        seen: "question-1-1".into(),
+        reply: Reply::One {
+            answers: answers(&[("reveal", "Show question")]),
+        },
+        ..client_question()
+    }
+}
+
+#[test]
+fn a_redraw_can_replace_the_notification_before_or_after_a_gap() {
+    let hidden = hidden_question();
+    let editor = Need {
+        id: "editor".into(),
+        seen: "question-2-2".into(),
+        ..client_question()
+    };
+    let other = Need {
+        text: hidden.text.clone(),
+        seen: "question-answers-3-1".into(),
+        ..store()
+    };
+    for gap in [false, true] {
+        for width in [40, 61, 80] {
+            let first = feed([hidden.clone(), other.clone()]);
+            let mut screen = at_the_queue((width, 30), first);
+            assert_eq!(
+                answered(&mut screen, pressed(Code::Enter), 3_000),
+                [hidden.id.as_str()]
+            );
+            if gap {
+                screen.daemon(feed([other.clone()]), 3_100);
+                screen.settle(3_600);
+                screen.frame();
+                assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_600), NONE);
+            }
+            screen.daemon(feed([editor.clone(), other.clone()]), 5_000);
+            screen.settle(5_500);
+            screen.frame();
+            screen.input(pressed(Code::Enter), 6_600);
+            screen.frame();
+            for request in asked(&mut screen) {
+                assert!(
+                    !matches!(
+                        request,
+                        HomeRequest::Answer { .. }
+                            | HomeRequest::Later { .. }
+                            | HomeRequest::Open { .. }
+                    ),
+                    "{width} {gap} {request:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_redraw_only_follows_an_unambiguous_question_until_the_person_moves_on() {
+    let first = home([hidden_question(), store()]);
+    let editor = Need {
+        id: "editor".into(),
+        seen: "question-2-2".into(),
+        ..client_question()
+    };
+    let gap = home([store()]);
+    let next = home([store(), editor.clone()]);
+    let start = || {
+        let mut queue = entered(&first);
+        assert!(matches!(
+            press(&mut queue, &first, &[Code::Enter]),
+            Did::And(Then::Ask(_))
+        ));
+        queue
+    };
+    for after in [false, true] {
+        let mut queue = start();
+        if after {
+            queue.changed(&gap, &cx(WIDE));
+            assert_eq!(press(&mut queue, &gap, &[Code::Enter]), Did::Done);
+        }
+        queue.changed(&next, &cx(WIDE));
+        assert!(queue.is_at(&editor));
+        assert!(!queue.writing);
+    }
+
+    let mut queue = start();
+    press(&mut queue, &first, &[Code::Down]);
+    queue.changed(&next, &cx(WIDE));
+    assert!(queue.is_at(&store()));
+
+    let mut queue = start();
+    queue.changed(&gap, &cx(WIDE));
+    press(&mut queue, &gap, &[Code::Right]);
+    queue.changed(&next, &cx(WIDE));
+    assert!(queue.is_at(&store()));
+
+    let mut queue = start();
+    queue.changed(&gap, &cx(WIDE));
+    queue.changed(
+        &next,
+        &Cx {
+            now: NOW + HIDE,
+            ..cx(WIDE)
+        },
+    );
+    assert!(queue.is_at(&store()));
+
+    let duplicate = Need {
+        id: "another".into(),
+        ..editor.clone()
+    };
+    let mut queue = start();
+    queue.changed(&gap, &cx(WIDE));
+    queue.changed(&home([store(), editor, duplicate]), &cx(WIDE));
+    assert!(queue.is_at(&store()));
+}
+
 // [queue.first] [queue.next] [queue.changed] The daemon can acknowledge
 // a step before it has the new buttons, or renew a suspended poll.
 #[test]
