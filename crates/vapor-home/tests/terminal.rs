@@ -424,6 +424,48 @@ fn old_display_shortcuts_leave_the_draft_and_saved_preference_alone() {
     assert_eq!(std::fs::read_to_string(preference).unwrap(), "checks");
 }
 
+// [queue.first] [queue.show-all] A wheel moves the request, then the keys continue from there.
+#[test]
+fn a_long_request_scrolls_above_its_answers_in_the_terminal() {
+    let mut window = Window::open("long-request", 60, 24, None);
+    window.until_shown("Read this line.");
+    let row = |w: &Window, label: &str| {
+        w.screen
+            .visible_lines()
+            .iter()
+            .position(|line| line.contains(label))
+            .unwrap()
+    };
+    let answer = row(&window, "Allow once");
+    let body = row(&window, "Read this line.") + 1;
+    let lines = window.screen.visible_lines();
+    // A session in the list below can repeat the start of the same request.
+    let count = lines[..answer]
+        .iter()
+        .filter(|line| line.contains("Read this line."))
+        .count();
+    let range = |first: usize| format!("{first}-{}/100", first + count - 1);
+    assert!(
+        lines.iter().any(|line| line.contains(&range(1))),
+        "{lines:?}"
+    );
+    window.press(format!("\x1b[<65;9;{body}M").as_bytes());
+    window.until_shown(&range(2));
+    assert_eq!(row(&window, "Allow once"), answer);
+    window.press(b"\x1b[B");
+    window.until_shown("↵ read");
+    window.press(b"\x1b[6~");
+    window.until_shown(&range(1 + count));
+    assert_eq!(row(&window, "Allow once"), answer);
+    window.press(b"\x1b[5~");
+    window.until_shown(&range(2));
+    assert_eq!(row(&window, "Allow once"), answer);
+    window.press(b"\x03");
+    window.until_shown(QUIT);
+    window.press(b"\x03");
+    window.end().is_as_before("Ok(Quit)");
+}
+
 const QUIT: &str = "Press Ctrl+C again to quit.";
 
 #[test]
