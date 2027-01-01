@@ -1749,6 +1749,7 @@ name = "vapor-vt"
 version = "0.8.27"
 dependencies = [
  "proptest",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
@@ -1789,6 +1790,7 @@ dependencies = [
  "vapor-test-support",
  "vapor-tls",
  "vapor-update",
+ "vapor-vt",
 ]
 
 [[package]]

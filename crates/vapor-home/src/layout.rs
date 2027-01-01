@@ -954,6 +954,16 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
         } else if least <= most {
             // The rows under a finger move only as far as they must to show all of the item.
             scroll.offset = at;
+        } else if list[mark].1.cursor.is_some()
+            && let Some((which, key, _)) = &scroll.tapped
+            && (which, key) == (&list[mark].0, &list[mark].1.key)
+        {
+            // [screen.tap] The item is taller than the pane. Keep the cursor
+            // of the field that opened under the tap in view.
+            scroll.offset = scroll
+                .offset
+                .max((mark + 1).saturating_sub(room))
+                .min(mark.saturating_sub(heading));
         }
     } else if !(scroll.free || open) {
         scroll.offset = 0;
