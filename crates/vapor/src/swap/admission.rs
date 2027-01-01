@@ -16,6 +16,12 @@ pub(super) const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
 const SLOWEST_START: Duration = Duration::from_secs(45);
 /// How long after its end the last words of a client can come.
 const LAST_WORDS: Duration = Duration::from_millis(250);
+/// Codex can show its empty editor for one frame before the startup
+/// animation covers it. Wait for the editor to stay empty through a redraw.
+const WELCOME_SETTLE: Duration = Duration::from_millis(200);
+/// Codex 0.180 finishes the animation at the usual 15-second timeout.
+/// Allow the last repaint and the stable editor check once per launch.
+const WELCOME_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) enum AdmissionResult {
     Admitted,
@@ -151,6 +157,8 @@ pub(super) fn wait_for_replacement_admission(
     let mut imports = answerer.beside::<vapor_vt::ImportsQuestion>();
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
+    let mut welcome = false;
+    let mut empty_since = None;
 
     loop {
         if !wanted(rep, &view) {
@@ -178,7 +186,12 @@ pub(super) fn wait_for_replacement_admission(
         if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
             ended = Some(now);
         }
-        let ready_by = drew.map_or(begun + SLOWEST_START, |at| at + timeout) + looked_up;
+        let grace = if welcome {
+            WELCOME_GRACE
+        } else {
+            Duration::ZERO
+        };
+        let ready_by = drew.map_or(begun + SLOWEST_START, |at| at + timeout + grace) + looked_up;
         let deadline = ended.map_or(ready_by, |at| ready_by.min(at + LAST_WORDS));
         if now >= deadline {
             let recognized = view.folder_question.is_some() || view.account_copy.is_some();
@@ -197,6 +210,12 @@ pub(super) fn wait_for_replacement_admission(
             Ok(PtyEvent::Output(chunk)) => {
                 rep.absorb(&chunk, true);
                 view = ScreenView::read(rep);
+                if !welcome && rep.provider == ProviderKind::Codex && rep.modes.bracketed_paste {
+                    welcome = vapor_vt::classify::codex_welcome(&rep.screen);
+                }
+                if !view.at_empty_prompt {
+                    empty_since = None;
+                }
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
                 starting &= matches!(
@@ -359,17 +378,30 @@ pub(super) fn wait_for_replacement_admission(
         // A fresh login can open Codex's yearly recap over the editor. Enter
         // would pick one of its choices instead of sending the handoff, and no
         // person watches this hidden terminal. Escape only closes the card.
-        if view.recap_card && rep.output_current() {
+        if view.recap_card {
             if recap_escapes < MAX_RECAP_ESCAPES
                 && last_recap_escape.is_none_or(|at| now.duration_since(at) >= RECAP_ESCAPE_GAP)
+                && rep.output_current()
+                && rep.handoff_recap(None)
             {
-                recap_escapes += 1;
-                last_recap_escape = Some(now);
-                let _ = rep.write_bytes(b"\x1b");
+                match rep.send_keys_if(b"\x1b", || true) {
+                    Ok(true) => {
+                        recap_escapes += 1;
+                        last_recap_escape = Some(now);
+                    }
+                    Ok(false) => {}
+                    Err(_) => return AdmissionResult::TimedOut,
+                }
             }
             continue;
         }
         if view.at_empty_prompt && rep.delivery_refusal(false, false).is_none() {
+            if welcome
+                && (now.duration_since(*empty_since.get_or_insert(now)) < WELCOME_SETTLE
+                    || !rep.output_current())
+            {
+                continue;
+            }
             return AdmissionResult::Admitted;
         }
     }

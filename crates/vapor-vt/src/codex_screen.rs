@@ -634,8 +634,24 @@ fn wrapped_model_end(
                         }
                         phase = Phase::InTitle;
                     }
+                } else if is_last_body {
+                    // A tall draft can push the shortcuts off the screen.
+                    // In their absence require rules around the editor.
+                    let framed_draft = ruled
+                        && model > 1
+                        && through_editor.split_last().is_some_and(|(prompt, above)| {
+                            !empty_prompt(prompt)
+                                && above.last().is_some_and(|row| is_decorative(row))
+                        });
+                    return ((anchored || framed_draft)
+                        && split_badge.is_none()
+                        && prev_part.ends_with(['/', '-'])
+                        && text.strip_suffix('…').is_some_and(is_path_part)
+                        && all_breaks_wrapped
+                        && columns.is_some_and(|w| wraps_at_margin(prev_line, text, w)))
+                    .then_some(last);
                 } else {
-                    if is_last_body || !prev_part.ends_with(['/', '-']) || !is_path_part(text) {
+                    if !prev_part.ends_with(['/', '-']) || !is_path_part(text) {
                         return None;
                     }
                     if let Some(width) = columns {
@@ -1555,6 +1571,23 @@ fn dialog_above(lines: &[String], editor: usize) -> bool {
             .filter(|line| !is_decorative(line))
             .take(6)
     };
+    // The recap's two choices own Enter even while the hints are
+    // incomplete. A wrapped hint need not have indentation.
+    let mut below = "";
+    for line in lines[..editor]
+        .iter()
+        .rev()
+        .filter(|line| !is_blank(line) && !is_decorative(line))
+        .take(RECAP_HINT_ROWS + 2)
+    {
+        if line.trim_start().starts_with('•') {
+            break;
+        }
+        if recap_choices(line, below).is_some() {
+            return true;
+        }
+        below = line;
+    }
     // Wrapped choices can push the pointer beyond six rows and the
     // heading off screen. Walk only the adjacent block of answers and
     // their indented continuations. Stop at the next conversation turn.
@@ -1633,46 +1666,75 @@ pub fn codex_model_change_lines(lines: &[String]) -> bool {
 /// a typed prompt. Escape only closes the card. Match the whole card: one pointer, both
 /// choices, the same year in heading and choice, and the client's own key row.
 pub fn codex_recap_card_lines(lines: &[String]) -> bool {
-    let Some(keys) = lines.iter().rposition(|line| {
-        hint_eq_clauses(
-            line.trim(),
-            &[
-                "↑↓ choose",
-                "enter select",
-                "esc dismiss",
-                "type to continue",
-            ],
-        )
-    }) else {
-        return false;
-    };
-    let mut rows = lines[..keys]
-        .iter()
-        .rev()
-        .map(|line| line.trim_end())
-        .filter(|line| !is_blank(line));
-    let (Some(skip), Some(watch), Some(heading)) = (rows.next(), rows.next(), rows.next()) else {
-        return false;
-    };
+    recap_rows(lines).is_some()
+}
+
+const RECAP_HINT_ROWS: usize = 4;
+
+/// Year on the two choices and whether exactly one has the pointer.
+fn recap_choices<'a>(watch: &str, skip: &'a str) -> Option<(&'a str, bool)> {
     fn pointed(row: &str) -> (bool, &str) {
-        let row = row.trim_start();
+        let row = row.trim();
         row.strip_prefix(POINTER.trim_end())
             .map_or((false, row), |rest| (true, rest.trim_start()))
     }
     let (skip_pointed, skip) = pointed(skip);
+    let year = strip_prefix_norm(skip, "Don't ask again for ")?.trim();
     let (watch_pointed, watch) = pointed(watch);
-    let year = |text: &str| {
-        (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_owned())
-    };
-    let skip_year = strip_prefix_norm(skip, "Don't ask again for ").and_then(|y| year(y.trim()));
-    let heading_year = strip_prefix_norm(heading.trim(), "Your ")
-        .and_then(|rest| rest.split_once(' '))
-        .filter(|(_, title)| eq_norm_words(title, "Codex Recap"))
-        .and_then(|(y, _)| year(y));
-    skip_pointed != watch_pointed
-        && eq_norm_words(watch, "Watch now")
-        && skip_year.is_some()
-        && skip_year == heading_year
+    (eq_norm_words(watch, "Watch now")
+        && year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit()))
+    .then_some((year, skip_pointed != watch_pointed))
+}
+
+fn recap_rows(lines: &[String]) -> Option<std::ops::Range<usize>> {
+    const KEYS: &str = "↑↓ choose · enter select · esc dismiss · type to continue";
+    let keys = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("↑↓"))?;
+    let mut rows = lines[..keys]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, line)| !is_blank(line));
+    let (_, skip) = rows.next()?;
+    let (_, watch) = rows.next()?;
+    let (year, pointed) = recap_choices(watch, skip)?;
+    let (top, heading) = rows.next()?;
+    let (asked, title) = strip_prefix_norm(heading.trim(), "Your ")?.split_once(' ')?;
+    if !pointed || asked != year || !eq_norm_words(title, "Codex Recap") {
+        return None;
+    }
+    // Narrow panes can split a clause or even a word. Match every
+    // character of the four clauses over adjacent, nonempty rows.
+    let count = (1..=RECAP_HINT_ROWS.min(lines.len() - keys))
+        .take_while(|n| !is_blank(&lines[keys + n - 1]))
+        .find(|n| crate::rows::eq_norm_hint_rows(&lines[keys..keys + n], KEYS))?;
+    Some(top..keys + count)
+}
+
+/// For Escape only. Require the card immediately above the focused editor,
+/// then check what remains for another question, a limit, or an active turn.
+pub(crate) fn behind_recap(mut lines: Vec<String>, width: usize) -> Option<Vec<String>> {
+    let card = recap_rows(&lines)?;
+    let columns = Some(width);
+    let input = editor_at_width(&lines, columns)?;
+    if !input.model_footer
+        || !lines
+            .get(card.end..input.row)?
+            .iter()
+            .all(|line| is_blank(line) || is_decorative(line))
+        || split_side_panes_at_width(&lines, columns).is_some()
+        || full_screen_side_tab(&lines)
+    {
+        return None;
+    }
+    lines.drain(card);
+    let editor = editor_at_width(&lines, columns)?;
+    (!editor.at_limit(&lines)
+        && !pane_has_dialog_at_width(&lines, columns)
+        && !working_above(&lines, editor.row))
+    .then_some(lines)
 }
 
 /// An approval can keep an unchanged editor visible underneath it. It can also
@@ -3428,6 +3490,57 @@ mod tests {
         long.extend((1..=38).map(|n| format!("  line {n}")));
         long.extend(lines(&format!("\n{path}")));
         assert!(shows_draft(&long));
+    }
+
+    // [limit.safe] Codex 0.180 shortens a long folder on its third
+    // status row. The end of the folder can be elided, never the draft.
+    #[test]
+    fn a_narrow_codex_editor_can_end_a_wrapped_path_with_an_ellipsis() {
+        use crate::{CodexState, PromptEcho, ProviderKind, VtScreen, classify_codex, prompt_echo};
+        let rule = "─".repeat(40);
+        let keys = "  ← for agents · ? for shortcuts";
+        let frame = format!(
+            "{rule}\r\n› Ask Codex to do anything\r\n{rule}\r\n  GPT-6.3 Astra max · /work/projects/\r\n  terminal-editor/long-folder-name-\r\n  session/build-for-macos-…\r\n{keys}"
+        );
+        let draw = |text: &str, cols| {
+            let mut screen = VtScreen::new(24, cols, 0);
+            screen.feed(text.as_bytes());
+            screen
+        };
+        let line = "Check the interrupted request";
+        let draft = frame.replace("Ask Codex to do anything", line);
+        // A taller draft can push the keys off the bottom of the screen.
+        let tall = draft
+            .replace("interrupted request", "interrupted\r\n  request")
+            .replace(keys, "");
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &draw(&tall, 40), line),
+            Some(PromptEcho::Complete)
+        );
+        assert_eq!(classify_codex(&draw(&frame, 40)), CodexState::EmptyInputBox);
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &draw(&draft, 40), line),
+            Some(PromptEcho::Complete)
+        );
+        for other in [
+            draft.replace(keys, ""),
+            tall.replacen(&rule, "", 1),
+            tall.replace("request", "reque"),
+            tall.replace("Check the interrupted", "1. Yes"),
+            draft.replace("session/build-for-macos-…", "1. Yes…"),
+            draft.replace("session/build-for-macos-…", "another question…"),
+            draft.replace("folder-name-", "folder-name"),
+            draft.replace("Check the interrupted request", "interrupted request↑"),
+        ] {
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &draw(&other, 40), line),
+                None
+            );
+        }
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &draw(&draft, 100), line),
+            None
+        );
     }
 
     #[test]
