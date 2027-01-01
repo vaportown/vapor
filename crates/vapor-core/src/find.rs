@@ -7,6 +7,8 @@
 //! ones, both by this rule. Blood builds reuse one scratch buffer across pages.
 #[cfg(feature = "blood")]
 mod batch;
+#[cfg(feature = "blood")]
+mod cache;
 
 use std::iter::once;
 use std::ops::Range;
@@ -21,6 +23,42 @@ const LETTERS: usize = 64;
 /// What the person typed. A session has to hold every word, in any order and place.
 #[derive(Debug, Clone, Default)]
 pub struct Query(Vec<Word>, #[cfg(feature = "blood")] batch::Prepared);
+
+/// [sessions.search] A single active filter may reuse normalized session text.
+/// Each query computes its own hits. Drop the cache when the filter closes.
+#[derive(Default)]
+pub struct SearchCache {
+    #[cfg(feature = "blood")]
+    rows: Option<cache::Rows>,
+}
+
+impl std::fmt::Debug for SearchCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchCache").finish_non_exhaustive()
+    }
+}
+
+impl SearchCache {
+    pub fn find_many<'a, C>(
+        &mut self,
+        query: &Query,
+        rows: impl Iterator<Item = (&'a str, C, &'a str)> + Clone,
+    ) -> Vec<Option<Found>>
+    where
+        C: Iterator<Item = (&'a str, &'a str)> + Clone,
+    {
+        #[cfg(feature = "blood")]
+        {
+            if !query.is_empty()
+                && let Some(found) = self.search(query, rows.clone())
+            {
+                return found;
+            }
+            self.rows = None;
+        }
+        query.find_many(rows)
+    }
+}
 
 /// Where and how a session matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,16 +175,7 @@ impl Query {
         }
         #[cfg(feature = "blood")]
         {
-            // If every word is together in a current field, no older chapter
-            // can improve that result. Avoid copying the archive for short queries.
-            let current = rows
-                .clone()
-                .map(|(t, chapters, s)| (t, chapters.take(1), s));
-            if let Some(hits) = self.1.search(current)
-                && hits
-                    .iter()
-                    .all(|hit| hit.is_some_and(|h| h.how != How::Apart))
-            {
+            if let Some(hits) = self.1.current(rows.clone()) {
                 return hits;
             }
             if let Some(found) = self.1.search(rows.clone()) {

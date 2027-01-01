@@ -14,6 +14,8 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[missions.wait] replay a pulse held through cooldown", "mission_watch.blood",
+     "if now < allowed", "if now <= allowed"),
     ("[screen.guard] replay a toolbar during a reply", "navigation.blood",
      "mode != 1 || page > 7", "(mode & 1u8) == 0 || page > 7"),
     ("[screen.widths] replay a growing prompt", "desktop.blood",
@@ -33,6 +35,10 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[field.project] competing writes have one commit point and the last read sees it",
+    "vaporpolicy.[field.project] both paths cover every revision and expiry",
+    "vaporpolicy.[missions.wait] a gap cannot prove absence or continuous readiness",
+    "vaporpolicy.[missions.wait] a held edge fires once when the cooldown ends",
     "vaporpolicy.[screen.widths] the toolbar offers only routes Home can display",
     "vaporpolicy.[screen.widths] every layout has a way to read or select work",
     "vaporpolicy.[missions.wait] only an active wait can be polled before its deadline",

@@ -109,6 +109,53 @@ fn report(b: &mut Bed, seconds: Secs, sample: Sample) {
 }
 
 #[test]
+fn a_gap_restarts_the_hold_without_erasing_a_change_or_replaying_it_twice() {
+    // [missions.wait] [missions.turn] A poll from before the gap cannot end the new hold.
+    let mut b = watched(
+        Kind::File,
+        Test::Changed,
+        false,
+        Rule {
+            for_secs: 120,
+            debounce_secs: 60,
+            cooldown_secs: 300,
+            ..on_build()
+        },
+    );
+    report(&mut b, 0, observation(Some(true), "a"));
+    report(&mut b, 60, observation(Some(true), "b"));
+    let revision = b.mission.revision;
+    report(&mut b, 60, observation(None, ""));
+    // Wait until the same rule is due again. The revision must be the
+    // only reason for rejecting this batch.
+    b.now += 60;
+    let late = BTreeMap::from([("build".into(), observation(Some(true), "late"))]);
+    assert_ne!(revision, b.mission.revision);
+    assert!(
+        b.view()
+            .sampled(b.mission.revision, "inspect", &late)
+            .is_some()
+    );
+    assert!(b.view().sampled(revision, "inspect", &late).is_none());
+    for elapsed in [0, 60] {
+        report(&mut b, elapsed, observation(Some(true), "b"));
+        assert!(b.manager.turn.is_none());
+    }
+    report(&mut b, 60, observation(Some(true), "b"));
+    assert!(b.turn().why.contains("inspect"));
+    b.answer(b.now + DAY, false, vec![]);
+    for _ in 0..4 {
+        report(&mut b, 60, observation(Some(true), "c"));
+        assert!(b.manager.turn.is_none());
+    }
+    report(&mut b, 60, observation(Some(true), "c"));
+    assert!(b.turn().why.contains("inspect"));
+    b.answer(b.now + DAY, false, vec![]);
+    report(&mut b, 360, observation(Some(true), "c"));
+    assert!(b.manager.turn.is_none());
+}
+
+#[test]
 fn an_initial_watch_stays_quiet_then_fires_only_on_a_distinct_edge() {
     let mut b = watched(Kind::File, Test::Ready, false, on_build());
     report(&mut b, 0, observation(Some(false), "0"));

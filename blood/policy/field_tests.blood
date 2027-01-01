@@ -1,0 +1,109 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [field.project] Both paths are one object. Separate histories per path
+/// could give a two-file reservation two different commit points.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct FieldCall { pub wanted: u8, pub observed: u8 }
+
+/// Acquisition starts empty. The other history starts with both paths held
+/// at revision one, and races one renewal against one release.
+@derive(Copy)
+pub struct FieldHistory { pub changing: bool }
+
+impl verify.Named<FieldCall> for FieldHistory {
+    fn action_name(m: Self, call: FieldCall) -> str {
+        if call.wanted == 0 { return "read" }
+        if m.changing { return if call.wanted == 1 { "renew" } else { "release" } }
+        match call.wanted { 1 => "left", 2 => "right", _ => "pair" }
+    }
+}
+
+// A read returns the board. A write returns zero on success. A refused
+// acquisition names the conflicting holders in the two bits for each path.
+// Changes at revision one can fail because the claim ended or was renewed.
+priv fn field_answer(changing: bool, board: u8, wanted: u8) -> u8 {
+    if wanted == 0 { return board }
+    if changing {
+        return match board { 1 => 0, 2 => 1, _ => 2 }
+    }
+    match wanted { 1 => board & 3u8, 2 => board & 12u8, _ => board }
+}
+
+impl verify.Model<u8, FieldCall> for FieldHistory {
+    fn init(m: Self, mut states: Vec<u8>) { states.push(if m.changing { 1u8 } else { 0u8 }) }
+    fn actions(m: Self, board: u8, mut actions: Vec<FieldCall>) {
+        let end = if m.changing { 3u8 } else { 4u8 }
+        for wanted in 0u8..end {
+            actions.push(FieldCall { wanted, observed: field_answer(m.changing, board, wanted) })
+        }
+    }
+    fn step(m: Self, board: u8, event: FieldCall) -> Option<u8> {
+        if event.wanted > 3 || (m.changing && event.wanted > 2) { return .None }
+        if field_answer(m.changing, board, event.wanted) != event.observed { return .None }
+        if event.observed != 0 || event.wanted == 0 { return .Some(board) }
+        if m.changing { return if event.wanted == 1 { .Some(2u8) } else { .Some(0u8) } }
+        match event.wanted {
+            1 => .Some(board | 1u8),
+            2 => .Some(board | 8u8),
+            _ => .Some(15u8),
+        }
+    }
+    fn check(m: Self, board: u8, mut _broken: Vec<verify.FailureId>) {
+        if m.changing { assert board <= 2 }
+        else { assert board == 0 || board == 1 || board == 8 || board == 9 || board == 15 }
+    }
+}
+
+/// The private CLI trial calls this same checker on measured intervals.
+priv fn field_history(changing: bool, rows: Vec<verify.Call<FieldCall>>) needs { std.test.Asserts } {
+    let spec = verify.spec<FieldHistory, u8, FieldCall>(FieldHistory { changing })
+    spec.try_linearizable(rows.clone(), name: "observed").assert_proved()
+    let both = rows.clone()
+    let changed = false
+    for i in 0u64..rows.len() {
+        if both[i].op.wanted != 0 && both[i].op.observed != 0 && !changed {
+            both[i].op.observed = 0
+            changed = true
+        }
+    }
+    assert changed
+    let bad = spec.try_linearizable(both.clone(), name: "two-winners")
+    verify.breaks("two-winners", bad.clone(), kind: .Some(.Linearizability)).assert_caught()
+    let assert .Some(token) = bad.token()
+    let again = spec.try_linearizable(both, replay: token)
+    verify.breaks("replay", again, kind: .Some(.Linearizability)).assert_caught()
+    let lost = rows.clone()
+    let last = lost.len() - 1
+    assert lost[last].op.wanted == 0
+    lost[last].op.observed = if changing { 1u8 } else { 0u8 }
+    let old = spec.try_linearizable(lost, name: "stale-read")
+    verify.breaks("stale-read", old, kind: .Some(.Linearizability)).assert_caught()
+}
+
+test "[field.project] competing writes have one commit point and the last read sees it" {
+    for changing in [false, true] {
+        let spec = verify.spec<FieldHistory, u8, FieldCall>(FieldHistory { changing })
+        let graph = spec.try_explore(.{ name: "field" })
+        let assert .Proved { stats: .Graph { states, edges, .. } } = graph.verdict
+        if changing { assert states == 3 && edges == 9 }
+        else { assert states == 5 && edges == 20 }
+    }
+    field_history(false, [
+        verify.Call.completed<FieldCall>(0, 1, 3, 0, FieldCall { wanted: 3, observed: 0 }),
+        verify.Call.completed<FieldCall>(1, 2, 4, 0, FieldCall { wanted: 1, observed: 3 }),
+        verify.Call.completed<FieldCall>(2, 5, 6, 0, FieldCall { wanted: 0, observed: 15 }),
+    ])
+    field_history(true, [
+        verify.Call.completed<FieldCall>(0, 1, 3, 0, FieldCall { wanted: 2, observed: 1 }),
+        verify.Call.completed<FieldCall>(1, 2, 4, 0, FieldCall { wanted: 1, observed: 0 }),
+        verify.Call.completed<FieldCall>(2, 5, 6, 0, FieldCall { wanted: 0, observed: 2 }),
+    ])
+    field_history(true, [
+        verify.Call.completed<FieldCall>(0, 1, 3, 0, FieldCall { wanted: 2, observed: 0 }),
+        verify.Call.completed<FieldCall>(1, 2, 4, 0, FieldCall { wanted: 1, observed: 2 }),
+        verify.Call.completed<FieldCall>(2, 5, 6, 0, FieldCall { wanted: 0, observed: 0 }),
+    ])
+}

@@ -1,0 +1,129 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [field.project] Two reservations have the same owner. Each may be at
+/// revision one or two, or ended. A failed change leaves both unchanged.
+/// Renewal requests name revision one to keep the graph finite.
+namespace vaporpolicy
+
+@derive(Copy)
+pub struct Changes {}
+
+impl verify.Named<u8> for Changes {
+    fn action_name(_m: Self, op: u8) -> str {
+        if op == 0 { return "expire" }
+        if op >= 18 { return "other writer" }
+        if op >= 9 { "renew" } else { "release" }
+    }
+}
+
+// State and targets use two base-three digits. A target of zero skips
+// that file. A request adds nine for renew and eighteen for another writer.
+priv fn field_conflict(actual: u8, requested: u8, peer: bool) -> u8 {
+    if requested == 0 { return 0 }
+    if actual == 0 { return 1 }
+    if peer { return 2 }
+    if actual != requested { return 3 }
+    0
+}
+
+impl verify.Model<u8, u8> for Changes {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(4) }
+    fn actions(_m: Self, _board: u8, mut out: Vec<u8>) {
+        out.push(0)
+        for writer in 0u8..2u8 {
+            for targets in 1u8..9u8 {
+                out.push(writer * 18u8 + targets)
+                if targets / 3u8 <= 1 && targets % 3u8 <= 1 {
+                    out.push(writer * 18u8 + 9u8 + targets)
+                }
+            }
+        }
+    }
+    fn step(_m: Self, board: u8, op: u8) -> Option<u8> {
+        if op == 0 { return .Some(0u8) }
+        if op >= 18 { return .Some(board) }
+        let left = board / 3u8
+        let right = board % 3u8
+        let a = op / 3u8 % 3u8
+        let b = op % 3u8
+        if (a != 0 && a != left) || (b != 0 && b != right) { return .Some(board) }
+        let after = if op >= 9 { 2u8 } else { 0u8 }
+        if a != 0 { left = after }
+        if b != 0 { right = after }
+        .Some(3u8 * left + right)
+    }
+    fn check(_m: Self, board: u8, mut _bad: Vec<verify.FailureId>) { assert board <= 8 }
+}
+
+test "[field.project] both paths cover every revision and expiry" {
+    let spec = verify.spec<Changes, u8, u8>(Changes {})
+    let graph = spec.try_explore(.{ name: "changes" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = graph.verdict
+    assert states == 9 && edges == 207
+    let limited = spec.try_explore(.{ name: "short", max_depth: .Some(1) })
+    assert limited.verdict is verify.Proof.Bounded { .. }
+}
+
+// The private driver fills the table from independent SQLite transactions.
+// A row gives both revisions and both conflict kinds. Unused slots are 255.
+pub struct StoreRows { pub board: u8, pub data: Vec<u8> }
+
+impl verify.Sut<u8, u8> for StoreRows {
+    fn reset(mut r: Self) { r.board = 4 }
+    fn apply(mut r: Self, op: u8) fails { verify.Refused } {
+        let first = (r.board.to_u64() * 32 + op.to_u64()) * 4
+        let a = r.data[first]
+        let b = r.data[first + 1]
+        let left = field_conflict(r.board / 3u8, op / 3u8 % 3u8, op >= 18)
+        let right = field_conflict(r.board % 3u8, op % 3u8, op >= 18)
+        if a > 2 || b > 2 || r.data[first + 2] != left || r.data[first + 3] != right {
+            r.board = 9
+        } else { r.board = a * 3u8 + b }
+    }
+    fn observe(r: Self) -> u8 { r.board }
+}
+
+priv fn field_store(data: Vec<u8>) needs { std.test.Asserts } {
+    assert data.len() == 9 * 32 * 4
+    let spec = verify.spec<Changes, u8, u8>(Changes {})
+    let graph = spec.try_explore(.{ name: "changes" })
+    graph.verdict.assert_proved()
+    let rows = StoreRows { board: 4, data: data.clone() }
+    let ok = spec.try_conform(graph.space, mut rows, .{ name: "sqlite" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = ok
+    assert states == 9 && edges == 207
+    // Allow a peer to end both paths, accept a stale release, or apply
+    // only the live half of a refused pair. Each must change a verdict.
+    for index in [4u64 * 32 + 22, 8u64 * 32 + 4, 3u64 * 32 + 4] {
+        let bad = StoreRows { board: 4, data: rows.data.clone() }
+        bad.data[index * 4] = 0
+        let drift = spec.try_conform(graph.space, mut bad, .{ name: "partial" })
+        verify.breaks("partial", drift, kind: .Some(.ConformDrift)).assert_caught()
+    }
+}
+
+/// [work.request] [field.project] Each bit invalidates one prerequisite in
+/// the Rust trial. Only a complete, clean, current pass by the person counts.
+priv fn field_evidence(rows: Vec<u8>) needs { std.test.Asserts } {
+    assert rows.len() == 256
+    for faults in 0u64..256u64 {
+        assert (rows[faults] == 1) == (faults == 0)
+    }
+}
+
+/// [field.project] Four independent branches start at the same backup.
+/// Two renew different files, one releases, and one appends. A complete
+/// cursor survives later edits on its branch. An unfinished inventory
+/// survives an append, but an edit to its original rows invalidates it.
+priv fn field_cursors(rows: Vec<u8>) needs { std.test.Asserts } {
+    assert rows.len() == 50
+    for source in 0u64..5u64 {
+        for target in 0u64..5u64 {
+            let offset = 2 * (source * 5 + target)
+            let same = source == target
+            assert (rows[offset] == 1) == (same || source == 0)
+            assert (rows[offset + 1] == 1) == (same || (source == 0 && target == 4))
+        }
+    }
+}

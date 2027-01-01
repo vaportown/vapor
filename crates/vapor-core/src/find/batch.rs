@@ -11,7 +11,7 @@ use std::ops::Range;
 pub(super) struct Prepared(Vec<u64>);
 
 const FIRST: u32 = 1 << 31;
-const PAGE: usize = 16;
+pub(super) const PAGE: usize = 16;
 
 fn append(out: &mut Vec<u32>, line: &str) {
     out.reserve(line.len());
@@ -41,6 +41,31 @@ fn field(out: &mut Vec<u32>, line: &str) -> Option<()> {
     append(out, line);
     out[pos] = u32::try_from(out.len() - pos - 1).ok()?;
     Some(())
+}
+
+pub(super) fn row<'a>(
+    lines: &mut Vec<u32>,
+    title: &str,
+    mut chapters: impl Iterator<Item = (&'a str, &'a str)>,
+    summary: &str,
+) -> Option<usize> {
+    let base = lines.len();
+    lines.push(0);
+    let mut count = 0;
+    field(lines, title)?;
+    if let Some((head, last)) = chapters.next() {
+        field(lines, head)?;
+        field(lines, last)?;
+        count += 1;
+    }
+    field(lines, summary)?;
+    for (head, last) in chapters {
+        field(lines, head)?;
+        field(lines, last)?;
+        count += 1;
+    }
+    lines[base] = u32::try_from(2 + count * 2).ok()?;
+    Some(count)
 }
 
 /// Even an apparently successful call cannot refer to another session's chapter.
@@ -81,6 +106,22 @@ impl Prepared {
         Self(packed)
     }
 
+    /// If every word is together in a current field, no older chapter
+    /// can improve that result. Avoid copying the archive for short queries.
+    pub(super) fn current<'a, C>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, C, &'a str)>,
+    ) -> Option<Vec<Option<Found>>>
+    where
+        C: Iterator<Item = (&'a str, &'a str)>,
+    {
+        self.search(rows.map(|(t, chapters, s)| (t, chapters.take(1), s)))
+            .filter(|hits| {
+                hits.iter()
+                    .all(|hit| hit.is_some_and(|h| h.how != How::Apart))
+            })
+    }
+
     pub(super) fn search<'a, 't, 's, C>(
         &self,
         mut rows: impl Iterator<Item = (&'t str, C, &'s str)>,
@@ -94,39 +135,35 @@ impl Prepared {
             lines.clear();
             let mut counts = [0; PAGE];
             let mut n = 0;
-            for (title, mut chapters, summary) in rows.by_ref().take(PAGE) {
-                let base = lines.len();
-                lines.push(0);
-                field(&mut lines, title)?;
-                if let Some((head, last)) = chapters.next() {
-                    field(&mut lines, head)?;
-                    field(&mut lines, last)?;
-                    counts[n] += 1;
-                }
-                field(&mut lines, summary)?;
-                for (head, last) in chapters {
-                    field(&mut lines, head)?;
-                    field(&mut lines, last)?;
-                    counts[n] += 1;
-                }
-                lines[base] = u32::try_from(2 + counts[n] * 2).ok()?;
+            for (title, chapters, summary) in rows.by_ref().take(PAGE) {
+                counts[n] = row(&mut lines, title, chapters, summary)?;
                 n += 1;
             }
             if n == 0 {
                 break;
             }
-            let mut hits = [0; PAGE];
-            let _looked = crate::blood::search(&self.0, &lines, &mut hits[..n])?;
-            #[cfg(test)]
-            super::tests::LOOKED.with(|counter| counter.set(counter.get() + _looked as usize));
-            for i in 0..n {
-                results.push(decode(hits[i], counts[i])?);
-            }
+            self.page(&lines, &counts[..n], &mut results)?;
             if n != PAGE {
                 break;
             }
         }
         Some(results)
+    }
+
+    pub(super) fn page(
+        &self,
+        lines: &[u32],
+        counts: &[usize],
+        results: &mut Vec<Option<Found>>,
+    ) -> Option<()> {
+        let mut hits = [0; PAGE];
+        let _looked = crate::blood::search(&self.0, lines, &mut hits[..counts.len()])?;
+        #[cfg(test)]
+        super::tests::LOOKED.with(|counter| counter.set(counter.get() + _looked as usize));
+        for (&count, hit) in counts.iter().zip(hits) {
+            results.push(decode(hit, count)?);
+        }
+        Some(())
     }
 
     pub(super) fn marks(&self, text: &str, kind: Text, how: How) -> Option<Vec<Range<usize>>> {
