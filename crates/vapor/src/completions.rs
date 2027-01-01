@@ -255,7 +255,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "desktop",
         description: "Open the Vapor screen in a desktop window",
         subcommands: &[],
-        flags: &["-h", "--help"],
+        flags: &["--protocol", "--install-launcher", "-h", "--help"],
     },
     CommandSpec {
         name: "guide",
