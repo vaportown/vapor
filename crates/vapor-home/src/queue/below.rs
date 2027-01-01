@@ -25,9 +25,10 @@ use crate::fit::Token;
 use crate::keys::Input;
 use crate::layout::{self, Frame, Margins, Scroll};
 use crate::paint::Canvas;
+use crate::pictures::{self, Picture};
 use crate::screen::selection::{Selection, puts_back, text_rows};
 use crate::targets::{self, HOLD, Hit, Targets};
-use crate::theme::{Depth, Theme};
+use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
 };
@@ -65,6 +66,10 @@ pub struct Below {
     queue: Queue,
     panel: details::Panel,
     theme: Theme,
+    icon: Option<u32>,
+    /// Encoding the same mark on each change of the clock costs more than
+    /// drawing the text of the whole card. One client needs only one mark.
+    badge: Option<(Picture, String)>,
     utc_offset: i32,
     now: Secs,
     /// The whole terminal, with the rows of the client.
@@ -123,6 +128,8 @@ impl Below {
                 depth,
                 ..Theme::default()
             },
+            icon: None,
+            badge: None,
             utc_offset,
             now: 0,
             cols: 0,
@@ -145,6 +152,21 @@ impl Below {
             by_hand: false,
             selection: Selection::default(),
         }
+    }
+
+    /// The wrapper borrows the client's color reports. It never asks a
+    /// question of the terminal that could put a reply into the editor.
+    pub fn terminal(&mut self, colors: Option<Colors>, icon: Option<u32>) -> bool {
+        let icon = icon.filter(|id| *id != 0 && self.theme.depth == Depth::Full);
+        if (self.theme.colors, self.icon) == (colors, icon) {
+            return false;
+        }
+        self.theme.colors = colors;
+        self.icon = icon;
+        self.badge = None;
+        self.panel.again();
+        self.place_details();
+        true
     }
 
     /// The size of the whole terminal.
@@ -200,8 +222,33 @@ impl Below {
     }
 
     fn place_details(&mut self) {
+        let mut cx = self.cx();
+        cx.pictures = self.icon.is_some() && !self.panel.open;
         self.panel
-            .place(&self.home, &self.cx(), self.cols, self.rows, self.height);
+            .place(&self.home, &cx, self.cols, self.rows, self.height);
+        if let Some(id) = self.icon
+            && let Some((_, _, mark)) = self.mark()
+        {
+            let color = self.theme.shades().map_or(Rgb([118; 3]), Colors::gray);
+            let picture = Picture::Mark { mark, color };
+            if self.badge.as_ref().is_none_or(|(old, _)| old != &picture) {
+                let mut bytes = String::new();
+                picture.send(id, pictures::CELL, &mut bytes);
+                pictures::place_here(&mut bytes, (id, 1), (picture.cells(), 1));
+                self.badge = Some((picture, bytes));
+            }
+        }
+    }
+
+    fn mark(&self) -> Option<(u16, u16, crate::view::Mark)> {
+        if self.panel.height == 0 || self.panel.open {
+            return None;
+        }
+        let head = self.panel.frame.rows.first()?;
+        head.spots.iter().find_map(|spot| match spot.what {
+            layout::What::Mark(mark) if spot.width >= mark.cells() => Some((spot.x, head.y, mark)),
+            _ => None,
+        })
     }
 
     /// The time of day, for the seconds that are left to answer.
@@ -604,14 +651,28 @@ impl Below {
 
     /// The rows from top to bottom, without anything that moves to another row.
     pub fn print(&self) -> Vec<String> {
+        self.render().0
+    }
+
+    /// Each badge stays in its own row. The dock removes this image by
+    /// its private ID when the row moves or goes away.
+    pub fn render(&self) -> (Vec<String>, Option<u32>) {
         let mut rows = Vec::with_capacity(self.height().into());
+        let mut placed = None;
         if self.panel.height > 0 {
             self.draw(&self.panel.frame, self.panel.height, &mut rows);
+            if let Some((_, bytes)) = &self.badge
+                && let Some((x, y, _)) = self.mark()
+            {
+                use std::fmt::Write;
+                let _ = write!(rows[usize::from(y)], "\x1b[{}G{bytes}", x + 1);
+                placed = self.icon;
+            }
         }
         if self.height > 0 {
             self.draw(&self.frame, self.height, &mut rows);
         }
-        rows
+        (rows, placed)
     }
 
     fn draw(&self, frame: &Frame, height: u16, rows: &mut Vec<String>) {
@@ -926,7 +987,7 @@ impl Below {
         // button itself is never a choice of the underlying request.
         if matches!(
             self.queue.on,
-            Some(Choice::ShowAll(_) | Choice::ShowAnswers | Choice::ShowActions)
+            Some(Choice::ShowAll(_) | Choice::ShowAnswers)
         ) {
             self.queue.on = None;
         }

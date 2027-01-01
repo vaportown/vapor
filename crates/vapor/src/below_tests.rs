@@ -693,6 +693,7 @@ fn a_button_that_went_down_before_the_question_came_goes_up_for_the_client() {
 pub(crate) fn details() -> Details {
     Details {
         session: vapor_home::sample::busy().sessions.remove(0),
+        answered: false,
         login_code: String::new(),
         agents: None,
         fuel: vec![],
@@ -707,6 +708,34 @@ pub(crate) fn details() -> Details {
         work: vec![],
         work_unavailable: false,
     }
+}
+
+// [sessions.live] [terminal.safe] Observe each report where it already
+// passes through the wrapper. Edits and incomplete reports stay untouched.
+#[test]
+fn the_clients_color_reports_reach_its_editor_unchanged() {
+    let rows = Rows::terminal(Depth::Full, true);
+    rows.tick(NOW);
+    rows.resize(COLS, ROWS);
+    rows.details(Some(details()));
+    let first = rows.latest();
+    assert!(first.icon.is_some());
+    for part in ["\x1b]11;rgb:x/y/z\x07", "\x1b]11;rgb:10", "a"] {
+        assert_eq!(rows.read(part.as_bytes()), part);
+    }
+    let ink = "\x1b]10;rgb:dd/dd/dd\x1b\\";
+    let paper = "\x1b]11;rgb:10/13/15\x07";
+    assert_eq!(rows.read(ink.as_bytes()), ink);
+    assert_eq!(rows.state().ink, Some(Rgb([221; 3])));
+    assert!(rows.state().paper.is_none());
+    rows.passes(paper.as_bytes());
+    let shaded = rows.latest();
+    assert_ne!(shaded.lines, first.lines);
+    assert_eq!(shaded.icon, first.icon);
+    let pasted = "\x1b[200~\x1b]11;rgb:ff/ff/ff\x07\x1b[201~";
+    assert_eq!(rows.read(pasted.as_bytes()), pasted);
+    assert_eq!(rows.state().paper, Some(Rgb([16, 19, 21])));
+    assert!(rows.card(shaded.version).is_none());
 }
 
 // [sessions.live]

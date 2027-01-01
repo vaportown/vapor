@@ -91,6 +91,7 @@ const PARTS: [(Which, &[Does]); 5] = [
         Which::Queue,
         &[
             ("↔↕", "← → ↑ ↓", "choose an answer"),
+            ("Pg↕", "PgUp PgDn", "scroll the request"),
             ("L", "L", "decide later"),
             SPEAK,
         ],

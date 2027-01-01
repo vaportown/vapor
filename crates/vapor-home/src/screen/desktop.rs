@@ -2434,6 +2434,7 @@ mod tests {
             }
             review::Kind::Question => {
                 let mut question = screen.home.needs[1].clone();
+                question.detail = Some("The first release will run in one region.".into());
                 let Reply::One { answers } = &mut question.reply else {
                     unreachable!()
                 };
@@ -2650,6 +2651,9 @@ mod tests {
     fn choosing_an_answer_requires_a_new_receipt_and_keeps_the_observed_version() {
         use vapor_proto::home::Given;
         let (mut screen, mut state, key) = prepared(review::Kind::Question);
+        // The native reader shows the question and its detail, even when
+        // Home hasn't measured the terminal rows behind the window.
+        screen.room = 0;
         read_all(&mut screen, &mut state, &key);
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
         assert!(state.choose(&screen, state.frame, &key, 4).is_err());

@@ -15,8 +15,8 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Join, Key, LIST, Line, Part, Piece, Then,
-    Tiles, Tone, Which, cut, flow,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Join, Key, LIST, Line, Part, Piece,
+    ScrollBy, Then, Tiles, Tone, Which, cut, flow,
 };
 use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -2142,6 +2142,22 @@ impl Screen {
             Input::Wheel { by, col, row } => {
                 self.still_until = ms + HOLD;
                 let region = self.columns.region(col);
+                if region == Region::Main
+                    && let Some(at) = self.frame.at(col, row)
+                    && self.frame.rows[at].review.is_some()
+                {
+                    let cx = self.cx(Which::Queue);
+                    let key = &self.frame.rows[at].key;
+                    if self.parts[Which::Queue as usize].scroll_request(
+                        key,
+                        ScrollBy::Lines(by),
+                        &self.home,
+                        &cx,
+                    ) {
+                        self.hush();
+                        return;
+                    }
+                }
                 if region == Region::Side && self.side.feed.showing() {
                     self.side.feed.scroll(by.into());
                     return;
@@ -2751,6 +2767,18 @@ impl Screen {
             }
             return;
         }
+        // Like the wheel, a page button scrolls the request as drawn. Moving
+        // focus from below first could select a different request.
+        if hit.which == Which::Queue
+            && row.region == Region::Main
+            && let Some(by) = controls::Pages::button(&hit.tap.0)
+        {
+            let cx = self.cx(Which::Queue);
+            if self.parts[Which::Queue as usize].scroll_request(&row.key, by, &self.home, &cx) {
+                self.hush();
+            }
+            return;
+        }
         if row.form == Form::Foot && row.key == tabs::KEY {
             if settled && !again {
                 self.switch_tab(&hit.tap.0);
@@ -2820,13 +2848,22 @@ impl Screen {
             return;
         }
         self.set_fold(hit.which, false);
+        // The preview can belong to another part until focus moves. Only
+        // credit the request with a preview that was present for this tap.
+        let drawn = (hit.which == Which::Queue).then(|| self.cx(hit.which));
         self.move_to(hit.which);
         // On a phone, focusing Usage already opens its tab. Opening the
         // full list inside it would add a second Esc on the way back.
         if self.tab.is_some() && hit.which == Which::Usage && tap.0 == usage::COMPACT {
             return;
         }
-        let cx = self.cx(hit.which);
+        let cx = drawn.map_or_else(
+            || self.cx(hit.which),
+            |cx| Cx {
+                focused: true,
+                ..cx
+            },
+        );
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
     }

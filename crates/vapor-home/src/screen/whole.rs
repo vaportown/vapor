@@ -2836,7 +2836,11 @@ fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
     home.needs[0].text = (0..400).map(|n| format!("rm part-{n}\n")).collect();
     let mut screen = on_a_day(home, 36, 20);
     press(&mut screen, Code::Down, 1_000);
-    assert!(text(&mut screen).contains("Show all (400 lines)"));
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Allow once") && shown.contains("/400"),
+        "{shown}"
+    );
     let mut read = HashSet::new();
     // Enter shows all of it, and each Down after that goes on by a page.
     let sent = (3..200).find(|n| {

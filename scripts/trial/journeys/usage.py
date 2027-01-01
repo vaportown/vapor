@@ -249,8 +249,6 @@ def reset_sign_in(home):
         me.size(width, 36)
         me.act("reads the profile name")
         me.sees("claude:ana-example", "Read again")
-        if "Show actions" in me.text():
-            me.tap("Show actions")
         me.sees("Open Claude", "Dismiss")
         me.picture("warning")
     me.size(99, 60)
