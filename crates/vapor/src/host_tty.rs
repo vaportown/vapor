@@ -39,6 +39,11 @@ static END_HOOK: std::sync::OnceLock<EndHook> = std::sync::OnceLock::new();
 /// The first and the last row that Vapor has taken from the client on the main screen, or zero.
 /// A panic or a signal reads it at any moment, so no lock guards it.
 static TAKEN: AtomicU32 = AtomicU32::new(0);
+static ICON: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn icon(id: u32) {
+    ICON.store(id, Ordering::SeqCst);
+}
 
 /// Says which rows the terminal has to get back if this program ends at once.
 pub(crate) fn takes(rows: Option<(u16, u16)>) {
@@ -67,6 +72,7 @@ fn reset_bytes(modes: &TermModes, taken: u32) -> Vec<u8> {
     if rows.is_some() {
         // The client can have ended in the middle of a string, which would take the rest.
         out.extend(b"\x1b\\");
+        vapor_vt::Dock::remove_icon(&mut out, ICON.swap(0, Ordering::SeqCst));
     }
     if modes.needs_reset() {
         out.extend(modes.reset_bytes());

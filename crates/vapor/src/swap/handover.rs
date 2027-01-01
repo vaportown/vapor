@@ -474,16 +474,32 @@ mod tests {
     #[test]
     fn a_long_message_crosses_the_pipe() {
         let mut handed: Handover = serde_json::from_str(FROM_0_8_0).unwrap();
+        // [sessions.open] Even full-length reply addresses in a delayed
+        // batch must reach the replacement wrapper together.
+        handed.messages = Some(
+            (0..vapor_proto::MAX_PEER_BACKLOG)
+                .map(|n| {
+                    (
+                        format!("reply/{n:064}/{}", u64::MAX),
+                        vapor_proto::InboxSettle::NOTIFIED.to_owned(),
+                    )
+                })
+                .collect(),
+        );
         handed.client.cwd = format!("/{}", "folder/".repeat(140));
         handed.limited = (0..200)
             .map(|n| (AccountId(format!("claude:login-{n}")), 1_800_000_000 + n))
             .collect();
         let message = serde_json::to_vec(&handed).unwrap();
         assert!(message.len() > 8 * 1024, "{}", message.len());
+        assert!(message.len() <= MAX_MESSAGE);
+        assert_eq!(parse(&message).unwrap().messages, handed.messages);
         // A platform without pipes across exec refuses to make one.
         if let Ok(fd) = vapor_os::pty_handover::payload_pipe(&message) {
             let read = vapor_os::pty_handover::read_payload(fd, MAX_MESSAGE).unwrap();
-            assert_eq!(parse(&read).unwrap().limited, handed.limited);
+            let next = parse(&read).unwrap();
+            assert_eq!(next.limited, handed.limited);
+            assert_eq!(next.messages, handed.messages);
         }
     }
 

@@ -237,6 +237,97 @@ async fn the_feed_closes_a_command_even_when_it_prints_nothing() {
     assert_eq!(screen.home.recent("a").unwrap().moments.last(), Some(&step));
 }
 
+// [sessions.live] A pane missing a generated summary can use its own
+// saved answer. A new request, command, or login must hide that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pane_uses_only_the_current_answer_for_its_summary() {
+    let bed = Bed::new().await;
+    let mut answer = PaneAnswer::default();
+    let mut read =
+        || tokio::task::block_in_place(|| answer.read(&bed.state, "a", false).map(|m| m.text));
+    assert_eq!(read(), None);
+    let say = || {
+        bed.append(
+            &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+            &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[
+                {"type":"text","text":"Checked the release."}
+            ]}}),
+        );
+    };
+    say();
+    assert_eq!(read().as_deref(), Some("Checked the release."));
+    let mut session = Screen::open(&bed, None)
+        .await
+        .home
+        .session("a")
+        .unwrap()
+        .clone();
+    session.summary = "The release still needs a check.".into();
+    let saved = tokio::task::block_in_place(|| {
+        PaneAnswer::default().summarize(&bed.state, &mut session, false)
+    });
+    assert!(saved);
+    assert_eq!(session.summary, "Checked the release.");
+    // The transcript hides machine prompts. Their replies still belong
+    // to a new turn, even when it stops before saying anything.
+    bed.asks(TALK, "Vapor: Session messages are waiting.");
+    assert_eq!(read(), None);
+    say();
+    assert_eq!(read().as_deref(), Some("Checked the release."));
+    bed.asks(TALK, "What about the next build?");
+    assert_eq!(read(), None);
+    say();
+    bed.calls(TALK, "Bash", json!({"command":"echo x"}));
+    assert_eq!(read(), None);
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"1","content":"x"}
+        ]}}),
+    );
+    say();
+    assert_eq!(read().as_deref(), Some("Checked the release."));
+    bed.put(talks("a", "claude", "another"));
+    assert_eq!(read(), None);
+    bed.put(talks("a", "codex", OTHER));
+    bed.asks_codex(OTHER, "What changed?");
+    for (phase, expected) in [
+        ("commentary", None),
+        ("proposed_plan", None),
+        ("final_answer", Some("The release passed.")),
+    ] {
+        let item = json!({"type":"AgentMessage","phase":phase,
+            "content":[{"type":"text","text":"The release passed."}]});
+        bed.append(
+            &format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl"),
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        );
+        assert_eq!(read().as_deref(), expected);
+    }
+    let path = format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+    let append = |item| {
+        bed.append(
+            &path,
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        )
+    };
+    append(json!({"type":"UserMessage","content":[{"type":"image"}]}));
+    assert_eq!(read(), None);
+    append(json!({"type":"Plan","text":"Proposed steps"}));
+    assert_eq!(read(), None);
+    append(
+        json!({"type":"AgentMessage","phase":"final_answer","content":[{"type":"text","text":"Ready."}]}),
+    );
+    assert_eq!(read().as_deref(), Some("Ready."));
+    append(
+        json!({"type":"AgentMessage","phase":"final_answer","status":"failed",
+        "content":[{"type":"text","text":"Incomplete answer."}]}),
+    );
+    assert_eq!(read(), None);
+    bed.asks_codex(OTHER, "What happens next?");
+    assert_eq!(read(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_look_brings_the_words_at_once_and_then_what_is_new() {
     let bed = Bed::new().await;
@@ -1846,7 +1937,10 @@ async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_
     // of the assistant's message appear in the pane summary.
     for expanded in [false, true] {
         assert_eq!(
-            opencode_answer(&bed.state, "open", expanded).as_deref(),
+            PaneAnswer::default()
+                .read(&bed.state, "open", expanded)
+                .map(|m| m.text)
+                .as_deref(),
             Some("Two tests passed.")
         );
     }
@@ -1858,11 +1952,18 @@ async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_
     assert!(!screen.next().await);
     open_line(&db, 5, "user", json!({"text":"Run again"}));
     for expanded in [false, true] {
-        assert_eq!(opencode_answer(&bed.state, "open", expanded), None);
+        assert_eq!(
+            PaneAnswer::default().read(&bed.state, "open", expanded),
+            None
+        );
     }
     open_line(&db, 6, "assistant", json!({"finish":"error"}));
     open_part(&db, 6, 0, "text", "partial");
     open_line(&db, 7, "idle", json!({"outcome":"interrupted"}));
+    let last = PaneAnswer::default()
+        .read(&bed.state, "open", false)
+        .unwrap();
+    assert_eq!(last.kind, vapor_proto::home::MomentKind::Update);
     assert!(screen.next().await);
     assert_eq!(
         screen.words("open"),

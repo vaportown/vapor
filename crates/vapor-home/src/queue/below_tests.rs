@@ -317,6 +317,7 @@ fn details() -> Details {
     session.summary = "Prepared the checklist".into();
     Details {
         session,
+        answered: false,
         login_code: "ABC".into(),
         agents: None,
         fuel: vec![],
@@ -331,6 +332,251 @@ fn details() -> Details {
         work: vec![],
         work_unavailable: false,
     }
+}
+
+// [sessions.live] A saved reply ends the turn, not the open session.
+#[test]
+fn an_answered_turn_does_not_override_a_watch_or_a_question() {
+    use vapor_proto::home::{Place, SessionState, TurnEnd};
+    let mut pane = Pane::new(100, 24, vec![]);
+    let mut data = details();
+    data.session.place = Place::Elsewhere;
+    data.session.state = SessionState::Done;
+    data.session.turn_end = None;
+    pane.below.details(Some(data.clone()), pane.ms);
+    assert!(pane.text().contains("Idle"), "{}", pane.text());
+    data.answered = true;
+    pane.below.details(Some(data.clone()), pane.ms);
+    assert!(pane.text().contains("Turn done"), "{}", pane.text());
+    assert!(!data.session.finished());
+    for end in [TurnEnd::Landing, TurnEnd::Input, TurnEnd::Checking] {
+        data.session.turn_end = Some(end);
+        pane.below.details(Some(data.clone()), pane.ms);
+        let text = pane.text();
+        assert!(
+            text.contains(end.label()) && !text.contains("Turn done"),
+            "{text}"
+        );
+        assert!(text.contains(crate::tiles::handoff(end).1));
+    }
+    data.session.state = SessionState::NeedsYou;
+    data.session.turn_end = None;
+    pane.below.details(Some(data), pane.ms);
+    assert!(pane.text().contains("Needs you") && !pane.text().contains("Turn done"));
+}
+
+// [sessions.live] [screen.widths] A long title must not make a saved
+// reply and an unused prompt look alike.
+#[test]
+fn an_answered_turn_keeps_its_label_when_the_title_runs_long() {
+    use vapor_proto::home::{Place, SessionState};
+    for cols in [40, 60, 80, 160] {
+        let mut pane = Pane::new(cols, 24, vec![]);
+        let mut data = details();
+        data.session.place = Place::Elsewhere;
+        data.session.client = Client::Codex;
+        data.session.state = SessionState::Done;
+        data.session.turn_end = None;
+        data.session.title = "Check the nightly build ".repeat(10);
+        data.session.repository = Some("sample".into());
+        data.answered = true;
+        pane.below.details(Some(data), pane.ms);
+        let text = pane.text();
+        for words in [
+            "Turn done",
+            "Check",
+            "sample",
+            "Cdx",
+            "F6",
+            "Prepared the checklist",
+        ] {
+            assert!(text.contains(words), "{cols} {words} {text}");
+        }
+    }
+}
+
+// [sessions.live] A mission title can come from the whole first line of
+// its brief. Keep the name of the action visible above a working chat.
+#[test]
+fn a_long_mission_title_leaves_room_for_the_details_key() {
+    use vapor_proto::home::{Place, Role, SessionState};
+    let mut pane = Pane::new(99, 60, vec![]);
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.title = "Measure startup and record the cold run. ".repeat(7);
+    mission.status = "Comparing startup times.".into();
+    data.session.repository = Some("work".into());
+    data.session.role = Some(Role::Chat);
+    data.session.state = SessionState::Working;
+    data.mission = Some(mission);
+    pane.below.details(Some(data.clone()), pane.ms);
+    let text = pane.text();
+    for word in ["Mission chat", "F6 Details", "Measure startup", "work"] {
+        assert!(text.contains(word), "{word} missing from {text}");
+    }
+    assert!(text.contains("Comparing startup times."));
+    data.session.state = SessionState::Done;
+    data.session.place = Place::Elsewhere;
+    data.session.turn_end = None;
+    data.session.summary = "The builds matched.".into();
+    data.answered = true;
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    for word in [
+        "Mission chat",
+        "F6 Details",
+        "Turn done",
+        "The builds matched.",
+    ] {
+        assert!(text.contains(word), "{word} missing from {text}");
+    }
+}
+
+// [sessions.live] A branch by itself is a valid answer to a question.
+#[test]
+fn a_reply_that_names_the_branch_beats_an_older_chapter() {
+    use vapor_proto::home::{Place, SessionState};
+    let mut pane = Pane::new(80, 24, vec![]);
+    let mut data = details();
+    data.session.place = Place::Elsewhere;
+    data.session.state = SessionState::Done;
+    data.session.turn_end = None;
+    data.session.branch = Some("fix/profile".into());
+    data.session.summary = "fix/profile".into();
+    data.chapters[0].summary = "Looking up the branch".into();
+    data.answered = true;
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    assert!(
+        text.contains("fix/profile") && !text.contains("Looking up"),
+        "{text}"
+    );
+}
+
+// [sessions.live] [screen.widths] An image belongs to the heading alone.
+#[test]
+fn only_the_summary_has_a_kitty_mark_and_an_indexed_terminal_keeps_its_letters() {
+    use crate::theme::{Colors, Rgb};
+    for cols in [40, 60, 80] {
+        let mut pane = Pane::new(cols, 24, vec![]);
+        let mut data = details();
+        data.session.client = Client::Codex;
+        data.session.repository = Some("sample".into());
+        data.session.summary = "Read **two** reports.".into();
+        pane.below.details(Some(data), pane.ms);
+        for (ink, paper) in [(16, 252), (238, 18)] {
+            let colors = Colors {
+                ink: Rgb([ink; 3]),
+                paper: Rgb([paper; 3]),
+            };
+            pane.below.terminal(Some(colors), Some(1234));
+            let (rows, icon) = pane.below.render();
+            assert_eq!(icon, Some(1234));
+            assert!(rows[0].contains("48;2;") && rows[0].contains("sample"));
+            assert!(rows[0].contains("\x1b_Ga=t,i=1234,") && rows[0].contains("q=2"));
+            let mut wall = pictures::tests::Wall::default();
+            wall.play(&rows[0]);
+            assert_eq!(wall.sent, 1);
+            let (x, y, _) = pane.below.mark().unwrap();
+            assert_eq!(wall.places(), [(x, y, 2)]);
+            assert!(rows[0].contains("C=1") && !rows[0].contains("Cdx"));
+            assert!(rows[1].contains("two") && !rows[1].contains("\x1b_G"));
+            pane.below.shown(pane.ms);
+            pane.types(F6);
+            assert_eq!(pane.below.render().1, None);
+            pane.types(ESC);
+        }
+        for depth in [Depth::Few, Depth::None] {
+            pane.below.theme.depth = depth;
+            pane.below.terminal(None, Some(1234));
+            assert_eq!(pane.below.render().1, None);
+            assert!(pane.text().contains("Cdx"));
+            assert!(!pane.below.print()[0].contains("\x1b_G"));
+        }
+    }
+}
+
+// [sessions.live] [screen.widths]
+#[test]
+fn the_strip_shares_home_badges_and_saves_the_model_for_details() {
+    for cols in [40, 60, 80, 160] {
+        let mut data = details();
+        data.session.title = "Prepare a release with a title too long for a phone".into();
+        data.session.repository = Some("sample".into());
+        data.session.branch = Some("main".into());
+        data.session.client = Client::Codex;
+        data.session.family = None;
+        data.session.state = vapor_proto::home::SessionState::Working;
+        data.session.launch = Some(vapor_proto::dispatch::Launched {
+            client: Client::Codex,
+            model: "release-candidate".into(),
+            effort: None,
+            changed: false,
+        });
+        let mut pane = Pane::new(cols, 24, vec![]);
+        pane.below.details(Some(data.clone()), pane.ms);
+        pane.below.shown(pane.ms);
+        let text = pane.text();
+        for words in ["Prepare", "sample", "Cdx", "F6", "Prepared the checklist"] {
+            assert!(text.contains(words), "{cols} {words} {text}");
+        }
+        assert!(!text.contains("release-candidate"), "{text}");
+        pane.wait();
+        assert!(pane.click("sample").is_none());
+        assert!(pane.below.panel.open);
+        assert!(pane.types(ESC).is_empty());
+        data.session.summary.clear();
+        data.chapters.clear();
+        data.live = vec![vapor_proto::home::Live::Doing("Running tests".into())];
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(pane.text().contains("Running tests"));
+        data.live.clear();
+        pane.below.details(Some(data), pane.ms);
+        assert!(
+            !pane.text().lines().any(|l| l.trim() == "main"),
+            "{}",
+            pane.text()
+        );
+    }
+}
+
+// [sessions.live] Show the same watch and background count as the Home tile.
+// Neither a watch nor its tap displaces or answers the question below it.
+#[test]
+fn a_tall_pane_keeps_the_summary_beside_live_work() {
+    use vapor_proto::home::{Live, PullState, SessionState};
+    let mut pane = Pane::new(100, 32, vec![]);
+    let mut data = details();
+    data.session.state = SessionState::Working;
+    data.live = vec![
+        Live::Pull {
+            repo: None,
+            number: 42,
+            state: PullState::Checking,
+            passed: 2,
+            checks: 5,
+        },
+        Live::Doing("Running tests".into()),
+        Live::Beside(3),
+    ];
+    pane.below.details(Some(data), pane.ms);
+    pane.below.shown(pane.ms);
+    let text = pane.text();
+    assert_eq!(pane.stands(), (false, 3));
+    for words in [
+        "Prepared the checklist",
+        "PR #42",
+        "2/5",
+        "Running tests",
+        "3 in the background",
+    ] {
+        assert!(text.contains(words), "{words} missing from {text}");
+    }
+    pane.wait();
+    assert!(pane.click("Running tests").is_none());
+    assert!(pane.below.panel.open);
+    pane.set(vec![permission()]);
+    assert!(pane.types("\r").is_empty());
 }
 
 // [sessions.live]
@@ -830,6 +1076,10 @@ fn summaries_wrap_and_cannot_send_terminal_commands() {
     p.below.shown(p.ms);
     let preview = p.text();
     assert!(preview.contains(&data.session.title), "{preview}");
+    assert!(
+        preview.contains("Working") && preview.contains("F6"),
+        "{preview}"
+    );
     assert!(preview.contains("final note"), "{preview}");
     assert_eq!(p.stands(), (false, 3));
     for key in [F6, ESC] {

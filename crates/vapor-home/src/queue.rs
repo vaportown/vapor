@@ -5,19 +5,18 @@
 //! ones after it have a row each, and the heading has the count of them all. A wide pane has all
 //! of a request in the preview.
 //!
-//! Only Enter and a tap answer, and only what this screen shows. A request that is too long to
-//! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
-//! page by page. The answers stay above the request and count once every row was in view.
+//! Only Enter and a tap answer. Long requests scroll above their answers, or stand beside
+//! them in the preview. The larger reader and the list count the same lines at the same width.
 
 pub mod below;
 
-use crate::controls::{ChoiceRows, PageFocus, page_key};
+use crate::controls::{ChoiceRows, PageFocus, Pages, page_key};
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Join, Key, Line, Part, Piece,
-    Stick, Tap, Then, Tone, Which, age, flow, wrap,
+    ScrollBy, Stick, Tap, Then, Tone, Which, age, flow, wrap,
 };
 use crate::voice::{State, Voice};
 use crate::{markdown, tiles};
@@ -32,7 +31,7 @@ use vapor_proto::home::{
 
 /// The daemon's name for an answer in the person's own words.
 const OTHER: &str = "other";
-/// A request with more rows than this opens its answers in the reader.
+/// Short requests get these rows even before the screen shares out its spare space.
 const SHORT: usize = 6;
 /// Where a side preview shows the rest, keep these rows and a count.
 const START: usize = 2;
@@ -90,8 +89,10 @@ pub struct Queue {
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself.
     page: Option<PageFocus>,
-    /// The rows of a request that were in view while the person read it by itself. Another
-    /// version of it has other words, and another width has other rows.
+    /// The first visible line in the list, for this version and wrap width.
+    scroll: Option<(String, usize)>,
+    /// The rows of a request that were in view. Another version of it has other words,
+    /// and another width has other rows.
     read: HashMap<String, HashSet<usize>>,
     /// What is typed goes to the answer.
     writing: bool,
@@ -272,15 +273,14 @@ impl Left {
 enum Choice {
     /// Reads the request by itself. It has so many rows.
     ShowAll(usize),
-    /// All the text fits, but answering takes a separate action.
-    ShowActions,
-    /// The same below a session.
+    /// The question fits below a session, but its answers need more room.
+    #[serde(alias = "ShowActions")]
     ShowAnswers,
     /// The answer at this place.
     Answer(usize),
     /// An answer in their own words.
     Write,
-    /// Sends the ticked answers.
+    /// Sends the ticked answers or the draft next to Other.
     Send,
     Later,
     Open,
@@ -301,8 +301,10 @@ struct Shown<'a> {
     title_rows: usize,
     /// The rows of the request, and under them what its client says about it.
     text: Vec<Line>,
-    /// Only the first rows of it stand here.
-    cut: bool,
+    /// The preview beside the queue shows the full request.
+    beside: bool,
+    /// The part of the request that scrolls between the title and the actions in Home.
+    inline: Option<Pages>,
     choices: Vec<Choice>,
     /// A client is redrawing the form or confirming a selection.
     pending: bool,
@@ -316,13 +318,11 @@ impl Shown<'_> {
         self.on.map(|on| self.choices[on])
     }
 
-    /// Its rows in the queue, without what the person types.
-    fn height(&self, home: &Home, cx: &Cx) -> usize {
-        let text = self.text.len();
-        let text = if self.cut { text.min(START + 1) } else { text };
-        let answers = pills(self.need, &self.choices, None, &[], cx).len();
+    /// Space left for the request after its title, explanation, and buttons.
+    fn room(&self, choices: &[Choice], home: &Home, cx: &Cx) -> usize {
+        let answers = pills(self.need, choices, None, &[], cx).len();
         let title = open_title(self.need, home, cx, self.title_rows).len();
-        title + held(self.need, cx).len() + text + answers
+        usize::from(cx.rows).saturating_sub(title + held(self.need, cx).len() + answers)
     }
 }
 
@@ -453,7 +453,7 @@ fn changed(line: &str) -> Tone {
     }
 }
 
-/// What the person can do. A request with too many rows for its place is read first.
+/// Only the compact strip below a session can substitute a button for the answers.
 fn choices(need: &Need, long: Option<usize>, home: &Home, cx: &Cx) -> Vec<Choice> {
     let opens = need.session.is_some()
         || need
@@ -545,7 +545,6 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
             return format!("{tick}{}", words(need, n));
         }
         Choice::ShowAll(rows) => return format!("Show all ({})", line_count(rows)),
-        Choice::ShowActions => "Show actions",
         Choice::ShowAnswers if need.reply == Reply::Text => "Answer",
         Choice::ShowAnswers => "Show answers",
         Choice::Write => "Other…",
@@ -559,13 +558,19 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
 }
 
 fn pill(choice: Choice, need: &Need, words: &str, on: bool) -> Piece {
-    let tone = if on { Tone::On } else { Tone::Dim };
+    // A request may have no default. Keep the answers distinct from secondary actions.
+    let tone = match choice {
+        _ if on => Tone::On,
+        Choice::Answer(_) | Choice::Write | Choice::Send => Tone::Title,
+        _ => Tone::Dim,
+    };
     Piece::tap(tone, format!(" {words} "), target(choice, need))
 }
 
 /// A phone has blank rows for a thumb. A column of a wide pane can be as narrow.
 fn thumbs(cx: &Cx) -> bool {
-    cx.narrow() && cx.room.is_none()
+    // Leave room for the editor before padding the answers on a phone.
+    cx.narrow() && cx.room.is_none() && cx.rows >= LOW + WRITTEN
 }
 
 /// The cells under a title.
@@ -1351,8 +1356,23 @@ impl Queue {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn inline_rows(&self) -> usize {
+    fn below_rows(&self) -> usize {
         START + 1 + self.spare
+    }
+
+    fn inline_page(&self, need: &Need, cx: &Cx, total: usize, room: usize) -> Option<Pages> {
+        let room = room.min(SHORT + self.spare);
+        if total <= room {
+            return None;
+        }
+        // A single row of controls replaces the last line only when the text overflows.
+        let visible = room.saturating_sub(1).max(1);
+        let first = self
+            .scroll
+            .as_ref()
+            .filter(|(name, _)| *name == rows(need, cx))
+            .map_or(0, |(_, at)| *at);
+        Pages::new(total, visible, first)
     }
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
@@ -1368,7 +1388,8 @@ impl Queue {
             need,
             title_rows: if self.below { 1 } else { 2 },
             text,
-            cut: false,
+            beside: false,
+            inline: None,
             choices: choices(need, None, home, cx),
             pending: self.is_sent(need, Action::Control, cx)
                 || (self.is_at(need) && self.redrawing(cx))
@@ -1376,26 +1397,40 @@ impl Queue {
                     && matches!(&need.reply, Reply::One { answers } if answers.is_empty())),
             on: None,
         };
+        // Keep Other as the way back into the editor. A second tap on
+        // that same button must never submit the draft.
+        if !self.below
+            && matches!(need.reply, Reply::One { .. })
+            && !self.hears(need)
+            && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
+            && self
+                .written
+                .get(&version(need))
+                .is_some_and(|field| !field.text().trim().is_empty())
+        {
+            shown.choices.insert(i + 1, Choice::Send);
+        }
+        let mut needs_choice = need.care || need.unchecked;
         if self.page.is_none() {
             let long = shown.text.len();
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
-                shown.cut = true;
-            } else if long > SHORT && !self.below || shown.height(home, cx) > cx.rows.into() {
-                shown.cut = long > self.inline_rows() || self.spare == 0 && !self.below;
-                shown.choices = choices(need, Some(long), home, cx);
-                if !shown.cut {
-                    // More room must never turn Enter on a report into Archive.
-                    shown.choices[0] = if self.below {
-                        Choice::ShowAnswers
-                    } else {
-                        Choice::ShowActions
-                    };
+                shown.beside = true;
+            } else {
+                let room = shown.room(&shown.choices, home, cx);
+                if self.below && long > room {
+                    shown.choices = choices(need, Some(long), home, cx);
+                    if long <= self.below_rows() {
+                        shown.choices[0] = Choice::ShowAnswers;
+                    }
+                } else if !self.below && (long > SHORT || long > room) {
+                    // Showing a long report's actions must not make Enter archive it.
+                    needs_choice = true;
+                    shown.inline = self.inline_page(need, cx, long, room);
                 }
             }
         }
-        let free =
-            !need.care && !need.unchecked && !self.neutral.as_ref().is_some_and(|v| is(need, v));
+        let free = !needs_choice && !self.neutral.as_ref().is_some_and(|v| is(need, v));
         let first = (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
         // Another width can offer other choices, and then the same place is another answer.
         let mut places = shown.choices.iter();
@@ -1539,11 +1574,22 @@ impl Queue {
         now.is_some_and(|now| now.state == State::Asking)
     }
 
-    /// The first row that was never in view, while the person reads a request by itself.
+    /// Both readers require the person to have seen each line before they can answer.
     fn unread(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
-        self.page?;
+        if self.page.is_none() && shown.inline.is_none() {
+            return None;
+        }
         let read = self.read.get(&rows(shown.need, cx));
         (0..shown.text.len()).find(|row| read.is_none_or(|read| !read.contains(row)))
+    }
+
+    fn review(&mut self, shown: &Shown<'_>, cx: &Cx, row: usize) -> Did {
+        if shown.inline.is_some() {
+            self.scroll = Some((rows(shown.need, cx), row));
+        } else {
+            self.page = Some(PageFocus::Row(row, cx.width));
+        }
+        Did::And(Then::Say("Read these rows first.".into()))
     }
 
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
@@ -1558,9 +1604,13 @@ impl Queue {
             return Did::Done;
         }
         if let Some(row) = self.unread(shown, cx) {
-            self.page = Some(PageFocus::Row(row, cx.width));
-            return Did::And(Then::Say("Read these rows first.".into()));
+            return self.review(shown, cx, row);
         }
+        self.send_reviewed(shown, given, home, cx)
+    }
+
+    fn send_reviewed(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
+        let need = shown.need;
         let action = match &given {
             Given::One(id) => answers(need)
                 .iter()
@@ -1640,7 +1690,22 @@ impl Queue {
         })
     }
 
+    /// Enter can open a larger view until someone chooses an answer or starts typing.
+    fn enter_reads(&self, shown: &Shown<'_>) -> bool {
+        shown.inline.is_some()
+            && (shown.choice().is_none()
+                || shown.need.reply == Reply::Text
+                    && self.edits(shown)
+                    && self
+                        .written
+                        .get(&version(shown.need))
+                        .is_none_or(Field::is_empty))
+    }
+
     fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
+        if self.enter_reads(shown) {
+            return self.perform(Choice::ShowAll(shown.text.len()), shown, home, cx);
+        }
         let Some(choice) = shown.choice() else {
             if shown.pending {
                 return Did::Done;
@@ -1653,24 +1718,16 @@ impl Queue {
     fn perform(&mut self, choice: Choice, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
         let need = shown.need;
         match choice {
-            Choice::ShowAll(_) | Choice::ShowActions | Choice::ShowAnswers => {
-                let all = Shown {
-                    need,
-                    title_rows: shown.title_rows,
-                    text: shown.text.clone(),
-                    cut: false,
-                    choices: choices(need, None, home, cx),
-                    pending: shown.pending,
-                    on: None,
-                };
-                let fits = all.height(home, cx) <= usize::from(cx.rows);
+            Choice::ShowAll(_) | Choice::ShowAnswers => {
+                let all = choices(need, None, home, cx);
+                let fits = shown.text.len() <= shown.room(&all, home, cx);
                 self.page = Some(if fits {
                     PageFocus::Above {
                         row: 0,
                         width: cx.width,
                     }
                 } else {
-                    PageFocus::Row(0, cx.width)
+                    PageFocus::Row(shown.inline.map_or(0, |page| page.range().start), cx.width)
                 });
                 // Someone who has words in the field comes back to them.
                 self.on = self.writing.then_some(Choice::Write);
@@ -1689,6 +1746,12 @@ impl Queue {
             }
             Choice::Write if !self.writing => self.writing = true,
             Choice::Write => return self.write(shown, false, home, cx),
+            Choice::Send if matches!(need.reply, Reply::One { .. }) => {
+                // If the question needs more reading, leave the draft editable.
+                self.on = Some(Choice::Write);
+                self.writing = true;
+                return self.write(shown, false, home, cx);
+            }
             Choice::Send => return self.write(shown, true, home, cx),
             Choice::Later => return Did::And(self.put_off(need, home, cx)),
             Choice::Read => {
@@ -1817,6 +1880,7 @@ impl Queue {
             (lines[0].cursor, lines[0].marked) = (writes.then_some(0), writes);
             lines.splice(1..1, note);
         } else if takes && (text || writes || !field.is_empty()) {
+            let blank = thumbs(cx).then(Line::blank);
             let cx = Cx {
                 rows: WRITTEN,
                 focused: writes,
@@ -1837,7 +1901,6 @@ impl Queue {
                     tap.0 = format!("{} {}", tap.0, key(need));
                 }
             }
-            let blank = thumbs(&cx).then(Line::blank);
             let at = if text { 0 } else { lines.len() };
             lines.splice(at..at, blank.into_iter().chain(field).chain(note));
         }
@@ -1855,33 +1918,47 @@ impl Queue {
         lines[0].marked = here;
         lines.extend(held(need, cx));
         let all = shown.text.len();
-        let alone = matches!(shown.choices[0], Choice::ShowAll(_));
         let mut answers = self.answers(shown, &key(need), here, cx);
-        // A session has no preview column. Use the space above Show all
-        // for the request, right up to the last row that fits.
-        let mut inline = self.inline_rows();
-        if self.below {
-            inline = inline.max(usize::from(cx.rows).saturating_sub(lines.len() + answers.len()));
-        }
-        let shows = match (shown.cut, alone) {
-            (false, _) => all,
-            (true, true) => all.min(inline),
-            (true, false) => START,
-        };
-        let mut text = shown.text[..shows].to_vec();
-        if shown.cut && !alone {
-            // They are in the preview.
-            let more = format!("{} more lines", all - shows);
+        let mut text = if shown.beside {
+            let mut text = shown.text[..START].to_vec();
+            let more = format!("{} more lines", all - START);
             text.push(Line {
                 more: true,
                 ..row(need, Piece::new(Tone::Dim, more))
             });
-        }
-        // A short question stands on the row of its answers. A request never does, because it
-        // has to stand out.
+            text
+        } else if matches!(shown.choices[0], Choice::ShowAll(_)) {
+            // Use the space above Show all below a live session.
+            let free = usize::from(cx.rows).saturating_sub(lines.len() + answers.len());
+            shown.text[..all.min(free.max(self.below_rows()))].to_vec()
+        } else if self.below || all < 2 || suspended_form(need) {
+            shown.text.clone()
+        } else {
+            // Opening Other can take a row from a question that fit. Keep
+            // credit for every line seen before scrolling became necessary.
+            let range = shown.inline.map_or(0..all, Pages::range);
+            let mut text = shown.text[range.clone()].to_vec();
+            let name = rows(need, cx);
+            for (line, index) in text.iter_mut().zip(range) {
+                line.review = Some(format!("{name}/{index}"));
+            }
+            if let Some(mut controls) = shown.inline.and_then(|page| page.controls(cx.width)) {
+                controls.key = key(need);
+                controls.indent = INDENT;
+                controls.tap = Some(item(need));
+                text.push(controls);
+            }
+            text
+        };
+        // Keep permissions separate. Typing an Other answer can add Send,
+        // so its buttons must not change the question's review time.
+        let adds_send = !self.below
+            && matches!(need.reply, Reply::One { .. })
+            && shown.choices.contains(&Choice::Write);
         if let [text] = &mut *text
             && need.kind != NeedKind::Permission
             && need.reply != Reply::Text
+            && !adds_send
             && pills(need, &shown.choices, None, self.ticks(need), cx).len() == 1
         {
             let words = text.left.iter().chain(&answers[0].left);
@@ -2046,11 +2123,29 @@ impl Part for Queue {
         }
         let answer = answers(need).get(index)?.id.clone();
         let shown = self.shown(need, home, cx);
-        Some(self.send(&shown, Given::One(answer), home, cx))
+        // Confirm requires the whole question and selected answer to have been
+        // visible in the native window. The terminal behind it can have zero rows.
+        Some(self.send_reviewed(&shown, Given::One(answer), home, cx))
     }
 
     fn set_spare_rows(&mut self, rows: usize) {
         self.spare = rows;
+    }
+
+    fn scroll_request(&mut self, name: &str, by: ScrollBy, home: &Home, cx: &Cx) -> bool {
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let Some(need) = items.get(self.current(&items)) else {
+            return false;
+        };
+        if key(need) != name {
+            return false;
+        }
+        let Some(page) = self.shown(need, home, cx).inline else {
+            return false;
+        };
+        self.scroll = Some((rows(need, cx), page.destination(by)));
+        true
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -2230,7 +2325,6 @@ impl Part for Queue {
         }
         let (does, enter) = match shown.choice() {
             Some(Choice::ShowAll(rows)) => (line_count(rows), "↵ show all"),
-            Some(Choice::ShowActions) => (line_count(all), "↵ show actions"),
             Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
             Some(Choice::Answer(_)) if self.is_sent(need, Action::Control, cx) => {
                 (WAITING.into(), self.first(&shown, cx).0)
@@ -2252,8 +2346,12 @@ impl Part for Queue {
                 };
                 (does, enter)
             }
+            Some(Choice::Write) if self.enter_reads(&shown) => (line_count(all), "↵ read"),
             Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
             Some(Choice::Write) => ("Your own words".into(), "↵ write"),
+            Some(Choice::Send) if matches!(need.reply, Reply::One { .. }) => {
+                ("Your own words".into(), "↵ send")
+            }
             Some(Choice::Send) => {
                 let ticked = self.ticks(need).iter().map(|n| words(need, *n));
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
@@ -2265,7 +2363,9 @@ impl Part for Queue {
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
+            None if shown.pending && shown.inline.is_some() => (WAITING.into(), "↵ read"),
             None if shown.pending => (WAITING.into(), self.first(&shown, cx).0),
+            None if shown.inline.is_some() => (line_count(all), "↵ read"),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);
@@ -2284,11 +2384,7 @@ impl Part for Queue {
                     enter: send,
                 };
                 let sends = self.voice.sends() || self.is_on_words(&shown, cx);
-                let does = match shown.choice() {
-                    _ if sends => "send",
-                    Some(Choice::ShowActions) => "show actions",
-                    _ => "show all",
-                };
+                let does = if sends { "send" } else { "read" };
                 self.voice.keys(&now, "↵", does, taps)
             }
             None if self.writing && self.voice.hears() => {
@@ -2297,6 +2393,9 @@ impl Part for Queue {
                     .into_iter()
                     .chain(enter.split(" · ").map(dim))
                     .collect()
+            }
+            None if shown.choice().is_none() && shown.inline.is_some() => {
+                vec![dim(self.first(&shown, cx).0).or(1, "←→"), dim(enter)]
             }
             None => enter.split(" · ").map(dim).collect(),
         };
@@ -2428,6 +2527,19 @@ impl Part for Queue {
         }
         self.unheard = None;
         self.voice.clear_microphone_denied();
+        let shown = self.shown(need, home, cx);
+        if let Some(page) = shown.inline
+            && key == Key::plain(key.code)
+            && matches!(key.code, Code::PageUp | Code::PageDown)
+        {
+            let by = if key.code == Code::PageDown {
+                ScrollBy::Next
+            } else {
+                ScrollBy::Prev
+            };
+            self.scroll = Some((rows(need, cx), page.destination(by)));
+            return Did::Done;
+        }
         let sends = self.hears(need) && self.voice.sends();
         if self.hears(need) {
             // After Enter only the last words are missing, so a letter isn't one of them.
@@ -2437,11 +2549,18 @@ impl Part for Queue {
             let moves = sends && matches!(key.code, Code::Up | Code::Down);
             // The last words can be on their way while another answer has the highlight, or only
             // the start of the request fits by now.
-            let shown = self.shown(need, home, cx);
-            let other = key == Key::plain(Code::Enter)
-                && !sends
-                && !self.asks()
-                && !self.is_on_words(&shown, cx);
+            let enter = key == Key::plain(Code::Enter) && !sends && !self.asks();
+            let other = enter && !self.is_on_words(&shown, cx);
+            // A deferred send must pass the same review as a typed answer before
+            // it can wait for the final words. The pane may grow in the meantime.
+            if enter
+                && !other
+                && shown.inline.is_some()
+                && let Some(row) = self.unread(&shown, cx)
+            {
+                self.stop();
+                return self.review(&shown, cx, row);
+            }
             if other {
                 self.stop();
             }
@@ -2453,7 +2572,6 @@ impl Part for Queue {
                 return Did::Done;
             }
         }
-        let shown = self.shown(need, home, cx);
         let chooses = self.can_choose(&shown, cx);
         if chooses && shown.choice() == Some(Choice::Write) && !sends {
             // Someone who moved to "Other…" and types means the answer, and so does a voice.
@@ -2601,7 +2719,7 @@ impl Part for Queue {
             }
             self.page = self.page.map(|page| page.above(cx.width));
             self.on = Some(shown.choices[on]);
-            // A tap opens the field, and only Enter sends what is in it.
+            // A tap on the field edits it. Enter or Send submits the draft.
             self.writing = shown.choices[on] == Choice::Write;
             if self.writing {
                 return Did::Done;
@@ -2871,8 +2989,9 @@ impl Part for Queue {
             let width = rows.strip_prefix(&key(need));
             width.is_some_and(|width| width.starts_with(' '))
         };
-        self.read
-            .retain(|rows, _| needs.iter().any(|n| is_of(n, rows)));
+        let current = |rows: &str| needs.iter().any(|need| is_of(need, rows));
+        self.read.retain(|rows, _| current(rows));
+        self.scroll = self.scroll.take().filter(|(rows, _)| current(rows));
         let cx = &under(cx);
         let items = self.items(home, cx);
         let selected = self

@@ -168,6 +168,7 @@ impl<W: Write> Docked<W> {
     fn lay_out(&mut self, whole: TermSize, below: u16) {
         let size = (whole.rows, whole.cols);
         let Card { lines, keys, .. } = &self.card;
+        self.dock.icon(self.card.icon);
         self.dock.keep(size, below, lines, *keys, &mut self.bytes);
         self.laid = Some((whole, lines.len()));
         self.drawn = self.card.version;
@@ -179,6 +180,7 @@ impl<W: Write> Docked<W> {
         if let Some((whole, _)) = self.laid.take() {
             let size = self.other.unwrap_or(whole);
             self.clear(0);
+            self.dock.icon(None);
             self.dock
                 .keep((size.rows, size.cols), 0, &[], false, &mut self.bytes);
         }
@@ -204,6 +206,9 @@ impl<W: Write> Docked<W> {
             && (lines == rows || self.is_late(now))
         {
             let Card { lines, keys, .. } = &self.card;
+            // The dock clips extra rows from the top, where the icon lives.
+            self.dock
+                .icon(self.card.icon.filter(|_| lines.len() <= rows));
             self.dock.draw(lines, *keys, &mut self.bytes);
             self.drawn = self.card.version;
         }
@@ -248,7 +253,13 @@ impl<W: Write> Docked<W> {
             host_tty::takes(taken);
         }
         self.unflushed = true;
+        if let Some(id) = self.dock.shown_icon() {
+            host_tty::icon(id);
+        }
         self.host.write_all(&self.bytes)?;
+        if self.dock.shown_icon().is_none() {
+            host_tty::icon(0);
+        }
         if taken.is_none() && self.taken.is_some() {
             host_tty::takes(None);
         }

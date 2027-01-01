@@ -123,21 +123,20 @@ def two_screens(home):
 
 @journey("queue.show-all", limit=120, classic=True)
 def long_command(home):
-    """A command that doesn't fit counts only after all of it was on the screen."""
+    """Read eight commands and answer with one tap."""
     home.login("claude")
     home.approvals("off")
     home.begin()
     rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 9))
     home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
-    me.size(80, 30)  # From 92 columns on, the preview shows all of it at once.
-    home.start_session("Clean the parts", "opus")
-    me.sees("Show all")
-    me.picture("cut")
-    if "Allow once" in me.text():
-        raise Miss("it offers Allow once before the whole command was on the screen")
-    me.tap("Show all")
-    me.sees("rm -f build/part-08.o")
+    me.size(80, 40)
+    # Give the classic client the window size before checking what Home can offer.
+    in_a_session(home, "Clean the parts")
+    home.front("Bash command", "part-08.o", "Do you want to proceed?")
+    me.act("returns to Needs you")
+    me.sees("rm -f build/part-01.o", "rm -f build/part-08.o", "Allow once")
+    me.misses("Show actions", "Show all")
     me.picture("whole")
     me.tap("Allow once")
     until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
@@ -154,17 +153,16 @@ def longer_than_its_pane(home):
     home.begin()
     home.plan(**{"Clean the parts": [["run", PARTS, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
-    home.start_session("Clean the parts", "opus")
-    me.sees("Show all")
+    in_a_session(home, "Clean the parts")
+    home.front("part-80.o", "Do you want to proceed?")
+    me.act("returns to Needs you")
+    me.sees("rm -f build/part-01.o", "Next", "Allow once")
     me.picture("cut")
-    home.check("Allow once" not in me.text(), "it offers Allow once before the whole command was on the screen")
-    me.tap("Show all")
-    me.sees("Review all 81 lines", "rm -f build/part-01.o")
-    # The answers stand above the first page, but none counts before the last page was on the screen.
     me.tap("Allow once")
     me.sees("Read these rows first.")
+    home.check(not answers(home), "the client received an answer before review")
     while "81/81" not in (page := me.text()):
-        me.key("down")
+        me.tap("Next")
         until(lambda: me.text() != page, "the next page doesn't come")
     me.sees("rm -f build/part-80.o", "Allow once")
     me.picture("whole")

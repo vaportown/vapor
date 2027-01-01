@@ -222,7 +222,7 @@ Give a command that commits the person to nothing first, such as `vapor land --n
 
 ## Land a change
 
-Unless the requester limits publication or merging, an implementation includes a pull request and landing.
+For an implementation request here, follow the steps below without asking the person to choose between local work, a draft, and a merge. The request covers pushing a topic branch and opening a draft pull request in the public `vaportown/vapor` repository. Merge to `main` only after independent review of the current commit and passing checks. Honor a narrower request or saved stopping point. Check permission separately for other destinations, releases, and deployments.
 
 1. Push a topic branch and open a draft pull request against `main`. Share its link, checks, and any gaps.
 2. Have another agent review the pushed commit. Fix blockers on the same branch and get the new commit reviewed.

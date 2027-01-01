@@ -373,7 +373,8 @@ pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
 pub(crate) use antigravity::{
-    agy_agent, agy_has_tool_calls, agy_news, agy_step_text, agy_written, asked as antigravity_asked,
+    agy_agent, agy_has_tool_calls, agy_news, agy_step_text, agy_written,
+    asked as antigravity_asked, finished as agy_finished,
 };
 pub use claude::claude_completed_turn;
 pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};

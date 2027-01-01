@@ -2176,8 +2176,11 @@ pub use vapor_proto::selection_effects::{PREFIX as INBOX_PREFIX, inbox_line_with
 const INBOX_ENTER_ATTEMPTS: u32 = 3;
 /// How many message ids are remembered, so one offered again is not typed again.
 const INBOX_REMEMBERED: usize = 256;
-/// How many of them go along to a newer Vapor. The daemon hands out one message at a time.
-const INBOX_HANDED: usize = 16;
+/// A single offer can represent a whole backlog. The next wrapper must
+/// know the outcome of every member if the daemon retries them separately.
+const INBOX_HANDED: usize = vapor_proto::MAX_PEER_BACKLOG;
+const _: () =
+    assert!(vapor_proto::MAX_PEER_BATCH <= INBOX_HANDED && INBOX_HANDED <= INBOX_REMEMBERED);
 /// Outcome of a message with nothing in it to type.
 pub const INBOX_EMPTY: &str = "empty";
 /// Outcome of a message whose bytes the client's terminal refused.
@@ -2588,7 +2591,12 @@ impl Inbox {
         if ids.is_empty() {
             return !message.read_batch;
         }
-        if ids.len() >= vapor_proto::MAX_PEER_BATCH
+        let limit = if message.read_batch {
+            vapor_proto::MAX_PEER_BACKLOG
+        } else {
+            vapor_proto::MAX_PEER_BATCH
+        };
+        if ids.len() >= limit
             || !vapor_proto::valid_peer_message_id(&message.id)
             || message.from_session.as_deref().is_none_or(str::is_empty)
             || message.offered_before
@@ -7298,10 +7306,15 @@ mod tests {
         let mut inbox = Inbox::new(Pace::default());
         let mut batch = peer_batch();
         batch.read_batch = true;
+        for n in 4..=vapor_proto::MAX_PEER_BACKLOG {
+            batch.peer_ids.push(format!("msg/m/{n}"));
+        }
         inbox.offer(batch.clone());
         inbox.settle(batch.id.clone(), InboxSettle::SENT);
         let mut after = Inbox::new(Pace::default());
-        after.goes_on(Some(&inbox.outcomes()));
+        let outcomes = inbox.outcomes();
+        assert_eq!(outcomes.len(), vapor_proto::MAX_PEER_BACKLOG);
+        after.goes_on(Some(&outcomes));
         for id in std::iter::once(&batch.id).chain(&batch.peer_ids) {
             after.offer(message(id, "Again."));
             assert_eq!(
@@ -7325,6 +7338,12 @@ mod tests {
             |m| m.peer_ids[1] = m.id.clone(),
             |m| m.peer_ids[1] = m.peer_ids[0].clone(),
             |m| m.peer_ids[1] = "msg/held/4".into(),
+            |m| {
+                m.read_batch = true;
+                m.peer_ids = (0..vapor_proto::MAX_PEER_BACKLOG)
+                    .map(|n| format!("msg/d/{n}"))
+                    .collect()
+            },
             |m| {
                 m.peer_ids = (0..vapor_proto::MAX_PEER_BATCH)
                     .map(|n| format!("msg/d/{n}"))

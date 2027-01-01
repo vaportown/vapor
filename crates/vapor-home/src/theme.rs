@@ -455,7 +455,7 @@ impl Paper {
                 11..=49 => 3,
                 _ => 2,
             }),
-            (Tone::Project(n), Some(i)) => {
+            (Tone::Project(n), inks) if self.depth == Depth::Full => {
                 // Reserve the status colors for the signs. Give the label its
                 // own background even on the highlighted row.
                 let colors = [
@@ -469,15 +469,24 @@ impl Paper {
                     Rgb([88, 194, 166]),
                 ];
                 let tint = colors[usize::from(n) % colors.len()];
-                let paper = i.colors.paper.toward(tint, 0.14);
-                let badge = Colors { paper, ..i.colors };
+                // A wrapped client may never request the terminal's colors.
+                // The badge supplies both its own foreground and background.
+                let colors = inks.map_or(
+                    Colors {
+                        ink: Rgb([238; 3]),
+                        paper: Rgb([20; 3]),
+                    },
+                    |i| i.colors,
+                );
+                let paper = colors.paper.toward(tint, 0.14);
+                let badge = Colors { paper, ..colors };
                 Look {
                     ink: Some(Paint::Rgb(badge.apart(tint, READABLE))),
                     paper: Some(Paint::Rgb(paper)),
                     ..plain
                 }
             }
-            (Tone::Project(n), None) => own([4, 5, 6][usize::from(n) % 3]),
+            (Tone::Project(n), _) => own([4, 5, 6][usize::from(n) % 3]),
             (Tone::Match, _) => Look {
                 bold: true,
                 ..plain

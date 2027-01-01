@@ -209,6 +209,10 @@ pub struct MessageStatus {
 
 pub const MAX_PEER_BATCH: usize = 6;
 
+/// A backlog uses a short notice, never a longer line in the editor.
+/// Keep this below the number of IDs a wrapper remembers across updates.
+pub const MAX_PEER_BACKLOG: usize = 32;
+
 /// A reply address can appear in a command the recipient copies.
 pub fn valid_correlation_id(raw: &str) -> bool {
     !raw.is_empty()

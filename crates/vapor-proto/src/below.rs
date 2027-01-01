@@ -54,6 +54,10 @@ pub struct Pane {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Details {
     pub session: Session,
+    /// The open prompt has a saved final answer. This says nothing about
+    /// closing its pane, which requires a separate review and receipt.
+    #[serde(default)]
+    pub answered: bool,
     /// The short label from Usage. The login's address and ID stay on Home.
     pub login_code: String,
     /// Activity on this login, when the daemon can count it.

@@ -163,7 +163,7 @@ fn preference_report(
         });
         if preference != "local" {
             report.push_str(
-                " If standing permission covers this step, proceed without asking again.",
+                " Follow standing permission from the person or project rules without asking again, even in a public repository.",
             );
         }
         report.push_str(
@@ -1137,6 +1137,11 @@ mod tests {
                 advice.contains("without asking again"),
                 setting != Some("local")
             );
+            assert_eq!(
+                advice.contains("public repository"),
+                setting != Some("local")
+            );
+            assert!(advice.contains("This lookup grants no permission"));
             assert!(!advice.contains("land --merge"));
         }
     }

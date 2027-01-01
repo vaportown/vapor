@@ -212,7 +212,7 @@ fn latest_step<'a>(
     Ok(None)
 }
 
-fn finished(step: &Value) -> bool {
+pub(crate) fn finished(step: &Value) -> bool {
     step["type"] == "PLANNER_RESPONSE"
         && step["source"] == "MODEL"
         && step["status"] == "DONE"

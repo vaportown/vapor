@@ -617,7 +617,12 @@ impl DaemonState {
         readiness: SessionDeliveryState,
         supports_btw: bool,
     ) -> io::Result<Option<InboxMessage>> {
-        self.claim_messages(wrapper_session, readiness, supports_btw, false)
+        self.claim_messages(
+            wrapper_session,
+            readiness,
+            supports_btw,
+            &InboxClaimQuery::default(),
+        )
     }
 
     fn claim_messages(
@@ -625,7 +630,7 @@ impl DaemonState {
         wrapper_session: &str,
         readiness: SessionDeliveryState,
         supports_btw: bool,
-        peer_batch: bool,
+        capabilities: &InboxClaimQuery,
     ) -> io::Result<Option<InboxMessage>> {
         // An idle wrapper types a queued line as a new turn. Leave the line
         // unclaimed while this computer disallows subscription work.
@@ -682,8 +687,12 @@ impl DaemonState {
                 }
                 let mut plan = crate::landing::plan_inbox(&deliverable, landing)?;
                 plan.drop.extend(refused);
-                if peer_batch {
-                    peers::batch(&mut plan, waiting);
+                if capabilities.peer_batch {
+                    let delayed = capabilities
+                        .peer_backlog
+                        .then(|| now.checked_sub(vapor_store::peers::DELAYED_SECS))
+                        .flatten();
+                    peers::batch(&mut plan, waiting, delayed);
                 }
                 Ok(plan)
             })
@@ -733,6 +742,9 @@ pub(crate) struct InboxClaimQuery {
     /// Remembers all companion IDs across a lost acknowledgement or update.
     #[serde(default)]
     peer_batch: bool,
+    /// The wrapper can retain a larger set of IDs for a single read notice.
+    #[serde(default)]
+    peer_backlog: bool,
     /// A wrapper that can check this session's follow-up settings at delivery.
     #[serde(default)]
     merge_summary: bool,
@@ -794,8 +806,7 @@ async fn claim(
         if !query.supports_leave && state.inbox_reserved(&session) {
             return Ok(None);
         }
-        let mut claimed =
-            state.claim_messages(&session, readiness, supports_btw, query.peer_batch)?;
+        let mut claimed = state.claim_messages(&session, readiness, supports_btw, &query)?;
         if query.merge_summary
             && readiness == SessionDeliveryState::IdlePrompt
             && let Some(message) = &mut claimed
