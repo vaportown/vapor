@@ -440,7 +440,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert [a["label"] for a in unfinished["reply"]["answers"]] == ["Phone", "Desktop", "Edit draft…"]
             edit = dict(do="read_answer", need=unfinished["id"], seen=unfinished["seen"])
             before = len(shown)
-            assert ask("POST", "/v1/home/act", edit) == dict(result="answer_draft", text="North wind")
+            assert ask("POST", "/v1/home/act", edit) == dict(result="answer_draft", text="North wind", room=[6, 190])
             # [queue.changed] A status change can reach the old grid,
             # then a clear screen, then the question at its new width.
             until("the timer", lambda: b"Working (7s)" in shown[before:])
@@ -451,6 +451,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert not (home / "erase").exists() or not (home / "erase").stat().st_size
             pending = question_item()
             assert pending and pending["seen"] == unfinished["seen"] and "North" not in str(pending)
+            # [queue.changed] A refusal before Ctrl+U must leave the same
+            # revision open so the person can correct their edit in Home.
+            for invalid in ["North  wind", "Other", "Other (write an answer)", "x" * 220, "abc " * 249 + "abcd"]:
+                refused = ask("POST", "/v1/home/act", dict(edit, do="answer", given=dict(text=invalid)))
+                assert refused["result"] == "refused" and "Open" in refused["say"], refused
+                retry = until("the original draft", lambda: (n := question_item()) and n["reply"].get("answers") and n)
+                assert retry["seen"] == unfinished["seen"], (retry["seen"], unfinished["seen"])
+                assert not (home / "erase").exists() or not (home / "erase").stat().st_size
             revised = dict(edit, do="answer", given=dict(text="South"))
             before = len(shown)
             assert ask("POST", "/v1/home/act", revised)["result"] == "done"

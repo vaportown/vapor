@@ -2362,6 +2362,8 @@ impl std::fmt::Debug for AnswerDraft {
 pub enum HomeReply {
     AnswerDraft {
         text: AnswerDraft,
+        /// Rows and columns available for the client's echo.
+        room: (usize, usize),
     },
     Input {
         offer: Box<Availability>,

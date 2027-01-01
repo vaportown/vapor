@@ -43,7 +43,11 @@ pub enum Input {
     WithOther(Vec<String>),
     /// These choices stay available while the person edits the last row.
     /// The draft itself stays in the client until the person requests it.
-    WithDraft(Vec<String>),
+    WithDraft {
+        labels: Vec<String>,
+        /// Rows and columns available for checking the pasted answer.
+        room: (usize, usize),
+    },
     Text,
     Reveal,
     Preview,
@@ -86,7 +90,12 @@ impl Form {
             && self.original.len() <= 16_384
             && valid(&self.original, true)
             && match &self.input {
-                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft(labels) => {
+                Input::WithDraft {
+                    room: (rows, cols), ..
+                } if !(1..=6).contains(rows) || !(8..=65_535).contains(cols) => false,
+                Input::Choices(labels)
+                | Input::WithOther(labels)
+                | Input::WithDraft { labels, .. } => {
                     (1..=32).contains(&labels.len())
                         && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
                 }
@@ -96,11 +105,11 @@ impl Form {
     pub fn accepts(&self, value: &Value) -> bool {
         match (&self.input, value) {
             (
-                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft(labels),
+                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. },
                 Value::Choice(i),
             ) => (1..=labels.len()).contains(i),
-            (Input::Reveal, Value::Reveal) | (Input::WithDraft(_), Value::ReadDraft) => true,
-            (Input::Text | Input::WithOther(_) | Input::WithDraft(_), Value::Text(s)) => {
+            (Input::Reveal, Value::Reveal) | (Input::WithDraft { .. }, Value::ReadDraft) => true,
+            (Input::Text | Input::WithOther(_) | Input::WithDraft { .. }, Value::Text(s)) => {
                 valid_text(s)
             }
             _ => false,
@@ -162,6 +171,28 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // [queue.unsure] A write-in has a bounded editor, separate
+    // from the numbered answers.
+    #[test]
+    fn a_draft_needs_room_to_check_its_echo() {
+        let offer = |room| Form {
+            id: 1,
+            original: "Size?".into(),
+            input: Input::WithDraft {
+                labels: vec!["Small".into()],
+                room,
+            },
+        };
+        for room in [(0, 70), (7, 70), (1, 7), (6, 65_536)] {
+            assert!(!offer(room).valid());
+        }
+        let draft = offer((6, 70));
+        assert!(draft.valid() && draft.accepts(&Value::ReadDraft));
+        assert!(draft.accepts(&Value::Choice(1)));
+        assert!(!draft.accepts(&Value::Choice(2)));
+        assert!(!draft.accepts(&Value::Text("x\ny".into())));
+    }
+
     #[test]
     fn input_is_data_for_one_field_only() {
         let form = Form {

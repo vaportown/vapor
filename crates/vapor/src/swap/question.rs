@@ -143,7 +143,10 @@ impl Questions {
                             && echo_fits(text, panel, size)
                     }) =>
                 {
-                    Input::WithDraft(labels.clone())
+                    Input::WithDraft {
+                        labels: labels.clone(),
+                        room: vapor_vt::question::echo_room(panel, size),
+                    }
                 }
                 Control::Draft { labels, .. } if can_widen_draft(panel, size) => {
                     let mut actions = labels.clone();
@@ -199,7 +202,7 @@ impl Questions {
                 form.original = queue_label(panel.pending?);
             }
         } else if hides(&form.original)
-            || matches!(&form.input, Input::Choices(labels) | Input::WithDraft(labels)
+            || matches!(&form.input, Input::Choices(labels) | Input::WithDraft { labels, .. }
                 | Input::WithOther(labels) if labels.iter().any(|s| hides(s)))
         {
             form.original = "Hidden because this question may contain a secret.".into();
@@ -211,14 +214,20 @@ impl Questions {
         form.valid().then_some(form)
     }
 
-    fn show(&mut self, link: &Link, owner: Owner, panel: Question) {
+    fn show(&mut self, link: &Link, owner: Owner, panel: Question, temporary: bool) {
         let Some(id) = self.next.checked_add(1) else {
             return;
         };
         self.next = id;
-        let Some(form) = Self::form(id, owner.size, &panel) else {
+        let Some(mut form) = Self::form(id, owner.size, &panel) else {
             return;
         };
+        // [queue.changed] A different draft can appear during expansion.
+        // Keep its named choices, but never start an edit whose only
+        // view would disappear when the temporary resize ends.
+        if temporary && let Input::WithDraft { labels, .. } = form.input {
+            form.input = Input::Choices(labels);
+        }
         if panel.freeform_editor() {
             self.freeform = Some(owner.start);
         }
@@ -337,7 +346,7 @@ impl Questions {
         let mut current = current.filter(|q| self.permits(pty.started, q));
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
-                self.show(link, owner, panel);
+                self.show(link, owner, panel, pty.looks.question());
             }
             return;
         };
@@ -375,7 +384,7 @@ impl Questions {
                     && let (Some(pane), Some(wide)) = (pane, current)
                     && wide.expands_write_in(&pane.1)
                 {
-                    self.show(link, owner, wide);
+                    self.show(link, owner, wide, false);
                     if let Some(next) = &mut self.live {
                         next.pane = Some(pane);
                     }
@@ -424,7 +433,7 @@ impl Questions {
                 }
                 self.close(link, true);
                 if reveal && let Some(next) = current {
-                    self.show(link, owner, next);
+                    self.show(link, owner, next, pty.looks.question());
                 }
             } else if live
                 .answer
@@ -450,7 +459,7 @@ impl Questions {
             if current.as_ref() != Some(pane.map_or(&live.panel, |(_, narrow)| narrow)) {
                 self.close(link, false);
                 if let Some(panel) = current {
-                    self.show(link, owner, panel);
+                    self.show(link, owner, panel, pty.looks.question());
                 }
             }
             return;
@@ -1081,6 +1090,14 @@ mod tests {
         let mut changed = expanded.clone();
         changed.body = changed.body.replace("size", "shape");
         assert!(!changed.expands_write_in(&live.panel));
+        let link = Link::default();
+        let mut questions = Questions::default();
+        questions.show(&link, live.owner, changed, true);
+        let (Some(temporary), None) = link.shown() else {
+            panic!("expected the named options");
+        };
+        assert!(temporary.accepts(&Value::Choice(2)));
+        assert!(!temporary.accepts(&Value::ReadDraft));
         assert!(matches!(live.step(Some(&expanded), Codex, &[]), Step::Stop));
         let next = Questions::form(2, (80, 200), &expanded).unwrap();
         assert!(!next.accepts(&Value::Choice(3)) && next.accepts(&Value::ReadDraft));
@@ -1146,7 +1163,7 @@ mod tests {
         let start = owner.start;
         let fake = parse("private note\n\n  › 1. draft item\n    2. Other");
         assert!(matches!(fake.control, Control::Choices { .. }));
-        questions.show(&link, owner, parse("Type your answer"));
+        questions.show(&link, owner, parse("Type your answer"), false);
         questions.close(&link, false);
         // Ctrl+U or a local Enter may have reset the router while
         // earlier paragraphs or the frame before Enter remain.
@@ -1164,7 +1181,7 @@ mod tests {
             input: 2,
             size: (16, 40),
         };
-        questions.show(&link, owner, compact);
+        questions.show(&link, owner, compact, false);
         questions.close(&link, false);
         assert!(!questions.permits(start, &fake));
         let owner = Owner {
@@ -1172,7 +1189,7 @@ mod tests {
             input: 3,
             size: (40, 100),
         };
-        questions.show(&link, owner, parse("Type your answer"));
+        questions.show(&link, owner, parse("Type your answer"), false);
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &fake));
@@ -1192,11 +1209,11 @@ mod tests {
         };
         let panel = |s| read_question(Codex, &rows(s)).unwrap();
         let first = "1 of 2\nName?\n\nType your answer\n\nenter submit ⌃] skip ⇧→ main prompt ⇧← next question";
-        questions.show(&link, owner(), panel(first));
+        questions.show(&link, owner(), panel(first), false);
         questions.close(&link, false);
         let fragment = panel("• Queued follow-up inputs\n\n  Which image");
         assert!(questions.permits(start, &fragment));
-        questions.show(&link, owner(), fragment);
+        questions.show(&link, owner(), fragment, false);
         questions.close(&link, true);
         let fake = first.replace("Type your answer", "› 1. private\n  2. Other");
         assert!(!questions.permits(start, &panel(&fake)));
@@ -1213,7 +1230,7 @@ mod tests {
             "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
         assert!(questions.permits(start, &client(remaining)));
         let three = first.replace("1 of 2", "1 of 3");
-        questions.show(&link, owner(), panel(&three));
+        questions.show(&link, owner(), panel(&three), false);
         questions.close(&link, false);
         let copy = format!("• Queued follow-up inputs\n\n{fake}");
         let pasted = three.replace(
@@ -1222,7 +1239,7 @@ mod tests {
         );
         assert!(!questions.permits(start, &panel(&pasted)));
         let middle = client(OTHER);
-        questions.show(&link, owner(), middle);
+        questions.show(&link, owner(), middle, false);
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &panel(&copy)));

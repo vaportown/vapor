@@ -93,8 +93,10 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
+    /// The space in the client editor for the draft of this revision.
+    draft_room: HashMap<(String, String), (usize, usize)>,
     /// A read is local to this screen and cannot submit an answer.
-    reading: Option<(String, String)>,
+    reading: Option<Box<Opening>>,
     /// Titles of refused answers that can still be tried again. The update
     /// that removes the question may be waiting for a pause in the typing.
     refused: HashMap<(String, String), String>,
@@ -136,6 +138,14 @@ struct Place {
     page: Option<PageFocus>,
     writing: bool,
     open: bool,
+}
+
+/// [queue.person-answers] Keep typing with the field that requested
+/// the draft, even when the client needs another frame to return it.
+#[derive(Debug)]
+struct Opening {
+    version: (String, String),
+    typed: Field,
 }
 
 /// An item that was answered here.
@@ -235,8 +245,7 @@ impl Shown<'_> {
     }
 
     /// Space left for the request after its title, explanation, and buttons.
-    fn room(&self, choices: &[Choice], home: &Home, cx: &Cx) -> usize {
-        let answers = pills(self.need, choices, None, &[], cx).len();
+    fn room(&self, answers: usize, home: &Home, cx: &Cx) -> usize {
         let title = open_title(self.need, home, cx, self.title_rows).len();
         usize::from(cx.rows).saturating_sub(title + held(self.need, cx).len() + answers)
     }
@@ -1224,7 +1233,15 @@ impl Queue {
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.beside = true;
             } else {
-                let room = shown.room(&shown.choices, home, cx);
+                // [queue.show-all] Count the field with its buttons.
+                // A tall draft can otherwise push the first unread row
+                // above the pane even after the person taps Send.
+                let answers = if !self.below && self.written.contains_key(&version(need)) {
+                    self.answers(&shown, "", false, cx).len()
+                } else {
+                    pills(need, &shown.choices, None, &[], cx).len()
+                };
+                let room = shown.room(answers, home, cx);
                 if self.below && long > room {
                     shown.choices = choices(need, Some(long), home, cx);
                     if long <= self.below_rows() {
@@ -1393,7 +1410,13 @@ impl Queue {
             return None;
         }
         let read = self.read.get(&rows(shown.need, cx));
-        (0..shown.text.len()).find(|row| read.is_none_or(|read| !read.contains(row)))
+        // A tall draft can leave room for one row. Point to the first
+        // unread words, never the spacer above the client's choices.
+        let editing = draft(shown.need).is_some();
+        (0..shown.text.len()).find(|row| {
+            read.is_none_or(|read| !read.contains(row))
+                && (!editing || !shown.text[*row].text().trim().is_empty())
+        })
     }
 
     fn review(&mut self, shown: &Shown<'_>, cx: &Cx, row: usize) -> Did {
@@ -1481,7 +1504,8 @@ impl Queue {
         match choice {
             Choice::ShowAll(_) | Choice::ShowAnswers => {
                 let all = choices(need, None, home, cx);
-                let fits = shown.text.len() <= shown.room(&all, home, cx);
+                let answers = pills(need, &all, None, &[], cx).len();
+                let fits = shown.text.len() <= shown.room(answers, home, cx);
                 self.page = Some(if fits {
                     PageFocus::Above {
                         row: 0,
@@ -1543,16 +1567,25 @@ impl Queue {
         draft(need).is_some() && !self.written.contains_key(&version(need))
     }
 
+    fn opening(&mut self, shown: &Shown<'_>) -> Option<&mut Field> {
+        let pending = self.reading.as_mut()?;
+        (shown.choice() == Some(Choice::Write) && is(shown.need, &pending.version))
+            .then_some(&mut pending.typed)
+    }
+
     fn begin_writing(&mut self, need: &Need) -> Did {
         self.on = Some(Choice::Write);
         if !self.needs_draft(need) {
             self.writing = true;
             return Did::Done;
         }
-        if self.reading.as_ref().is_some_and(|v| is(need, v)) {
+        if self.reading.as_ref().is_some_and(|r| is(need, &r.version)) {
             return Did::Done;
         }
-        self.reading = Some(version(need));
+        self.reading = Some(Box::new(Opening {
+            version: version(need),
+            typed: Field::default(),
+        }));
         ask(HomeRequest::ReadAnswer {
             need: need.id.clone(),
             seen: need.seen.clone(),
@@ -1565,9 +1598,21 @@ impl Queue {
         let need = shown.need;
         let ticked = self.ticks(need);
         // It stays until the item is gone, because the daemon may refuse the answer.
-        let own = self.written.get(&version(need));
-        let own = own.map_or("", Field::text).trim();
+        let revision = version(need);
+        let own = self.written.get(&revision).map_or("", Field::text).trim();
         let given = if !own.is_empty() {
+            if let Some(&room) = self.draft_room.get(&revision) {
+                // [queue.changed] Refuse before hiding the question or
+                // moving the cursor to the prompt for a new session.
+                if let Some(why) = vapor_vt::question::edit_problem(own, room) {
+                    return Did::And(Then::Say(format!("{why} Choose Open to finish in Codex.")));
+                }
+                if vapor_core::typed_input::check(own).is_err() {
+                    return Did::And(Then::Say(
+                        "Choose Open to type this answer in Codex.".into(),
+                    ));
+                }
+            }
             let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
             said.push(own);
             Given::Text(said.join("\n"))
@@ -2118,7 +2163,7 @@ impl Part for Queue {
             }
             Some(Choice::Write) if self.enter_reads(&shown) => (line_count(all), "↵ read"),
             Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
-            Some(Choice::Write) if self.reading.as_ref().is_some_and(|v| is(need, v)) => {
+            Some(Choice::Write) if self.reading.as_ref().is_some_and(|r| is(need, &r.version)) => {
                 ("Opening your draft".into(), "Esc cancel")
             }
             Some(Choice::Write) if draft(need).is_some() => ("Your draft".into(), "↵ edit"),
@@ -2345,6 +2390,15 @@ impl Part for Queue {
             }
         }
         let chooses = self.can_choose(&shown, cx);
+        if let Some(field) = self.opening(&shown) {
+            if key.code == Code::Enter {
+                return Did::Done;
+            }
+            if key.letter().is_some() || matches!(key.code, Code::Backspace | Code::Delete) {
+                field.key(key, cx);
+                return Did::Done;
+            }
+        }
         if chooses && shown.choice() == Some(Choice::Write) && !sends && !self.needs_draft(need) {
             // Someone who moved to "Other…" and types means the answer, and so does a voice.
             let speaks = key == Key::plain(Code::F2) && self.voice.hears();
@@ -2613,6 +2667,10 @@ impl Part for Queue {
             return Did::Pass;
         };
         let shown = self.shown(need, home, cx);
+        if let Some(field) = self.opening(&shown) {
+            field.paste(text);
+            return Did::Done;
+        }
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
         let takes = self.writing || need.reply != Reply::Text;
         if !on || !takes || self.voice.sends() || self.needs_draft(need) {
@@ -2867,6 +2925,7 @@ impl Part for Queue {
             }
         }
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        self.draft_room.retain(|v, _| self.written.contains_key(v));
         if self.finished().is_some() {
             return;
         }
@@ -2898,10 +2957,9 @@ impl Part for Queue {
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
         if let HomeRequest::ReadAnswer { need, seen } = to {
             let revision = (need.clone(), seen.clone());
-            if self.reading.as_ref() != Some(&revision) {
+            let Some(pending) = self.reading.take_if(|r| r.version == revision) else {
                 return Did::Done;
-            }
-            self.reading = None;
+            };
             if !cx.focused
                 || self.at.as_ref() != Some(&revision)
                 || self.on != Some(Choice::Write)
@@ -2913,12 +2971,17 @@ impl Part for Queue {
                 return Did::Done;
             }
             match reply {
-                HomeReply::AnswerDraft { text } => {
+                HomeReply::AnswerDraft { text, room } => {
                     let mut field = Field::default();
                     if field.set(&text.0) && field.text() == text.0 {
                         field.move_to_end();
+                        let fits = field.paste(pending.typed.text());
+                        self.draft_room.insert(revision.clone(), room);
                         self.written.insert(revision, field);
                         self.writing = true;
+                        if !fits {
+                            return Did::And(Then::Say(FULL.into()));
+                        }
                     }
                 }
                 HomeReply::Refused { say, .. } => return Did::And(Then::Say(say)),

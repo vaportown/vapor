@@ -44,7 +44,7 @@ struct Live {
     ready: PollReady,
     waiting: Option<oneshot::Sender<q::Answer>>,
     sent: Option<oneshot::Sender<bool>>,
-    reading: Option<(u64, oneshot::Sender<String>)>,
+    reading: Option<(u64, oneshot::Sender<HomeReply>)>,
 }
 impl Live {
     fn seen(&self) -> String {
@@ -65,8 +65,26 @@ impl Live {
             || self.sent.is_some()
             || self.reading.is_some()
             || self.last.elapsed() >= HOLD
-            || !self.form.accepts(&value)
         {
+            return Err(changed());
+        }
+        // [queue.changed] Keep the poll and revision when the terminal
+        // could not verify the edit. Home can correct it in the same field.
+        if let (Input::WithDraft { room, .. }, Value::Text(text)) = (&self.form.input, &value) {
+            if let Some(why) = vapor_vt::question::edit_problem(text, *room) {
+                return Err(No::new(
+                    Refusal::Failed,
+                    format!("{why} Choose Open to finish in Codex."),
+                ));
+            }
+            if vapor_core::typed_input::check(text).is_err() {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Choose Open to type this answer in Codex.",
+                ));
+            }
+        }
+        if !self.form.accepts(&value) {
             return Err(changed());
         }
         let issued_ms = vapor_os::terminal::continuous_millis().ok_or_else(changed)?;
@@ -148,7 +166,7 @@ impl Questions {
         }
         need.text = live.form.original.clone();
         need.reply = match &live.form.input {
-            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft(labels) => {
+            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. } => {
                 wire::Reply::One {
                     answers: labels
                         .iter()
@@ -156,7 +174,7 @@ impl Questions {
                         .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
                         .chain(match live.form.input {
                             Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
-                            Input::WithDraft(_) => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
+                            Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
                             _ => None,
                         })
                         .collect(),
@@ -270,11 +288,15 @@ impl Questions {
             && let Some((issued, reply)) = live.reading.take()
             && let Some(draft) = draft
             && draft.issued_ms == issued
+            && let Input::WithDraft { room, .. } = live.form.input
             && q::valid_text(&draft.text)
             && vapor_core::typed_input::check(&draft.text).is_ok()
             && vapor_core::secrets::redact_secrets(&draft.text) == draft.text
         {
-            let _ = reply.send(draft.text);
+            let _ = reply.send(HomeReply::AnswerDraft {
+                text: wire::AnswerDraft(draft.text),
+                room,
+            });
         }
     }
 
@@ -310,7 +332,7 @@ impl Questions {
         pid: Option<u32>,
         request: &str,
         seen: &str,
-    ) -> Result<oneshot::Receiver<String>, No> {
+    ) -> Result<oneshot::Receiver<HomeReply>, No> {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let live = table.get_mut(session).ok_or_else(changed)?;
         let issued = live.dispatch(pid, request, seen, Value::ReadDraft)?;
@@ -329,14 +351,11 @@ pub(crate) async fn read_answer(state: &DaemonState, need: String, seen: String)
         .menus
         .questions
         .read(session, task.pid, &row.id, &seen)?;
-    let text = timeout(Duration::from_millis(q::LIFETIME_MS), rx)
+    timeout(Duration::from_millis(q::LIFETIME_MS), rx)
         .await
         .ok()
         .and_then(Result::ok)
-        .ok_or_else(changed)?;
-    Ok(HomeReply::AnswerDraft {
-        text: wire::AnswerDraft(text),
-    })
+        .ok_or_else(changed)
 }
 
 // [queue.changed] [queue.answer-once]
@@ -511,7 +530,7 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
     .unwrap();
     let mut report = json!({
         "session_id":"s", "instance":"0123456789abcdef0123456789abcdef",
-        "form":{"id":7, "original":"Which size?", "input":{"with_draft":["Small","Large"]}}
+        "form":{"id":7, "original":"Which size?", "input":{"with_draft":{"labels":["Small","Large"],"room":[6,70]}}}
     });
     let offer = |r: &serde_json::Value| {
         let ready = PollReady::default();
@@ -542,10 +561,31 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     questions.opened("s", &ready, draft);
-    assert_eq!(result.try_recv().unwrap(), "My size");
+    assert_eq!(
+        result.try_recv().unwrap(),
+        HomeReply::AnswerDraft {
+            text: wire::AnswerDraft("My size".into()),
+            room: (6, 70),
+        }
+    );
     questions.show("s", Some(1), &mut need);
     assert_eq!(need.seen, seen);
     assert!(!serde_json::to_string(&need).unwrap().contains("My size"));
+    for invalid in [
+        "Two  spaces",
+        "Other",
+        &"x".repeat(71),
+        &("abc ".repeat(249) + "abcd"),
+    ] {
+        let refused = questions
+            .send("s", Some(1), "n", &seen, Given::Text(invalid.into()))
+            .unwrap_err();
+        assert_eq!(refused.0, Refusal::Failed);
+        assert!(matches!(
+            next.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
     let _confirmation = questions
         .send("s", Some(1), "n", &seen, Given::Text("My choice".into()))
         .unwrap();

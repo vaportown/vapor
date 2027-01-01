@@ -1786,6 +1786,7 @@ dependencies = [
  "vapor-test-support",
  "vapor-tls",
  "vapor-update",
+ "vapor-vt",
 ]
 
 [[package]]

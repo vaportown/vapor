@@ -68,9 +68,23 @@ impl Question {
         if !editing(before) || editing(self) {
             return false;
         }
-        let (Some(text), Some(shown)) = (before.private_label(), self.private_label()) else {
+        // A long word can move below its number on leaving the
+        // editor. Keep its hard breaks out of the grapheme count.
+        let below = self
+            .private
+            .first()
+            .is_some_and(|s| s.ends_with('.') && !s.contains(". "));
+        let (Some(text), Some(shown)) = (before.private_lines(), self.private_lines()) else {
             return false;
         };
+        let text = text.collect::<Vec<_>>();
+        let shown = shown.collect::<Vec<_>>();
+        if below && text == shown {
+            return true;
+        }
+        let separator = if below { "" } else { " " };
+        let text = text.join(separator);
+        let shown = shown.join(separator);
         // Codex's other_label takes at most 512 bytes, then abbreviates
         // beyond 128 graphemes. Count a combined character as one.
         let text = &text[..text.floor_char_boundary(512)];
@@ -81,16 +95,17 @@ impl Question {
         parts.nth(2).is_some() && shown.strip_suffix("...") == Some(&text[..end])
     }
 
-    // Only for comparison. A wrap and a newline can look the same.
-    fn private_label(&self) -> Option<String> {
+    fn private_lines(&self) -> Option<impl Iterator<Item = &str>> {
         let (first, rest) = self.private.split_first()?;
-        let (_, text) = first.split_once(". ")?;
-        let mut value = text.to_owned();
-        for line in rest.iter().filter(|s| !s.is_empty()) {
-            value.push(' ');
-            value.push_str(line.trim_start());
-        }
-        Some(value)
+        let (_, text) = first.split_once('.')?;
+        let text = text.strip_prefix(' ').unwrap_or(text);
+        Some(
+            std::iter::once(text).filter(|s| !s.is_empty()).chain(
+                rest.iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_start()),
+            ),
+        )
     }
 
     /// [queue.changed] A narrow view can stand for the expanded
@@ -98,16 +113,22 @@ impl Question {
     /// in the other. Check each against its own exact draw before use.
     #[must_use]
     pub fn expands_write_in(&self, narrow: &Self) -> bool {
-        narrow.wrapped_write_in()
+        let (Some(mut text), Some(lines)) = (self.write_in(), narrow.private_lines()) else {
+            return false;
+        };
+        // Only the wide editor supplies the text. Each break in the
+        // pane can stand for one space or split a word in two.
+        for line in lines {
+            let Some(rest) = text.strip_prefix(line) else {
+                return false;
+            };
+            text = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        text.is_empty()
+            && narrow.wrapped_write_in()
             && self.pending == narrow.pending
             && self.submit == narrow.submit
-            && self
-                .body
-                .split_whitespace()
-                .eq(narrow.body.split_whitespace())
-            && self
-                .write_in()
-                .is_some_and(|s| narrow.private_label().as_deref() == Some(s))
+            && same_wrapped_body(&self.body, &narrow.body)
     }
 
     #[must_use]
@@ -185,6 +206,32 @@ impl Question {
     }
 }
 
+// The footer spaces its shortcuts out. A different width can put
+// a newline there, between words, or inside a word in either view.
+fn same_wrapped_body(mut left: &str, mut right: &str) -> bool {
+    fn gap<'a>(s: &mut &'a str) -> &'a str {
+        let rest = s.trim_start();
+        let space = &s[..s.len() - rest.len()];
+        *s = rest;
+        space
+    }
+    loop {
+        let a = gap(&mut left);
+        let b = gap(&mut right);
+        if a.is_empty() != b.is_empty() && !a.contains('\n') && !b.contains('\n') {
+            return false;
+        }
+        let Some(c) = left.chars().next() else {
+            return right.is_empty();
+        };
+        let Some(rest) = right.strip_prefix(c) else {
+            return false;
+        };
+        left = &left[c.len_utf8()..];
+        right = rest;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Submit {
     Enter,
@@ -238,12 +285,10 @@ pub enum Recovery {
     ClearLine,
 }
 
-/// The Codex editor shows at most six lines of text. Reserve room for
-/// margins, the choice number, and the rest of the visible prompt before
-/// starting a paste. A long word can wrap without a space.
+/// Reserve room for margins, the choice number, and the rest of
+/// the visible prompt. Codex shows at most six rows of the editor.
 #[must_use]
-pub fn echo_fits(text: &str, panel: &Question, (height, width): (usize, usize)) -> bool {
-    use unicode_width::UnicodeWidthStr;
+pub fn echo_room(panel: &Question, (height, width): (usize, usize)) -> (usize, usize) {
     let cols = width.saturating_sub(10);
     // A draft hides its input row and the gap before the footer. Count
     // both before clearing, just as we will for the empty editor.
@@ -256,6 +301,34 @@ pub fn echo_fits(text: &str, panel: &Question, (height, width): (usize, usize)) 
         .saturating_sub(panel.original.lines().count() + hidden)
         .saturating_add(1)
         .min(6);
+    (rows, cols)
+}
+
+#[must_use]
+pub fn echo_fits(text: &str, panel: &Question, size: (usize, usize)) -> bool {
+    echo_fits_in(text, echo_room(panel, size))
+}
+
+/// [queue.changed] The editor and the daemon check the same limits
+/// before handing a replacement to the wrapper.
+#[must_use]
+pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
+    if !safe(text) {
+        Some("Use one line of text.")
+    } else if matches!(text, "Other" | "Other (write an answer)") {
+        Some("This matches the Codex hint.")
+    } else if text.contains("  ") {
+        Some("Use single spaces between words.")
+    } else if !echo_fits_in(text, room) {
+        Some("Shorten your answer to fit the Codex editor.")
+    } else {
+        None
+    }
+}
+
+// A long word can wrap without a space.
+fn echo_fits_in(text: &str, (rows, cols): (usize, usize)) -> bool {
+    use unicode_width::UnicodeWidthStr;
     if cols < 8 || text.chars().count() > 999 || text.contains("  ") {
         return false;
     }
@@ -312,6 +385,22 @@ fn option(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((position(number.as_bytes())?, label.trim()))
+}
+
+// [queue.unsure] Codex can put the final label entirely below its
+// number. Require a complete indented tail. Its text stays private.
+fn label_below_number(line: &str, tail: &[String]) -> Option<(usize, &'static str)> {
+    let number = line.strip_prefix("    ")?.strip_suffix('.')?;
+    let n = position(number.as_bytes())?;
+    let indent = " ".repeat(line.len() + 1);
+    if tail.first()?.trim().is_empty()
+        || !tail
+            .iter()
+            .all(|row| row.is_empty() || row.starts_with(&indent) && option(row.trim()).is_none())
+    {
+        return None;
+    }
+    Some((n, ""))
 }
 
 fn remaining(time: &str) -> Option<u32> {
@@ -787,7 +876,13 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             || (kind == Kind::Async && row == "Type your answer")
         {
             text = true;
-        } else if let Some((n, label)) = option(literal) {
+        } else if let Some((n, label)) = option(literal).or_else(|| {
+            if kind == Kind::Async && screen.is_some() && selected_row.is_some() && !pointed {
+                label_below_number(line, &region[index + 1..stop - start])
+            } else {
+                None
+            }
+        }) {
             if editor && !notes && pointed {
                 return None;
             }

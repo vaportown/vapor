@@ -706,6 +706,80 @@ fn a_named_choice_can_leave_a_draft_longer_than_its_label() {
     assert!(menu(false, &shortened).same_write_in(&before));
 }
 
+// [queue.changed] A label that begins with a long word can start
+// below its number when an arrow leaves the editor.
+#[test]
+fn a_named_answer_can_leave_a_path_that_wraps_inside_one_word() {
+    let read = |editing, path: &str| {
+        let (first, last) = if editing {
+            ("    ", "  \x1b[1m›\x1b[m 2. ")
+        } else {
+            ("  \x1b[1m›\x1b[m ", "    2.\r\n       ")
+        };
+        let raw = format!(
+            "  File?\r\n\r\n{first}1. Default\r\n{last}{path}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt"
+        );
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(raw.as_bytes());
+        vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap()
+    };
+    let start = "a".repeat(71);
+    for (end, label) in [
+        ("path".to_owned(), "path".to_owned()),
+        ("b".repeat(71), "b".repeat(54) + "..."),
+    ] {
+        let old = read(true, &format!("{start}\r\n       {end}"));
+        let new = read(false, &format!("{start}\r\n       {label}"));
+        assert!(
+            matches!(&new.control, Control::Draft { labels, selected: 1, editable: false } if labels == &["Default"])
+        );
+        assert!(new.body == old.body && new.same_write_in(&old));
+        assert!(new.write_in().is_none() && !new.original.contains(&start));
+        let changed = read(false, &format!("{start}\r\n       x{label}"));
+        assert!(!changed.same_write_in(&old));
+    }
+}
+
+// [queue.changed] Codex can break an unspaced path, a question,
+// or an option at a column boundary. Only a wrap may hide a space.
+#[test]
+fn expanding_a_draft_tolerates_a_line_break_inside_a_word() {
+    let menu = |prompt: &str, name: &str, text: &str| {
+        let raw = format!(
+            "  {prompt}\r\n\r\n    1. {name}\r\n  \x1b[1m›\x1b[m 2. {text}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt"
+        );
+        let mut screen = VtScreen::new(24, 200, 0);
+        screen.feed(raw.as_bytes());
+        screen.feed(format!("\x1b[4;{}H", 8 + text.len()).as_bytes());
+        vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap()
+    };
+    let word = "ab".repeat(30);
+    let split = format!("{}\r\n       {}", &word[..31], &word[31..]);
+    let wide = menu("Which file?", "Default", &word);
+    for narrow in [
+        menu("Which file?", "Default", &split),
+        menu("Which fi\r\n  le?", "Defa\r\n       ult", &split),
+    ] {
+        assert!(wide.expands_write_in(&narrow));
+        assert!(!menu("Whichfile?", "Default", &word).expands_write_in(&narrow));
+        assert!(!menu("Which file?", "De fault", &word).expands_write_in(&narrow));
+        assert!(
+            !menu("Which file?", "Default", &word.replacen("ab", "a b", 1))
+                .expands_write_in(&narrow)
+        );
+    }
+}
+
 // [queue.unsure] A saved label, a clipped line, and a paste marker
 // cannot supply the contents of a text field.
 #[test]

@@ -168,7 +168,10 @@ fn a_question_only_returns_the_requested_draft_once() {
     let form = Form {
         id: 7,
         original: "Which size?".into(),
-        input: vapor_notify::question::Input::WithDraft(vec!["Small".into()]),
+        input: vapor_notify::question::Input::WithDraft {
+            labels: vec!["Small".into()],
+            room: (6, 70),
+        },
     };
     let next = Form {
         id: 8,
