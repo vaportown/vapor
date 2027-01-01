@@ -339,9 +339,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "grid",
         description: "Queue commands with Vapor Grid",
         subcommands: &[
-            "status", "hosts", "jobs", "save", "check", "setup", "allow", "connect", "run",
+            "status", "hosts", "jobs", "save", "check", "setup", "allow", "connect", "run", "plan",
+            "batch", "history", "matrix", "shard", "verify", "actions",
         ],
-        flags: &["--mem", "--lane", "--remote", "-h", "--help"],
+        flags: &["--mem", "--lane", "--remote", "--version", "-h", "--help"],
     },
     CommandSpec {
         name: "monitor",

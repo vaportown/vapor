@@ -1538,10 +1538,20 @@ https://vapor.town/grid#install"#;
                     "Queue a command across terminals with Vapor Grid.
   vapor grid run --lane web -- npm test
 
-vapor grid status | hosts | jobs
+vapor grid status | hosts | jobs | --version
 vapor grid run [--mem GB] [--lane NAME] -- COMMAND
 vapor grid save NAME -- COMMAND          Save a local check
 vapor grid check [NAME]                  List saved checks or run one
+
+With native Grid 2026.12.31 or later
+  vapor grid plan [NAME]                 List batches or preview one offline
+  vapor grid batch NAME                  Run an approved batch
+  vapor grid history NAME                Show recent results as JSON
+  vapor grid matrix N                    Split a JSON test list into up to N parts
+  vapor grid shard N K -- COMMAND        Run part K and print its receipt
+  vapor grid verify N                    Check that every case passed once
+  vapor grid actions OWNER/REPO WORKFLOW.yml RUN ATTEMPT [JOB ...]
+                                         Check a GitHub Actions push run
 
 Install Grid on a trusted server over SSH from this computer
   vapor grid setup HOST
