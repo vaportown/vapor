@@ -12,25 +12,18 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  build:
+  # A dependency on a matrix waits for every target. Give each archive a job
+  # and share its target with the jobs that read it.
+  build_gnu:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
+    strategy: &gnu
       matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
-    env:
+        target: [x86_64-unknown-linux-gnu]
+    env: &target
       TARGET: ${{ matrix.target }}
-    steps:
+    steps: &archive
       - &checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -38,7 +31,8 @@ jobs:
           # The merge commit's first parent gives the version before this pull request.
           fetch-depth: 2
 
-      - name: Resolve source version
+      - &revision
+        name: Resolve source version
         id: tag
         shell: bash
         run: |
@@ -70,12 +64,14 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: python3 -IB scripts/release-budget.py check "$PR"
 
-      - name: Install the static build tools
+      - &static_tools
+        name: Install the static build tools
         if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools strace
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - &rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -88,7 +84,8 @@ jobs:
           sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
           echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
 
-      - name: Shorten crates.io source paths in release binaries
+      - &remap
+        name: Shorten crates.io source paths in release binaries
         shell: bash
         run: |
           # Keep the crate, version, and file in diagnostics for both release builds.
@@ -161,8 +158,8 @@ jobs:
           target/Vapor.app/Contents/MacOS/Vapor --self-test
 
       - name: Time the screen and check SQLite allocation on static Linux
-        if: endsWith(matrix.target, '-musl')
-        run: bash scripts/check-static-perf.sh "$TARGET"
+        if: github.event_name != 'pull_request' && endsWith(matrix.target, '-musl')
+        run: &check_static bash scripts/check-static-perf.sh "$TARGET"
 
       - name: Measure approvals, event writes, and terminal parsing
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -245,20 +242,69 @@ jobs:
           path: dist/vapor-${{ steps.tag.outputs.value }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  consumer:
-    name: Run the archive on ${{ matrix.os }}
-    needs: build
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
+  build_musl_x86:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: &musl_x86
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-26.04
-    steps:
+        target: [x86_64-unknown-linux-musl]
+    env: *target
+    steps: *archive
+
+  build_musl_arm:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy: &musl_arm
+      matrix:
+        target: [aarch64-unknown-linux-musl]
+    env: *target
+    steps: *archive
+
+  build_mac:
+    name: Build (${{ matrix.target }})
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy: &mac
+      matrix:
+        target: [aarch64-apple-darwin]
+    env: *target
+    steps: *archive
+
+  # These tests build their own programs from the same commit. Keep each
+  # measurement alone on its runner, independent of the archive build.
+  static_x86:
+    name: Static performance (${{ matrix.target }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy: *musl_x86
+    env: *target
+    steps: &measure
+      - *checkout
+      - *revision
+      - *static_tools
+      - *rust
+      - *remap
+      - run: *check_static
+
+  static_arm:
+    name: Static performance (${{ matrix.target }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 22
+    strategy: *musl_arm
+    env: *target
+    steps: *measure
+
+  consumer_mac:
+    name: Run the archive on macos-15
+    needs: build_mac
+    runs-on: macos-15
+    timeout-minutes: 10
+    strategy: *mac
+    steps: &consume
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -290,9 +336,17 @@ jobs:
           fi
           python3 scripts/test-release-archive.py "${args[@]}" "$TARGET"
 
+  consumer_linux:
+    name: Run the archive on ubuntu-26.04
+    needs: build_gnu
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    strategy: *gnu
+    steps: *consume
+
   install:
     name: Install on Ubuntu, Debian, AlmaLinux, and Alpine
-    needs: build
+    needs: [build_gnu, build_musl_x86]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
