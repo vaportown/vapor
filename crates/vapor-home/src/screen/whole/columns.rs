@@ -352,6 +352,48 @@ fn page_keys_read_the_selected_mission_even_in_the_full_list() {
     }
 }
 
+// [screen.rows] [sessions.live] A wheel scroll takes a live card offscreen.
+// When the delayed request drops that update, keep the next title in view.
+#[test]
+fn dropping_a_live_row_above_the_view_preserves_the_scrolled_card() {
+    use vapor_proto::home::{Live, Now};
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.missions.clear();
+    home.live.clear();
+    home.recent.clear();
+    home.sessions = (0..7)
+        .map(|i| {
+            let mut session = home.sessions[0].clone();
+            session.id = format!("row-{i}");
+            session.title = format!("Title {i}");
+            session.summary = "One line".into();
+            home.live.push(Now {
+                id: session.id.clone(),
+                live: vec![Live::Doing("Working".into())],
+            });
+            session
+        })
+        .collect();
+    let mut screen = opened(home, true, 40, 19);
+    screen.frame();
+    let first = screen.tiles.wall.places[0].clone();
+    let second = screen.tiles.wall.places[1].clone();
+    assert_eq!(first.rows, 3);
+    assert!(screen.tiles.body.len() + second.top < screen.tiles.wall.rows);
+    screen.tiles.scroll.free = true;
+    screen.tiles.scroll.offset = second.top;
+    screen.stale = true;
+    screen.frame();
+    let before = screen.tiles.scroll.offset;
+    assert_eq!(before, second.top);
+    screen.settle(1200);
+    screen.frame();
+    assert!(screen.home.live(&first.key).is_empty());
+    let visible = screen.tiles.wall.find(&second.key).unwrap();
+    assert_eq!(screen.tiles.scroll.offset, visible.top);
+}
+
 // [screen.widths] [screen.rows] [missions.list] [sessions.live]
 #[test]
 fn both_grids_keep_two_lines_and_scroll_separately() {

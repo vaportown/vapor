@@ -585,18 +585,12 @@ impl Shown {
 
     /// The box is empty and in view.
     fn boxed(&mut self) -> bool {
-        !self.compares() && self.words().contains(HINT)
-    }
-
-    /// The comparison of layouts is open. Two of its pages show a copy of the whole screen.
-    fn compares(&mut self) -> bool {
-        let mut rows = self.screen.frame().rows.iter();
-        rows.any(|row| row.key.starts_with("layout."))
+        self.words().contains(HINT)
     }
 
     /// The box has a row on the screen.
     fn in_view(&mut self) -> bool {
-        !self.compares() && self.screen.frame().rows.iter().any(|r| r.key == "prompt")
+        self.screen.frame().rows.iter().any(|r| r.key == "prompt")
     }
 
     /// Where a tap does this.
@@ -651,8 +645,6 @@ impl Shown {
         }
         s.wait(500);
         assert!(!s.boxed(), "{page}, {cols}x{rows}: {}", s.words());
-        let copies = page.starts_with("ctrl+o tab");
-        assert_eq!(s.words().contains(HINT), copies, "{page}, {cols}x{rows}");
         s
     }
 
@@ -875,18 +867,13 @@ fn time_with_the_prompt_out_of_view_does_not_count_toward_enter() {
 
 /// How each page opens that covers the text of the prompt, and the keys back to it. Letters on
 /// the first ones begin a prompt.
-const PAGES: [(&str, &str); 10] = [
+const PAGES: [(&str, &str); 6] = [
     ("?", ""),
     ("mission", ""),
     ("?", "esc"),
     ("? ctrl+b", "esc esc"),
     ("mission", "esc esc"),
     ("down enter", "esc esc"),
-    ("ctrl+t", "esc"),
-    ("ctrl+o", "esc"),
-    // The screen before and after, with a copy of the box.
-    ("ctrl+o tab", "esc esc"),
-    ("ctrl+o tab tab", "esc esc"),
 ];
 const SIZES: [(u16, u16); 3] = [(40, 24), (60, 30), (80, 30)];
 
@@ -991,29 +978,27 @@ fn a_prompt_never_comes_back_into_a_box_that_is_just_going_out_of_view() {
 // [prompt.start] [screen.guard]
 #[test]
 fn an_enter_never_sends_a_prompt_that_came_back_right_before_a_page_opened() {
-    for (goes, opens) in [("down", "enter"), ("tab", "ctrl+t"), ("tab", "ctrl+o")] {
-        let mut s = Shown::new();
-        s.paste(TEXT);
-        s.press("enter", 500);
-        s.has_work();
-        s.press(goes, 500);
-        s.refuse(0);
-        s.ms += 400;
-        s.screen.settle(s.ms);
-        assert_eq!(s.text(), TEXT, "{opens}");
-        let key = keys(opens).remove(0);
-        s.screen.input_at(Input::Key(key), s.ms, s.ms);
-        s.turn();
-        s.wait(5_000);
-        let words = s.words();
-        assert!(!words.contains(TEXT.trim()), "{opens}: {words}");
-        s.press("esc esc enter", 10);
-        let words = s.words();
-        assert!(words.contains(TEXT.trim()), "{opens}: {words}");
-        assert_eq!((s.starts.len(), &*s.text()), (1, TEXT), "{opens}");
-        s.press("enter", 400);
-        assert_eq!((s.starts.len(), &*s.text()), (2, ""), "{opens}");
-    }
+    let mut s = Shown::new();
+    s.paste(TEXT);
+    s.press("enter", 500);
+    s.has_work();
+    s.press("down", 500);
+    s.refuse(0);
+    s.ms += 400;
+    s.screen.settle(s.ms);
+    assert_eq!(s.text(), TEXT);
+    s.screen
+        .input_at(Input::Key(Key::plain(Code::Enter)), s.ms, s.ms);
+    s.turn();
+    s.wait(5_000);
+    let words = s.words();
+    assert!(!words.contains(TEXT.trim()), "{words}");
+    s.press("esc esc enter", 10);
+    let words = s.words();
+    assert!(words.contains(TEXT.trim()), "{words}");
+    assert_eq!((s.starts.len(), &*s.text()), (1, TEXT));
+    s.press("enter", 400);
+    assert_eq!((s.starts.len(), &*s.text()), (2, ""));
 }
 
 // Until Esc, every letter belongs to the paste.
@@ -1412,8 +1397,7 @@ fn any_act() -> impl Strategy<Value = Act> {
         "right left",
         // To a page, or from any page to the prompt.
         "down enter",
-        "ctrl+t",
-        "ctrl+o",
+        "ctrl+f",
         "? ctrl+b",
         "esc esc enter",
     ]);

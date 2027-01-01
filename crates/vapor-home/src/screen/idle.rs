@@ -62,8 +62,7 @@ impl Screen {
             && self.held.is_empty()
             && self.help.is_none()
             && !self.replies.open()
-            && self.panel.is_none()
-            && !self.reviewing()
+            && self.links.is_none()
             && self.paste_notice.is_none()
             && !self.searching
             && !self.quitting

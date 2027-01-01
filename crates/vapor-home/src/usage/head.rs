@@ -28,6 +28,40 @@ const SIX: u8 = 30;
 const THREE: u8 = 40;
 const GONE: u8 = 50;
 
+/// A first reading may have only a five-hour window. Name it explicitly.
+/// Multiple logins can have different allowances, so never average their
+/// short windows or use them as a substitute for a weekly forecast.
+fn five_only(login: &Login, cx: &Cx) -> Option<Token> {
+    if super::week(login).is_some() || login.by_name {
+        return None;
+    }
+    let five = super::five_hours(login)?;
+    let short = format!("5h {}%", five.left);
+    if let Some(age) = super::late(login, cx.now) {
+        return Some(
+            Token::new(Tone::Caution, format!("{short} left, read {age} ago"))
+                .or(WORD, format!("{short} old")),
+        );
+    }
+    let text = format!("{short} left");
+    let tone = if five.left == 0 {
+        Tone::Low
+    } else {
+        Tone::Text
+    };
+    let reset = five.resets.filter(|at| *at > cx.now);
+    let words = if let Some(at) = reset {
+        Token::new(
+            tone,
+            format!("{text}, resets {}", when(at, cx.now, cx.utc_offset)),
+        )
+        .or(RETURN, text)
+    } else {
+        Token::new(tone, text)
+    };
+    Some(words.or(WORD, short))
+}
+
 /// A client can hit a shorter limit with much of its week left. Even
 /// without the time, distinguish that from a balance it can use.
 fn balance(client: &ClientUse, usage: &Usage, cx: &Cx) -> Token {
@@ -45,6 +79,13 @@ fn balance(client: &ClientUse, usage: &Usage, cx: &Cx) -> Token {
     let only_short =
         short && !own().any(|l| l.state == LoginState::Empty && super::short_limit(l).is_none());
     let Some(left) = client.left else {
+        let mut eligible = own().filter(|l| super::is_usable(l) || l.state == LoginState::Empty);
+        if let Some(login) = eligible.next()
+            && eligible.next().is_none()
+            && let Some(reading) = five_only(login, cx)
+        {
+            return reading;
+        }
         return match client.outlook {
             Outlook::Empty { .. } if only_short => Token::new(Tone::Caution, "5h limit"),
             Outlook::Empty { .. } => Token::new(Tone::Low, "at limit"),
@@ -83,6 +124,12 @@ fn balance(client: &ClientUse, usage: &Usage, cx: &Cx) -> Token {
         says
     };
     match client.outlook {
+        Outlook::Stale { read } => {
+            let age = crate::view::age(cx.now, read);
+            Token::new(Tone::Caution, format!("{full}, read {age} ago"))
+                .or(RETURN, format!("{brief} {age} old"))
+                .or(WORD, format!("{brief} old"))
+        }
         Outlook::Empty { resets, to_claim } => limited(resets, to_claim),
         Outlook::Depleted {
             at, to_claim: 0, ..

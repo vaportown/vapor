@@ -6,7 +6,7 @@
 
 use super::{DaemonState, lock};
 use crate::home::{sessions, touch};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vapor_core::usage_outlook::{AgentMinutes, RECENT};
 use vapor_proto::home::{Login, Secs, Session, SessionState};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, TaskRecord, TaskState};
@@ -47,7 +47,13 @@ impl Activity {
 
     /// Take one reading a minute, even when nobody has Home open. A gap or
     /// restart loses the series. An observed zero is different from a gap.
-    fn sample(&mut self, now: Secs, logins: &[AccountRecord], counts: &Counts) {
+    fn sample(
+        &mut self,
+        now: Secs,
+        logins: &[AccountRecord],
+        counts: &Counts,
+        missing: &BTreeSet<AccountId>,
+    ) {
         let before = self.sampled.replace(now);
         if before.is_none_or(|at| at / 60 + 1 != now / 60) {
             self.samples.clear();
@@ -56,6 +62,10 @@ impl Activity {
         self.samples
             .retain(|id, _| logins.iter().any(|row| row.id == *id));
         for login in logins {
+            if missing.contains(&login.id) {
+                self.samples.remove(&login.id);
+                continue;
+            }
             let samples = self.samples.entry(login.id.clone()).or_default();
             if samples.len() == MINUTES {
                 samples.pop_front();
@@ -83,16 +93,20 @@ pub(in crate::home) fn observe<'a>(
     state: &DaemonState,
     now: Secs,
     logins: &[AccountRecord],
-    records: impl IntoIterator<Item = (&'a AccountId, &'a str, Agent)>,
+    records: impl IntoIterator<Item = (&'a AccountId, &'a str, Agent, bool)>,
 ) {
     let mut latest = BTreeMap::new();
-    for (login, root, agent) in records {
+    let mut unread = BTreeSet::new();
+    for (login, root, agent, current) in records {
         let at = agent.at_ms / 1_000;
         if at > now || now - at >= SILENT {
             continue;
         }
         let key = (login, root, agent.id);
-        let note = (agent.at_ms, !agent.running);
+        if !current && agent.running {
+            unread.insert((login, root));
+        }
+        let note = (agent.at_ms, !agent.running || !current);
         let best = latest.entry(key).or_insert(note);
         *best = (*best).max(note);
     }
@@ -128,6 +142,7 @@ pub(in crate::home) fn observe<'a>(
     let Some(waiting) = crate::home::needs::waiting_sessions(state) else {
         return;
     };
+    let mut missing = BTreeSet::new();
     let Some(()) = state.with_tasks(|tasks| {
         for task in tasks.records() {
             if matches!(task.state, TaskState::Exited | TaskState::Failed)
@@ -144,13 +159,31 @@ pub(in crate::home) fn observe<'a>(
                 *counts.entry(login.0.clone()).or_default() += 1;
             }
             if status != SessionState::Closed {
+                if !unread.is_empty()
+                    && let Some(root) = native_root(task, login)
+                    && unread.contains(&(login, root))
+                {
+                    missing.insert(login.clone());
+                }
                 add_helpers(&mut counts, &mut live, task, now);
             }
         }
     }) else {
         return;
     };
-    lock(notes).sample(now, logins, &counts);
+    lock(notes).sample(now, logins, &counts, &missing);
+}
+
+fn native_root<'a>(task: &'a TaskRecord, login: &AccountId) -> Option<&'a str> {
+    let native = task.facets.get(NATIVE_SESSION_FACET)?;
+    if native["provider"]
+        .as_str()
+        .is_some_and(|s| s != task.provider.as_str())
+        || native["account_id"].as_str().is_some_and(|s| s != login.0)
+    {
+        return None;
+    }
+    native["id"].as_str()
 }
 
 /// A rotated login can keep a copy of the same conversation. Only the
@@ -162,21 +195,12 @@ fn add_helpers(counts: &mut Counts, helpers: &mut Helpers, task: &TaskRecord, no
     let Some(roots) = helpers.get_mut(login) else {
         return;
     };
-    let Some(native) = task.facets.get(NATIVE_SESSION_FACET) else {
+    let Some(helpers) = native_root(task, login).and_then(|id| roots.remove(id)) else {
         return;
     };
-    if native["provider"]
-        .as_str()
-        .is_some_and(|s| s != task.provider.as_str())
-        || native["account_id"].as_str().is_some_and(|s| s != login.0)
-    {
-        return;
-    }
-    let Some(helpers) = native["id"].as_str().and_then(|id| roots.remove(id)) else {
-        return;
-    };
+    let since = crate::tasks::helpers_since(task);
     for seen in helpers {
-        if seen >= task.created_at_secs && now.saturating_sub(seen) < SILENT {
+        if seen >= since && now.saturating_sub(seen) < SILENT {
             *counts.entry(login.0.clone()).or_default() += 1;
         }
     }

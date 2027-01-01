@@ -33,8 +33,7 @@ mod grids;
 mod help;
 mod idle;
 mod letters;
-mod panels;
-mod preview;
+mod links;
 mod reading;
 mod sections;
 pub(crate) mod selection;
@@ -345,8 +344,7 @@ pub struct Screen {
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     help: Option<help::Help>,
-    layout: preview::Layout,
-    panel: Option<panels::Panel>,
+    links: Option<links::Links>,
     by_daemon: bool,
     /// A new second has begun since the last frame, and that alone can move rows.
     ticked: bool,
@@ -452,8 +450,7 @@ impl Screen {
             shown_at: None,
             stale: true,
             help: None,
-            layout: preview::Layout::default(),
-            panel: None,
+            links: None,
             by_daemon: false,
             ticked: false,
             look: Look::default(),
@@ -597,10 +594,7 @@ impl Screen {
 
     pub(crate) fn paste_stopped(&self) -> bool {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
-            || self
-                .panel
-                .as_ref()
-                .is_some_and(panels::Panel::paste_stopped)
+            || self.links.as_ref().is_some_and(|links| links.stopped)
     }
 
     /// A restart loses these fields. Allow a minute after the last key to
@@ -647,7 +641,6 @@ impl Screen {
             }
         }
         if let Some(h) = &mut home {
-            h.views.clear();
             h.work.clear();
             h.work_status = Default::default();
         }
@@ -899,16 +892,11 @@ impl Screen {
             }
             self.came_back = Some(since);
         }
-        if self.panel.is_some() {
+        if self.links.is_some() {
             self.shown_at.get_or_insert(ms);
             return;
         }
         self.replies.shown(ms);
-        if self.reviewing() {
-            self.preview_shown(ms);
-            self.shown_at.get_or_insert(ms);
-            return;
-        }
         self.shown_at.get_or_insert(ms);
         // A paste notice can cover the reply for as long as the paste takes.
         if !self.stale
@@ -941,12 +929,12 @@ impl Screen {
         since.into_iter().flatten().for_each(|since| since.show(ms));
     }
 
-    /// Whether the text of the prompt has a row in this frame, or the hint while it is empty. A
-    /// page can cover it and leave other rows of the prompt, and the comparison of layouts shows
-    /// only a copy of it.
+    /// A page can cover the draft and leave the rest of the prompt visible.
     fn prompt_in_view(&self) -> bool {
-        let mut rows = self.frame.rows.iter();
-        !self.reviewing() && rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
+        self.frame
+            .rows
+            .iter()
+            .any(|r| r.which == Which::Prompt && r.key == "prompt")
     }
 
     pub(crate) fn more_comes(&mut self, more: bool) {
@@ -994,20 +982,20 @@ impl Screen {
         }
         self.side.feed.hide();
         self.measure();
-        if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
+        if self.replies.open() && self.links.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
             self.draw_detail();
             return self.replaced(last);
         }
-        if let Some(panel) = &self.panel {
+        if self.links.is_some() {
             // Keep the reader's place while its links are open. The hidden
             // grid and previews no longer need updates.
             let session = self
                 .reading_session()
-                .filter(|id| panel.shows_links() && self.home.session(id).is_some())
+                .filter(|id| self.home.session(id).is_some())
                 .map(str::to_owned);
             self.watch_reader(session);
-            let frame = self.panel_frame();
+            let frame = self.link_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             return self.replaced(last);
         }
@@ -1073,15 +1061,9 @@ impl Screen {
             self.draw_detail();
         } else {
             self.beside();
-            self.add_views();
         }
-        // Keep the live fields of the compared rows current while reviewing them.
         self.want();
-        self.render_layout(&last);
         let ended = self.replaced(last);
-        if self.reviewing() {
-            return ended;
-        }
         if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
             let spot = rows.find_map(|row| {
@@ -1448,9 +1430,6 @@ impl Screen {
             if right.is_empty() {
                 right = about.right;
             }
-        }
-        if !self.replies.open() {
-            left.extend(self.view_hint());
         }
         // These fill the preview by themselves. A pointer can bring something else there, and it
         // moves nothing.
@@ -2076,7 +2055,7 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
-        if self.panel.is_none() && !self.reviewing() && !self.replies.open() {
+        if self.links.is_none() && !self.replies.open() {
             self.tell_in_view(arrived);
         } else if self.words_due.is_some()
             && matches!(
@@ -2105,15 +2084,11 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.panel_input(&input, arrived) {
+        if self.link_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);
-        // The issue draft keeps its keys until it closes. The shortcut list
-        // can close and pass Ctrl+O on to the layout review.
-        if !self.replies.open()
-            && (self.on_help(&input, arrived) || self.layout_input(&input, arrived))
-        {
+        if !self.replies.open() && self.on_help(&input, arrived) {
             return;
         }
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
@@ -2803,9 +2778,6 @@ impl Screen {
         // A tap keeps the rows under the finger, except when the heading
         // selects a mission in the archive, possibly below the visible cards.
         let archive = region == Region::Tiles && hit.which == Which::Missions && row.key == HEAD;
-        if settled && !again && self.view_tap(&tap.0) {
-            return;
-        }
         let scroll = self.scroll_of(region, hit.which);
         (scroll.free, scroll.tapped) = (!archive, None);
         // The tap may be about words that are out of view. They come into view first.
@@ -3327,16 +3299,12 @@ impl Screen {
         }
         self.go_on(was_starting);
         self.welcome();
-        self.refresh_view();
     }
 
     pub(crate) fn ephemeral(&self, number: u64) -> bool {
-        self.asked.get(&number).is_some_and(|a| {
-            matches!(
-                a.request,
-                HomeRequest::Input { .. } | HomeRequest::View { .. }
-            )
-        })
+        self.asked
+            .get(&number)
+            .is_some_and(|a| matches!(a.request, HomeRequest::Input { .. }))
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
@@ -3344,10 +3312,6 @@ impl Screen {
             return;
         };
         if self.finished_reply(number, &reply) {
-            return;
-        }
-        if let HomeRequest::View { edit, .. } = &request {
-            self.view_reply(number, reply, edit.is_some());
             return;
         }
         if let HomeRequest::ArchivePane { session, seen } = request {
@@ -3440,8 +3404,6 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
-                Then::Views => self.open_views(None),
-                Then::View(subject) => self.open_views(Some(subject)),
                 Then::Keys => self.help = Some(help::Help::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
@@ -3651,7 +3613,6 @@ fn only_words(from: &FromDaemon) -> bool {
         needs: None,
         missions: None,
         fuel: None,
-        views: None,
         work: None,
         work_status: None,
         usage: None,

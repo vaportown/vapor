@@ -276,8 +276,8 @@ fn current_session(state: &DaemonState, row: &NotificationRow) -> Result<Option<
     Ok(task)
 }
 
-/// The minute sample for Usage needs only the current questions, approvals
-/// and sign-ins tied to a session. Leave the answer forms and menus alone.
+/// The minute sample for Usage only needs the session IDs. A client's
+/// own questions can be waiting on a hook without a row in the store.
 pub(super) fn waiting_sessions(state: &DaemonState) -> Option<HashSet<String>> {
     let db = state.vapor_store().ok()?;
     let open = db
@@ -288,7 +288,9 @@ pub(super) fn waiting_sessions(state: &DaemonState) -> Option<HashSet<String>> {
             && kind(row.content.need).waits_for_person()
             && current_session(state, row).is_ok()
     });
-    Some(waiting.filter_map(|row| row.content.refs.session).collect())
+    let mut sessions: HashSet<_> = waiting.filter_map(|row| row.content.refs.session).collect();
+    sessions.extend(state.notifications().menus.native_sessions(state)?);
+    Some(sessions)
 }
 
 /// Mission questions and questions with a deadline can outlive their session.

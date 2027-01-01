@@ -1606,10 +1606,14 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
 // the switch receipt. Neither registration path should lose the conversation.
 #[tokio::test]
 async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_resume() {
+    use ProviderKind::{Antigravity, Claude, Codex};
     use vapor_proto::{
         AdoptSessionRequest, AttachTaskRequest, HandoffReceipt, SessionId, SwapEpoch,
     };
-    for attach in [false, true] {
+    for (attach, target) in [false, true]
+        .into_iter()
+        .flat_map(|attach| [Claude, Codex, Antigravity].map(|target| (attach, target)))
+    {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         let mut request = AdoptSessionRequest {
@@ -1625,8 +1629,8 @@ async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_r
         };
         let original = state.adopt_session(request.clone()).await.unwrap();
         let id = &original.id;
-        request.account_id = AccountId("codex:a".into());
-        request.provider = ProviderKind::Codex;
+        request.account_id = AccountId(format!("{}:b", target.as_str()));
+        request.provider = target;
         request.native_session_id = None;
         let moved = PoolEvent::HandoffCommitted(HandoffReceipt {
             session_id: request.session_id.clone(),
@@ -1657,7 +1661,7 @@ async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_r
         }
         state.hold_tasks().apply_pool_event(&moved, 100).unwrap();
         let active = register().await;
-        assert_eq!(active.provider, ProviderKind::Codex);
+        assert_eq!(active.provider, target);
         assert_eq!(active.account_id.as_ref(), Some(&request.account_id));
         let closed = if attach {
             state.hold_tasks().session_ended(id, 0, 102).unwrap()
@@ -1676,6 +1680,7 @@ async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_r
         );
         let task = state.get_task(id).unwrap();
         assert_eq!(task.provider, ProviderKind::Claude);
+        assert_eq!(task.account_id, Some(AccountId("claude:a".into())));
         let resume = &task.facets[RESUME_FACET];
         assert_eq!(resume["id"], CONVERSATION);
         assert_eq!(resume["account_id"], "claude:a");
@@ -1687,17 +1692,19 @@ async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_r
 // screen until the person closes it, without ever saving its own conversation.
 #[tokio::test]
 async fn reopening_an_unconfirmed_handoff_uses_the_client_that_saved_the_conversation() {
-    use ProviderKind::{Claude, Codex};
+    use ProviderKind::{Antigravity, Claude, Codex};
     for (saved, choice, replacement, model) in [
         (Claude, Family::Opus, Codex, "gpt-6.3-astra"),
         (Codex, Family::Astra, Claude, "opus"),
+        (Antigravity, Family::Neon, Codex, "gpt-6.3-astra"),
+        (Codex, Family::Astra, Codex, "gpt-6.3-astra"),
     ] {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         let mut task = working(&state);
         task.state = TaskState::Exited;
         task.provider = replacement;
-        task.account_id = Some(AccountId(format!("{}:a", replacement.as_str())));
+        task.account_id = Some(AccountId(format!("{}:b", replacement.as_str())));
         let login = format!("{}:a", saved.as_str());
         let native = json!({"provider":saved, "id":CONVERSATION, "account_id":login});
         task.facets.insert(NATIVE_SESSION_FACET.into(), native);
@@ -1723,8 +1730,13 @@ async fn reopening_an_unconfirmed_handoff_uses_the_client_that_saved_the_convers
             panic!("{asked:?}")
         };
         let command = pane["command"].as_array().unwrap();
+        let program = if saved == Antigravity {
+            "agy"
+        } else {
+            saved.as_str()
+        };
         assert!(
-            command.ends_with(&[json!(saved.as_str()), json!("--task"), json!("one")]),
+            command.ends_with(&[json!(program), json!("--task"), json!("one")]),
             "{command:?}"
         );
         assert_eq!(task.provider, saved);
@@ -1734,7 +1746,10 @@ async fn reopening_an_unconfirmed_handoff_uses_the_client_that_saved_the_convers
         assert_eq!(resume["id"], CONVERSATION);
         assert_eq!(resume["account_id"], login);
         assert!(resume.get("prompt").is_none());
-        assert!(resume["options"]["model"].is_null());
+        assert_eq!(
+            resume["options"]["model"],
+            json!((saved == replacement).then_some(model))
+        );
         assert_eq!(resume["options"]["effort"], "max");
         assert_eq!(resume["options"]["permissions"], "off");
     }

@@ -125,10 +125,16 @@ impl Board {
     /// Says whether the screen has something new to show.
     fn put(&self, new: &HashMap<String, Shown>) -> bool {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        let news = new.iter().any(|(id, new)| {
-            let old = shown.get(id).map(|old| (&old.code, old.fuel));
-            old != Some((&new.code, new.fuel))
-        });
+        let news = *shown != *new;
+        if news {
+            // A backlog can defer the chart scan. Withdraw the old bars
+            // before publishing a changed total, even for a partial count.
+            let mut charts = self.charts.lock().unwrap_or_else(|e| e.into_inner());
+            charts.missions.retain(|id, _| {
+                new.get(id)
+                    .is_some_and(|next| shown.get(id).is_some_and(|old| old.week == next.week))
+            });
+        }
         shown.clone_from(new);
         news
     }
@@ -324,16 +330,27 @@ impl Books {
             offset: &offset,
             read_at: &DaemonState::now_secs,
         };
+        self.refresh(state, &db, &at, &mut ask)
+    }
+
+    fn refresh(
+        &mut self,
+        state: &DaemonState,
+        db: &VaporStore,
+        at: &At<'_>,
+        ask: &mut Ask<'_>,
+    ) -> Result<bool, String> {
         // What fails for one mission holds back no other one.
-        let more = self.look(&db, &at, &mut ask);
+        let more = self.look(db, at, ask);
         if state.used().put(&self.shown) {
             super::touch(state);
         }
-        let more = more?;
         // Finish a mission backlog first. An error in the rate display must
         // never change whether a mission can work under its fuel limit.
-        if more {
-            return Ok(true);
+        // A partial count can report one bad task after finishing all the
+        // others. Refresh those readers before returning the warning.
+        if !self.whole || matches!(more, Ok(true)) {
+            return more;
         }
         let sessions = if self.catching_up {
             Vec::new()
@@ -360,14 +377,19 @@ impl Books {
                 })
                 .unwrap_or_default()
         };
-        let rates = match self.count_sessions(&db, &at, &sessions) {
-            Ok(true) => return Ok(true),
+        let rates = match self.count_sessions(db, at, &sessions) {
+            Ok(true) => return more.map(|_| true),
             Ok(false) => {
                 let files = self.sessions.iter().chain(self.files.values().flatten());
                 let records = files.flat_map(|file| {
                     file.reader.agents().filter_map(|agent| {
                         let owner = file.owner.as_ref()?;
-                        Some((&owner.login, owner.root.as_str(), agent))
+                        Some((
+                            &owner.login,
+                            owner.root.as_str(),
+                            agent,
+                            file.done.is_some(),
+                        ))
                     })
                 });
                 super::usage::agents::observe(state, at.now, at.logins, records);
@@ -378,7 +400,8 @@ impl Books {
         if state.used().put_rates(rates) {
             super::touch(state);
         }
-        Ok(self.charts(state, &db, &at, &mut ask))
+        let backlog = self.charts(state, db, at, ask);
+        more.map(|_| backlog)
     }
 
     /// [usage.line] Restore each cursor only after rediscovering its session
@@ -692,6 +715,9 @@ impl Sources {
                 file.reader = reader;
             }
             next += 1;
+            // Keep the cursor for retries, but only a verified file can
+            // renew a helper's activity or contribute a complete minute.
+            let previous = file.done.take();
             let Some(meta) = file.path.metadata().ok().filter(|m| m.is_file()) else {
                 partial = true;
                 continue;
@@ -700,7 +726,11 @@ impl Sources {
             let age = changed.and_then(|changed| changed.elapsed().ok());
             quiet &= age.is_some_and(|age| age > QUIET);
             let whole = Some((meta.len(), changed));
-            while file.done != whole {
+            if previous == whole {
+                file.done = whole;
+                continue;
+            }
+            loop {
                 if *left == 0 {
                     return Ok(Scan::Partial);
                 }
@@ -710,6 +740,7 @@ impl Sources {
                 };
                 if !rest {
                     file.done = whole;
+                    break;
                 }
             }
         }

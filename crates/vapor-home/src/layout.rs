@@ -8,7 +8,7 @@ use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::defaults::REVIEW;
 use crate::grid::Safe;
-use crate::view::{Form, Ground, Join, Line, Mark, Metadata, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Join, Line, Mark, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 
@@ -130,7 +130,6 @@ pub struct Row {
     pub which: Which,
     pub key: String,
     pub spots: Vec<Spot>,
-    pub metadata: Metadata,
     /// The column where the row's `left` starts.
     pub start: u16,
     /// The columns of its text: after a label that has a column of its own, and before what
@@ -600,12 +599,6 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
             x += usize::from(spot.width);
         }
     }
-    let metadata = match line.metadata {
-        Metadata::Word(i) if i < skip => Metadata::Gap,
-        Metadata::Word(i) if i - skip < right.len() => Metadata::Word(left.len() + (i - skip)),
-        Metadata::Word(_) => Metadata::Fixed,
-        other => other,
-    };
     let start = start as u16;
     let ends = right.first().map_or(u16::MAX, |spot| spot.x);
     let begins = match line.label {
@@ -622,7 +615,6 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         which,
         key: line.key,
         spots: left,
-        metadata,
         start,
         text: begins.min(ends)..ends,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),

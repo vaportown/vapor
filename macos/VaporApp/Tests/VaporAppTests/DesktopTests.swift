@@ -1024,21 +1024,20 @@ final class DesktopTests: XCTestCase {
         func labels() -> [NSTextField] {
             headerViews().compactMap { $0 as? NSTextField }
         }
-        func checkControls(_ window: NSWindow, line: UInt = #line) throws {
+        func checkControls(_ window: NSWindow, line: UInt = #line) throws -> NSButton {
             window.contentView?.superview?.layoutSubtreeIfNeeded()
             XCTAssertEqual(screen.view.frame.width, window.contentView?.bounds.width, line: line)
             let buttons = headerViews().compactMap { $0 as? NSButton }
-            XCTAssertEqual(buttons.count, 2)
+            XCTAssertEqual(buttons.count, 1)
             let more = try XCTUnwrap(buttons.first { $0.toolTip == "More options" })
-            for button in [screen.layoutButton, more] {
-                XCTAssertTrue(button.window === window)
-                let rect = button.convert(button.bounds, to: nil)
-                XCTAssertLessThanOrEqual(rect.maxX, window.frame.width, line: line)
-                XCTAssertGreaterThanOrEqual(rect.width, 22)
-                XCTAssertGreaterThanOrEqual(rect.height, 20)
-            }
+            XCTAssertTrue(more.window === window)
+            let rect = more.convert(more.bounds, to: nil)
+            XCTAssertLessThanOrEqual(rect.maxX, window.frame.width, line: line)
+            XCTAssertGreaterThanOrEqual(rect.width, 22)
+            XCTAssertGreaterThanOrEqual(rect.height, 20)
+            return more
         }
-        try checkControls(compact)
+        _ = try checkControls(compact)
         let compactTitle = try XCTUnwrap(labels().first { $0.stringValue == "Vapor" })
         XCTAssertEqual(labels().count, 1)
         XCTAssertLessThanOrEqual(compactTitle.convert(compactTitle.bounds, to: nil).minX, 14)
@@ -1059,17 +1058,17 @@ final class DesktopTests: XCTestCase {
         for size in [PopoverSizePreset.narrow.size, PopoverSizePreset.wide.size] {
             window.setContentSize(size)
             screen.updateBadge(BadgeState(connection: .offline("Reconnecting to Vapor.")))
-            try checkControls(window)
+            let more = try checkControls(window)
             let title = try XCTUnwrap(labels().first { $0.stringValue == "Vapor" })
             let status = try XCTUnwrap(labels().first { $0.stringValue.contains("Reconnecting") })
             let lights = zoom.convert(zoom.bounds, to: nil)
             XCTAssertGreaterThan(title.convert(title.bounds, to: nil).minX, lights.maxX)
-            for view in [title, status, screen.layoutButton] {
+            for view in [title, status, more] {
                 XCTAssertEqual(view.convert(view.bounds, to: nil).midY, lights.midY, accuracy: 1)
             }
             XCTAssertGreaterThanOrEqual(status.frame.width + 1, status.intrinsicContentSize.width)
             XCTAssertLessThan(status.convert(status.bounds, to: nil).maxX,
-                              screen.layoutButton.convert(screen.layoutButton.bounds, to: nil).minX)
+                              more.convert(more.bounds, to: nil).minX)
             XCTAssertEqual(screen.terminalView.frame, screen.view.bounds)
             XCTAssertEqual(screen.buildContextMenu().item(withTitle: "Wide layout")?.state,
                            size == PopoverSizePreset.wide.size ? .on : .off)
@@ -1080,7 +1079,7 @@ final class DesktopTests: XCTestCase {
         let returnItem = try XCTUnwrap(back.item(withTitle: "Menu bar"))
         back.performActionForItem(at: back.index(of: returnItem))
         XCTAssertNil(host.window)
-        try checkControls(compact)
+        _ = try checkControls(compact)
         screen.updateBadge(BadgeState(reviewCount: 1, connection: .connected(rex: .connected)))
         XCTAssertTrue(labels().contains { $0.stringValue == "1 review" })
     }
@@ -1254,7 +1253,7 @@ final class DesktopTests: XCTestCase {
         awaitText(draft, in: engine)
         let selected = NSRange(location: 1, length: 0)
         terminal.setMarkedText("かな", selectedRange: selected, replacementRange: noRange)
-        XCTAssertFalse(owner.layoutButton.isEnabled)
+        XCTAssertTrue(terminal.hasMarkedText())
         let write = terminal.onWriteInput
         var bytes = Data()
         terminal.onWriteInput = { bytes.append($0); write?($0) }
@@ -1297,16 +1296,9 @@ final class DesktopTests: XCTestCase {
         terminal.insertText("仮名", replacementRange: noRange)
         XCTAssertEqual(bytes, Data("仮名".utf8))
         XCTAssertFalse(terminal.hasMarkedText())
-        XCTAssertTrue(owner.layoutButton.isEnabled)
-        bytes.removeAll()
-        owner.layoutButton.performClick(nil)
-        XCTAssertEqual(bytes, Data([0x0f]))
-        if rust {
-            awaitText("Session rows", in: engine)
-            awaitText("PR checks", in: engine)
-            terminal.keyDown(with: try key("\u{1b}", code: 53, in: terminal, modifiers: []))
-            awaitText(draft, in: engine)
-        }
+        // The text grid leaves a blank cell after each double-width character.
+        let composed = draft + " 仮 名"
+        if rust { awaitText(composed, in: engine) }
         XCTAssertTrue(terminal.performKeyEquivalent(with: try key("\r", code: 36, in: terminal)))
         XCTAssertTrue(compact.firstResponder === terminal)
         XCTAssertTrue(owner.engine === engine && owner.terminalView === terminal)
@@ -1315,9 +1307,14 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(owner.idleTeardownWorkItem)
         XCTAssertEqual(owner.pty?.pid, pid)
         bytes.removeAll()
-        terminal.keyDown(with: try key("o", code: 31, in: terminal, modifiers: .control))
-        XCTAssertEqual(bytes, Data([0x0f]))
-        if rust { awaitText("Session rows", in: engine) }
+        terminal.keyDown(with: try key("f", code: 3, in: terminal, modifiers: .control))
+        XCTAssertEqual(bytes, rust ? Data("\u{1b}[102;5u".utf8) : Data([0x06]))
+        if rust {
+            awaitText("Find in titles", in: engine)
+            terminal.keyDown(with: try key("\u{1b}", code: 53, in: terminal, modifiers: []))
+            terminal.insertText(".", replacementRange: noRange)
+            awaitText(composed + " .", in: engine)
+        }
         let current = try XCTUnwrap(host.popover)
         host.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: original))
         XCTAssertTrue(host.popover === current)

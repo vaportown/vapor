@@ -87,7 +87,7 @@ pub fn safe_reply(text: &str) -> bool {
         || text.contains(['?', '？', '؟'])
         || text
             .lines()
-            .any(|s| !s.is_empty() && !vapor_proto::views::valid_text(s, MAX_FINAL_BYTES))
+            .any(|s| !s.is_empty() && !vapor_proto::valid_display_text(s, MAX_FINAL_BYTES))
         || crate::secrets::redact_secrets(text) != text
     {
         return false;

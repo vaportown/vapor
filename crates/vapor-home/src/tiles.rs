@@ -149,12 +149,7 @@ pub(crate) fn label(
     right.push(client_badge(session.client, cx).gap(" ").or(8, ""));
     let (age_tone, when) = updated(session, home.live(&session.id), cx);
     right.push(Token::new(age_tone, when).gap(" "));
-    let mut rows = card_title(sign(session, home), &name, tone, right, cx, wrap);
-    // A custom layout may put a check count or PR number in unused space.
-    if let Some(row) = rows.iter_mut().find(|row| !row.right.is_empty()) {
-        row.metadata = view::Metadata::Gap;
-    }
-    rows
+    card_title(sign(session, home), &name, tone, right, cx, wrap)
 }
 
 /// A long title has the whole first row. Its project and status share the

@@ -1,7 +1,0 @@
-{
-  "version": 1, "title": "Release notes", "result": "Draft 2", "layout": "choices",
-  "rows": [
-    {"id": "tour", "label": "Add a tour", "note": "Two screens"},
-    {"id": "examples", "label": "Update examples"}
-  ]
-}

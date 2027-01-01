@@ -3,7 +3,7 @@
 
 //! Person-selected context. No permission decision reads these records.
 
-use crate::{ProviderKind, field::valid_topic, views::valid_text};
+use crate::{ProviderKind, field::valid_topic, valid_display_text};
 use serde::{Deserialize, Serialize};
 
 pub const ROUTE: &str = "/v1/guidance";
@@ -60,7 +60,7 @@ impl Entry {
         }
         match &self.instruction {
             Instruction::Share { clients, text } => {
-                if !valid_text(text, 1024) || text.trim() != text {
+                if !valid_display_text(text, 1024) || text.trim() != text {
                     return Err("Use one line up to 1024 bytes without outer spaces.");
                 }
                 if clients.is_empty()

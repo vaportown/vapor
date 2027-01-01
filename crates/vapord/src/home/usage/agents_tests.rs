@@ -59,6 +59,7 @@ fn working_agents_count_each_live_role_once_and_follow_the_login() {
                 at_ms: (now - age) * 1_000,
                 running,
             },
+            true,
         )
     };
     let files = [
@@ -68,6 +69,7 @@ fn working_agents_count_each_live_role_once_and_follow_the_login() {
         seen("worker", 3, 1, false),
         seen("worker", 3, 1, true),
         seen("solo", 4, 1_000, true),
+        seen("question", 7, 1, true),
         seen("ended", 5, 1, true),
         seen("old", 6, 1, true),
     ];
@@ -77,16 +79,84 @@ fn working_agents_count_each_live_role_once_and_follow_the_login() {
         assert_eq!(usage.logins[0].sessions, 6);
         usage.logins[0].agents
     };
-    assert_eq!(count(now), Some(4));
-    let desk = manager_agent(&state, &row.id);
+    // A helper can keep going while its lead waits for an answer.
     assert_eq!(count(now), Some(5));
+    let desk = manager_agent(&state, &row.id);
+    assert_eq!(count(now), Some(6));
     drop(desk);
-    assert_eq!(count(now), Some(4));
+    assert_eq!(count(now), Some(5));
     let mut worker = state.get_task("worker").unwrap();
     worker.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["id"] = json!("new");
     state.hold_tasks().upsert(worker);
-    assert_eq!(count(now), Some(3), "the old worker's helper stayed behind");
+    assert_eq!(count(now), Some(4), "the old worker's helper stayed behind");
     assert_eq!(count(now + 180), Some(2), "the scan stopped");
+}
+
+// [usage.login] The new login inherits a copy of the transcript but no
+// running helpers from the previous wrapper. Registration can arrive first.
+#[test]
+fn copied_helper_starts_wait_for_activity_on_the_new_login() {
+    use vapor_proto::{AdoptSessionRequest, SessionId};
+    let state = DaemonState::new(Default::default(), None, None);
+    let now = 1_000_000;
+    let mut request = AdoptSessionRequest {
+        session_id: SessionId("wrapper".into()),
+        account_id: AccountId("codex:first".into()),
+        native_session_id: Some("conversation".into()),
+        provider: ProviderKind::Codex,
+        pid: 1,
+        host_id: None,
+        cwd: "/test".into(),
+        rex_session: None,
+        rex_block: None,
+    };
+    let login = AccountId("codex:second".into());
+    let mut tasks = state.hold_tasks();
+    tasks.adopt(&request, None, None, now - 300);
+    request.account_id = login.clone();
+    tasks.adopt(&request, None, None, now - 60);
+    let task = tasks.adopt(&request, None, None, now);
+    drop(tasks);
+    let mut counts = Counts::new();
+    let mut helpers = Helpers::from([(
+        login.clone(),
+        BTreeMap::from([("conversation".into(), vec![now - 120, now - 30])]),
+    )]);
+    add_helpers(&mut counts, &mut helpers, &task, now);
+    assert_eq!(counts.get(&login.0), Some(&1));
+}
+
+// [usage.forecast] A failed helper scan is a gap, not a measured zero.
+// It must not break the series for another login.
+#[test]
+fn a_missing_helper_breaks_only_its_logins_sample() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let a = login("codex:a", 5_000, 3_600);
+    let b = login("codex:b", 5_000, 3_600);
+    let mut lead = task("solo");
+    lead.account_id = Some(a.id.clone());
+    lead.facets
+        .insert(NATIVE_SESSION_FACET.into(), json!({"id":"root"}));
+    state.hold_tasks().upsert(lead);
+    let logins = [a, b];
+    let start = 1_000_000;
+    for minute in 0..MINUTES as u64 {
+        let now = start + minute * 60;
+        let helper = Agent {
+            id: 1,
+            at_ms: now * 1000,
+            running: true,
+        };
+        observe(
+            &state,
+            now,
+            &logins,
+            [(&logins[0].id, "root", helper, minute != 90)],
+        );
+    }
+    let activity = lock(&state.usage_notes().agents);
+    assert!(!activity.minutes.contains_key(&logins[0].id));
+    assert!(activity.minutes.contains_key(&logins[1].id));
 }
 
 // [usage.forecast] A missing minute, a clock that moves backwards or a new

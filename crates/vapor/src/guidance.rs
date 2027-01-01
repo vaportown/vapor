@@ -71,7 +71,7 @@ fn parse(args: &[String]) -> Result<(Action, bool), String> {
             if !global
                 && !id.starts_with('-')
                 && id.trim() == *id
-                && vapor_proto::views::valid_text(id, 1024) =>
+                && vapor_proto::valid_display_text(id, 1024) =>
         {
             return Ok((Action::Preview(AccountId(id.to_string())), json));
         }

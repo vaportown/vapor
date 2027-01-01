@@ -609,6 +609,56 @@ fn at_least(fuel: u32) -> MissionFuel {
     }
 }
 
+// [usage.login] An unreadable transcript is not new evidence that a helper
+// is still running. Restoring it should pick up the same cursor.
+#[test]
+fn a_failed_scan_does_not_renew_a_helpers_last_sighting() {
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let db = bed.db();
+    let mut task = db.mission_sessions(&bed.mission.id).unwrap().remove(0);
+    task.state = vapor_proto::TaskState::Working;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task);
+    let mut session = shown("chat");
+    session.login = Some("one".into());
+    session.state = vapor_proto::home::SessionState::Working;
+    let logins = bed.logins();
+    let scan = |books: &mut Books, now| {
+        let at = At {
+            home: bed.dir.path(),
+            logins: &logins,
+            now,
+            read_at: &|| now,
+            offset: &|_| 0,
+        };
+        books
+            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .unwrap();
+        let usage = crate::home::usage::screen(
+            &state,
+            now,
+            Some(logins.to_vec()),
+            std::slice::from_ref(&session),
+        )
+        .0;
+        usage.logins.iter().find(|l| l.id == "one").unwrap().agents
+    };
+    let start = json!({"timestamp":time(bed.now),"type":"user","toolUseResult":{"status":"async_launched","agentId":"helper"}});
+    bed.write(&chat("one"), &[start]);
+    assert_eq!(scan(&mut bed.books, bed.now), Some(2));
+    let path = bed.path(&chat("one"));
+    let away = bed.path("away");
+    std::fs::rename(&path, &away).unwrap();
+    for wait in [30, 60, 90] {
+        scan(&mut bed.books, bed.now + wait);
+    }
+    assert_eq!(scan(&mut bed.books, bed.now + 120), Some(1));
+    std::fs::rename(&away, &path).unwrap();
+    assert_eq!(scan(&mut bed.books, bed.now + 150), Some(2));
+}
+
 // [usage.line] A failed cursor write rolls back its counts. Retrying after a
 // daemon restart includes the new line once, without charging a mission.
 #[test]
@@ -1073,6 +1123,50 @@ fn a_session_that_cant_be_read_makes_the_sum_at_least() {
     let shown = &bed.books.shown[&bed.mission.id];
     assert_eq!(shown.fuel, Some(at_least(ALL)));
     assert!(shown.week.is_some_and(|week| week.at_least));
+}
+
+// [missions.fuel] [sessions.live] Report a bad task while continuing to
+// refresh the chart for another readable session.
+#[test]
+fn a_broken_task_does_not_freeze_other_readers() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let state = DaemonState::new(Default::default(), None, None);
+    let db = bed.db();
+    for task in db.mission_sessions(&bed.mission.id).unwrap() {
+        state.hold_tasks().upsert(task);
+    }
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec!["chat".into()],
+            ..View::default()
+        },
+        None,
+    );
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w1'");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    assert!(
+        bed.books
+            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .is_err()
+    );
+    assert!(bed.books.whole);
+    assert_eq!(state.used().of(&bed.mission.id).fuel, Some(at_least(ALL)));
+    let charts = state.used().charts(&[], &[shown("chat")]);
+    assert_eq!(charts.len(), 1);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 50_000_000);
 }
 
 // [missions.fuel]

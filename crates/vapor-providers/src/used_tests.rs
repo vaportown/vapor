@@ -919,6 +919,39 @@ fn working_agents_follow_the_child_without_inheriting_its_parent() {
     assert!(side.latest.is_empty());
 }
 
+// [usage.login] A delayed result can arrive after the helper accepted a follow-up.
+#[test]
+fn a_late_codex_result_cannot_end_another_turn() {
+    for kind in [
+        "task_complete",
+        "turn_complete",
+        "task_aborted",
+        "turn_aborted",
+    ] {
+        let mut child = agents::Tracker::default();
+        let name = "child";
+        child.observe(
+            Writer::Codex,
+            name,
+            &codex_meta(name, Some(OWN)).to_string(),
+        );
+        let note = |child: &mut agents::Tracker, kind: &str, turn: &str| {
+            let row =
+                json!({"type":"event_msg","timestamp":NOON,"payload":{"type":kind,"turn_id":turn}});
+            child.observe(Writer::Codex, name, &row.to_string());
+        };
+        note(&mut child, "task_started", "first");
+        note(&mut child, "turn_started", "second");
+        let saved = serde_json::to_string(&child).unwrap();
+        assert!(!saved.contains("second"));
+        let mut child: agents::Tracker = serde_json::from_str(&saved).unwrap();
+        note(&mut child, kind, "first");
+        assert!(child.latest[0].running, "{kind}");
+        note(&mut child, kind, "second");
+        assert!(!child.latest[0].running, "{kind}");
+    }
+}
+
 // [usage.login] Older cursors counted answers but saved no helper state.
 #[test]
 fn working_agents_recover_only_the_child_header_from_an_older_cursor() {

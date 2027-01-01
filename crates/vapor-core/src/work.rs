@@ -12,8 +12,8 @@ pub use upgrade::validate_clone;
 use crate::{forge::parse_change_request_url, landing::valid_sha, secrets::redact_secrets};
 use vapor_proto::{
     field::{valid_id, valid_topic},
+    valid_display_text,
     verification::Requirement,
-    views::valid_text,
     work::{Card, Dependency, Edit, Goal, Record, Review, Subject, Target},
 };
 
@@ -39,7 +39,7 @@ fn check(value: bool, message: &str) -> Result<(), String> {
 
 fn text(value: &str, max: usize) -> Result<(), String> {
     check(
-        valid_text(value, max) && value.trim() == value,
+        valid_display_text(value, max) && value.trim() == value,
         &format!("Use one line of up to {max} bytes without outer spaces."),
     )?;
     check(
@@ -53,7 +53,7 @@ fn text(value: &str, max: usize) -> Result<(), String> {
 /// filter for fields that accept user or agent prose.
 pub fn subject_id(id: &str) -> Result<(), String> {
     check(
-        valid_text(id, 256) && !id.starts_with('-') && !id.chars().any(char::is_whitespace),
+        valid_display_text(id, 256) && !id.starts_with('-') && !id.chars().any(char::is_whitespace),
         "Give a session or mission ID.",
     )
 }

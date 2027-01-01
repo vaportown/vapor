@@ -26,7 +26,6 @@ pub(crate) mod sessions;
 mod snapshot;
 pub(crate) mod usage;
 pub(crate) mod used;
-pub(crate) mod views;
 
 #[cfg(test)]
 mod sync_formal_tests;
@@ -109,7 +108,6 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         wake: state.home_signal().manual.read(),
         update,
         needs,
-        views: views::cards(state),
         work,
         work_status,
         missions,
@@ -243,7 +241,6 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             edit: DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. },
             ..
         } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
-        HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::Reclaim { action } => reclaim::act(state, action).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {

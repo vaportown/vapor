@@ -1,9 +1,0 @@
-{
-  "version": 1, "title": "Page weight", "result": "Build 42",
-  "layout": {"compare": {"unit": "KiB", "above": 200}},
-  "rows": [
-    {"id": "docs", "label": "Guide", "previous": 190, "current": 232, "note": "Includes the index"},
-    {"id": "home", "label": "Home", "previous": 114, "current": 102},
-    {"id": "search", "label": "Search", "previous": 92, "current": null, "note": "Waiting for the build"}
-  ]
-}

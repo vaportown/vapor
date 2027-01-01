@@ -7,10 +7,33 @@
 use super::*;
 
 impl Grid {
-    fn hide(&mut self) {
+    fn hide(&mut self) -> Wall {
         self.area = 0..0;
         self.body = 0..0;
-        self.wall = Wall::default();
+        std::mem::take(&mut self.wall)
+    }
+
+    // [screen.rows] A live update may change the height of a shelf above
+    // the wheel position. Keep the first card on the same line if it still
+    // occupies the same place in the list.
+    fn keep_line(&mut self, previous: &Wall, wall: &Wall) {
+        let offset = self.scroll.offset;
+        if self.scroll.free
+            && offset > 0
+            && let Some((before, after)) = previous
+                .places
+                .iter()
+                .zip(&wall.places)
+                .find(|(p, _)| p.top + p.rows > offset)
+            && before.key == after.key
+            && before.column == after.column
+        {
+            self.scroll.offset = if offset < before.top {
+                after.top.saturating_sub(before.top - offset)
+            } else {
+                after.top + (offset - before.top).min(after.rows.saturating_sub(1))
+            };
+        }
     }
 }
 
@@ -75,8 +98,8 @@ impl Screen {
     }
 
     pub(super) fn draw_grids(&mut self) {
-        self.tiles.hide();
-        self.missions.hide();
+        let last_sessions = self.tiles.hide();
+        let last_missions = self.missions.hide();
         if !self.known {
             return;
         }
@@ -160,7 +183,14 @@ impl Screen {
         let missions = section(Which::Missions);
         let split = sessions.split(&missions, space.len(), self.focus);
         let mut mid = space.start.saturating_add(split as u16);
-        self.draw_section(Which::Sessions, first, across, space.start..mid, sessions);
+        self.draw_section(
+            Which::Sessions,
+            first,
+            across,
+            space.start..mid,
+            sessions,
+            &last_sessions,
+        );
         // Short cards can leave much of a tall pane empty. Let missions
         // follow the last session, with at most a row of space between them.
         let used = self.tiles.wall.rows;
@@ -169,7 +199,14 @@ impl Screen {
             self.tiles.area.end = mid;
             self.tiles.body.end = mid;
         }
-        self.draw_section(Which::Missions, first, across, mid..space.end, missions);
+        self.draw_section(
+            Which::Missions,
+            first,
+            across,
+            mid..space.end,
+            missions,
+            &last_missions,
+        );
     }
 
     fn draw_section(
@@ -179,6 +216,7 @@ impl Screen {
         across: u16,
         area: Range<u16>,
         section: Section,
+        previous: &Wall,
     ) {
         if area.is_empty() || section.above.is_empty() {
             return;
@@ -240,6 +278,7 @@ impl Screen {
             }
         }
         let at = at.filter(|_| focused);
+        grid.keep_line(previous, &wall);
         grid.at = at
             .as_ref()
             .and_then(|key| wall.find(key))

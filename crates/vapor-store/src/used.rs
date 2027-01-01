@@ -16,10 +16,14 @@ use vapor_proto::home::Secs;
 /// an hour, and output. No token is in two of them.
 pub type Tokens = [u64; 5];
 
-/// A committed handoff names its wrapper. A request names the task or mission
-/// shown in Home. Never put the content of a notification on a chart.
+/// The daemon's event log names the task. The longer-lived limit history
+/// can also supply switches by wrapper. Never include a notification's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FuelMark {
+    TaskSwitch {
+        task: String,
+        at: Secs,
+    },
     Switch {
         wrapper: String,
         at: Secs,
@@ -118,6 +122,20 @@ impl VaporStore {
             }
             Ok::<_, String>(())
         };
+        // A task can reopen with a new wrapper. Use the durable owner from
+        // daemon commitments even after the old wrapper mapping is gone.
+        page(
+            "SELECT DISTINCT time,session FROM events
+             WHERE type='session.switch.committed' AND source='daemon' AND trust='internal'
+               AND session IS NOT NULL AND (time,session) > (?1,?2) AND time <= ?3
+             ORDER BY time,session LIMIT ?4",
+            since.saturating_mul(1000),
+            now.saturating_mul(1000).saturating_add(999),
+            |r| FuelMark::TaskSwitch {
+                task: r.get_string(1),
+                at: r.get_u64(0) / 1000,
+            },
+        )?;
         page(
             "SELECT DISTINCT moved_at_secs,session_id FROM session_limit_history
              WHERE action IN ('moved','changed_client')

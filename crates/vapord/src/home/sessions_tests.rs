@@ -2017,138 +2017,38 @@ fn session_detail_omits_the_missing_first_summary() {
     assert!(story.find(&Query::new("unavailable"), "Session").is_none());
 }
 
-// [screen.person-only]
+// [screen.person-only] An older client cannot create or edit an attachment.
 #[tokio::test]
-async fn views_belong_to_one_session_or_its_mission_chat_and_only_the_person_can_accept() {
-    use axum::body::{Body, to_bytes};
+async fn obsolete_view_requests_have_no_route_or_action() {
+    use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
-    use vapor_proto::{
-        home::{ACT, Role},
-        views::ROUTE,
-    };
 
     let book = Book::new();
-    let state = &book.state;
-    state.set_local_token("person".into());
-    let db = state.vapor_store().unwrap();
-    let (mission, _) = db
-        .create_mission(
-            &vapor_store::missions::NewMission {
-                key: "move".into(),
-                title: "Move the guide".into(),
-                brief: "Move the guide to the new folder.".into(),
-                folder: "/work/api".into(),
-                by: missions::Author::Person,
-                auto_stop: None,
-            },
-            1,
-        )
-        .unwrap();
-    for (id, role) in [("writer", Role::Chat), ("reader", Role::Worker)] {
-        let mut writer = task(id);
-        writer.session_id = Some(SessionId(id.into()));
-        writer.host_id = Some(state.host_id().clone());
-        writer
-            .facets
-            .insert(missions::FACET.into(), missions::facet(&mission.id, role));
-        put(state, &writer);
-    }
-    state.persist_tasks().await.unwrap();
-    let (wrapper, agent) = state.tokens().issue("writer", "report").unwrap().unwrap();
-    let (_, worker) = state.tokens().issue("reader", "report2").unwrap().unwrap();
-    let app = crate::http::router(state.clone());
-    let send = |who: &str, path: &str, body: Value| {
-        let req = Request::post(path)
+    book.state.set_local_token("person".into());
+    let app = crate::http::router(book.state.clone());
+    for (path, body, expected) in [
+        (
+            "/v1/views",
+            json!({"mission": false}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            vapor_proto::home::ACT,
+            json!({"do":"view","subject":{"session":"writer"},"edit":[1,"accept"]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let request = Request::post(path)
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {who}"))
+            .header("authorization", "Bearer person")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let reply = app.clone().oneshot(req);
-        async move {
-            let r = reply.await.unwrap();
-            let status = r.status();
-            let bytes = to_bytes(r.into_body(), 65536).await.unwrap();
-            (
-                status,
-                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
-            )
-        }
-    };
-    let mut propose = json!({"mission":false,"submit":{"base":0,"publish":false,"document":{
-    "version":1,"title":"Guide","layout":"choices","result":"Build 2","rows":[
-        {"id":"logo","label":"Move logo","note":"Read the new path"}
-    ]}}});
-    for (who, code) in [
-        ("unknown", StatusCode::UNAUTHORIZED),
-        (&wrapper, StatusCode::FORBIDDEN),
-    ] {
-        assert_eq!(send(who, ROUTE, propose.clone()).await.0, code);
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
     }
-    let (code, result) = send(&agent, ROUTE, propose.clone()).await;
-    assert_eq!(code, StatusCode::OK, "{result}");
-    assert_eq!(result["subject"]["session"], "writer");
-    assert_eq!(result["revision"], 1);
-    assert_eq!(result["proposed"], true);
-    assert!(!result.to_string().contains("logo"));
-    let mut other = propose.clone();
-    other["subject"] = json!({"session":"writer"});
-    assert_eq!(send(&worker, ROUTE, other).await.0, StatusCode::FORBIDDEN);
-    let accept = json!({"do":"view","subject":{"session":"writer"},"edit":[1,"accept"]});
-    assert_eq!(
-        send(&agent, ACT, accept.clone()).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let (code, reply) = send("person", ACT, accept.clone()).await;
-    assert_eq!(code, StatusCode::OK, "{reply}");
-    assert_eq!(reply["item"]["active"]["document"]["title"], "Guide");
-    assert_eq!(send("person", ACT, accept).await.1["result"], "refused");
-    propose["mission"] = true.into();
-    assert_eq!(
-        send(&worker, ROUTE, propose.clone()).await.0,
-        StatusCode::FORBIDDEN
-    );
-    let (code, result) = send(&agent, ROUTE, propose.clone()).await;
-    assert_eq!(code, StatusCode::OK, "{result}");
-    assert_eq!(result["subject"]["mission"], mission.id);
-    let cards = db.view_cards().unwrap();
-    assert_eq!(cards.len(), 2);
-    assert!(cards.iter().all(|c| c.rows[0].note.is_empty()));
-    propose["mission"] = false.into();
-    propose["submit"]["base"] = 2.into();
-    propose["submit"]["publish"] = true.into();
-    propose["submit"]["document"]["rows"][0]["note"] = "Hello\u{1b}".into();
-    assert_eq!(
-        send(&agent, ROUTE, propose.clone()).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    propose["submit"]["document"]["rows"][0]["note"] = "Updated path".into();
-    assert_eq!(send(&agent, ROUTE, propose).await.1["revision"], 3);
-
-    // The selected conversation can expose its accepted results. Mission
-    // membership by itself never adds a second panel to a worker's snapshot.
-    let phone = |id: &str| crate::home::snapshot::attached(state, id, 7);
-    assert_eq!(
-        phone("writer").unwrap()["panels"].as_array().unwrap().len(),
-        1
-    );
-    let accept = json!({"do":"view","subject":{"mission":mission.id},"edit":[1,"accept"]});
-    assert_eq!(send("person", ACT, accept).await.0, StatusCode::OK);
-    let board = phone("writer").unwrap();
-    let panels = board["panels"].as_array().unwrap();
-    assert_eq!(panels.len(), 2);
-    assert_eq!(panels[0]["scope"], "session");
-    assert_eq!(panels[1]["scope"], "mission");
-    assert!(phone("reader").is_none());
-    db.set_mission(
-        &state.host_id().0,
-        &mission.id,
-        vapor_proto::home::MissionAct::Archive,
-        9,
-    )
-    .unwrap();
-    let after = phone("writer").unwrap();
-    assert_eq!(after["panels"], json!([panels[0]]));
 }
 
 // [sessions.chapters]

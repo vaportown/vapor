@@ -29,7 +29,6 @@ pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
 pub mod targets;
-pub mod views;
 pub mod watches;
 pub mod work;
 
@@ -50,6 +49,23 @@ pub use pool_governor::{
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Nonblank single-line text that fits within the byte limit and can appear in the terminal.
+pub fn valid_display_text(s: &str, limit: usize) -> bool {
+    s.len() <= limit
+        && !s.trim().is_empty()
+        && s.chars().all(|ch| {
+            // Preserve joining characters used by scripts and emoji, but refuse
+            // control sequences, directional overrides and Kitty placeholders.
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{10eeee}'
+                )
+        })
+}
 
 /// Supported AI coding agent providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -899,9 +915,12 @@ pub const MESSAGE_TIMEOUT: &str =
     "Vapor couldn't confirm this message after ten minutes. Check the last turn and draft.";
 /// Only a failed handoff has this prefix. The rest can name a private file.
 pub const HANDOFF_TIMEOUT: &str = "Handoff timed out.";
-/// A failed draft check kept the session on its original login.
+/// A confirmed handoff is still visible after repeated submission attempts.
+pub const HANDOFF_WAITING: &str =
+    "The handoff is still in the editor. Check the last turn before pressing Enter.";
+/// A failed file or draft check kept the session on its original login.
 pub const HANDOFF_NOT_SHOWN: &str =
-    "Codex didn't confirm the handoff draft. The session stayed on its original login.";
+    "Vapor couldn't verify the handoff. The session stayed on its original login.";
 
 impl TaskAttention {
     /// Whether the session waits for usage and then goes on by itself.

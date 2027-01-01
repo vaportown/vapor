@@ -41,7 +41,6 @@ use vapor_proto::home::{
     Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
     LoginState, MomentKind, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
 };
-use vapor_proto::views::{Edit, Subject, Submission, View};
 
 /// From the first answer to Other, then the key that speaks.
 const SPEAK: &str = "right right right f2";
@@ -51,7 +50,7 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -156,9 +155,6 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("session-fuel", "fuel", "Fix", "", ""),
         ("mission-fuel", "fuel", "Move", "", ""),
         ("packed", "packed", "", "", ""),
-        ("view", "view", "", "", ""),
-        ("proposal", "proposal", "", "", ""),
-        ("widgets", "widgets", "", "", ""),
         ("activity", "activity", "", "", ""),
         ("markdown", "markdown", "Release", "", ""),
         ("landing", "landing", "", "", ""),
@@ -600,9 +596,7 @@ impl Shot {
 
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
-            "busy" | "queue" | "offline" | "view" | "proposal" | "widgets" => {
-                (sample::busy(), "Fix the flaky upload test")
-            }
+            "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "team" => (team(), ""),
             "activity" => (activity(), ""),
             "fuel" => (fuel(), ""),
@@ -723,28 +717,6 @@ impl Shot {
                 },
             ]);
         }
-        // Use the same files an author gets with vapor view sample. Replay the screen's
-        // own navigation and answer its read from memory, without contacting a daemon.
-        let mut view = View::default();
-        let showing_view = matches!(self.state.as_str(), "view" | "proposal" | "widgets");
-        if showing_view {
-            let raw = include_str!("../../vapor-proto/fixtures/view-compare-v1.json");
-            view.submit(
-                "build",
-                Submission {
-                    base: 0,
-                    publish: false,
-                    document: serde_json::from_str(raw)?,
-                },
-                sample::NOW - 300,
-            )?;
-            if self.state != "proposal" {
-                view.edit(1, Edit::Accept)?;
-                view.edit(2, Edit::Pin(true))?;
-            }
-            let subject = Subject::Mission(home.missions[0].id.clone());
-            home.views.push(view.card(subject).expect("sample view"));
-        }
         // Rows show three letters of a login.
         let of = |words: &str| {
             let id = words.strip_prefix('@');
@@ -798,32 +770,6 @@ impl Shot {
         let text = self.text.as_deref().unwrap_or(text);
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
-        }
-        if showing_view {
-            give(
-                &mut screen,
-                Input::Key(Key {
-                    ctrl: true,
-                    ..Key::plain(Code::Char('t'))
-                }),
-            );
-            screen.frame();
-            if self.state != "widgets" {
-                give(&mut screen, Input::Key(Key::plain(Code::Enter)));
-                let n = screen
-                    .effects()
-                    .into_iter()
-                    .find_map(|effect| match effect {
-                        Effect::Ask(n, HomeRequest::View { edit: None, .. }) => Some(n),
-                        _ => None,
-                    })
-                    .ok_or("No view selected")?;
-                let reply = HomeReply::View {
-                    item: Box::new(view),
-                };
-                screen.daemon(FromDaemon::Reply(n, reply), 11_500);
-                screen.frame();
-            }
         }
         let queue = [
             "queue",

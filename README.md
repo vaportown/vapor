@@ -361,17 +361,12 @@ The build leaves any installed copy in place. To use this build from a different
 
 With a daemon of the same version running, `./target/debug/vapor --here` opens the screen in the Rex pane you are in.
 
-### Preview a layout before applying it
+### Open the desktop window
 
-For a desktop window, install the matching [Mac app](docs/mac-app.md#build-and-install) or set up [GTK and VTE on Linux](docs/session-layout.md). Then run `./target/debug/vapor desktop`. On a Mac, press Command+Return to move the running screen between the menu bar and a full window.
+Run `./target/debug/vapor desktop` in a graphical session.
 
-Press Ctrl+O to [preview session rows](docs/session-layout.md). You can also compare sample rows without opening your sessions or changing your settings.
-
-```sh
-./target/debug/vapor layout preview checks --size 60x30 --size 80x30 --json
-```
-
-In this sample, the count fits beside the title at 60 columns. At 80, two cards share a row and the count won’t fit. Try `--search` to compare search results. Press M in the preview to keep any model names even when that leaves no room for a count.
+- On macOS, install the matching [Mac app](docs/mac-app.md#build-and-install). Press Command+Return to move the running screen between the menu bar and a full window.
+- On Linux, use GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`. Click the search icon to find a session. Hold Shift while dragging to select other text, then press Ctrl+Shift+C to copy. Ctrl+Shift+V pastes. After an update, reopen the window to use the updated desktop controls.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 

@@ -275,7 +275,7 @@ impl Session {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Charts {
-    missions: HashMap<String, FuelHistory>,
+    pub(super) missions: HashMap<String, FuelHistory>,
     sessions: HashMap<String, FuelHistory>,
 }
 
@@ -471,6 +471,7 @@ impl Charts {
         });
         for mark in marks {
             let (task, mission, kind, at) = match mark {
+                FuelMark::TaskSwitch { task, at } => (Some(task), None, FuelEvent::Switched, at),
                 FuelMark::Switch { wrapper, at } => (
                     wrappers
                         .get(&wrapper)
@@ -565,6 +566,104 @@ mod tests {
         let chart = mission("job", &week, 10 * DAY);
         assert_eq!(week.fuel(), 1);
         assert_eq!(chart.microfuel.iter().sum::<u64>(), 1_000_000);
+    }
+
+    // [missions.fuel] A second pass can be needed to finish a backlog.
+    // Withdraw changed bars until they agree with the new total.
+    #[test]
+    fn a_new_weekly_total_withdraws_the_old_chart() {
+        let board = Board::default();
+        let now = 20 * DAY;
+        let week = Week {
+            days: [(FUEL, 0); 7],
+            at_least: false,
+            unsure: false,
+            utc_offset: 0,
+        };
+        let mut shown = HashMap::new();
+        for id in ["updated", "unchanged"] {
+            shown.insert(
+                id.into(),
+                Shown {
+                    week: Some(week),
+                    ..Shown::default()
+                },
+            );
+        }
+        board.put(&shown);
+        for id in ["updated", "unchanged"] {
+            board
+                .charts
+                .lock()
+                .unwrap()
+                .missions
+                .insert(id.into(), mission(id, &week, now));
+        }
+        shown
+            .get_mut("updated")
+            .unwrap()
+            .week
+            .as_mut()
+            .unwrap()
+            .days[0]
+            .0 += FUEL;
+        assert!(board.put(&shown));
+        let charts = board.charts.lock().unwrap();
+        assert!(!charts.missions.contains_key("updated"));
+        assert!(charts.missions.contains_key("unchanged"));
+    }
+
+    // [missions.fuel] [sessions.live] Reopening a worker gives it a new
+    // wrapper. A trusted commitment still names the original task.
+    #[test]
+    fn a_switch_before_reopening_survives_on_both_charts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vapor.db");
+        drop(VaporStore::open(&path, "host").unwrap());
+        let start = 20 * DAY;
+        {
+            let db = vapor_store::sqlite_ffi::open_raw_for_tests(&path).unwrap();
+            for (source, trust, seconds) in [
+                ("daemon", "internal", 60),
+                ("client", "internal", 120),
+                ("daemon", "legacy", 180),
+            ] {
+                let at = (start + seconds) * 1000;
+                db.execute_batch(&format!(
+                    "INSERT INTO events(source,type,class,time,received,host,subject,session,trust,data)
+                     VALUES ('{source}','session.switch.committed','fact',{at},{at},'host',
+                       'session/worker','worker','{trust}','{{\"wrapper_session\":\"old\"}}')"
+                )).unwrap();
+            }
+        }
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut worker = crate::missions::bench::task("worker");
+        worker.session_id = Some(vapor_proto::SessionId("new".into()));
+        worker
+            .facets
+            .insert(FACET.into(), facet("job", wire::Role::Worker));
+        state.hold_tasks().upsert(worker);
+        let mut charts = Charts::default();
+        let mut h = FuelHistory {
+            subject: Subject::Mission("job".into()),
+            start,
+            step: DAY,
+            microfuel: vec![1; 7],
+            partial: false,
+            events: Vec::new(),
+        };
+        charts.missions.insert("job".into(), h.clone());
+        h.subject = Subject::Session("worker".into());
+        h.step = 60;
+        charts.sessions.insert("worker".into(), h);
+        let db = VaporStore::open(&path, "host").unwrap();
+        db.fuel_events(start, start + 240, |page| {
+            charts.mark(&state, page, |at| at)
+        })
+        .unwrap();
+        for chart in [&charts.sessions["worker"], &charts.missions["job"]] {
+            assert_eq!(chart.events, [(start + 60, FuelEvent::Switched)]);
+        }
     }
 
     // [missions.fuel] [sessions.live]

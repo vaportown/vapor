@@ -7,8 +7,6 @@ use std::{env, fs, path::PathBuf};
 pub mod completions;
 #[path = "src/help.rs"]
 mod help;
-#[path = "../vapor-home/src/sample.rs"]
-pub mod sample;
 
 fn main() {
     use completions::{Shell, generate};
@@ -25,11 +23,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/completions.rs");
     println!("cargo:rerun-if-changed=src/command/desktop.py");
     pack("desktop", include_str!("src/command/desktop.py"));
-    // The sample is data. Keep the day generator and all its constructors out
-    // of the installed binary, and keep the UI and the CLI on one fixture.
-    println!("cargo:rerun-if-changed=../vapor-home/src/sample.rs");
-    pack("sessions", &serde_json::to_string(&sample::busy()).unwrap());
-
     // The guide, help, and completions repeat commands and flags. Compress
     // them together and compile each command's byte range into its reader.
     let mut reference = String::new();

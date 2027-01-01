@@ -33,6 +33,9 @@ pub(super) struct Tracker {
     /// A helper's own rollout may start with a copy of its parent's earlier turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     child_since: Option<u64>,
+    /// A completion or cancellation can arrive after the next turn starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
 }
 
 impl Tracker {
@@ -41,6 +44,7 @@ impl Tracker {
             && self.latest.is_empty()
             && self.calls.is_empty()
             && self.child_since.is_none()
+            && self.turn.is_none()
     }
 
     fn note(&mut self, writer: Writer, name: &str, at_ms: u64, running: bool) {
@@ -76,18 +80,14 @@ impl Tracker {
                 "CollabAgentToolCall",
                 "followup_task",
                 "spawn_agent",
+                "task_started",
+                "turn_started",
                 "turn_aborted",
                 "task_aborted",
             ],
             Writer::Antigravity => &["Created the following subagent", " sender="],
         };
-        let child = [
-            "task_started",
-            "turn_started",
-            "task_complete",
-            "turn_complete",
-            "token_usage_record",
-        ];
+        let child = ["task_complete", "turn_complete", "token_usage_record"];
         let has = |word: &&str| text.contains(word);
         let relevant =
             words.iter().any(has) || (self.child_since.is_some() && child.iter().any(has));
@@ -168,17 +168,31 @@ impl Tracker {
             return;
         }
         let payload = &row["payload"];
+        let turn = || {
+            payload["turn_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(|name| id("codex", name))
+        };
         match (row["type"].as_str(), payload["type"].as_str()) {
-            (Some("event_msg"), Some("task_started" | "turn_started"))
-                if self.child_since.is_some() =>
-            {
-                self.note(Writer::Codex, own, at, true);
+            (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                self.turn = turn();
+                if self.child_since.is_some() {
+                    self.note(Writer::Codex, own, at, true);
+                }
             }
             (Some("token_usage_record"), _)
                 if self.child_since.is_some() && payload["thread_id"] == own =>
             {
                 self.note(Writer::Codex, own, at, true);
             }
+            (
+                Some("event_msg"),
+                Some("task_complete" | "turn_complete" | "task_aborted" | "turn_aborted"),
+            ) if self
+                .turn
+                .zip(turn())
+                .is_some_and(|(active, closing)| active != closing) => {}
             (Some("event_msg"), Some("task_complete" | "turn_complete"))
                 if self.child_since.is_some() =>
             {

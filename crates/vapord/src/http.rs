@@ -291,11 +291,6 @@ fn scoped_router(
                         post(crate::field::checks)
                             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
                     )
-                    .route(
-                        vapor_proto::views::ROUTE,
-                        post(crate::home::views::handle)
-                            .layer(axum::extract::DefaultBodyLimit::max(40 * 1024)),
-                    )
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
                     .merge(crate::shepherd_sweep::routes())

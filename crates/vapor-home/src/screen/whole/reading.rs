@@ -48,6 +48,14 @@ fn message(cols: u16, rows: u16) -> Screen {
     screen
 }
 
+fn address(url: &str) -> Screen {
+    let mut screen = finished_with(80, &format!("[Report]({url})"));
+    let tap = tap_words(screen.frame(), "Report").unwrap();
+    screen.input(tap, screen.ms + HOLD + 2);
+    assert!(screen.links.is_some());
+    screen
+}
+
 /// Each kind of place where a person reads, and words that stand on one row there. A new one
 /// belongs in this list.
 fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
@@ -86,10 +94,10 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
         ("the keys", keys, page, "go from row to row"),
         ("the setup", connect, page, "vapor connections add"),
         (
-            "a view",
-            super::super::panels::tests::notes(80, "Notes stay in the reader"),
+            "a web link",
+            address("https://example.org/info"),
             page,
-            "Notes stay in the reader",
+            "example.org/info",
         ),
     ]
 }
@@ -185,7 +193,7 @@ fn every_text_to_read_selects_and_copies_in_the_same_way() {
         let shown = text(screen);
         let says = format!("Copied {} letters", words.len());
         assert!(shown.contains(&says), "{name}\n{shown}");
-        if screen.cols >= 80 && !screen.replies.open() && screen.panel.is_none() {
+        if screen.cols >= 80 && !screen.replies.open() && screen.links.is_none() {
             assert!(shown.contains("Esc deselect"), "{name}\n{shown}");
         }
 
@@ -471,14 +479,14 @@ fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
     let mut found = opened(sample::busy(), true, 80, 48);
     key(&mut found, Code::Char('f'), true, 1_000);
     let answer = finished_with(80, &[LONG; 3].join(" "));
-    let note = super::super::panels::tests::notes(80, LONG);
+    let link = address(&format!("https://example.org/{}", "abcdef".repeat(80)));
     let (page, side) = (Region::Main, Region::Side);
     // Each of these puts its rows on the screen in its own way.
     for (name, mut screen, region, cols, rows) in [
         ("a column", mission, side, 80, 30),
         ("a list", found, page, 44, 30),
         ("an answer", answer, page, 44, 12),
-        ("a view", note, page, 30, 8),
+        ("a web link", link, page, 30, 8),
     ] {
         screen.resize(cols, rows);
         let mut frames = Vec::new();

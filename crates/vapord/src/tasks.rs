@@ -33,6 +33,20 @@ pub struct TaskStore {
 const CUT_OFF: &str = "vapor.cut_off";
 const EXIT_CODE: &str = "vapor.exit_code";
 const STATE_SINCE: &str = "vapor.state_since_secs";
+/// A login switch can return to the owner of the last saved turn before
+/// any replacement saves its own. Keep this through daemon restarts.
+const WAITING_FOR_CONVERSATION: &str = "vapor.waiting_for_conversation";
+/// [usage.login] A copied transcript keeps old calls, but the new process
+/// can't have started any of its helpers before it took over.
+const HELPERS_SINCE: &str = "vapor.helpers_since_secs";
+
+pub(crate) fn helpers_since(task: &TaskRecord) -> u64 {
+    task.facets
+        .get(HELPERS_SINCE)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default()
+        .max(task.created_at_secs)
+}
 
 /// What Home showed at dispatch when another client starts in place of the default.
 /// The wrapper needs the original choice to return to it after a switch.
@@ -159,9 +173,14 @@ fn refresh_connection(task: &mut TaskRecord, account: &AccountId, native: Option
 
 /// Either the registration or the handoff can arrive first. Clear the
 /// previous login's question and tier only once.
-fn switched_to(task: &mut TaskRecord, account: &AccountId) {
+fn switched_to(task: &mut TaskRecord, account: &AccountId, at: u64) {
     if task.account_id.as_ref() == Some(account) {
         return;
+    }
+    task.facets.insert(HELPERS_SINCE.into(), at.into());
+    if task.facets.contains_key(NATIVE_SESSION_FACET) {
+        task.facets
+            .insert(WAITING_FOR_CONVERSATION.into(), true.into());
     }
     task.facets.remove(STAND_IN);
     task.account_id = Some(account.clone());
@@ -175,8 +194,8 @@ fn switched_to(task: &mut TaskRecord, account: &AccountId) {
 
 /// [queue.changed] A replacement wrapper can register on the same login
 /// before the daemon notices the old process exited. Its prompt ended too.
-fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>) {
-    switched_to(task, account);
+fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>, at: u64) {
+    switched_to(task, account, at);
     if task.pid != pid
         && task.attention.is_some()
         && matches!(task.state, TaskState::Working | TaskState::Waiting)
@@ -214,7 +233,7 @@ fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
 }
 
 /// The switch receipt and the registration can arrive in either order. Compare
-/// with the saved conversation, since the active provider can already be new.
+/// with the saved conversation, since the active login can already be new.
 fn note_registration(
     task: &mut TaskRecord,
     account: &AccountId,
@@ -222,10 +241,14 @@ fn note_registration(
     same_wrapper: bool,
 ) {
     if same_wrapper
-        && id.is_none()
-        && crate::home::actions::subscription_provider(task).is_some_and(|old| old != task.provider)
+        && !id.is_some_and(vapor_proto::is_conversation_id)
+        && let Some(owner) = crate::home::actions::subscription_provider(task)
         && crate::home::actions::conversation(task).is_some_and(|(saved, login)| {
-            vapor_proto::is_conversation_id(saved) && !login.is_empty()
+            vapor_proto::is_conversation_id(saved)
+                && !login.is_empty()
+                && (owner != task.provider
+                    || login != account.0
+                    || task.facets.contains_key(WAITING_FOR_CONVERSATION))
         })
     {
         back_in_rex(task);
@@ -234,7 +257,23 @@ fn note_registration(
     note_conversation(task, task.provider, account, id);
 }
 
-/// Record a conversation or clear it when its own client reports none.
+/// A lost wrapper may have selected a new login without saving a turn.
+/// Keep the client and login that own the verified recovery record together.
+pub(crate) fn restore_login(
+    task: &mut TaskRecord,
+    provider: ProviderKind,
+    account: &AccountId,
+    at: u64,
+) {
+    switched_to(task, account, at);
+    task.facets.insert(HELPERS_SINCE.into(), at.into());
+    if task.provider != provider {
+        task.provider = provider;
+        task.model = None;
+    }
+}
+
+/// Record a conversation or clear it when its own login reports none.
 pub(crate) fn note_conversation(
     task: &mut TaskRecord,
     provider: ProviderKind,
@@ -242,6 +281,7 @@ pub(crate) fn note_conversation(
     id: Option<&str>,
 ) {
     back_in_rex(task);
+    task.facets.remove(WAITING_FOR_CONVERSATION);
     let named = |id| serde_json::json!({"provider": provider, "id": id, "account_id": account});
     let new = id.map(named);
     keep_earlier(task, new.as_ref());
@@ -518,8 +558,11 @@ impl TaskStore {
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
         let pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         if registering_again {
-            register_again(task, &req.account_id, pid);
+            register_again(task, &req.account_id, pid, now_secs);
         } else {
+            if task.facets.contains_key(NATIVE_SESSION_FACET) {
+                task.facets.insert(HELPERS_SINCE.into(), now_secs.into());
+            }
             task.account_id = Some(req.account_id.clone());
             task.pid = pid;
         }
@@ -668,7 +711,7 @@ impl TaskStore {
             let previous = registration(task);
             task.title = title;
             let pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
-            register_again(task, &req.account_id, pid);
+            register_again(task, &req.account_id, pid, now_secs);
             task.provider = req.provider;
             note_registration(
                 task,
@@ -751,8 +794,12 @@ impl TaskStore {
             .attention
             .as_ref()
             .is_some_and(|attention| attention.kind == AttentionKind::Limit);
-        if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
-            note_conversation(task, task.provider, &account, Some(id));
+        if let (Some(id), Some(account)) = (saved, task.conversation_account()) {
+            // The reaper checked this exact conversation under the task lock.
+            // Without a saved ID, only the active login could have matched.
+            let provider = task.conversation_provider().unwrap_or(task.provider);
+            restore_login(task, provider, &account, now_secs);
+            note_conversation(task, provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
             task.facets.remove(crate::home::actions::ENDED);
             task.facets.remove(crate::home::finish::FACET);
@@ -1001,7 +1048,7 @@ impl TaskStore {
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
                 let before = state_of(task);
-                switched_to(task, &receipt.to_account);
+                switched_to(task, &receipt.to_account, receipt.committed_at_secs);
                 task.provider = receipt.to_provider;
                 record_update(task, before, receipt.committed_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
@@ -1540,6 +1587,7 @@ mod tests {
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
         assert_eq!(again.tier, Some(ModelTier::Frontier));
         assert_eq!(again.updated_at_secs, switched.updated_at_secs);
+        assert_eq!(helpers_since(&again), 108);
         assert_eq!(again.pid, Some(4321));
         assert_eq!(again.headline, "Switched to claude:b");
         assert_eq!(store.list().len(), 1);
@@ -1690,32 +1738,74 @@ mod tests {
     // reports takes over once. Until then the old client owns the saved ID.
     #[test]
     fn a_blank_replacement_only_keeps_the_previous_id_until_its_own_arrives() {
-        use ProviderKind::{Claude, Codex};
+        use ProviderKind::{Antigravity, Claude, Codex};
         let original_id = "0f8e6c1a-1111-4222-8333-444455556666";
         let replacement_id = "1f8e6c1a-1111-4222-8333-444455556666";
-        for (from, to) in [(Claude, Codex), (Codex, Claude)] {
+        let providers = [Claude, Codex, Antigravity];
+        for (from, to) in providers
+            .into_iter()
+            .flat_map(|from| providers.map(|to| (from, to)))
+        {
             let mut store = TaskStore::new();
             let mut request = adopt_request("switch", &format!("{}:a", from.as_str()));
             request.provider = from;
             request.native_session_id = Some(original_id.into());
             let first = store.adopt(&request, None, None, 100);
             let saved = &first.facets[NATIVE_SESSION_FACET];
-            request.account_id = AccountId(format!("{}:a", to.as_str()));
+            request.account_id = AccountId(format!("{}:b", to.as_str()));
             request.provider = to;
-            request.native_session_id = None;
-            for at in [101, 102] {
+            for (at, native) in [(101, None), (102, Some("")), (103, Some("incomplete"))] {
+                request.native_session_id = native.map(str::to_owned);
                 let pending = store.adopt(&request, None, None, at);
                 assert_eq!(pending.provider, to);
+                assert_eq!(
+                    pending.conversation_provider(),
+                    Some(from),
+                    "{from:?} to {to:?}"
+                );
+                assert_eq!(pending.conversation_account(), first.account_id);
                 assert_eq!(pending.facets.get(NATIVE_SESSION_FACET), Some(saved));
                 assert!(!pending.facets.contains_key(EARLIER));
             }
-            let lost = store.session_lost(&request.session_id, 103).unwrap();
+            // The replacement can itself hit a limit before its first
+            // turn. A fresh client back on the original login still has
+            // no conversation, even after a repeated registration.
+            for receipt_first in [false, true] {
+                let mut back = TaskStore::new();
+                back.upsert(store.get(&first.id).unwrap());
+                let mut original = request.clone();
+                original.provider = from;
+                original.account_id = first.account_id.clone().unwrap();
+                original.native_session_id = None;
+                let receipt = PoolEvent::HandoffCommitted(HandoffReceipt {
+                    session_id: request.session_id.clone(),
+                    swap_epoch: SwapEpoch(2),
+                    from_account: request.account_id.clone(),
+                    to_account: original.account_id.clone(),
+                    to_provider: from,
+                    committed_at_secs: 104,
+                    reason: None,
+                });
+                if receipt_first {
+                    back.apply_pool_event(&receipt, 104).unwrap();
+                }
+                back.adopt(&original, None, None, 105);
+                if !receipt_first {
+                    back.apply_pool_event(&receipt, 106).unwrap();
+                }
+                back.adopt(&original, None, None, 107);
+                let closed = back.session_ended(&first.id, 0, 108).unwrap();
+                assert_eq!(closed.facets.get(NATIVE_SESSION_FACET), Some(saved));
+                assert!(!closed.facets.contains_key(EARLIER));
+                assert!(!leaves_nothing(&closed));
+            }
+            let lost = store.session_lost(&request.session_id, 104).unwrap();
             assert_eq!(
                 lost.resumable_conversation(),
                 (from == Claude).then_some(original_id)
             );
             request.native_session_id = Some(replacement_id.into());
-            for at in [104, 105] {
+            for at in [105, 106] {
                 let current = store.adopt(&request, None, None, at);
                 assert_eq!(current.facets[NATIVE_SESSION_FACET]["id"], replacement_id);
                 assert_eq!(
@@ -1724,6 +1814,10 @@ mod tests {
                 );
                 assert_eq!(current.facets[EARLIER], serde_json::json!([saved]));
             }
+            // Once a replacement has saved a turn it can clear its own ID.
+            request.native_session_id = None;
+            let cleared = store.adopt(&request, None, None, 107);
+            assert!(!cleared.facets.contains_key(NATIVE_SESSION_FACET));
         }
     }
 

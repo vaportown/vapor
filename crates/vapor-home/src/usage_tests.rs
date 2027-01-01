@@ -1548,6 +1548,55 @@ fn the_heading_keeps_each_clients_balance_before_its_estimate() {
     assert_eq!(says(Outlook::NoneUsable, None), ["sign in", "sign in"]);
 }
 
+// [usage.line] A folded list can hide every row, including the last read time.
+#[test]
+fn an_old_client_balance_keeps_its_age_in_the_heading() {
+    let mut home = one(|login| login.read = Some(NOW - 10 * HOUR));
+    home.usage.clients.retain(|c| c.client == Client::Claude);
+    let stale = Outlook::Stale {
+        read: NOW - 10 * HOUR,
+    };
+    home.usage.outlook = stale;
+    home.usage.clients[0].outlook = stale;
+    home.usage.clients[0].left = Some(80);
+    for width in [36, 40, 60, 80] {
+        let words = heading(&Usage::default(), &home, width);
+        assert!(
+            words.contains("80%") && words.contains("10h"),
+            "{width}: {words}"
+        );
+    }
+}
+
+// [usage.line] Some clients report only a five-hour allowance. Show which
+// window we know, without making it the week's remaining balance.
+#[test]
+fn a_five_hour_reading_stays_visible_without_a_week() {
+    let mut home = one(|login| {
+        login.windows.remove(0);
+        login.windows[0].left = 35;
+        login.read = Some(NOW);
+    });
+    home.usage.clients.retain(|c| c.client == Client::Claude);
+    home.usage.clients[0].outlook = Outlook::NotRead;
+    home.usage.clients[0].left = None;
+    let shown = |home: &Home| heading(&Usage::default(), home, 60);
+    let words = shown(&home);
+    assert!(
+        words.contains("35% left") && words.contains("5h"),
+        "{words}"
+    );
+    let login = &mut home.usage.logins[0];
+    login.windows[0].left = 0;
+    login.windows[0].resets = Some(NOW + HOUR);
+    login.state = LoginState::Empty;
+    let words = shown(&home);
+    assert!(
+        words.contains("0%") && words.contains("5h") && words.contains("reset"),
+        "{words}"
+    );
+}
+
 #[test]
 fn one_client_keeps_its_name_and_balance_with_the_wait_beside_the_curve() {
     let mut home = busy();
