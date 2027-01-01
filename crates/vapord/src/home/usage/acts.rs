@@ -33,6 +33,18 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
         }
         LoginAct::ReadAgain => read_again(state, &id).await?,
         LoginAct::ClaimReset => claim(state, id).await?,
+        LoginAct::SignIn
+            if row.provider == vapor_proto::ProviderKind::Claude
+                && super::super::needs::SignIn::reopen(state, &crate::claude_login::key(&id)) => {}
+        LoginAct::SignIn
+            if row.provider == vapor_proto::ProviderKind::Claude
+                && state.claude_logins().renewing(&id) =>
+        {
+            return Err(No::new(
+                Refusal::Failed,
+                "Vapor is renewing this sign-in. Check Needs you for the browser page.",
+            ));
+        }
         // [usage.actions] The person's terminal runs the command. A delayed press
         // on a shared login must never replace a private sign-in, or vice versa.
         LoginAct::SignIn

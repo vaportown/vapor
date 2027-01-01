@@ -1130,6 +1130,35 @@ async fn only_the_person_can_open_a_reset_sign_in_and_only_in_this_profile() {
     }
 }
 
+// [queue.next] [limit.claim]
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_can_return_to_the_reset_page_without_starting_over() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.profile = "default");
+    scene.pass().await;
+    scene.change(|account| account.handoff = Some(Vec::new()));
+    let need = needs::read(&scene.state).remove(0);
+    for _ in 0..2 {
+        needs::answer(
+            &scene.state,
+            need.id.clone(),
+            need.seen.clone(),
+            Given::One("open".into()),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        lock(&scene.account).handoff.take().unwrap(),
+        [
+            format!("open claude:work {USAGE_PAGE}"),
+            format!("show {USAGE_PAGE}"),
+            format!("show {USAGE_PAGE}"),
+        ]
+    );
+    assert_eq!(scene.presses(), 0);
+}
+
 // [limit.claim] Opening the page is no answer to a later question about the same offer.
 #[tokio::test(start_paused = true)]
 async fn opening_an_offer_keeps_the_choice_to_claim_it() {

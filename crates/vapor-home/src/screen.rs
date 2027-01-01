@@ -244,6 +244,8 @@ impl InView {
 struct Said {
     key: &'static str,
     words: String,
+    /// An instruction to continue in another window belongs to this request.
+    window: Option<(String, String)>,
     /// A reply needs time to read. Other words go with the next key.
     reply: Option<Since>,
 }
@@ -2581,6 +2583,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
+                window: None,
                 reply: None,
             });
         }
@@ -3135,6 +3138,7 @@ impl Screen {
     }
 
     fn lost_feed(&mut self) {
+        self.said.take_if(|said| said.window.is_some());
         self.activity = activity::Activity::default();
         self.live_needs = LiveNeeds::Waiting;
         // [work.request] Only a live feed can say what to do next.
@@ -3290,6 +3294,7 @@ impl Screen {
                 }
             }
         }
+        self.dismiss_old_window_hint();
         self.pin_finished();
         if self.home.update != previous {
             self.update_until =
@@ -3371,6 +3376,7 @@ impl Screen {
         let part = if draft { Which::Prompt } else { part };
         let was_starting = self.starting();
         let cx = self.cx(part);
+        let answered = part == Which::Queue && matches!(reply, HomeReply::Done);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
         if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
             self.return_to_prompt();
@@ -3378,6 +3384,13 @@ impl Screen {
         }
         if let Did::And(Then::Say(words)) = did {
             self.say(words, Some(Since::Pending));
+            if answered
+                && let HomeRequest::Answer { need, seen, .. } = request
+                && let Some(said) = &mut self.said
+            {
+                said.window = Some((need, seen));
+                self.dismiss_old_window_hint();
+            }
             self.keep_focus();
         } else {
             self.done(part, did);
@@ -3470,7 +3483,17 @@ impl Screen {
         self.said = Some(Said {
             key: CHOICE,
             words,
+            window: None,
             reply,
+        });
+    }
+
+    fn dismiss_old_window_hint(&mut self) {
+        self.said.take_if(|said| {
+            said.window.as_ref().is_some_and(|version| {
+                self.live_needs == LiveNeeds::Waiting
+                    || !self.home.needs.iter().any(|need| queue::is(need, version))
+            })
         });
     }
 

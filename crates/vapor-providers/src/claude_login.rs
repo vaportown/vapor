@@ -18,7 +18,7 @@
 //! - While a login is pending, and after it is stopped, the existing sign-in stays
 //!   valid, so a stopped attempt changes nothing.
 
-use crate::browser::{BrowserTransport, TabGuard};
+use crate::browser::{BrowserTransport, SignInTab, verification_fields};
 use crate::login_url::{self, WaitError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -225,16 +225,21 @@ fn trimmed_path(path: &str) -> &str {
 /// Classifies one observation. The same rules guard the click in
 /// [`authorize_click_js`], which checks them again in the page before clicking.
 pub fn classify(page: &PageObservation, expected_email: &str) -> PageState {
-    if page.is_challenge_page {
-        return PageState::Refused("Claude asks for browser verification in Vapor Browser.".into());
-    }
     if page.origin == SUCCESS_ORIGIN && trimmed_path(&page.path) == SUCCESS_PATH {
         return PageState::Done;
     }
     let on_authorize =
         page.origin == AUTHORIZE_ORIGIN && trimmed_path(&page.path) == AUTHORIZE_PATH;
     if !on_authorize {
-        return if page.is_login_page {
+        let sign_in_origin = matches!(
+            page.origin.as_str(),
+            AUTHORIZE_ORIGIN
+                | SUCCESS_ORIGIN
+                | "https://claude.com"
+                | "https://console.anthropic.com"
+                | "https://accounts.google.com"
+        );
+        return if sign_in_origin && (page.is_login_page || page.is_challenge_page) {
             PageState::SignIn
         } else {
             PageState::Loading
@@ -244,9 +249,12 @@ pub fn classify(page: &PageObservation, expected_email: &str) -> PageState {
     emails.sort();
     emails.dedup();
     match emails.as_slice() {
-        [] if page.is_login_page => PageState::SignIn,
+        [] if page.is_login_page || page.is_challenge_page => PageState::SignIn,
         [] => PageState::Loading,
         [one] if one.eq_ignore_ascii_case(expected_email.trim()) => {
+            if page.is_challenge_page || page.is_login_page {
+                return PageState::SignIn;
+            }
             let authorize: Vec<&PageButton> = page
                 .buttons
                 .iter()
@@ -267,8 +275,27 @@ pub fn classify(page: &PageObservation, expected_email: &str) -> PageState {
     }
 }
 
+// The page can change between the observation and the click. Check the
+// same visible fields and verification prompts on both sides of the trip.
+macro_rules! verification {
+    () => {
+        concat!(
+            r#"Array.from(document.querySelectorAll('"#,
+            verification_fields!(),
+            r#", input[type="email"], input[name="email"], input[type="password"], #challenge-running, #cf-challenge-running')).some(isVisible) ||
+    Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')).some((el) => {
+      const rect = el.getBoundingClientRect();
+      return isVisible(el) && rect.width > 20 && rect.height > 20 && rect.bottom > 0 && rect.right > 0;
+    }) ||
+    (document.title || '').toLowerCase().includes('just a moment') ||
+    /verify you are human|enter (?:the |your )?(?:verification |sign-in )?code/i.test(body)"#
+        )
+    };
+}
+
 /// Synchronous: Vapor Browser's `eval` cannot return a Promise.
-pub const PAGE_INSPECTION_JS: &str = r#"(() => {
+pub const PAGE_INSPECTION_JS: &str = concat!(
+    r#"(() => {
   const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {
     if (!el) return false;
@@ -286,14 +313,11 @@ pub const PAGE_INSPECTION_JS: &str = r#"(() => {
   while ((m = re.exec(body)) !== null) loggedInAs.push(m[1].toLowerCase());
   const isLoginPage =
     lowerPath.startsWith('/login') || lowerPath.startsWith('/signin') || lowerPath.startsWith('/auth') ||
-    (Boolean(document.querySelector('input[type="email"], input[name="email"], input[type="password"]')) &&
-      !lowerPath.startsWith('/oauth/authorize'));
-  const lowerTitle = (document.title || '').toLowerCase();
-  const lowerBody = body.toLowerCase();
-  const isChallengePage =
-    Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]')) ||
-    lowerTitle.includes('just a moment') || lowerBody.includes('verify you are human');
-  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+    lowerPath.startsWith('/verify');
+  const isChallengePage = "#,
+    verification!(),
+    r#";
+  const buttons = isChallengePage || isLoginPage ? [] : Array.from(document.querySelectorAll('button, [role="button"]'))
     .filter(isVisible)
     .map((el) => ({
       text: normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || ''),
@@ -302,11 +326,13 @@ pub const PAGE_INSPECTION_JS: &str = r#"(() => {
   return JSON.stringify({
     origin: location.origin || '', path, loggedInAs, isLoginPage, isChallengePage, buttons
   });
-})();"#;
+})();"#
+);
 
 /// A synchronous expression that clicks Authorize once and returns `true`, or
 /// returns `false` without clicking when any rule of [`classify`] fails in the page.
 pub fn authorize_click_js(expected_email: &str) -> String {
+    let verification = verification!();
     let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
     let never = serde_json::to_string(&NEVER_CLICK).expect("strings");
     format!(
@@ -326,6 +352,7 @@ pub fn authorize_click_js(expected_email: &str) -> String {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }};
+  if ({verification}) return false;
   const label = (el) => normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
   const matches = Array.from(document.querySelectorAll('button, [role="button"]'))
     .filter((el) => isVisible(el) && label(el) === '{AUTHORIZE_LABEL}');
@@ -479,19 +506,14 @@ impl Failure {
     }
 }
 
-/// What the renewal reports while it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
-    /// The page asks the person to sign in; the window is in front.
-    NeedsSignIn,
-}
+pub use crate::browser::SignInProgress as Progress;
 
 pub fn renew_message(label: &str) -> String {
     format!("Renewing the Claude Code sign-in for {label}.")
 }
 
 pub fn sign_in_message(email: &str) -> String {
-    format!("Sign in to Claude as {email}, then click Authorize.")
+    format!("If Claude asks for a code, enter it in Vapor Browser. Sign in as {email}.")
 }
 
 pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
@@ -521,22 +543,6 @@ pub fn preflight<T: BrowserTransport + ?Sized>(
     Ok(())
 }
 
-/// Hides the window Vapor showed, on every exit path.
-struct Shown<'a, T: BrowserTransport + ?Sized> {
-    client: &'a T,
-    tab: &'a str,
-    on: bool,
-}
-
-impl<T: BrowserTransport + ?Sized> Drop for Shown<'_, T> {
-    fn drop(&mut self) {
-        if self.on {
-            let deadline = self.client.now() + Duration::from_secs(2);
-            let _ = self.client.show_window(self.tab, false, None, deadline);
-        }
-    }
-}
-
 /// Opens `url` in the harness's profile and drives the page until `process` exits.
 /// `Ok(())` means the CLI exited 0; the caller still checks the new status.
 pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
@@ -553,14 +559,7 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
     let tab = client
         .open_tab(url, who.profile, start + PAGE_TIMEOUT)
         .map_err(|_| Failure::new(NOT_OPENED))?;
-    let _tab = TabGuard::new(client, tab.clone());
-    // Dropped before the tab guard: the window hides, then the tab closes.
-    let mut shown = Shown {
-        client,
-        tab: &tab,
-        on: false,
-    };
-    let mut sign_in_shown = false;
+    let mut window = SignInTab::new(client, &tab, who.profile);
     let mut authorize_since: Option<Instant> = None;
     let mut clicked_at: Option<Instant> = None;
     let mut known = false;
@@ -580,26 +579,28 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
         let now = client.now();
         if now >= deadline {
             return Err(Failure::new(
-                "The sign-in did not finish within 10 minutes.",
+                "Sign-in timed out after 10 minutes. Choose Renew sign-in and request a new code.",
             ));
         }
-        if let Some(at) = clicked_at {
-            if now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT {
-                return Err(Failure::new(
-                    "Claude Code did not finish the sign-in after Authorize.",
-                ));
-            }
-            client.sleep(PAGE_POLL);
-            continue;
+        window
+            .poll(who.interactive && (who.again)(), deadline)
+            .map_err(Failure::new)?;
+        if clicked_at.is_some_and(|at| now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT) {
+            return Err(Failure::new(
+                "Claude Code did not finish after Authorize. In Needs you, choose “Use Claude Code…” to sign in.",
+            ));
         }
         let page = client
-            .eval_js(&tab, PAGE_INSPECTION_JS, deadline)
+            .eval_js(&tab, PAGE_INSPECTION_JS, window.inspect_by(deadline))
             .ok()
             .and_then(|v| serde_json::from_str::<PageObservation>(v.as_str()?).ok());
         let state = page
             .as_ref()
             .map_or(PageState::Loading, |p| classify(p, who.email));
         match state {
+            // Consent can lead to a verification page. Keep looking for
+            // that request, but never press Authorize a second time.
+            _ if clicked_at.is_some() && state != PageState::SignIn => {}
             PageState::Done => known = true,
             PageState::WrongAccount => return Err(Failure::sign_in(WRONG_ACCOUNT)),
             PageState::Refused(reason) => return Err(Failure::new(reason)),
@@ -609,38 +610,39 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                 }
                 known = true;
                 authorize_since = None;
-                if (who.again)() || !sign_in_shown {
-                    client
-                        .show_window(&tab, true, Some(&sign_in_message(who.email)), deadline)
-                        .map_err(|_| Failure::new(NOT_SHOWN))?;
-                    shown.on = true;
-                    if !std::mem::replace(&mut sign_in_shown, true) {
-                        progress(Progress::NeedsSignIn);
-                    }
+                if let Some(at) = &mut clicked_at {
+                    // Time spent verifying counts against the ten-minute
+                    // login limit, not the shorter wait for the callback.
+                    *at = now;
+                }
+                if !window.waiting() {
+                    progress(
+                        window
+                            .show(sign_in_message(who.email), deadline)
+                            .map_err(|_| Failure::new(NOT_SHOWN))?,
+                    );
                 }
             }
             PageState::Authorize { enabled } => {
                 known = true;
-                if !shown.on {
+                if !window.shown {
                     client
-                        .show_window(&tab, true, Some(&renew_message(who.label)), deadline)
+                        .show_window(
+                            &tab,
+                            true,
+                            Some(&renew_message(who.label)),
+                            window.inspect_by(deadline),
+                        )
                         .map_err(|_| Failure::new(NOT_SHOWN))?;
-                    shown.on = true;
+                    window.shown = true;
                 }
                 let since = *authorize_since.get_or_insert(now);
-                if enabled {
-                    // Recorded before the click: one CLI login is never authorized twice.
+                if enabled
+                    && window
+                        .click(&authorize_click_js(who.email), deadline, who.cancelled)
+                        .map_err(Failure::new)?
+                {
                     clicked_at = Some(now);
-                    let clicked = client
-                        .eval_js(&tab, &authorize_click_js(who.email), deadline)
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        == Some(true);
-                    if !clicked {
-                        return Err(Failure::new(
-                            "Vapor did not click Authorize because the page changed.",
-                        ));
-                    }
                 } else if now.saturating_duration_since(since) >= ENABLE_TIMEOUT {
                     return Err(Failure::new(
                         "The Authorize button did not become available.",
@@ -824,7 +826,17 @@ mod tests {
             is_challenge_page: true,
             ..authorize(EMAIL, false)
         };
-        assert!(matches!(classify(&challenge, EMAIL), PageState::Refused(_)));
+        assert_eq!(classify(&challenge, EMAIL), PageState::SignIn);
+        let wrong = PageObservation {
+            is_challenge_page: true,
+            ..authorize("other@example.org", false)
+        };
+        assert_eq!(classify(&wrong, EMAIL), PageState::WrongAccount);
+        let unknown = PageObservation {
+            origin: "https://claude.ai.example.org".into(),
+            ..challenge
+        };
+        assert_eq!(classify(&unknown, EMAIL), PageState::Loading);
     }
 
     #[test]
@@ -843,8 +855,18 @@ mod tests {
         ] {
             assert!(js.contains(needle), "{needle}");
         }
-        assert!(!PAGE_INSPECTION_JS.contains("location.href"));
-        assert!(!PAGE_INSPECTION_JS.contains("location.search"));
+        for expression in [PAGE_INSPECTION_JS, &js] {
+            assert!(
+                expression
+                    .split(".click()")
+                    .next()
+                    .unwrap()
+                    .contains(verification!())
+            );
+            assert!(!expression.contains(".value"));
+            assert!(!expression.contains("location.href"));
+            assert!(!expression.contains("location.search"));
+        }
     }
 
     /// A page that walks through `pages` one inspection at a time and stays on the
@@ -859,6 +881,8 @@ mod tests {
         closed: Cell<usize>,
         down: bool,
         open_error: bool,
+        handoff: Cell<Result<crate::browser::SignInState, crate::browser::SignInError>>,
+        miss_next_poll: Cell<bool>,
     }
 
     impl MockBrowser {
@@ -873,6 +897,8 @@ mod tests {
                 closed: Cell::new(0),
                 down: false,
                 open_error: false,
+                handoff: Cell::new(Ok(crate::browser::SignInState::Waiting)),
+                miss_next_poll: Cell::new(false),
             }
         }
     }
@@ -921,6 +947,18 @@ mod tests {
         }
         fn close_tab(&self, _: &str) {
             self.closed.set(self.closed.get() + 1);
+        }
+        fn sign_in_state(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Instant,
+        ) -> Result<crate::browser::SignInState, crate::browser::SignInError> {
+            if self.miss_next_poll.replace(false) {
+                return Err(crate::browser::SignInError::Unavailable);
+            }
+            self.handoff.get()
         }
         fn show_window(
             &self,
@@ -1058,13 +1096,16 @@ mod tests {
             reported.push(p)
         });
         assert_eq!(result, Ok(()));
-        assert_eq!(reported, vec![Progress::NeedsSignIn]);
+        assert_eq!(
+            reported,
+            [Progress {
+                message: sign_in_message(EMAIL),
+                remaining: LOGIN_TIMEOUT
+            }]
+        );
         assert_eq!(
             browser.shown.borrow()[0],
-            (
-                true,
-                Some("Sign in to Claude as builder@example.org, then click Authorize.".into())
-            )
+            (true, Some(sign_in_message(EMAIL)))
         );
         assert_eq!(browser.clicks.get(), 1);
     }
@@ -1151,9 +1192,123 @@ mod tests {
         let mut reported = Vec::new();
         let result = drive(&browser, &mut login, URL, &asks, &mut |p| reported.push(p));
         assert_eq!(result, Ok(()));
-        assert_eq!(reported, [Progress::NeedsSignIn]);
+        assert_eq!(
+            reported,
+            [Progress {
+                message: sign_in_message(EMAIL),
+                remaining: LOGIN_TIMEOUT
+            }]
+        );
         let shown = browser.shown.borrow();
         assert_eq!(shown.iter().filter(|(visible, _)| *visible).count(), 2);
+    }
+
+    // [queue.next] The code can be on a redirect with none of the original form.
+    #[test]
+    fn a_sign_in_can_return_to_the_same_tab_after_a_redirect() {
+        use std::sync::atomic::AtomicBool;
+        for next in [
+            PageObservation::default(),
+            PageObservation {
+                origin: AUTHORIZE_ORIGIN.into(),
+                path: "/verify".into(),
+                is_challenge_page: true,
+                ..Default::default()
+            },
+            authorize(EMAIL, true),
+        ] {
+            let browser = MockBrowser::new(vec![
+                PageObservation {
+                    origin: AUTHORIZE_ORIGIN.into(),
+                    path: "/login".into(),
+                    is_login_page: true,
+                    ..Default::default()
+                },
+                next,
+                authorize(EMAIL, false),
+            ]);
+            let mut login = MockLogin {
+                browser: &browser,
+                exits_after_click: true,
+            };
+            let again = AtomicBool::new(false);
+            let asks = Renewal {
+                again: &|| again.swap(false, Ordering::Relaxed),
+                ..who(PERSON)
+            };
+            let mut reports = 0;
+            let result = drive(&browser, &mut login, URL, &asks, &mut |_| {
+                // Losing one read of the handoff shouldn't cost the person their code.
+                browser.miss_next_poll.set(true);
+                again.store(true, Ordering::Relaxed);
+                reports += 1;
+            });
+            assert_eq!(result, Ok(()));
+            assert_eq!(reports, 1);
+            assert_eq!(
+                (
+                    browser.opened.get(),
+                    browser.closed.get(),
+                    browser.clicks.get()
+                ),
+                (1, 1, 1)
+            );
+            let shown = browser.shown.borrow();
+            assert_eq!(
+                shown.iter().map(|x| x.0).collect::<Vec<_>>(),
+                [true, true, false]
+            );
+            assert_eq!(shown[0], shown[1]);
+        }
+    }
+
+    // [queue.next]
+    #[test]
+    fn a_sign_in_timeout_closes_the_page_and_explains_how_to_get_a_fresh_code() {
+        let browser = MockBrowser::new(vec![PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: "/login".into(),
+            is_login_page: true,
+            ..Default::default()
+        }]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let started = browser.now();
+        let failure = drive(&browser, &mut login, URL, &who(PERSON), &mut |_| {}).unwrap_err();
+        assert_eq!(browser.now() - started, LOGIN_TIMEOUT);
+        assert!(failure.reason.contains("10 minutes") && failure.reason.contains("new code"));
+        assert_eq!(browser.closed.get(), 1);
+        assert_eq!(browser.clicks.get(), 0);
+    }
+
+    // [queue.changed] The tab can change hands between polling and Authorize.
+    #[test]
+    fn a_sign_in_that_ended_in_the_browser_cannot_authorize_or_close_a_replacement() {
+        use crate::browser::SignInError::{Cancelled, Gone};
+        for state in [Cancelled, Gone] {
+            let browser = MockBrowser::new(vec![
+                PageObservation {
+                    origin: AUTHORIZE_ORIGIN.into(),
+                    path: "/verify".into(),
+                    is_challenge_page: true,
+                    ..Default::default()
+                },
+                authorize(EMAIL, false),
+            ]);
+            let mut login = MockLogin {
+                browser: &browser,
+                exits_after_click: true,
+            };
+            let result = drive(&browser, &mut login, URL, &who(PERSON), &mut |_| {
+                browser.handoff.set(Err(state))
+            });
+            assert!(result.is_err());
+            assert_eq!(browser.clicks.get(), 0);
+            assert_eq!(browser.closed.get(), usize::from(state == Cancelled));
+            assert_eq!(browser.shown.borrow().len(), 1 + browser.closed.get());
+        }
     }
 
     #[test]
@@ -1183,6 +1338,65 @@ mod tests {
         let result = drive(&browser, &mut login, URL, &who(AUTO), &mut |_| {});
         assert!(result.is_err());
         assert_eq!(browser.clicks.get(), 1);
+    }
+
+    // [queue.next] The page changes between the inspection and the click.
+    #[test]
+    fn a_sign_in_that_replaces_authorize_before_the_click_keeps_the_page() {
+        let browser = MockBrowser::new(vec![
+            authorize(EMAIL, false),
+            PageObservation {
+                origin: AUTHORIZE_ORIGIN.into(),
+                path: "/verify".into(),
+                is_challenge_page: true,
+                ..Default::default()
+            },
+            authorize(EMAIL, false),
+        ]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let mut steps = 0;
+        drive(&browser, &mut login, URL, &who(PERSON), &mut |_| steps += 1).unwrap();
+        assert_eq!(steps, 1);
+        assert_eq!(browser.clicks.get(), 1);
+        assert_eq!(browser.opened.get(), 1);
+        assert_eq!(browser.closed.get(), 1);
+    }
+
+    // [queue.next] A redirect can ask the person to verify after Authorize.
+    #[test]
+    fn a_sign_in_after_authorize_keeps_the_page_and_never_clicks_twice() {
+        for interactive in [AUTO, PERSON] {
+            let browser = MockBrowser::new(vec![
+                authorize(EMAIL, false),
+                authorize(EMAIL, false),
+                PageObservation {
+                    origin: AUTHORIZE_ORIGIN.into(),
+                    path: "/verify".into(),
+                    is_challenge_page: true,
+                    ..Default::default()
+                },
+                authorize(EMAIL, false),
+            ]);
+            let mut login = MockLogin {
+                browser: &browser,
+                exits_after_click: false,
+            };
+            let mut steps = 0;
+            let error = drive(&browser, &mut login, URL, &who(interactive), &mut |_| {
+                steps += 1
+            })
+            .unwrap_err();
+            assert_eq!(steps, usize::from(interactive));
+            if !interactive {
+                assert_eq!(error, Failure::sign_in(SIGNED_OUT_PROFILE));
+            }
+            assert_eq!(browser.clicks.get(), 1);
+            assert_eq!(browser.opened.get(), 1);
+            assert_eq!(browser.closed.get(), 1);
+        }
     }
 
     #[test]

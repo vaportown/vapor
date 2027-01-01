@@ -62,6 +62,7 @@ const HIDE: Secs = 10;
 const CLEAR: Secs = 2;
 /// After an answer that opened a window. Without it, the item looks as if nothing had happened.
 const GOES_ON: &str = "The item goes away when it's done.";
+const SIGN_IN_HINT: &str = "Enter codes on the sign-in page. Esc returns to the prompt.";
 /// For an item that no single key may answer.
 const CHOOSE: &str = "Press ← or → to choose an answer first.";
 /// The same when the answers take several rows.
@@ -619,6 +620,14 @@ fn browser(need: &Need) -> bool {
         && need.session.is_some()
         && matches!(&need.reply, Reply::One { answers }
             if answers.iter().any(|answer| answer.opens && answer.id == "open"))
+}
+
+/// A login has no reply field. Passing its input on to the prompt
+/// could save a sign-in code in a draft or send it to a session.
+pub(crate) fn sign_in(need: &Need) -> bool {
+    need.kind == NeedKind::SignIn
+        && need.session.is_none()
+        && answers(need).iter().any(|answer| answer.opens)
 }
 
 /// The same for the foot, which has more room.
@@ -2216,9 +2225,21 @@ impl Part for Queue {
         }
         if let Code::Char('l' | 'L') = key.code {
             let then = self.put_off(need, home, cx);
+            if sign_in(need) && !matches!(then, Then::Ask(_)) {
+                return Did::And(then);
+            }
             // The next letter can be part of the same word, so it can't go into a field.
             self.writing = false;
             return Did::Letter(Some(then));
+        }
+        if sign_in(need)
+            && matches!(
+                key.code,
+                Code::Char(_) | Code::Delete | Code::Backspace | Code::F2
+            )
+            && !matches!(key.code, Code::Char('?' | '/'))
+        {
+            return Did::And(Then::Say(SIGN_IN_HINT.into()));
         }
         let last = shown.choices.len() - 1;
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
@@ -2254,9 +2275,16 @@ impl Part for Queue {
         Did::Done
     }
 
-    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+    fn take_back(&mut self, asked: Option<&HomeRequest>, home: &Home, cx: &Cx) {
         if let Some(HomeRequest::Later { need }) = asked {
             self.later.retain(|(id, _)| id != need);
+            if let Some(index) = self
+                .items(home, cx)
+                .iter()
+                .position(|item| &item.id == need && sign_in(item))
+            {
+                self.stand(index, home, cx);
+            }
         }
     }
 
@@ -2441,6 +2469,9 @@ impl Part for Queue {
         let Some(need) = items.get(self.current(&items)) else {
             return Did::Pass;
         };
+        if sign_in(need) {
+            return Did::And(Then::Say(SIGN_IN_HINT.into()));
+        }
         let shown = self.shown(need, home, cx);
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
         let takes = self.writing || need.reply != Reply::Text;
@@ -2735,8 +2766,17 @@ impl Part for Queue {
         let HomeReply::Refused { why, say } = reply else {
             if let Some(index) = sent {
                 if self.sent[index].opens {
-                    self.sent.remove(index);
-                    return Did::And(Then::Say(GOES_ON.into()));
+                    let sent = self.sent.remove(index);
+                    let hint = if home
+                        .needs
+                        .iter()
+                        .any(|n| n.id == sent.version.0 && sign_in(n))
+                    {
+                        "Follow the steps in the sign-in window."
+                    } else {
+                        GOES_ON
+                    };
+                    return Did::And(Then::Say(hint.into()));
                 }
                 let sent = &mut self.sent[index];
                 sent.taken = true;

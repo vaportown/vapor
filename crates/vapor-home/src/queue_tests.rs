@@ -2119,6 +2119,169 @@ fn step() -> Need {
     }
 }
 
+fn sign_in_page() -> Need {
+    let mut login = Need {
+        session: None,
+        from: "Claude work".into(),
+        text: "If Claude asks for a code, enter it in Vapor Browser. Sign in as builder+work@example.org."
+            .into(),
+        until: Some(NOW + 600),
+        ..step()
+    };
+    let Reply::One { answers } = &mut login.reply else {
+        unreachable!()
+    };
+    answers[1].id = "cancel_sign_in".into();
+    answers[1].label = "Cancel sign-in".into();
+    answers[1].opens = false;
+    login
+}
+
+// [queue.next] [screen.letters]
+#[test]
+fn a_sign_in_keeps_codes_out_of_the_prompt() {
+    for width in [40, 60, 80, 140] {
+        let login = sign_in_page();
+        let mut screen = at_the_queue((width, 36), feed([login, store()]));
+        assert!(in_queue(screen.frame(), "Open browser").is_some());
+        screen.input(Input::Paste("sample-pin".into()), 3_000);
+        assert!(!in_prompt(&mut screen, "sample-pin"));
+        typed(&mut screen, "012345", 4_000, 70);
+        assert!(!in_prompt(&mut screen, "012345"));
+        typed(&mut screen, "lmn789", 4_500, 55);
+        assert!(!in_prompt(&mut screen, "mn789"));
+        assert!(
+            in_queue(screen.frame(), "Open browser").is_some(),
+            "{width}"
+        );
+        assert!(asked(&mut screen).is_empty());
+        screen.settle(5_500);
+        screen.input(pressed(Code::Enter), 5_800);
+        let requests = asked(&mut screen);
+        assert!(
+            matches!(&requests[..],
+            [HomeRequest::Answer { need, given: Given::One(id), .. }]
+                if need == "step" && id == "open"),
+            "{width} {requests:?} {:?}",
+            on_screen(screen.frame())
+        );
+        screen.input(pressed(Code::Esc), 6_000);
+        typed(&mut screen, "my draft", 6_500, 60);
+        assert!(in_prompt(&mut screen, "my draft"));
+    }
+}
+
+// [screen.letters] A single item has no Later target. Its L shortcut can't
+// put a letter in the prompt or prime the next paste to go there.
+#[test]
+fn a_sign_in_by_itself_keeps_a_partial_paste_out_of_the_prompt() {
+    let mut screen = at_the_queue((40, 24), feed([sign_in_page()]));
+    typed(&mut screen, "L", 3_000, 40);
+    screen.input(Input::PasteStopped("sample".into()), 3_100);
+    assert!(!in_prompt(&mut screen, "sample"));
+    assert!(in_queue(screen.frame(), "Open browser").is_some());
+    assert!(asked(&mut screen).is_empty());
+}
+
+// [queue.next] [screen.tap]
+#[test]
+fn a_sign_in_page_can_be_reached_with_one_tap() {
+    for width in [40, 60, 80, 140] {
+        for (label, action) in [
+            ("Open browser", "open"),
+            ("Cancel sign-in", "cancel_sign_in"),
+        ] {
+            let mut screen = at_the_queue((width, 24), feed([sign_in_page()]));
+            let (col, row) = in_queue(screen.frame(), label).expect("action visible");
+            screen.input(Input::Tap { col, row }, 3_500);
+            assert!(
+                matches!(&asked(&mut screen)[..],
+                [HomeRequest::Answer { need, given: Given::One(id), .. }]
+                    if need == "step" && id == action),
+                "{width} {action}"
+            );
+        }
+    }
+}
+
+// [queue.changed] [screen.tap]
+#[test]
+fn a_sign_in_replaced_during_a_tap_does_not_cancel_the_next_attempt() {
+    for width in [40, 60, 80, 140] {
+        let mut screen = at_the_queue((width, 36), feed([sign_in_page()]));
+        let (col, row) = in_queue(screen.frame(), "Cancel sign-in").unwrap();
+        screen.daemon(
+            feed([Need {
+                seen: "next".into(),
+                ..sign_in_page()
+            }]),
+            3_500,
+        );
+        screen.input(Input::Tap { col, row }, 3_510);
+        assert!(
+            !asked(&mut screen)
+                .iter()
+                .any(|ask| matches!(ask, HomeRequest::Answer {seen,..} if seen == "next"))
+        );
+    }
+}
+
+// [queue.next]
+#[test]
+fn a_sign_in_answer_points_to_the_window_and_keeps_the_row() {
+    let home = home([sign_in_page()]);
+    let mut queue = entered(&home);
+    let before = draw(&queue, &home, PHONE);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Enter]) else {
+        panic!("no opening action")
+    };
+    let said = queue.reply_to(&to, HomeReply::Done, &home, &cx(PHONE));
+    assert_eq!(said, say("Follow the steps in the sign-in window."));
+    assert_eq!(draw(&queue, &home, PHONE), before);
+}
+
+// [queue.changed] The old window can be gone when the service reconnects.
+#[test]
+fn a_sign_in_window_hint_ends_with_its_attempt_even_if_the_reply_is_late() {
+    let hint = |screen: &mut Screen| {
+        screen
+            .frame()
+            .rows
+            .iter()
+            .flat_map(|row| &row.spots)
+            .any(|spot| says(&spot.what).contains("Follow the steps"))
+    };
+    for late in [false, true] {
+        let mut screen = at_the_queue((40, 36), feed([sign_in_page()]));
+        screen.input(pressed(Code::Enter), 3_000);
+        let number = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::Answer { .. }) => Some(n),
+                _ => None,
+            })
+            .unwrap();
+        let done = FromDaemon::Reply(number, HomeReply::Done);
+        if !late {
+            screen.daemon(done.clone(), 3_100);
+            assert!(hint(&mut screen));
+        }
+        let idle = Need {
+            seen: "retry".into(),
+            text: "Sign-in timed out.".into(),
+            until: None,
+            ..sign_in_page()
+        };
+        screen.daemon(feed([idle]), 4_000);
+        if late {
+            screen.daemon(done, 4_100);
+        }
+        assert!(in_queue(screen.frame(), "Sign-in timed out").is_some());
+        assert!(!hint(&mut screen), "late = {late}");
+    }
+}
+
 // [queue.next]
 #[test]
 fn an_answer_that_opens_a_window_leaves_the_item_until_the_step_is_done() {

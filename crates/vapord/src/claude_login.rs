@@ -28,7 +28,7 @@ use vapor_notify::{
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, RenewSignInResponse};
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
 use vapor_providers::claude_auth;
-use vapor_providers::claude_login::{self as login, CliLogin, Expiry, Progress, Renewal, Signer};
+use vapor_providers::claude_login::{self as login, CliLogin, Expiry, Renewal, Signer};
 use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
@@ -61,8 +61,6 @@ pub(crate) type BrowserFactory = Arc<dyn Fn() -> Box<dyn BrowserTransport> + Sen
 pub(crate) struct LoginNotes {
     readings: StdMutex<BTreeMap<AccountId, Reading>>,
     renewing: StdMutex<BTreeSet<AccountId>>,
-    /// The renewals whose window the person wants to see again.
-    again: StdMutex<BTreeSet<AccountId>>,
     /// The canonical profile folders a renewal holds, so two harness ids that name
     /// one folder never run two logins in it.
     profiles: StdMutex<BTreeSet<PathBuf>>,
@@ -82,6 +80,10 @@ fn lock<T>(m: &StdMutex<T>) -> vapor_store::locks::MutexGuard<'_, T> {
 }
 
 impl LoginNotes {
+    pub(crate) fn renewing(&self, id: &AccountId) -> bool {
+        lock(&self.renewing).contains(id)
+    }
+
     pub(crate) fn reading(&self, id: &AccountId) -> Option<Reading> {
         lock(&self.readings).get(id).copied()
     }
@@ -98,11 +100,6 @@ impl LoginNotes {
                 json!({"expires_at_secs": r.expiry.latest, "observed_at_secs": r.observed_at_secs}),
             );
         }
-    }
-
-    /// Vapor tried to renew it and couldn't, so the client's own sign-in is left.
-    pub(crate) fn failed(&self, id: &AccountId) -> bool {
-        lock(&self.failed).contains_key(id)
     }
 
     #[cfg(test)]
@@ -132,13 +129,23 @@ pub(crate) fn plan(
     failed_at: Option<u64>,
     dismissed: Option<u64>,
 ) -> Plan {
+    // The client can omit the date in the middle of a login. The worker
+    // owns the item through its last status check.
+    if renewing {
+        return Plan::Wait;
+    }
     let Some(at) = expiry else {
-        return Plan::Clear;
+        // Missing data can't confirm that a failed sign-in recovered.
+        return if failed_at.is_some() {
+            Plan::Wait
+        } else {
+            Plan::Clear
+        };
     };
     if now < at.renew_at() {
         return Plan::Clear;
     }
-    if renewing || dismissed == Some(at.latest) {
+    if dismissed == Some(at.latest) {
         return Plan::Wait;
     }
     if auto && failed_at.is_none_or(|t| now.saturating_sub(t) >= RETRY_AFTER_SECS) {
@@ -155,7 +162,6 @@ pub(crate) struct RenewGuard {
 
 impl Drop for RenewGuard {
     fn drop(&mut self) {
-        lock(&self.state.claude_logins().again).remove(&self.id);
         lock(&self.state.claude_logins().renewing).remove(&self.id);
     }
 }
@@ -200,7 +206,7 @@ fn internal(state: &DaemonState) -> Write<'_> {
     }
 }
 
-fn key(id: &AccountId) -> String {
+pub(crate) fn key(id: &AccountId) -> String {
     format!("{KEY_PREFIX}{}", id.0)
 }
 
@@ -208,20 +214,23 @@ fn key(id: &AccountId) -> String {
 pub(crate) fn content(
     id: &AccountId,
     label: &str,
-    expiry: Expiry,
+    expiry: Option<Expiry>,
     now: u64,
     reason: Option<&str>,
 ) -> Content {
     // A countdown would update the same request on every change of hour or minute.
-    let title = if expiry.latest <= now {
-        format!("Claude sign-in for {label} expired")
-    } else if expiry.earliest.is_some_and(|at| at <= now) {
-        format!("Claude sign-in for {label} may end at any time")
-    } else {
-        let at = expiry.earliest.unwrap_or(expiry.latest);
-        let day =
-            vapor_core::usage_outlook::day(at, vapor_os::terminal::utc_offset(at).unwrap_or(0));
-        format!("Renew the Claude sign-in for {label} before {day}")
+    let title = match expiry {
+        None => format!("Renew the Claude sign-in for {label}"),
+        Some(expiry) if expiry.latest <= now => format!("Claude sign-in for {label} expired"),
+        Some(expiry) if expiry.earliest.is_some_and(|at| at <= now) => {
+            format!("Claude sign-in for {label} may end at any time")
+        }
+        Some(expiry) => {
+            let at = expiry.earliest.unwrap_or(expiry.latest);
+            let day =
+                vapor_core::usage_outlook::day(at, vapor_os::terminal::utc_offset(at).unwrap_or(0));
+            format!("Renew the Claude sign-in for {label} before {day}")
+        }
     };
     let ask = sign_in_yourself(id);
     Content {
@@ -274,7 +283,7 @@ pub(crate) fn notify(
     tell(
         state,
         &key(id),
-        content(id, label, expiry.into(), now, reason),
+        content(id, label, Some(expiry.into()), now, reason),
     );
 }
 
@@ -428,7 +437,7 @@ impl DaemonState {
         let decision = plan(
             reading.map(|r| r.expiry),
             now,
-            lock(&notes.renewing).contains(id),
+            notes.renewing(id),
             auto,
             failed.as_ref().map(|(at, _)| *at),
             lock(&notes.dismissed).get(id).copied(),
@@ -495,7 +504,7 @@ impl DaemonState {
         let Some(guard) = begin(self, id) else {
             return Ok(refused(
                 id,
-                "A renewal for this harness is already running.",
+                "A renewal for this harness is already running. Choose Open browser in Needs you if Claude asks you to sign in.",
             ));
         };
         self.renew_with(
@@ -536,6 +545,19 @@ impl DaemonState {
             Err(busy) if busy == PROFILE_BUSY => return Ok(refused(id, PROFILE_BUSY)),
             other => other.unwrap_or_else(|reason| (Err(reason), None)),
         };
+        // A login can be removed or replaced while the page waits.
+        if !self.account(id).await.is_some_and(|current| {
+            current.provider == account.provider
+                && current.config_dir == account.config_dir
+                && current.host_id == account.host_id
+                && current.pinned_host == account.pinned_host
+                && !vapor_providers::interrupted::account_held(&current)
+        }) {
+            return Ok(refused(
+                id,
+                "The login changed during sign-in. Check it in Usage.",
+            ));
+        }
         let now = Self::now_secs();
         let notes = self.claude_logins();
         match result {
@@ -562,8 +584,12 @@ impl DaemonState {
                 lock(&notes.failed).insert(id.clone(), (now, reason.clone()));
                 lock(&notes.dismissed).remove(id);
                 let expires = notes.reading(id).map(|r| r.expiry).or(expires_before);
-                if let Some(expires) = expires {
-                    notify(self, id, &account.label, expires, Some(&reason));
+                if expires.is_some() || manual {
+                    tell(
+                        self,
+                        &key(id),
+                        content(id, &account.label, expires, now, Some(&reason)),
+                    );
                 }
                 Ok(RenewSignInResponse {
                     account_id: id.clone(),
@@ -686,6 +712,7 @@ impl DaemonState {
 
     /// Forgets a removed harness's sign-in and clears its record.
     pub(crate) fn forget_claude_login(&self, id: &AccountId) {
+        crate::home::needs::SignIn::cancel(self, &key(id));
         let notes = self.claude_logins();
         lock(&notes.readings).remove(id);
         lock(&notes.failed).remove(id);
@@ -717,7 +744,7 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
 /// again.
 pub(crate) fn renew_now(state: &DaemonState, id: &AccountId, browser: BrowserFactory) {
     let Some(guard) = begin(state, id) else {
-        lock(&state.claude_logins().again).insert(id.clone());
+        crate::home::needs::SignIn::reopen(state, &key(id));
         return;
     };
     let (state, id) = (state.clone(), id.clone());
@@ -749,38 +776,37 @@ fn drive_login(
     interactive: bool,
     browser: BrowserFactory,
 ) -> Result<(), String> {
-    let cancelled = {
-        let state = state.clone();
-        move || state.event_log().is_closing()
-    };
-    let again = || lock(&state.claude_logins().again).remove(id);
+    let waiting = crate::home::needs::SignIn::new(state, key(id));
+    let cancelled = || state.event_log().is_closing() || waiting.cancelled();
     let client = browser();
     let who = Renewal {
         profile: &id.0,
         label,
         email,
         interactive,
-        again: &again,
+        again: &|| waiting.again(),
         cancelled: &cancelled,
     };
     // Vapor Browser answers, and the profile exists, before Claude Code starts.
     login::preflight(client.as_ref(), &who).map_err(|failure| failure.reason)?;
     let mut cli = CliLogin::start(bin, profile, email)?;
     let url = cli.wait_for_url()?;
-    login::drive(
-        client.as_ref(),
-        &mut cli,
-        &url,
-        &who,
-        &mut |progress| match progress {
-            Progress::NeedsSignIn => {
-                if let Some(at) = expires_at {
-                    notify(state, id, label, at, Some(&login::sign_in_message(email)));
-                }
-            }
-        },
-    )
-    .map_err(|failure| failure.reason)
+    login::drive(client.as_ref(), &mut cli, &url, &who, &mut |page| {
+        waiting.show(page, || {
+            tell(
+                state,
+                &key(id),
+                content(id, label, expires_at, DaemonState::now_secs(), None),
+            );
+        });
+    })
+    .map_err(|failure| {
+        if waiting.cancelled() {
+            "You cancelled the sign-in.".into()
+        } else {
+            failure.reason
+        }
+    })
 }
 
 #[cfg(test)]

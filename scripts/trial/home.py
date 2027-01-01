@@ -309,10 +309,14 @@ class Home:
 
     def free_reset(self, client_folder, login="claude:ana-example", days=8):
         """Gives a Claude login a free reset of its week, and a stand-in for Vapor Browser in which it is signed in. Goes before `begin`."""
+        self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
+        self.browser(client_folder, login)
+
+    def browser(self, client_folder, login="claude:ana-example"):
+        """Start a private Vapor Browser stand-in before the daemon."""
         # The words are those that `scripts/runtime-sizes.py` looks for in a release.
         if b"A build for tests opens no password store." in (self.bin / "vapor").read_bytes():
             raise Skip("these programs were built with their tests, and then Vapor opens no browser")
-        self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
         port = free_port()
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))

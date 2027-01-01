@@ -13,12 +13,18 @@ use vapor_proto::home::Rex;
 async fn browser(
     answer: impl Fn(&Value) -> Value + Clone + Send + Sync + 'static,
 ) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    browser_reply(move |ask| (axum::http::StatusCode::OK, Json(answer(ask)))).await
+}
+
+async fn browser_reply(
+    answer: impl Fn(&Value) -> (axum::http::StatusCode, Json<Value>) + Clone + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let asked = Arc::<Mutex<Vec<Value>>>::default();
     let heard = asked.clone();
     let rpc = async move |Json(ask): Json<Value>| {
         let reply = answer(&ask);
         heard.lock().unwrap().push(ask);
-        Json(reply)
+        reply
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -27,8 +33,131 @@ async fn browser(
     (port, asked)
 }
 
+// [queue.next] Check the wire format at the browser boundary, including its
+// original HTTP 400 reply for commands it doesn't understand.
+#[tokio::test]
+async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command() {
+    use SignInError::{Cancelled, Gone, Unavailable};
+    use axum::http::StatusCode;
+    use vapor_providers::browser::{HttpBrowserClient, SignInError, SignInWindow};
+
+    for (mode, expected) in [
+        ("waiting", Ok(())),
+        ("returned", Ok(())),
+        ("old", Ok(())),
+        ("old reused", Err(Gone)),
+        ("cancelled", Err(Cancelled)),
+        ("other", Err(Unavailable)),
+        ("stale", Err(Gone)),
+        ("closed", Err(Gone)),
+        ("replaced", Err(Gone)),
+        ("busy", Err(Unavailable)),
+        ("unknown", Err(Unavailable)),
+        ("rejected", Err(Unavailable)),
+    ] {
+        let (port, calls) = browser_reply(move |ask| {
+            let ok = |data| (StatusCode::OK, Json(json!({"ok":true,"data":data})));
+            let error = |message| {
+                (
+                    if ask.get("presentWindow").is_some() {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    },
+                    Json(json!({"ok":false, "error":message})),
+                )
+            };
+            if ask.get("listTabs").is_some() {
+                let profile = if mode == "old reused" {
+                    "other"
+                } else {
+                    "work"
+                };
+                return ok(json!([{"tabId":"tab-1","profile":profile}]));
+            }
+            if let Some(show) = ask.get("presentWindow") {
+                match mode {
+                    "old" | "old reused" => return error("Invalid DaemonCommand JSON: unknown"),
+                    "rejected" => return error("Refused private-url"),
+                    _ => {}
+                }
+                let profile = if mode == "other" { "other" } else { "work" };
+                let focus = show["now"] == true;
+                let token = if mode == "returned" && focus {
+                    "new"
+                } else {
+                    "one"
+                };
+                let shown = if focus {
+                    "shown"
+                } else {
+                    "waitingForTypingPause"
+                };
+                return ok(json!({
+                    "tabId":"tab-1", "profile":profile, "waitToken":token,
+                    "presentation":{"mode":shown}
+                }));
+            }
+            if ask.get("awaitHandoff").is_some() {
+                let status = match mode {
+                    "cancelled" => "cancelled",
+                    "returned" => "done",
+                    "unknown" => "unknown",
+                    "closed" => return error("Tab 'tab-1' does not exist."),
+                    "replaced" => return error("This handoff ended: another request replaced it."),
+                    "busy" => return error("Try later: private-url"),
+                    _ => "needsYou",
+                };
+                let token = if mode == "stale" { "two" } else { "one" };
+                return ok(json!({"tabId":"tab-1","status":status,"waitToken":token}));
+            }
+            ok(json!({}))
+        })
+        .await;
+        let result = crate::blocking::run(move || {
+            let client = HttpBrowserClient::new(&format!("http://127.0.0.1:{port}"), None);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut page = SignInWindow::show(&client, "tab-1", "work", "Sign in", false, end)?;
+            page.reopen(&client, end)
+        })
+        .await
+        .unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(result, expected, "{mode}");
+        let present = |focus| json!({"presentWindow":{"tabId":"tab-1","message":"Sign in","claim":false,"now":focus}});
+        assert_eq!(calls[0], present(false));
+        match mode {
+            "old" | "old reused" => {
+                assert_eq!(calls[2], json!({"listTabs":{"profile":"work"}}));
+                let shown = calls.iter().filter(|c| c["showWindow"]["visible"] == true);
+                assert_eq!(shown.count(), if mode == "old" { 2 } else { 1 });
+            }
+            "other" | "rejected" => assert_eq!(calls.len(), 1),
+            "busy" | "unknown" => {
+                assert_eq!(calls.len(), 3);
+                assert!(calls[1].get("awaitHandoff").is_some());
+                assert_eq!(calls[1], calls[2]);
+            }
+            _ => {
+                assert_eq!(
+                    calls[1],
+                    json!({"awaitHandoff":{"tabId":"tab-1","token":"one","timeoutSecs":0}})
+                );
+                assert_eq!(calls.get(2), result.is_ok().then_some(&present(true)));
+            }
+        }
+    }
+}
+
 fn daemon() -> DaemonState {
     DaemonState::new(Default::default(), None, None)
+}
+
+fn page(message: &str) -> SignInProgress {
+    SignInProgress {
+        message: message.into(),
+        remaining: std::time::Duration::from_secs(300),
+    }
 }
 
 async fn login(state: &DaemonState, id: &str, provider: &str) {
@@ -205,7 +334,7 @@ async fn a_renewal_that_fails_says_why_and_offers_the_other_way() {
     let soon = DaemonState::now_secs() + 86_400;
     claude_login::notify(&state, &id, "work", soon, None);
     let (item, answers) = only(&state);
-    assert_eq!(answers, ["+Renew sign-in", "Dismiss"]);
+    assert_eq!(answers, ["+Renew sign-in", "+Use Claude Code…", "Dismiss"]);
 
     // This login has no folder here, so the renewal ends before it needs a browser.
     state
@@ -216,13 +345,66 @@ async fn a_renewal_that_fails_says_why_and_offers_the_other_way() {
         Ok(HomeReply::Done)
     );
     let (item, answers) = told(&state, &item).await;
-    assert_eq!(answers, ["+Renew sign-in", "+Sign in again…", "Dismiss"]);
+    assert_eq!(answers, ["+Renew sign-in", "+Use Claude Code…", "Dismiss"]);
     assert!(
         item.text
             .ends_with("Vapor can't renew this sign-in by itself."),
         "{}",
         item.text
     );
+}
+
+// [queue.changed] [queue.next]
+#[tokio::test]
+async fn a_sign_in_can_return_only_to_the_google_page_that_asked() {
+    let state = daemon();
+    let id = AccountId("antigravity:work".into());
+    login(&state, &id.0, "antigravity").await;
+    slot_switch::notify_switch_needed(&state, &id, "work", "Sign in to Google first.");
+    let (old, _) = only(&state);
+    let key = format!("{}{}", slot_switch::KEY_PREFIX, id.0);
+    let waiting = SignIn::new(&state, key.clone());
+    waiting.show(
+        page("Enter any code on Google’s page in Vapor Browser."),
+        || panic!("already requested"),
+    );
+    let (first, answers) = only(&state);
+    assert_eq!(answers, ["+Open browser", "Cancel sign-in"]);
+    assert_eq!(old.id, first.id);
+    assert_eq!(press(&state, &old, OPEN).await, Err(changed()));
+    assert!(!waiting.again());
+    assert_eq!(press(&state, &first, OPEN).await, Ok(HomeReply::Done));
+    assert!(waiting.again());
+    assert!(!waiting.again());
+    assert_eq!(only(&state).0, first);
+    drop(waiting);
+    let next = SignIn::new(&state, key);
+    next.show(page(&first.text), || panic!("already requested"));
+    let (second, _) = only(&state);
+    assert_ne!(second.seen, first.seen);
+    assert_eq!(press(&state, &first, CANCEL).await, Err(changed()));
+    assert!(!next.cancelled());
+    assert_eq!(press(&state, &second, CANCEL).await, Ok(HomeReply::Done));
+    assert!(next.cancelled());
+    assert_eq!(press(&state, &second, OPEN).await, Err(changed()));
+    assert!(!next.again());
+}
+
+// [usage.actions] [queue.next]
+#[tokio::test]
+async fn a_sign_in_from_usage_returns_to_the_same_renewal() {
+    let state = daemon();
+    let id = AccountId("claude:work".into());
+    login(&state, &id.0, "claude").await;
+    let waiting = SignIn::new(&state, format!("{}{}", claude_login::KEY_PREFIX, id.0));
+    waiting.show(page("Sign in on Claude’s page."), || {
+        claude_login::notify(&state, &id, "work", DaemonState::now_secs() + 86400, None);
+    });
+    assert_eq!(
+        act(&state, id.0, LoginAct::SignIn).await,
+        Ok(HomeReply::Done)
+    );
+    assert!(waiting.again());
 }
 
 #[tokio::test]

@@ -905,6 +905,7 @@ impl DaemonState {
         let expected_for_worker = expected_email.clone();
         let profile_for_worker = browser_profile.clone();
         let state_for_cancel = self.clone();
+        let login = target.id.clone();
 
         // Run browser preflight BEFORE signing out the working login. Track whether
         // sign_out already ran so a post-sign-out failure never leaves `previous` marked Active.
@@ -914,12 +915,14 @@ impl DaemonState {
         }
         let switch_outcome = crate::blocking::run(move || {
             let browser = browser_factory();
-            let cancelled = move || state_for_cancel.event_log().is_closing();
+            let waiting = crate::home::needs::SignIn::new(&state_for_cancel, notify_key(&login));
+            let cancelled = || state_for_cancel.event_log().is_closing() || waiting.cancelled();
             let req = SlotSwitchTarget {
                 browser_profile: &profile_for_worker,
                 label: &label,
                 email: &expected_for_worker,
                 interactive,
+                again: &|| waiting.again(),
                 cancelled: &cancelled,
             };
             if let Err(failure) = driver.preflight(browser.as_ref(), &req) {
@@ -932,9 +935,28 @@ impl DaemonState {
             if let Err(err) = driver.sign_out(&home) {
                 return Err((SwitchFailure::new(err), true));
             }
+            let mut progress = |page| {
+                if interactive {
+                    waiting.show(page, || {
+                        notify_switch_needed(
+                            &state_for_cancel,
+                            &login,
+                            &label,
+                            "Sign in to Google in Vapor Browser.",
+                        );
+                    });
+                }
+            };
             driver
-                .sign_in(browser.as_ref(), &home, &req, &mut |_| {})
-                .map_err(|failure| (failure, true))?;
+                .sign_in(browser.as_ref(), &home, &req, &mut progress)
+                .map_err(|failure| {
+                    let failure = if waiting.cancelled() {
+                        SwitchFailure::new("You cancelled the sign-in.")
+                    } else {
+                        failure
+                    };
+                    (failure, true)
+                })?;
             Ok(Attempt::SignedIn)
         })
         .await
@@ -1037,7 +1059,9 @@ impl DaemonState {
             for row in restored {
                 self.emit_event(PoolEvent::AccountUpdated(row));
             }
-            if !enrollment_changed && !interactive && failure.sign_in {
+            let asked = interactive
+                && crate::home::needs::SignIn::has_request(self, &notify_key(&target.id));
+            if !enrollment_changed && (asked || !interactive && failure.sign_in) {
                 notify_switch_needed(self, &target.id, &target.label, &failure.reason);
             }
             return Ok(SwitchSlotResponse {

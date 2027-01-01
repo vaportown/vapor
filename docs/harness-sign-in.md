@@ -21,7 +21,7 @@ For a local profile used by just one harness, Vapor checks `claude auth status -
 | More than seven days | Omits the expiry note. |
 | Seven days or less | Shows the time left in `vapor harness status` and `vapor harness ls`. |
 
-When renewal is due, Vapor tries it automatically if enabled. If you turned it off or Vapor can’t renew, open the login in Usage and press **Sign in again…**.
+When renewal is due, Vapor tries it automatically if enabled. To renew from **Needs you**, choose **Renew sign-in**. If Claude asks you to sign in, choose **Open browser** to return to that page. The time left appears beside the login. You can finish without opening a session.
 
 ## How renewal works
 
@@ -44,7 +44,7 @@ If an earlier release paused a login, signing in keeps that pause. Open the logi
 1. Vapor looks for Vapor Browser. For an automatic renewal it also checks that the named browser profile exists.
 2. It starts `claude auth login --claudeai --email <email>` for the harness using the email Claude Code reported.
 3. It opens the sign-in page in the browser profile named after the harness ID.
-4. On the authorization page, Vapor checks the displayed email. When it matches, Vapor brings the window forward, clicks **Authorize** once, and hides the window. It leaves the controls for declining, switching logins, and billing alone.
+4. On the authorization page, Vapor checks the displayed email. When it matches, Vapor can click **Authorize** once. It leaves verification, declining, switching logins, and billing to you. Keep the page open until sign-in finishes.
 5. Vapor reads Claude Code’s status again. The email and organization must match. The new expiry must be later than the previous one, if known. The new sign-in must also be outside the renewal window.
 
 If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
@@ -56,12 +56,15 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | What you see | What to check |
 | --- | --- |
 | A different email in Vapor Browser | Open the browser profile named for that harness. Vapor won’t authorize the other email. |
-| A sign-in screen | A manual request lets you finish the sign-in and choose **Authorize**. An automatic request closes the tab and opens a notification. |
+| A sign-in screen | Finish signing in to the account named in **Needs you**. An automatic request closes the tab and opens a notification. |
 | No authorization or no completion | Check that Vapor Browser is running and can load the page. The button can stay disabled for up to 15 seconds. Claude Code has up to ten minutes to complete the login. |
 | The date didn’t advance or the new sign-in is already due for renewal | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
-| Claude asks for a verification code | Open the link in the newest email from Claude to see the code. A code from an older email is refused. |
+| Claude asks for a verification code | Open the link in the newest email from Claude to see the code. Choose **Open browser** in **Needs you** and enter the code on Claude’s page in Vapor Browser. Keep it out of chat. |
+| You cancelled or the ten minutes ran out | Choose **Renew sign-in** and request a new code. To use Claude Code’s own sign-in, choose **Sign in again…** in Usage. |
 
-Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. After a failure, **Sign in again…** opens Claude Code’s own sign-in in a tab. If that tab is open and waits, it comes forward instead. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
+Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** starts a browser renewal. **Use Claude Code…** opens Claude Code’s own sign-in in a Rex tab or returns you to the tab that’s waiting. While a browser renewal waits for you, **Open browser** takes you back to that page. Choose **Cancel sign-in** to try the other method.
+
+**Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
 
 ## Settings
 
