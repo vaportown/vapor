@@ -341,6 +341,24 @@ impl Books {
         at: &At<'_>,
         ask: &mut Ask<'_>,
     ) -> Result<bool, String> {
+        let more = self.count(state, db, at, ask);
+        let started = tokio::time::Instant::now();
+        let time_left = || started.elapsed() < SOON;
+        if self.whole && self.charts(state, db, at, matches!(more, Ok(true)), time_left, ask) {
+            // The reader already yielded to accounting. Resume on the
+            // next turn without adding the meter's one-second delay.
+            state.used().wake.notify_one();
+        }
+        more
+    }
+
+    fn count(
+        &mut self,
+        state: &DaemonState,
+        db: &VaporStore,
+        at: &At<'_>,
+        ask: &mut Ask<'_>,
+    ) -> Result<bool, String> {
         // What fails for one mission holds back no other one.
         let more = self.look(db, at, ask);
         if state.used().put(&self.shown) {
@@ -401,8 +419,7 @@ impl Books {
         if state.used().put_rates(rates) {
             super::touch(state);
         }
-        let backlog = self.charts(state, db, at, ask);
-        more.map(|_| backlog)
+        more
     }
 
     /// [usage.line] Restore each cursor only after rediscovering its session
