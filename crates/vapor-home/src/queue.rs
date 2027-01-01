@@ -184,6 +184,10 @@ struct Sent {
 }
 
 impl Sent {
+    fn changing_form(&self, cx: &Cx) -> bool {
+        self.action == Action::Control && cx.now < self.until
+    }
+
     fn awaits_text(&self) -> bool {
         !self.taken && matches!(self.given, Given::Text(_))
     }
@@ -814,10 +818,14 @@ fn title(need: &Need, words: Vec<Token>, who: [Token; 2], cx: &Cx) -> Line {
     }
 }
 
-/// The cells that a title keeps while other words give way. The sign, the wait, and the space
-/// around them are always there.
+/// Allow for the sign, the longest wait label and their gaps.
+fn title_room(need: &Need, cx: &Cx) -> usize {
+    usize::from(cx.width + INDENT).saturating_sub(wait(need, cx.now).1 + 4)
+}
+
+/// The cells that a title keeps while other words give way.
 fn least(need: &Need, cx: &Cx) -> usize {
-    let room = usize::from(cx.width + INDENT).saturating_sub(wait(need, cx.now).1 + 4);
+    let room = title_room(need, cx);
     let room = if report_with_findings(need) {
         // Reserve the verdict and its separator before wrapping the title.
         // On smaller screens the shorter verdict gives way first.
@@ -863,13 +871,16 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     lines
 }
 
+fn client_form(need: &Need) -> bool {
+    matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
+        && need.seen.starts_with("question-")
+}
+
 /// [queue.first] Only a client's live form has a position or field name
 /// above its question. Leave the full text and the version on the request.
 pub(crate) fn compact_text(need: &Need) -> &str {
     use vapor_proto::home::Client;
-    if !matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
-        || !need.seen.starts_with("question-")
-    {
+    if !client_form(need) {
         return &need.text;
     }
     let text = need.text.trim_start();
@@ -907,9 +918,20 @@ fn peek(need: &Need, home: &Home, cx: &Cx, below: bool) -> Line {
     let rest = first.strip_prefix(&*need.from);
     let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
     let first = rest.map_or(first, str::trim_start);
+    // [queue.first] Keep the sender first. Reserve space for the
+    // question before a long session title takes the remaining cells.
+    let (name, preview, rank) = if client_form(need) && !first.is_empty() {
+        let room = title_room(need, cx);
+        let name = need.from.width().min(8).min(room);
+        let preview = room.saturating_sub(name + 3);
+        // Shorten the account badge before dropping the question.
+        (name, preview.clamp(4, TITLE), 7)
+    } else {
+        (least(need, cx), 8, 1)
+    };
     let words = vec![
-        Token::title(Tone::Text, &need.from, least(need, cx)).gap(" "),
-        Token::title(Tone::Dim, first, first.width().min(8)).or(1, ""),
+        Token::title(Tone::Text, &need.from, name).gap(" "),
+        Token::title(Tone::Dim, first, first.width().min(preview)).or(rank, ""),
     ];
     let source = if below {
         [Token::none(), Token::none()]
@@ -1445,11 +1467,20 @@ impl Queue {
     }
 
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
+        // [queue.answer-once] Opening an editor or scrolling invalidates
+        // every button on this version, including the ones that submit.
+        // The next gesture can arrive in the same read as the first.
+        let need = shown.need;
+        if self.is_sent(need, Action::Control, cx) {
+            if self.is_at(need) {
+                self.on = None;
+            }
+            return Did::Done;
+        }
         if let Some(row) = self.unread(shown, cx) {
             self.page = Some(PageFocus::Row(row, cx.width));
             return Did::And(Then::Say("Read these rows first.".into()));
         }
-        let need = shown.need;
         let action = match &given {
             Given::One(id) => answers(need)
                 .iter()
@@ -1457,15 +1488,12 @@ impl Queue {
                 .map_or(Action::Answer, |a| action(need, a)),
             _ => Action::Answer,
         };
-        // [queue.first] A reveal or scroll changes this form. Until the
-        // client redraws it, another Enter belongs to the same control.
-        // A tap has already put the highlight on the button. A repeat
-        // must leave the highlight free to follow the editor.
+        // Leave the highlight free to follow the editor.
         let redraw = action == Action::Control && self.is_at(need);
         if redraw {
             self.on = None;
         }
-        if action != Action::Answer && self.is_sent(need, action, cx) {
+        if action == Action::Window && self.is_sent(need, action, cx) {
             return Did::Done;
         }
         let version = version(need);
@@ -2073,6 +2101,9 @@ impl Part for Queue {
             Some(Choice::ShowAll(rows)) => (line_count(rows), "↵ show all"),
             Some(Choice::ShowActions) => (line_count(all), "↵ show actions"),
             Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
+            Some(Choice::Answer(_)) if self.is_sent(need, Action::Control, cx) => {
+                (WAITING.into(), self.first(&shown, cx).0)
+            }
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
                 let does = match &answer.covers {
@@ -2758,7 +2789,8 @@ impl Part for Queue {
         // these answers.
         let mut held = Vec::new();
         self.sent.retain_mut(|sent| {
-            if needs.iter().any(|n| is(n, &sent.version)) {
+            // The old buttons can briefly return when the poll renews.
+            if sent.changing_form(cx) || needs.iter().any(|n| is(n, &sent.version)) {
                 return true;
             }
             // Below a session, words that somebody began beside a chosen answer wait for the
@@ -2815,10 +2847,12 @@ impl Part for Queue {
         // [queue.changed] A client can briefly report work between the queue
         // and its editor. Carry only the highlight across this gap. A choice,
         // keystroke or draft must never move with it.
-        let redraw = self
-            .redraw
-            .take()
-            .filter(|r| cx.now < r.until && self.on.is_none() && !self.writing);
+        // Arrows on the old buttons still belong to that form. An
+        // explicit choice on another item ends the wait.
+        let redraw = self.redraw.take().filter(|r| {
+            let old = |s: &Sent| s.changing_form(cx) && self.at.as_ref() == Some(&s.version);
+            cx.now < r.until && !self.writing && (self.on.is_none() || self.sent.iter().any(old))
+        });
         if let Some(index) = redraw.as_ref().and_then(|r| r.question(&items))
             && !self.is_sent(items[index], Action::Control, cx)
         {

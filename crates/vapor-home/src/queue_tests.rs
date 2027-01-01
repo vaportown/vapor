@@ -183,6 +183,37 @@ fn compact_questions_show_the_prompt_for_every_client() {
     assert!(missing.is_empty(), "{missing:#?}");
 }
 
+// [queue.first] A long session title and an expiry used to shorten
+// both prompts to "Which target…" in a sixty-column pane.
+#[test]
+fn short_questions_keep_their_distinguishing_words_beside_a_long_title() {
+    for client in Client::ALL {
+        for prompt in ["Which target?", "Which targets?", "どの地域ですか？"] {
+            let item = Need {
+                client: Some(client),
+                seen: "question-1".into(),
+                until: Some(NOW + 240),
+                ..need(
+                    "build",
+                    "Fixture question about the build",
+                    prompt,
+                    Reply::Text,
+                )
+            };
+            for width in [PHONE, 54, 55, WIDE] {
+                let row = drawn(vec![peek(&item, &Home::empty(), &cx(width), false)]);
+                let visible = if width == PHONE {
+                    prompt.chars().take(3).collect()
+                } else {
+                    prompt.to_owned()
+                };
+                assert!(row.contains(&visible), "{client:?} {width} {row}");
+                assert!(row.contains("Fixt") && row.contains("ends in"), "{row}");
+            }
+        }
+    }
+}
+
 // [queue.first] Only skip metadata known to come from that question reader.
 #[test]
 fn a_question_summary_leaves_other_first_lines_alone() {
@@ -2815,18 +2846,115 @@ fn an_answer_named_after_a_button_has_its_own_label_and_tap() {
     }
 }
 
-// [queue.next] A named answer finishes the request even when the
-// next button on that very same menu would have opened an editor.
-#[test]
-fn a_named_answer_beside_an_editor_does_not_wait_for_a_redraw() {
-    let item = Need {
+fn menu_with_notes() -> Need {
+    Need {
         seen: vapor_proto::below::menu_version(1, 1, 1),
         reply: Reply::One {
             answers: answers(&[("pick-1", "Desktop"), ("pick-2", "None of the above")]),
         },
         ..client_question()
+    }
+}
+
+// [queue.answer-once] Both key pairs can arrive before Home sends
+// the first request to the daemon. Only the editor should open.
+#[test]
+fn a_pending_editor_cannot_race_an_answer_in_the_same_read() {
+    for width in [40, 61, 80] {
+        let mut screen = at_the_queue((width, 30), feed([menu_with_notes(), store()]));
+        for code in [Code::Right, Code::Enter, Code::Right, Code::Enter] {
+            screen.input_at(pressed(code), 3_000, 3_000);
+        }
+        let requests = asked(&mut screen);
+        let picks: Vec<_> = requests
+            .iter()
+            .filter_map(|r| match r {
+                HomeRequest::Answer {
+                    given: Given::One(id),
+                    ..
+                } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picks, ["pick-2"], "{width} {requests:?}");
+    }
+}
+
+// [queue.changed] A tap or arrow on the old menu is not a move to
+// the other question. Enter must stay out of that question.
+#[test]
+fn a_pending_editor_survives_input_on_the_old_menu() {
+    let start = home([menu_with_notes(), store()]);
+    let gap = home([store()]);
+    for tap_answer in [false, true] {
+        let mut queue = entered(&start);
+        let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Right, Code::Enter]) else {
+            panic!("expected the editor");
+        };
+        if tap_answer {
+            assert_eq!(tap(&mut queue, &start, "Desktop"), Did::Done);
+        } else {
+            press(&mut queue, &start, &[Code::Right]);
+            assert!(foot(&queue, &start, WIDE).contains(WAITING));
+        }
+        queue.reply_to(&to, HomeReply::Done, &start, &cx(WIDE));
+        queue.changed(&gap, &cx(WIDE));
+        assert_eq!(press(&mut queue, &gap, &[Code::Enter]), Did::Done);
+    }
+}
+
+// [queue.changed] A poll can return the very same menu. A different
+// question, a refusal, or the end of the wait lets the person answer.
+#[test]
+fn a_pending_editor_blocks_only_its_own_menu_until_it_resolves() {
+    let start = home([menu_with_notes(), store()]);
+    let cx = cx(WIDE);
+    let waiting = || {
+        let mut queue = entered(&start);
+        let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Right, Code::Enter]) else {
+            panic!("expected the editor");
+        };
+        (queue, to)
     };
-    let start = home([item.clone()]);
+    let (mut queue, to) = waiting();
+    queue.changed(&home([]), &cx);
+    queue.changed(&start, &cx);
+    assert_eq!(tap(&mut queue, &start, "Desktop"), Did::Done);
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "The editor did not open.".into(),
+    };
+    queue.reply_to(&to, refused, &start, &cx);
+    let picked = ask(HomeRequest::Answer {
+        need: start.needs[0].id.clone(),
+        seen: start.needs[0].seen.clone(),
+        given: Given::One("pick-1".into()),
+    });
+    assert_eq!(tap(&mut queue, &start, "Desktop"), picked);
+
+    let (mut queue, _) = waiting();
+    let later = Cx {
+        now: NOW + HIDE,
+        ..cx
+    };
+    let lines = queue.lines(&start, &later);
+    assert_eq!(
+        tap_in(&mut queue, &start, &lines, "Desktop", &later),
+        picked
+    );
+
+    let (mut queue, _) = waiting();
+    assert_eq!(
+        press(&mut queue, &start, &[Code::Down, Code::Enter]),
+        answer("store", Given::One("0".into()))
+    );
+}
+
+// [queue.next] A named answer finishes the request even when the
+// next button on that very same menu would have opened an editor.
+#[test]
+fn a_named_answer_beside_an_editor_does_not_wait_for_a_redraw() {
+    let start = home([menu_with_notes()]);
     let mut queue = entered(&start);
     let cx = cx(WIDE);
     #[cfg(feature = "desktop")]
