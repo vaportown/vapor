@@ -498,6 +498,41 @@ final class DesktopOverviewTests: XCTestCase {
     }
 
     // [screen.select]
+    func testFocusingThePromptStillRemembersAnExplicitSwitchFromOverviewToTerminal() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let view = DesktopView(defaults: defaults)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1164, height: 726),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        var routes = [String]()
+        var sent = 0
+        view.model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] {
+                sent = max(sent, message["id"] as? Int ?? 0)
+                if let route = intent["route"] as? String { routes.append(route) }
+            }
+        }
+        view.model.receive(try packet("Continue here"))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(window.makeFirstResponder(view.editor))
+        XCTAssertFalse(defaults.bool(forKey: "VaporShowTerminal"))
+        view.showTerminal(nil)
+        // The initial size and visibility can be ahead of the handoff.
+        for _ in 0..<3 where routes.isEmpty && sent > 0 {
+            view.model.receive(try packet("Continue here", ack: sent))
+        }
+        XCTAssertEqual(routes, ["prompt"])
+        XCTAssertTrue(defaults.bool(forKey: "VaporShowTerminal"))
+        XCTAssertFalse(window.isVisible)
+    }
+
+    // [screen.widths]
     func testSidebarResizesWithinBoundsAndFindBringsItBack() throws {
         _ = NSApplication.shared
         let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
@@ -561,6 +596,66 @@ final class DesktopOverviewTests: XCTestCase {
         let hidden = try XCTUnwrap(reader.block(containing: NSRange(location: 0, length: 0)))
         XCTAssertFalse(reader.copyBlock(hidden))
         XCTAssertEqual(board.string(forType: .string), path)
+    }
+
+    // [screen.select] [screen.guard]
+    func testReaderSearchWrapsAcrossUnicodeAndNeverChangesTheSessionQuery() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 320)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        var calls = [String]()
+        view.model.send = { data in
+            if let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = msg["intent"] as? [String: Any], let op = intent["op"] as? String { calls.append(op) }
+        }
+        func show(_ frame: Int, _ page: Int, _ content: String) throws {
+            var packet = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("keep me", frame: frame)) as? [String: Any])
+            var body = try XCTUnwrap(packet["overview"] as? [String: Any])
+            var controls = try XCTUnwrap(body["controls"] as? [String: Any])
+            controls["page"] = page
+            body["controls"] = controls
+            body["style"] = [21, 15, 14, 12, 13, 4, 0, 30]
+            body["reader"] = [["role": 1, "gap": 4, "text": content]]
+            packet["overview"] = body
+            view.model.receive(try JSONSerialization.data(withJSONObject: packet))
+            view.layoutSubtreeIfNeeded()
+        }
+        let body = "👩🏽‍💻 café\n茶 CAFÉ"
+        try show(1, 0, body)
+        view.findInReader(nil)
+        let bar = view.findBar
+        XCTAssertFalse(bar.isHiddenOrHasHiddenAncestor)
+        func query(_ text: String) {
+            bar.field.stringValue = text
+            bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: bar.field))
+        }
+        let first = (body as NSString).range(of: "café")
+        let second = (body as NSString).range(of: "CAFÉ")
+        query("café")
+        XCTAssertEqual(view.reader.selectedRange(), first)
+        view.findNext(nil)
+        XCTAssertEqual(view.reader.selectedRange(), second)
+        view.findNext(nil)
+        XCTAssertEqual(view.reader.selectedRange(), first)
+        XCTAssertEqual(bar.result.stringValue, "Wrapped")
+        view.findPrevious(nil)
+        XCTAssertEqual(view.reader.selectedRange(), second)
+        query("missing")
+        XCTAssertEqual(bar.result.stringValue, "No match")
+        query("茶")
+        XCTAssertEqual(view.reader.selectedRange(), (body as NSString).range(of: "茶"))
+        try show(2, 0, "new content")
+        XCTAssertEqual(bar.result.stringValue, "")
+        view.findNext(nil)
+        XCTAssertEqual(bar.result.stringValue, "No match")
+        try show(3, 3, "unrelated")
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertEqual(bar.field.stringValue, "")
+        XCTAssertEqual(view.editor.string, "keep me")
+        XCTAssertEqual(view.search.stringValue, "")
+        XCTAssertFalse(calls.contains(where: { ["search", "edit", "choose", "confirm"].contains($0) }))
     }
 
     // [screen.select]

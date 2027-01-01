@@ -59,3 +59,124 @@ final class DesktopReader: NSTextView {
         return menu
     }
 }
+
+/// Search only the text in this window. Nothing enters the session query,
+/// Home's edit history, or the system find pasteboard.
+@MainActor
+final class ReaderFindBar: NSView, NSSearchFieldDelegate {
+    let field = NSSearchField()
+    let result = NSTextField(labelWithString: "")
+    private let previous = NSButton(title: "↑", target: nil, action: nil)
+    private let next = NSButton(title: "↓", target: nil, action: nil)
+    private let done = NSButton(title: "Done", target: nil, action: nil)
+    private weak var reader: DesktopReader?
+    private var match: NSRange?
+    var composing: Bool { (field.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+
+    init(reader: DesktopReader) {
+        self.reader = reader
+        super.init(frame: .zero)
+        isHidden = true
+        field.placeholderString = "Find in reader"
+        field.setAccessibilityLabel("Find in reader")
+        field.setAccessibilityHelp("Return finds the next match. Shift Return finds the previous match. Escape closes Find.")
+        field.delegate = self
+        field.sendsSearchStringImmediately = true
+        result.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        result.textColor = .secondaryLabelColor
+        result.alignment = .center
+        previous.setAccessibilityLabel("Previous match")
+        next.setAccessibilityLabel("Next match")
+        previous.toolTip = "Previous match (Shift Command G)"
+        next.toolTip = "Next match (Command G)"
+        done.setAccessibilityLabel("Close Find")
+        previous.action = #selector(goBack)
+        next.action = #selector(goForward)
+        done.action = #selector(finish)
+        for button in [previous, next, done] { button.target = self }
+        for item: NSView in [field, result, previous, next, done] { addSubview(item) }
+        invalidateMatch()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        let y = (bounds.height - 26) / 2
+        let span = max(70, bounds.width - 226)
+        field.frame = NSRect(x: 12, y: y, width: span, height: 26)
+        result.frame = NSRect(x: field.frame.maxX + 2, y: y + 5, width: 68, height: 17)
+        previous.frame = NSRect(x: result.frame.maxX, y: y - 1, width: 34, height: 28)
+        next.frame = NSRect(x: previous.frame.maxX, y: y - 1, width: 34, height: 28)
+        done.frame = NSRect(x: next.frame.maxX, y: y - 1, width: 66, height: 28)
+    }
+
+    func open() {
+        isHidden = false
+        superview?.needsLayout = true
+        superview?.layoutSubtreeIfNeeded()
+        window?.makeFirstResponder(field)
+        field.selectText(nil)
+    }
+
+    func close(returnFocus: Bool = false) {
+        guard !isHidden else { return }
+        if returnFocus { window?.makeFirstResponder(reader) }
+        isHidden = true
+        field.stringValue = ""
+        invalidateMatch()
+        superview?.needsLayout = true
+    }
+
+    func invalidateMatch() {
+        match = nil
+        result.stringValue = ""
+        previous.isEnabled = !field.stringValue.isEmpty
+        next.isEnabled = previous.isEnabled
+    }
+
+    @objc private func goBack() { move(backwards: true) }
+    @objc private func goForward() { move() }
+    @objc private func finish() { if !composing { close(returnFocus: true) } }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard !composing else { return }
+        invalidateMatch()
+        move()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        guard !composing else { return false }
+        switch command {
+        case #selector(NSResponder.cancelOperation(_:)): finish()
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            move(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+        default: return false
+        }
+        return true
+    }
+
+    func move(backwards: Bool = false) {
+        guard !isHidden, !composing, let reader, !field.stringValue.isEmpty else { return }
+        let value = reader.string as NSString
+        let options: NSString.CompareOptions = backwards ? [.backwards, .caseInsensitive] : [.caseInsensitive]
+        let current = match.flatMap { $0 == reader.selectedRange() && NSMaxRange($0) <= value.length ? $0 : nil }
+        let start = backwards ? 0 : current.map { NSMaxRange($0) } ?? 0
+        let end = backwards ? current?.location ?? value.length : value.length
+        var found = value.range(of: field.stringValue, options: options, range: NSRange(location: start, length: end - start))
+        let wrap = found.location == NSNotFound && current != nil
+        if wrap { found = value.range(of: field.stringValue, options: options) }
+        if found.location != NSNotFound && found.length > 0 {
+            match = found
+            reader.setSelectedRange(found)
+            reader.scrollRangeToVisible(found)
+            result.stringValue = wrap ? "Wrapped" : "Found"
+        } else {
+            match = nil
+            result.stringValue = "No match"
+        }
+        previous.isEnabled = match != nil
+        next.isEnabled = previous.isEnabled
+        NSAccessibility.post(element: result, notification: .valueChanged)
+    }
+}
