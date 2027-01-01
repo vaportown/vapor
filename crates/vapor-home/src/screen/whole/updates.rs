@@ -56,6 +56,7 @@ pub(super) fn say(screen: &mut Screen, id: &str, words: &str, ms: u64) {
         session: id.into(),
         seq: ms,
         more: false,
+        turn: None,
         moments: vec![moment],
     };
     change(

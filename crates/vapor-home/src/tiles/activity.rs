@@ -156,14 +156,16 @@ impl<'a> Activity<'a> {
 /// The expanded session row in a pane without a side preview.
 pub(crate) fn inline(
     session: &Session,
-    moments: &[Moment],
+    recent: Option<&Recent>,
     width: usize,
     room: usize,
 ) -> Vec<Line> {
+    let moments = past(session, recent);
+    let summary = report(session, recent);
     let active = Activity::new(moments);
     let mut rows = Vec::new();
     for (label, source) in [
-        ("Summary", Some(session.summary.as_str())),
+        ("Summary", Some(summary)),
         ("Answer", active.answer.map(|m| m.text.as_str())),
         ("Update", active.update.map(|m| m.text.as_str())),
         ("Thinking", active.thinking.map(|m| m.text.as_str())),
@@ -179,8 +181,19 @@ pub(crate) fn inline(
             rows.push(line);
         }
     }
-    let local = needs_excerpt(session) && (active.answer.is_some() || active.update.is_some());
-    if session.summary.is_empty() && !local {
+    let local = local_reply(session, recent).is_some();
+    if local && room >= 2 && !rows.is_empty() {
+        // Keep the answer and the space for an incoming summary. A short
+        // answer can use the second row for the question it answered.
+        if let Some(ask) = moments.iter().rfind(|m| m.kind == Asked) {
+            rows.push(row(vec![Piece::new(
+                Tone::Dim,
+                cut(&format!("You  {}", ask.text), width),
+            )]));
+        } else {
+            rows.insert(0, row(vec![Piece::new(Tone::Dim, cut("Latest", width))]));
+        }
+    } else if summary.is_empty() && !local {
         // Keep the list still when a first summary arrives. Until then the
         // answer gets the first available line.
         rows.push(row(vec![Piece::new(

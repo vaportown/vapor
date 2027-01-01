@@ -106,7 +106,7 @@ impl Sessions {
                 continue;
             };
             let width = usize::from(cx.width.saturating_sub(2));
-            let recent = tiles::past(session, home.recent(id));
+            let recent = home.recent(id);
             // Leave the title and overflow marker. With chapters, keep the
             // first chapter reachable even between two overflow markers.
             let reserve = if chapters.get(id).is_empty() { 2 } else { 4 };

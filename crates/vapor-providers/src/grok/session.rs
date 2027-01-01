@@ -628,7 +628,18 @@ mod tests {
         use crate::recent::Record;
         use vapor_proto::{ProviderKind::Grok, home::Live};
         let home = tempfile::tempdir().unwrap();
-        let path = snapshot(home.path(), &[request("check"), answer("Done")]);
+        let mut earlier = request("First check");
+        earlier["providerOptions"]["cursor"]["requestId"] =
+            "018f4b70-45aa-7000-8000-000000000003".into();
+        let path = snapshot(
+            home.path(),
+            &[
+                earlier,
+                answer("Earlier result"),
+                request("Retry"),
+                answer("Done"),
+            ],
+        );
         let login = crate::import::signed_in(
             Grok,
             Some(home.path()),
@@ -638,10 +649,16 @@ mod tests {
         let mut reader = Record::find(&login, home.path(), "/workspace", ID).unwrap();
         assert!(reader.read(false).unwrap());
         assert!(reader.last_reply().is_none());
-        assert_eq!(reader.first_request().as_deref(), Some("check"));
+        assert_eq!(reader.first_request().as_deref(), Some("First check"));
+        let pending = reader.recent_turn();
+        assert!(!pending.answered);
+        assert_eq!(pending.start, 2);
+        assert_eq!(reader.moments()[pending.start].text, "Retry");
         finish(&path, ASK, 1, 10);
         assert!(reader.read(false).unwrap());
         assert_eq!(reader.last_reply().unwrap().text, "Done");
+        assert!(reader.recent_turn().answered);
+        assert_eq!(reader.recent_turn().start, pending.start);
         let at = completed(&path).unwrap().unwrap().at_ms / 1000;
         assert_eq!(reader.last_output(at), Some(Live::Output { at, count: 10 }));
         assert!(!reader.read(false).unwrap());
@@ -649,6 +666,7 @@ mod tests {
         assert!(reader.read(false).unwrap());
         assert!(reader.last_reply().is_none());
         assert!(reader.last_output(at).is_none());
+        assert_eq!(reader.recent_turn(), pending);
     }
 
     #[test]

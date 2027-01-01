@@ -767,6 +767,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     launch: None,
                     cut_off: false,
                     turn_end: None,
+                    summary_at: None,
                     uses_current_settings: false,
                     archive_revision: (state == Done && !group.is_empty()).then_some(i as u64),
                     // The one that has most to do.
@@ -825,6 +826,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 launch: None,
                 cut_off: false,
                 turn_end: None,
+                summary_at: None,
                 uses_current_settings: false,
                 archive_revision: None,
                 ultra: false,

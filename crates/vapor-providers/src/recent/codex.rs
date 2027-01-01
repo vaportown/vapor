@@ -15,7 +15,9 @@ fn final_phase(item: &Value) -> bool {
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let event = &row["payload"];
-    if shelf.answered {
+    if row["type"] == "event_msg" && event["type"] == "task_started" {
+        shelf.clear_reply();
+    } else if shelf.answered {
         // A client can write the same answer in several formats. A
         // later start, error or new request still ends that turn.
         let duplicate = (row["type"] == "event_msg" && event["type"] == "agent_message"
@@ -28,7 +30,7 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             )
             || (!duplicate && crate::interrupted::codex_turn_activity(row))
         {
-            shelf.answered = false;
+            shelf.clear_reply();
         }
     }
     if row["type"] == "event_msg" && event["type"] == "item_completed" {
@@ -122,7 +124,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
                 &extract_text_content(content, true).unwrap_or_default(),
             );
         }
-        "UserMessage" => shelf.answered = false,
+        "UserMessage" => shelf.clear_reply(),
         "AgentMessage" => {
             let kind = if text("phase") == "commentary" {
                 MomentKind::Update

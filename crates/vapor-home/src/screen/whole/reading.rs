@@ -480,7 +480,7 @@ fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
         .iter_mut()
         .find(|m| m.id == "m1")
         .unwrap()
-        .status = [LONG; 4].join(" ");
+        .status = [LONG; 18].join(" ");
     let mut mission = opened(home, true, 80, 48);
     tap(&mut mission, "mission m1", 1_000);
     let mut found = opened(sample::busy(), true, 80, 48);
@@ -1242,15 +1242,18 @@ fn a_drag_beyond_the_page_brings_the_next_rows_and_scrolling_keeps_it() {
     let lines: Vec<_> = (0..200).map(|n| format!("line {n:03}")).collect();
     let mut screen = finished_with(80, &lines.join("\n"));
     let screen = &mut screen;
-    assert_eq!(top(screen).1, 0);
+    let (start, number) = top(screen);
+    assert_eq!(number, 0);
     let (from, _) = cells(screen, Region::Main, "line 003");
     down(screen, from, 10_000);
     // The last row of the screen is below the text, so the next ones come at their own pace.
     drag(screen, (from.0, 38), 10_300);
-    let first = top(screen).1;
-    assert!((1..=5).contains(&first), "{first}");
+    // The first drag can scroll the summary above line 000 out of sight.
+    let first = top(screen);
+    let moved = u32::from(start - first.0) + first.1;
+    assert!((1..=5).contains(&moved), "{first:?}");
     drag(screen, (from.0 + 1, 38), 10_310);
-    assert_eq!(top(screen).1, first);
+    assert_eq!(top(screen), first);
     assert_eq!(screen.selection.wake_at(), Some(10_360));
     let mut times = 0;
     while let Some(due) = screen.selection.wake_at() {

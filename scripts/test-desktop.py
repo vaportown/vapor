@@ -508,6 +508,9 @@ def native(binary, reviewing=False):
     assert host["reader_block"](paragraphs, 4, 8) == command
     assert host["reader_block"](paragraphs, 1, 5) is None
     assert host["reader_block"](paragraphs, 3, 3) is None
+    # An inline button takes one buffer position and never enters a copied block.
+    assert host["reader_block"](paragraphs, 3, 4, [{"paragraph": 0}]) is None
+    assert host["reader_block"](paragraphs, 4, 4 + len(command), [{"paragraph": 0}]) == command
     def match(text, query, *args):
         buffer = Gtk.TextBuffer()
         buffer.set_text(text)
@@ -578,6 +581,47 @@ def native(binary, reviewing=False):
         assert chosen == [3]
         window.destroy()
 
+    def check_divider():
+        # Deliver real GTK allocations and moves between two Home frames,
+        # without waiting for the window resize timer.
+        home = host["Overview"](SimpleNamespace())
+        home.build_panes()
+        panes = home.panes
+        panes.set_start_child(Gtk.Box(width_request=200))
+        panes.set_end_child(Gtk.Box(width_request=300))
+        home.layout_split(376)
+        panes.allocate(1104, 200, -1, None)
+        assert panes.get_position() == 376 and home.preferred_split is None
+        panes.set_position(333)
+        assert home.preferred_split == 333
+        panes.allocate(550, 200, -1, None)
+        assert panes.get_position() < 333 and home.preferred_split == 333
+        home.layout_split(0)
+        panes.allocate(1104, 200, -1, None)
+        home.layout_split(376)
+        assert panes.get_position() == 333
+
+        # The window can return to its original width before the resize
+        # timer sees any change. No new Home frame will arrive.
+        home.app.window = SimpleNamespace(get_mapped=lambda: True, get_width=panes.get_width)
+        home.app.closing = False
+        home.width = panes.get_width()
+        home.view = {}
+        home.fit_prompt = lambda: None
+        requests = []
+        home.metrics = lambda: requests.append("resize")
+        panes.set_position(760)
+        panes.allocate(940, 200, -1, None)
+        assert panes.get_position() < 760 and home.preferred_split == 760
+        panes.allocate(1104, 200, -1, None)
+        assert home.resized() and not requests
+        assert panes.get_position() == 760
+        panes.allocate(940, 200, -1, None)
+        panes.set_position(panes.props.min_position)
+        panes.allocate(1104, 200, -1, None)
+        home.layout_split(376)
+        assert panes.get_position() == home.preferred_split == panes.props.min_position
+
     def check_page_targets():
         home = host["Overview"](SimpleNamespace())
         home.width = 1600
@@ -610,6 +654,7 @@ def native(binary, reviewing=False):
         assert sent == [dict(op="browse", frame=1, page=2)]
 
     check_page_targets()
+    check_divider()
     check_choices()
     check_menu_focus()
 
@@ -661,6 +706,7 @@ def native(binary, reviewing=False):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
         assert app.search.get_tooltip_text() == "Find a session (Ctrl+F)"
         home.panes.set_position(333)
+        assert home.preferred_split == 333
         assert not app.home.review.get_sensitive()
         assert app.home.review.get_label() == "Review prompt…"
         buf = app.home.editor.get_buffer()
@@ -893,17 +939,56 @@ def native(binary, reviewing=False):
         assert home.find.get_text() == "flaky"
         picker.field.emit("activate")
 
-    def check_missions(home):
-        # Check the GTK text itself both before and after visiting a worker.
+    def open_mission_detail(app):
+        home = app.home
+        assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
+        details = next(button for button in home.reader_buttons if button.get_label() == "Details")
+        assert details.get_parent() == home.reader and details.get_focusable()
+        home.follow(None, "retired", home.packet["frame"], 0)
+        home.follow(None, home.packet["epoch"], home.packet["frame"], len(home.reader_buttons))
+        assert not any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+        details.emit("clicked")
+
+    def close_mission_detail(app):
+        home = app.home
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        buf = home.reader.get_buffer()
+        match, _ = host["reader_match"](buf, "Fix the resize test")
+        buf.select_range(*(buf.get_iter_at_offset(i) for i in match))
+        assert home.selected_block().startswith("Fix the resize test")
+        # An unrelated edit produces another frame of the same page. A
+        # detached button must not act on that frame or drop the selection.
+        source = home.packet
+        stale = home.reader_buttons[0]
+        home.packet = {**source, "frame": source["frame"] + 1}
+        home.render_reader()
+        stale.emit("clicked")
+        assert not any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+        assert home.reader.get_buffer() == buf and home.selected_block().startswith("Fix the resize test")
+        home.packet = source
+        home.render_reader()
+        next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
+
+    def open_report(app):
+        home = app.home
+        assert "Six answered today" in host["text_of"](home.reader.get_buffer())
+        index = next(i for i, link in enumerate(home.view["links"])
+                     if link["label"] == "Details"
+                     and "Answer new issues" in home.view["reader"][link["paragraph"]]["text"])
+        home.reader_buttons[index].emit("clicked")
+
+    def close_report(app):
+        home = app.home
+        # Check the GTK text after following the report from the short list.
         text = host["text_of"](home.reader.get_buffer())
         assert text.index("w1 result #4") < text.index("w1 problem #3")
         assert text.count("Six answered today, none left.") == 1
         assert "Status without these reports · Six issues need a reply" in text
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
 
     def open_worker(app):
         home = app.home
-        check_missions(home)
         # A v1 Home without the newer fields still offers its workers.
         current = home.packet
         legacy = {k: v for k, v in home.view.items() if k not in ("requests", "composer")}
@@ -936,7 +1021,8 @@ def native(binary, reviewing=False):
 
     def return_to_session(app):
         home = app.home
-        check_missions(home)
+        assert "Six answered today" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         home.browse(None, home.packet["frame"], 1)
 
     def copy_title(app):
@@ -1182,7 +1268,11 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
-            (lambda app, _: app.home.view.get("workers"), open_worker),
+            (lambda app, _: app.home.view.get("workers"), open_mission_detail),
+            (lambda app, _: app.home.view.get("mission") == "m0", close_mission_detail),
+            (lambda app, _: not app.home.view.get("mission"), open_report),
+            (lambda app, _: app.home.view.get("mission") == "m2", close_report),
+            (lambda app, _: not app.home.view.get("mission"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
              return_to_session),

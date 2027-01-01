@@ -109,6 +109,22 @@ impl Grid {
         }
     }
 
+    /// [screen.rows] A scroll indicator sits on the row's paper. It yields
+    /// to text, including the second cell of a wide character.
+    pub(crate) fn thumb(&mut self, x: u16, y: u16, look: Look) {
+        let index = usize::from(y) * usize::from(self.cols) + usize::from(x);
+        if x < self.cols
+            && let Some(cell) = self.cells.get_mut(index)
+            && cell.glyph == Glyph::One(' ')
+        {
+            cell.glyph = Glyph::One('▕');
+            cell.look = Look {
+                paper: cell.look.paper,
+                ..look
+            };
+        }
+    }
+
     /// Writes from cell `x` of row `y`, and stops at the right edge.
     pub fn put(&mut self, x: u16, y: u16, text: &Safe, look: Look) {
         self.write(x, y, 0..self.cols, text, look);

@@ -374,14 +374,15 @@ class ReaderFind:
         return True
 
 
-def reader_block(paragraphs, start, end):
-    """GTK offsets count Unicode scalars. Omit only the added paragraph separator."""
+def reader_block(paragraphs, start, end, links=()):
+    """Count GTK's child anchors and paragraph breaks without copying them."""
+    linked = {link["paragraph"] for link in links}
     at = 0
-    for paragraph in paragraphs:
+    for number, paragraph in enumerate(paragraphs):
         text = paragraph["text"]
         if at <= start < end <= at + len(text):
             return text
-        at += len(text) + 1
+        at += len(text) + 1 + (number in linked)
     return None
 
 
@@ -574,8 +575,8 @@ class Overview:
         self.compact = True
         self.narrow_reader = False
         self.collapsed = False
-        self.last_split = 0
-        self.preferred_split = self.pane_width = None
+        self.last_split = self.split_position = 0
+        self.preferred_split = None
         self.receipt = self.visible = self.last_style = None
         self.commit_source = self.report_source = None
         self.root = None
@@ -689,7 +690,8 @@ class Overview:
             if window.get_width() and self.width != window.get_width():
                 self.metrics()
             elif self.last_split:
-                self.pane_width = self.panes.get_width()
+                # A squeeze and return between ticks needs no new Home frame.
+                self.layout_split(self.last_split)
             self.fit_prompt()
         return True
 
@@ -874,12 +876,7 @@ class Overview:
         self.resume = button(bar, "Terminal", self.show_terminal)
         # A click must not take focus away from the draft before we read its selection.
         self.resume.set_focus_on_click(False)
-        self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
-        self.panes.connect("notify::position", self.split_changed)
-        self.panes.set_resize_start_child(False)
-        self.panes.set_shrink_start_child(False)
-        self.panes.set_shrink_end_child(False)
-        self.panes.set_wide_handle(True)
+        self.build_panes()
         self.root.append(self.panes)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.list.update_property([Gtk.AccessibleProperty.LABEL], ["Sessions"])
@@ -915,6 +912,7 @@ class Overview:
             return control
 
         self.reader = text_view("Session reader")
+        self.reader_buttons = []
         self.reader.set_editable(False)
         actions = Gio.SimpleActionGroup()
         self.copy_block = Gio.SimpleAction.new("block", GLib.VariantType.new("t"))
@@ -1531,6 +1529,14 @@ class Overview:
             return
         self.open_reader({"op": "request", "frame": frame, "index": index})
 
+    # [queue.changed] Only follow links in the view that supplied the button.
+    def follow(self, _, epoch, frame, index):
+        if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
+                or not self.view["connected"] or self.view.get("controls", {}).get("page") not in (0, 1, 2, 4)
+                or not 0 <= index < len(self.view.get("links", []))):
+            return
+        self.open_reader({"op": "follow", "frame": frame, "index": index})
+
     def inspect_worker(self, _, epoch, frame, index):
         self.item_picker.popdown()
         if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
@@ -1663,12 +1669,33 @@ class Overview:
         if any(page["page"] == number for page in controls.get("toolbar", [])):
             self.open_reader({"op": "browse", "frame": self.packet["frame"], "page": number})
 
+    def build_panes(self):
+        self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        self.panes.connect("notify::position", self.split_changed)
+        self.panes.set_resize_start_child(False)
+        self.panes.set_shrink_start_child(False)
+        self.panes.set_shrink_end_child(False)
+        self.panes.set_wide_handle(True)
+
+    def bounded_split(self, position):
+        return max(self.panes.props.min_position, min(position, self.panes.props.max_position))
+
     def split_changed(self, panes, _):
-        # GTK clamps the divider during allocation before Home can switch
-        # to one pane. Only a change at a stable width is a preference.
-        if (self.last_split and panes.get_width() and self.pane_width in (None, panes.get_width())
-                and self.width == self.window_size()[0]):
-            self.preferred_split = panes.get_position()
+        # Only the reader resizes. GTK may clamp the previous position to
+        # a new limit before Home receives the resize. A drag or keyboard
+        # move can arrive on either side of that notification.
+        previous, self.split_position = self.split_position, panes.get_position()
+        if self.last_split and self.split_position != self.bounded_split(previous):
+            self.preferred_split = self.split_position
+
+    def layout_split(self, width):
+        # Restore a temporarily constrained divider even if the wider
+        # layout still uses the same default. Ignore our own notification.
+        target = self.preferred_split or width
+        if width and (width != self.last_split or self.panes.get_position() != self.bounded_split(target)):
+            self.last_split = 0
+            self.panes.set_position(target)
+        self.last_split = width
 
     def flow(self):
         width = self.view["style"][6]
@@ -1735,16 +1762,9 @@ class Overview:
                                           [value["client"] + " weekly usage remaining"])
                     column.append(gauge)
                 self.balances.append(column)
-        # Set the initial position once per breakpoint. Repainting the reader
-        # or receiving a heartbeat must not undo a drag.
         self.sidebar.set_size_request(200 if split else -1, -1)
         self.reading.set_size_request(300 if split else -1, -1)
-        if not split:
-            self.last_split = 0
-        elif self.last_split != width:
-            self.last_split = 0
-            self.panes.set_position(self.preferred_split or width)
-            self.last_split = width
+        self.layout_split(width if split else 0)
         self.sidebar.set_hexpand(narrow)
         self.back.set_visible(panes["back"])
         self.show_pages(split, not detail and (narrow or self.view["selected"] is not None))
@@ -1814,10 +1834,10 @@ class Overview:
                     icon.add_css_class("attention")
                 else:
                     icon.remove_css_class("attention")
-                row.update_property([Gtk.AccessibleProperty.LABEL],
-                                    [", ".join([data["title"], data["status"], data["client"]])])
-                self.highlight(title, data["title"], data.get("marks", []))
                 excerpt = data.get("excerpt", {})
+                description = [data["title"], data["status"], data["client"], excerpt.get("text")]
+                row.update_property([Gtk.AccessibleProperty.LABEL], [", ".join(filter(None, description))])
+                self.highlight(title, data["title"], data.get("marks", []))
                 info = f'{data["status"]}  ·  {data["client"]}'
                 self.highlight(meta, excerpt.get("text", info), excerpt.get("ranges", []))
                 row.set_tooltip_text("\n".join([info, data["folder"], data["summary"]]))
@@ -1838,7 +1858,8 @@ class Overview:
         bounds = self.reader.get_buffer().get_selection_bounds()
         if not bounds:
             return None
-        return reader_block(self.view["reader"], bounds[0].get_offset(), bounds[1].get_offset())
+        return reader_block(self.view["reader"], bounds[0].get_offset(), bounds[1].get_offset(),
+                            self.view.get("links", []))
 
     def copy_selected_block(self, version):
         if version != self.reader_version or not self.reader.get_mapped():
@@ -1853,15 +1874,39 @@ class Overview:
         if buffer == self.reader.get_buffer():
             self.copy_block.set_enabled(self.selected_block() is not None)
 
+    def bind_reader_links(self, links, source, buffer=None):
+        focused = next((i for i, b in enumerate(self.reader_buttons) if b.is_focus()), None)
+        for button in self.reader_buttons:
+            self.reader.remove(button)
+        self.reader_buttons.clear()
+        if buffer is not None:
+            self.reader.set_buffer(buffer)
+        for index, anchor in self.reader_anchors:
+            button = Gtk.Button(label=links[index]["label"], margin_start=8)
+            button.add_css_class("flat")
+            button.add_css_class("link")
+            button.connect("clicked", self.follow, *source, index)
+            self.reader.add_child_at_anchor(button, anchor)
+            self.reader_buttons.append(button)
+        if buffer is None and focused is not None:
+            self.reader_buttons[focused].grab_focus()
+
     def render_reader(self):
         view = self.view
         section = view.get("controls", {}).get("page")
         request = next((i for i, item in enumerate(view.get("requests", [])) if item["selected"]), None)
-        selected = self.review_key or (section, self.reading_session(), request)
-        key = (view["style"], selected, view["reader"])
+        selected = self.review_key or (section, view.get("mission"), self.reading_session(), request)
+        links = view.get("links", [])
+        source = (self.packet["epoch"], self.packet["frame"]) if links else None
+        key = (view["style"], selected, view["reader"], links, source)
         if key == self.reader_key:
             return
-        self.reader_key = key
+        previous, self.reader_key = self.reader_key, key
+        if previous and key[:-1] == previous[:-1]:
+            # Typing a draft produces a new frame. Retire its old actions,
+            # but keep the text buffer, selection, and find highlights.
+            self.bind_reader_links(links, source)
+            return
         same = self.reader_id == selected
         self.reader_id = selected
         old = self.reader.get_buffer()
@@ -1872,7 +1917,12 @@ class Overview:
         weight = (600, 400, 600, 500, 400)
         sizes = (heading, body, title, small, code)
         tags = {}
-        for paragraph in view["reader"]:
+        actions = {link["paragraph"]: i for i, link in enumerate(links)}
+        if (len(actions) != len(links) or any(not 0 <= i < len(view["reader"]) for i in actions)
+                or any(not link["label"] for link in links)):
+            raise ValueError("unknown reader link")
+        anchors = []
+        for number, paragraph in enumerate(view["reader"]):
             role, gap = paragraph["role"], paragraph["gap"]
             if not 0 <= role < len(sizes) or not 0 <= gap <= 32:
                 raise ValueError("unknown paragraph")
@@ -1880,12 +1930,15 @@ class Overview:
                 extra = dict(family="monospace") if role == 4 else {}
                 tags[role, gap] = buffer.create_tag(None, size_points=text_points(sizes[role]),
                     weight=weight[role], pixels_below_lines=gap, **extra)
-            buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"] + "\n", tags[role, gap])
+            buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role, gap])
+            if number in actions:
+                anchors.append((actions[number], buffer.create_child_anchor(buffer.get_end_iter())))
+            buffer.insert_with_tags(buffer.get_end_iter(), "\n", tags[role, gap])
         buffer.place_cursor(buffer.get_start_iter())
         bounds = old.get_selection_bounds()
         if same and bounds:
-            part = old.get_text(*bounds, True)
-            value = text_of(buffer)
+            part = old.get_slice(*bounds, True)
+            value = buffer.get_slice(*buffer.get_bounds(), True)
             start = bounds[0].get_offset()
             if not value.startswith(part, start):
                 start = value.find(part)
@@ -1893,9 +1946,10 @@ class Overview:
                 buffer.select_range(buffer.get_iter_at_offset(start + len(part)), buffer.get_iter_at_offset(start))
         if not same:
             self.reader_find.close()
-        elif text_of(old) != text_of(buffer):
+        elif old.get_slice(*old.get_bounds(), True) != buffer.get_slice(*buffer.get_bounds(), True):
             self.reader_find.invalidate()
-        self.reader.set_buffer(buffer)
+        self.reader_anchors = anchors
+        self.bind_reader_links(links, source, buffer)
         if self.reader_find.match:
             self.reader_find.highlight(self.reader_find.match)
         self.reader_version += 1

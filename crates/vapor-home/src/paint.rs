@@ -137,12 +137,6 @@ impl Canvas {
         };
         let papers = Papers::new(theme);
         let line = papers.own().line();
-        for (x, rows) in &frame.thumbs {
-            for y in rows.clone() {
-                let sign = Safe::new("▕");
-                canvas.grid.put_in(*x..x.saturating_add(1), y, &sign, line);
-            }
-        }
         // The text field that somebody types in has the cursor, and its sign on the first row.
         let typed = frame.rows.iter().position(|row| row.cursor.is_some());
         canvas.cursor = typed.and_then(|i| {
@@ -164,7 +158,7 @@ impl Canvas {
                 canvas.rule(row, line);
             }
             if let Some(look) = own.fill() {
-                canvas.grid.fill(row.shaded(lit), y, look);
+                canvas.grid.fill(row.margins.across(), y, look);
             }
             if let Some(look) = ground.and_then(Paper::fill) {
                 canvas.grid.fill(row.on_ground(), y, look);
@@ -195,6 +189,11 @@ impl Canvas {
                 }
             }
             canvas.select(row, &papers.selection);
+        }
+        for (x, rows) in &frame.thumbs {
+            for y in rows.clone() {
+                canvas.grid.thumb(*x, y, line);
+            }
         }
         canvas
     }
@@ -435,14 +434,14 @@ impl Papers {
         &self.grounds[0][0]
     }
 
-    /// What lies behind a row, and the ground on top of that. All of a low tile is one ground,
-    /// so the ground itself gets stronger. Others stand on the shade of their row.
+    /// Every row in a tile shares its ground, including its title and marks.
+    /// A preview can have a separate ground behind a block of activity.
     fn of(&self, row: &Row, lit: bool) -> (&Paper, Option<&Paper>) {
         let ground = &self.grounds[row.ground as usize];
         let shade = if lit { 2 } else { usize::from(row.shown) };
         match row.form {
             Form::Title if row.lit => (&self.heading, None),
-            Form::Row if row.wide => (&ground[shade], None),
+            Form::Row if row.region == crate::layout::Region::Tiles => (&ground[shade], None),
             Form::Row => {
                 let brings = row.ground != Ground::None;
                 (&self.grounds[0][shade], brings.then_some(&ground[0]))
@@ -810,10 +809,9 @@ mod tests {
             let mut frame = frame("Fix", false);
             let tile = frame.rows.iter_mut().find(|r| r.key == "s").unwrap();
             tile.region = Region::Tiles;
-            tile.wide = true;
             tile.ground = ground;
             (tile.shown, tile.marked) = (shown, marked);
-            let cells = tile.around();
+            let cells = tile.margins.across();
             let canvas = Canvas::new(&frame, 6, &theme());
             let title = canvas
                 .grid
@@ -824,7 +822,15 @@ mod tests {
             let Some(Paint::Rgb(Rgb([r, g, b]))) = title.look.paper else {
                 return (0, 0);
             };
-            assert_eq!(title.x..title.x + title.width, cells);
+            for x in cells {
+                let run = canvas
+                    .grid
+                    .runs()
+                    .into_iter()
+                    .find(|run| run.y == title.y && (run.x..run.x + run.width).contains(&x))
+                    .unwrap();
+                assert_eq!(run.look.paper, title.look.paper);
+            }
             let paper = theme().shades().unwrap().paper;
             (b.abs_diff(paper.0[2]), r.saturating_sub(g))
         };

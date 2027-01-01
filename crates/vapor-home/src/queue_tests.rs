@@ -873,6 +873,57 @@ fn other_opens_a_field_for_the_answer() {
     }
 }
 
+// [queue.next] [queue.person-answers] Returning to a draft must not turn
+// Enter into acceptance of the first suggestion or take the text cursor.
+#[test]
+fn returning_to_other_opens_the_draft_before_sending() {
+    let home = home([store(), keys()]);
+    let mut queue = entered(&home);
+    assert_eq!(tap(&mut queue, &home, "Other…"), Did::Done);
+    assert_eq!(queue.paste("SQLite", &home, &cx(WIDE)), Did::Done);
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert_eq!(
+        tap(&mut queue, &home, "Reject"),
+        answer("keys", Given::One("reject_once".into()))
+    );
+
+    assert_eq!(press(&mut queue, &home, &[Code::Char('x')]), Did::Pass);
+    assert_eq!(queue.paste("elsewhere", &home, &cx(WIDE)), Did::Pass);
+    assert!(foot(&queue, &home, WIDE).ends_with("↵ write"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("_  SQLite"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::Text("SQLite".into()))
+    );
+}
+
+// [queue.person-answers] Only an explicit choice can replace the draft.
+#[test]
+fn returning_to_other_keeps_the_named_answers_available() {
+    let home = home([store(), keys()]);
+    let mut queue = entered(&home);
+    tap(&mut queue, &home, "Other…");
+    queue.paste("SQLite", &home, &cx(WIDE));
+    tap(&mut queue, &home, "Rotate the signing keys");
+    tap(&mut queue, &home, "Add rate limits");
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Left, Code::Enter]),
+        answer("store", Given::One("1".into()))
+    );
+}
+
+// [queue.first] A tap on Later has no draft to return to.
+#[test]
+fn putting_off_a_question_leaves_its_first_answer_selected() {
+    let home = home([store(), keys()]);
+    let mut queue = entered(&home);
+    tap(&mut queue, &home, "Later");
+    assert_eq!(tap(&mut queue, &home, "Add rate limits"), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("[Redis]"));
+}
+
 #[test]
 fn a_tap_takes_the_highlight_to_what_it_hit() {
     let home = home([keys(), store(), login()]);
@@ -1210,6 +1261,7 @@ fn script() -> Home {
         seq: 1,
         moments: moments.into(),
         more: false,
+        turn: None,
     }];
     home.sessions = vec![session];
     home
@@ -5158,6 +5210,65 @@ fn speaking_to(home: &Home, answers: usize) -> (Queue, Voice) {
     press(&mut queue, home, &[Code::F2]);
     assert_eq!(hear(&mut queue, home, &voice, &[LISTENS, DRAFT]), None);
     (queue, voice)
+}
+
+fn back_during_dictation() -> (Home, Queue, Voice) {
+    let home = home([store(), keys()]);
+    let (mut queue, voice) = speaking_to(&home, 2);
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert_eq!(tap(&mut queue, &home, "Add rate limits"), Did::Done);
+    assert_eq!(voice.now().state, State::Finishing);
+    let shown = draw(&queue, &home, WIDE);
+    assert!(
+        shown.contains("[Other…]") && !shown.contains("Send"),
+        "{shown}"
+    );
+    (home, queue, voice)
+}
+
+// [queue.next] [queue.person-answers] A draft can have the highlight
+// before its last words arrive and Send becomes available.
+#[test]
+fn returning_to_other_while_dictation_finishes_opens_the_draft() {
+    let (home, mut queue, voice) = back_during_dictation();
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::Text("Settings and themes.".into()))
+    );
+}
+
+// [queue.person-answers] The recognizer can retract its guess between
+// drawing Other and handling the Enter meant to open it.
+#[test]
+fn returning_to_other_keeps_the_field_when_dictation_ends_without_words() {
+    let (home, mut queue, voice) = back_during_dictation();
+    voice.say(r#"{"is":"words","text":""}"#);
+    voice.say(OVER);
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(answer_to(&queue, &home.needs[0]), "");
+    assert!(!draw(&queue, &home, WIDE).contains("Send"));
+    assert_eq!(queue.paste("SQLite", &home, &cx(WIDE)), Did::Done);
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::Text("SQLite".into()))
+    );
+}
+
+// [queue.person-answers] A deliberate selection takes precedence even
+// if the recognizer clears its text as the person answers.
+#[test]
+fn returning_to_other_allows_a_choice_before_dictation_ends() {
+    let (home, mut queue, voice) = back_during_dictation();
+    press(&mut queue, &home, &[Code::Left]);
+    voice.say(r#"{"is":"words","text":""}"#);
+    voice.say(OVER);
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::One("1".into()))
+    );
 }
 
 /// Someone who speaks and then moves to another answer means that one, also while the last words

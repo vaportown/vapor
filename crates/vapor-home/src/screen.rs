@@ -200,6 +200,8 @@ struct Grid {
     body: Range<u16>,
     wall: Wall,
     scroll: Scroll,
+    /// Index and top of the first visible card, even while the grid is hidden.
+    first: Option<(usize, usize)>,
     /// The tile with the highlight, with its column and its row. If it goes away, the highlight
     /// goes to what stands there then.
     at: Option<(String, u16, usize)>,

@@ -68,8 +68,9 @@ def three_clients(home):
     me.sees("1 working")
     home.check(home.client("Fix the flaky upload test")["client"] == "codex", "the first start skipped Codex")
     me.picture("working")
-    me.sees("1 idle")
-    me.tap("Fix the flaky upload test")
+    # A summary can add a title prefix and wrap the request onto two rows.
+    me.sees("1 idle", "Fix the flaky", "upload test")
+    me.tap("Fix the flaky")
     me.sees("‹ Back", "Rex")
     me.key("ctrl+r")
     home.front("Fix the flaky upload test", "Done.")

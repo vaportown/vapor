@@ -178,17 +178,31 @@ class Window:
         assert "Six answered today, none left." in overview and "problem" in overview
         assert "Six issues need a reply" not in overview and "Write the upgrade guide" not in overview
         page = self.ask("browse", frame=self.packet["frame"], page=4)
-        details = "\n".join(p["text"] for p in page["reader"])
         assert page["controls"]["page"] == 4
+        brief = "\n".join(p["text"] for p in page["reader"])
+        assert brief.count("One worker is fixing two screen tests.") == 1
+        assert "Six answered today" in brief and "Status without these reports" not in brief
+        index = next(i for i, link in enumerate(page["links"])
+                     if link["label"] == "Details"
+                     and "Answer new issues" in page["reader"][link["paragraph"]]["text"])
+        page = self.ask("follow", frame=self.packet["frame"], index=index)
+        assert page["mission"] == "m2"
+        details = "\n".join(p["text"] for p in page["reader"])
         assert details.index("w1 result #4") < details.index("w1 problem #3")
         assert details.index("w1 problem #3") < details.index("Status without these reports")
         assert details.index("Status without these reports") < details.index("Six issues need a reply")
         assert details.count("Six answered today, none left.") == 1
         assert "Status without these reports · Six issues need a reply" in details
         assert any("w1 result #4" in p["text"] and "Six answered today" in p["text"] for p in page["reader"])
-        assert details.count("One worker is fixing two screen tests.") == 1
+        assert "One worker is fixing two screen tests." not in details
         assert "waits until now" not in details
         assert "scheduled" in details and "Write the upgrade guide" not in details
+        assert "The first check timed out." not in details
+        for label, visible in [("Show log", True), ("Hide log", False)]:
+            index = next(i for i, link in enumerate(page["links"]) if link["label"] == label)
+            page = self.ask("follow", frame=self.packet["frame"], index=index)
+            assert page["mission"] == "m2"
+            assert any("The first check timed out." in p["text"] for p in page["reader"]) == visible
         home = self.ask("browse", frame=self.packet["frame"], page=0)
         assert home["controls"]["page"] == 0 and home["rows"] == view["rows"]
 
@@ -214,6 +228,23 @@ class Window:
             assert shown["filter"] == choice["index"] and len(shown["rows"]) == choice["count"]
         self.ask("filter", frame=first, section=0, error="stale")
         assert self.ask("filter", frame=self.packet["frame"], section=0)["rows"] == view["rows"]
+        # [sessions.open] [queue.changed] A detail link only selects a request.
+        session = next(r for r in view["rows"] if r["title"] == "Add rate limits to the public API")
+        assert "counters" in session["excerpt"]["text"]
+        waiting = self.ask("read", frame=self.packet["frame"], session=session["id"])
+        link, = waiting["links"]
+        assert set(link) == {"paragraph", "label"} and link["label"] == "Review request"
+        assert "counters" in waiting["reader"][link["paragraph"]]["text"]
+        assert sum("Needs you" in row["text"] for row in waiting["reader"]) == 1
+        frame = self.packet["frame"]
+        self.ask("follow", frame=frame, index=1, error="missing")
+        request = self.ask("follow", frame=frame, index=0)
+        assert request["controls"]["page"] == 3 and request["review"] is None
+        assert "counters" in next(r["label"] for r in request["requests"] if r["selected"])
+        assert request["draft"] == view["draft"]
+        self.ask("follow", frame=frame, index=0, error="stale")
+        self.ask("request", frame=self.packet["frame"], index=0)
+        self.ask("browse", frame=self.packet["frame"], page=0)
         old_frame = self.packet["frame"]
         # Lose the middle snapshots. The latest reply still carries the entire view.
         self.send("search", query="fl")
@@ -256,6 +287,19 @@ class Window:
         assert missions["worker"] is None
         assert missions["layout"]["reading"]["picker"] and missions["layout"]["reading"]["list"]
         assert missions["layout"]["reading"]["workers"]
+        # [missions.list] Keep the list short. Open a mission and then read a worker.
+        def follow(view, label):
+            index = next(i for i, link in enumerate(view["links"]) if link["label"] == label)
+            return self.ask("follow", frame=self.packet["frame"], index=index)
+
+        assert not any("Fix the resize test" in row["text"] for row in missions["reader"])
+        detail = follow(missions, "Details")
+        assert detail["mission"] == "m0" and detail["worker"] is None
+        worker = follow(detail, "Read session")
+        assert worker["worker"] == {"mission": "m0", "session": "m0-w0"}
+        assert worker["draft"] == resized["draft"] and worker["selected"] == item["id"]
+        assert follow(worker, "Mission")["reader"] == detail["reader"]
+        assert follow(detail, "All missions")["reader"] == missions["reader"]
         menu = self.packet["frame"]
         self.ask("worker", frame=menu, index=len(missions["workers"]), error="missing")
         worker = self.ask("worker", frame=menu, index=index)

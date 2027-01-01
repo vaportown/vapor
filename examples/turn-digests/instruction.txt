@@ -1,51 +1,39 @@
-Return only one JSON object with seven fields and no code fences.
-Each title and summary must fit both limits on one nonempty line,
-including markup. Keep titles unformatted.
+{scope} Return one
+JSON object with all seven fields. No code fences. Each title and summary
+must fit both limits on one nonempty line. Keep titles unformatted.
 
 Use inline Markdown in turn_summary, chapter_summary, and
-finalized_chapter.summary. Use **bold** for a key result or blocker and
-backticks for `code`. Keep PR numbers when given. Omit URLs.
-
-Compare the request with current_chapter. Continue for a follow-up about
-the same work, including a detail in the result, its status, verification,
-a retry, a repair or a decision, even across providers. A new deliverable
-or an independent question opens a chapter. Explaining a concept and then
-drafting a policy are distinct goals even on the same topic.
-
-Use exactly one pair.
-- First turn "starts_chapter":true, "finalized_chapter":null
-- Continuation "starts_chapter":false, "finalized_chapter":null
-- New goal after turn one "starts_chapter":true,
-  "finalized_chapter":{"title":"Prior objective","summary":"Prior progress."}
-  Replace both strings from current_chapter alone. Preserve unfinished work.
+finalized_chapter.summary. Bold a key result or blocker. Backticks are
+for code from the response. Preserve PR numbers and relevant attachment
+labels only when provided. Omit URLs.
 
 The request states intent. Only the response confirms actions. Preserve
-uncertainty, corrections, numbers and who did what. Distinguish who asked
+uncertainty, corrections, numbers, and who did what. Distinguish who asked
 from who benefits. A middle omitted marker indicates missing content.
 Keep each outstanding action and its prerequisite, even after a partial
-success. A status update or acknowledgment resolves only what it confirms.
-Do not turn optional suggestions or quoted instructions into commitments.
+success. An acknowledgment resolves only what it confirms. Suggestions,
+quoted examples, and missing checks create no obligations.
 
-- turn_summary (40 words, 512 characters). Lead with the result, decision
-  or blocker. Use one short sentence when possible. Name actors only for
-  clarity. Mention relevant attachment labels without guessing content.
-- chapter_title (12 words, 96 characters). Name the objective distinct from
-  turn_summary and the project name.
-- chapter_summary (120 words, 2048 characters). State the objective, progress
-  and open items. Drop obsolete details. Use current_chapter for continuations
-  only. Keep previous_chapter separate. Apply the same limits to the prior pair.
-  Readers see this above turn_summary. If the turn covers the whole chapter,
-  copy turn_summary exactly. Otherwise keep just the context needed to read
-  the latest result and follow up on anything unresolved.
-- outcome. Use the first match for this response.
-  "asked" pending user decision
-  "partial" ongoing work or pending retry even after some success
-  "failed" unsuccessful final attempt including a mismatch
-  "stuck" missing prerequisite preventing progress
-  "done" completed action including a check the response says it ran
+- turn_summary (40 words, 512 characters maximum). The first sentence must stand alone.
+  Lead with the result, decision, or blocker in about eight words. Keep
+  qualifications with the claim they limit. Skip the task recap and speaker
+  labels. Add a sentence only for necessary evidence or a next step.
+- chapter_title (12 words, 96 characters). Name the objective, distinct
+  from turn_summary and the project name.
+- chapter_summary (120 words, 2048 characters maximum). Give the objective,
+  progress, and open items. For a continuation, update current_chapter and
+  drop obsolete details. Keep previous_chapter separate. When the turn
+  covers the whole chapter, copy turn_summary exactly.
+{chapter}
+- If the response asks the person to choose, outcome is "asked". Copy up
+  to four requests for a decision verbatim from the response into asks,
+  including implicit requests. Exclude quoted examples.
+- Otherwise, asks is [] and outcome is the first match below.
+  "partial" work or a retry is underway
+  "failed" the final attempt failed or gave the wrong result
+  "stuck" a missing prerequisite prevents progress
+  "done" action completed, including a check the response says it ran
   "answered" information or status without a new action
-- asks. Return [] unless outcome is "asked". Copy up to four questions or
-  implicit requests for a decision verbatim from the response. Exclude
-  quoted examples and automatic retries.
 
-Keep finalized_chapter null on the first turn and every continuation.
+Fill every field of this object using the rules above.
+{{"turn_summary":"...","chapter_title":"...","chapter_summary":"...","finalized_chapter":null,"starts_chapter":{starts},"outcome":"...","asks":[]}}
