@@ -2176,17 +2176,18 @@ impl Screen {
                     self.side.feed.scroll(by.into());
                     return;
                 }
+                let over_grids = region == Region::Tiles || !self.has_tiles();
                 let scroll = if self.mission_detail() && !self.has_tiles() || region == Region::Side
                 {
                     &mut self.side.scroll
-                } else if (region == Region::Tiles || !self.has_tiles())
-                    && self.missions.area.contains(&row)
-                {
+                } else if over_grids && self.missions.area.contains(&row) {
                     &mut self.missions.scroll
-                } else if region == Region::Tiles
-                    || self.tiles.area.contains(&row) && !self.has_tiles()
-                {
+                } else if over_grids && self.tiles.area.contains(&row) {
                     &mut self.tiles.scroll
+                } else if region == Region::Tiles {
+                    // [screen.rows] A blank column has no scroll position.
+                    // A later feed must start with its first card in view.
+                    return;
                 } else {
                     &mut self.scroll
                 };
