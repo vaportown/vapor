@@ -589,6 +589,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             handOff(panel.options.isEmpty ? "prompt" : "requests")
             return
         }
+        // A selected reader can sit behind a focused new-session draft.
+        // Continue that draft in the terminal with the same selection.
+        if window?.firstResponder === editor, editor.isEditable, !editor.string.isEmpty,
+           model.packet?.overview?.connected == true {
+            handOff("prompt")
+            return
+        }
         let route = model.packet?.overview?.controls?.terminal ?? "resume"
         if route == "resume" { defaults.set(true, forKey: "VaporShowTerminal") }
         handOff(route)

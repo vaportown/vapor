@@ -908,8 +908,10 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(desktop.reader.string.hasPrefix(title))
         try checkpoint("compact-reader")
         let emoji = (phrase as NSString).range(of: "👩🏽‍💻")
+        XCTAssertEqual(model.packet?.overview?.controls?.terminal, "session")
+        XCTAssertTrue(window.makeFirstResponder(desktop.editor))
         desktop.editor.setSelectedRange(emoji)
-        model.terminal(route: "prompt", text: desktop.editor.string, selection: emoji)
+        desktop.showTerminal(nil)
         try wait("return to terminal") { desktop.isHidden && !owner.terminalView.isHidden }
         awaitText("draft 123", in: engine)
         desktop.showOverview()

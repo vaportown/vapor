@@ -542,6 +542,8 @@ def native(binary, reviewing=False):
         buf = app.home.editor.get_buffer()
         assert buf.get_iter_at_mark(buf.get_selection_bound()).get_offset() == 0
         assert buf.get_iter_at_mark(buf.get_insert()).get_offset() == 1
+        assert app.home.view["controls"]["terminal"] == "session"
+        assert app.home.editor.is_focus() and not app.home.resume.get_focus_on_click()
         app.home.resume.emit("clicked")
 
     journey(

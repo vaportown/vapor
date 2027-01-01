@@ -501,7 +501,9 @@ class Overview:
         self.smaller = button(bar, "A−", lambda: self.scale(-10), "Decrease text size")
         self.larger = button(bar, "A+", lambda: self.scale(10), "Increase text size")
         self.spacing = button(bar, "Roomier", self.density, "Change row spacing")
-        self.resume = button(bar, "Terminal", lambda: self.terminal(self.view.get("controls", {}).get("terminal", "resume")))
+        self.resume = button(bar, "Terminal", self.show_terminal)
+        # A click must not take focus away from the draft before we read its selection.
+        self.resume.set_focus_on_click(False)
         self.panes = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
         self.panes.set_resize_start_child(False)
         self.panes.set_shrink_start_child(False)
@@ -906,6 +908,15 @@ class Overview:
         if self.view and (panel := self.view.get("review")) and panel["key"] == key:
             self.review.set_sensitive(False)
             self.enqueue({"op": "choose", "key": key, "frame": self.packet["frame"], "index": index})
+
+    def show_terminal(self):
+        if not self.view:
+            return
+        route = self.view.get("controls", {}).get("terminal", "resume")
+        if (self.editor.is_focus() and self.editor.get_editable() and self.view["connected"]
+                and self.editor.get_buffer().get_char_count()):
+            route = "prompt"
+        self.terminal(route)
 
     def terminal(self, route):
         if self.marked or self.refused or self.switching() or not self.view:
