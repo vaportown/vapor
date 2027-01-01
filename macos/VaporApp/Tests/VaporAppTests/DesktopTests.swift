@@ -949,8 +949,11 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(model.packet?.overview?.rows.allSatisfy { $0.status == choice.label } == true)
         XCTAssertEqual(desktop.editor.string, phrase)
         try checkpoint("filtered")
-        func follow(_ label: String) throws {
-            let range = (desktop.reader.string as NSString).range(of: label)
+        func follow(_ label: String, after heading: String? = nil) throws {
+            let text = desktop.reader.string as NSString
+            let start = heading.map { NSMaxRange(text.range(of: $0)) } ?? 0
+            guard start <= text.length else { return XCTFail("Missing reader heading") }
+            let range = text.range(of: label, options: [], range: NSRange(location: start, length: text.length - start))
             guard range.location != NSNotFound else { return XCTFail("Missing reader action \(label)") }
             let action = try XCTUnwrap(desktop.reader.attributedString().attribute(.link, at: range.location, effectiveRange: nil))
             desktop.reader.clicked(onLink: action, at: range.location)
@@ -1046,6 +1049,24 @@ final class DesktopTests: XCTestCase {
         try wait("return to the worker's mission") { model.packet?.overview?.mission == "m0" }
         try follow("All missions")
         try wait("return to the summaries") { model.packet?.overview?.mission == nil }
+        try follow("Details", after: "Answer new issues")
+        try wait("read the latest worker reports") { model.packet?.overview?.mission == "m2" }
+        let reports = desktop.reader.string as NSString
+        let result = reports.range(of: "w1 result #4")
+        let problem = reports.range(of: "w1 problem #3")
+        let review = reports.range(of: "Status without these reports")
+        XCTAssertLessThan(result.location, problem.location)
+        XCTAssertLessThan(problem.location, review.location)
+        XCTAssertNotEqual(review.location, NSNotFound)
+        try checkpoint("mission-reports")
+        XCTAssertFalse(desktop.reader.string.contains("The first check timed out."))
+        try follow("Show log")
+        try wait("read the problem in the log") { desktop.reader.string.contains("The first check timed out.") }
+        try checkpoint("mission-log")
+        try follow("Hide log")
+        try wait("return to the summary") { !desktop.reader.string.contains("The first check timed out.") }
+        try follow("All missions")
+        try wait("back from the reports") { model.packet?.overview?.mission == nil }
         let missions = try XCTUnwrap(model.packet)
         let worker = try XCTUnwrap(missions.overview?.workers?.firstIndex(where: { $0.label.hasPrefix("Fix the resize test") }))
         XCTAssertTrue(desktop.subviews.compactMap { $0 as? NSButton }.contains {

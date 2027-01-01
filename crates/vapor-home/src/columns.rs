@@ -269,7 +269,7 @@ impl Height {
 impl Wall {
     /// Places the items of these groups in `room` rows, or in more when they need them.
     pub fn new(groups: Vec<Group>, across: u16, room: usize, height: Height) -> Self {
-        Self::measured(groups, across, room, height, |_, rows| rows)
+        Self::measured(groups, across, room, height, None, |_, rows| rows)
     }
 
     /// Align the cards on each shelf without reserving unused lines.
@@ -279,6 +279,7 @@ impl Wall {
         across: u16,
         room: usize,
         height: Height,
+        anchor: Option<&str>,
         mut used: impl FnMut(&str, usize) -> usize,
     ) -> Self {
         let across = usize::from(across.max(1));
@@ -289,11 +290,25 @@ impl Wall {
         let shelves = pack(groups, across);
         let available = room.saturating_sub(names);
         let height_limit = height.rows(&shelves, available, across);
-        let measure = height != Height::Three
-            && (height_limit >= 4 || height_limit == 3 && shelves.len() <= available);
+        // [screen.rows] Every shelf has at least two lines. At most half
+        // a viewport of shelves can fit on either side of the selected
+        // card, or below the first one after a wheel scroll. Reserve the
+        // maximum elsewhere, without rendering a long list off screen.
+        let radius = room.div_ceil(2);
+        let measure = height_limit > 2;
+        let center = if shelves.len() <= room {
+            shelves.len() / 2
+        } else {
+            anchor.map_or(0, |key| {
+                shelves
+                    .iter()
+                    .position(|s| s.iter().any(|(_, id)| id == key))
+                    .unwrap_or(shelves.len())
+            })
+        };
         let mut wall = Self::default();
-        for shelf in shelves {
-            let rows = if measure {
+        for (i, shelf) in shelves.into_iter().enumerate() {
+            let rows = if measure && i.abs_diff(center) <= radius {
                 shelf
                     .iter()
                     .map(|(_, key)| used(key, height_limit))
@@ -642,6 +657,7 @@ mod tests {
             2,
             18,
             Height::Low,
+            None,
             |key, _| match key {
                 "c" => 4,
                 "f" => 3,
@@ -662,9 +678,33 @@ mod tests {
         assert_eq!(wall.rows, 9);
         let next = wall.step(Some("d"), Code::Down, 18).unwrap();
         assert_eq!(next.key, "f");
-        Wall::measured(vec![group], 2, 2, Height::Low, |_, _| {
+        Wall::measured(vec![group], 2, 2, Height::Low, None, |_, _| {
             panic!("a scrolling list should measure only visible cards")
         });
+    }
+
+    // [screen.rows] Measuring a deep scroll costs at most one viewport
+    // on each side, even in a long, filtered list.
+    #[test]
+    fn only_shelves_that_can_come_into_view_need_measurement() {
+        for height in [Height::Three, Height::Low, Height::Tall] {
+            let mut count = 0;
+            let wall = Wall::measured(
+                vec![group("s", 2000)],
+                2,
+                20,
+                height,
+                Some("s1001"),
+                |_, _| {
+                    count += 1;
+                    2
+                },
+            );
+            assert!(count <= 42);
+            for i in 990..=1012 {
+                assert_eq!(wall.find(&format!("s{i}")).unwrap().rows, 2);
+            }
+        }
     }
 
     #[test]
@@ -674,7 +714,7 @@ mod tests {
             ..group("outside", 1)
         };
         let groups = vec![group("a", 2), outside];
-        let wall = Wall::measured(groups, 2, 16, Height::Low, |_, _| 2);
+        let wall = Wall::measured(groups, 2, 16, Height::Low, None, |_, _| 2);
         assert_eq!(
             places(&wall),
             [("a1", 0, 1, 2), ("a2", 1, 1, 2), ("outside1", 0, 4, 2)]
@@ -689,7 +729,14 @@ mod tests {
             last: true,
             ..group("outside", 1)
         };
-        let wall = Wall::measured(vec![group("a", 2), outside], 2, 70, Height::Tall, |_, _| 2);
+        let wall = Wall::measured(
+            vec![group("a", 2), outside],
+            2,
+            70,
+            Height::Tall,
+            None,
+            |_, _| 2,
+        );
         assert_eq!(wall.rows, 6);
         assert!(wall.places.iter().all(Place::is_tall));
     }

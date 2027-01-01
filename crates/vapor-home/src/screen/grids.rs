@@ -13,11 +13,20 @@ impl Grid {
         std::mem::take(&mut self.wall)
     }
 
-    // [screen.rows] A live update may change the height of a shelf above
-    // the wheel position. Keep the first card on the same line if it still
-    // occupies the same place in the list.
-    fn keep_line(&mut self, previous: &Wall, wall: &Wall) {
+    // [screen.rows] A card above the selection can shrink while the reader
+    // is open. Keep the highlight on the same line on return. A wheel
+    // scroll follows the first visible card instead.
+    fn keep_line(&mut self, previous: &Wall, wall: &Wall, selected: Option<&str>) {
         let offset = self.scroll.offset;
+        if !self.scroll.free
+            && let Some((key, column, top)) = &self.at
+            && Some(key.as_str()) == selected
+            && let Some(after) = wall.find(key)
+            && *column == after.column
+            && offset <= *top
+        {
+            self.scroll.offset = after.top.saturating_sub(top - offset);
+        }
         if self.scroll.free
             && offset > 0
             && let Some((before, after)) = previous
@@ -234,10 +243,24 @@ impl Screen {
             Height::Low
         };
         let cx = self.cx(which);
-        let place = |groups, part: &dyn Part| {
+        let focused = cx.focused && !self.mission_detail();
+        let scroll = &self.grid(which).scroll;
+        let anchor = section
+            .tiles
+            .at
+            .as_deref()
+            .filter(|_| focused && !scroll.free)
+            .or_else(|| {
+                previous
+                    .places
+                    .iter()
+                    .find(|p| p.top + p.rows > scroll.offset)
+                    .map(|p| p.key.as_str())
+            });
+        let place = |groups, part: &dyn Part, anchor: Option<&str>| {
             // Reuse the measured lines for the paint pass.
             let mut cards = HashMap::new();
-            let wall = Wall::measured(groups, across, rows.len(), height, |key, rows| {
+            let wall = Wall::measured(groups, across, rows.len(), height, anchor, |key, rows| {
                 let mut lines = part.tile(
                     key,
                     &self.home,
@@ -258,14 +281,13 @@ impl Screen {
             });
             (wall, cards)
         };
-        let focused = cx.focused && !self.mission_detail();
         let grid = if which == Which::Missions {
             &mut self.missions
         } else {
             &mut self.tiles
         };
         let part = self.parts[which as usize].as_mut();
-        let (mut wall, mut cards) = place(section.tiles.groups, part);
+        let (mut wall, mut cards) = place(section.tiles.groups, part, anchor);
         let mut at = section.tiles.at.filter(|key| wall.find(key).is_some());
         if focused && at.is_none() && which == Which::Sessions {
             let (column, top) = grid
@@ -275,12 +297,12 @@ impl Screen {
             if let Some(key) = wall.near(column, top).map(|near| near.key.clone()) {
                 part.go_to(&key, &self.home, &cx);
                 // A folded group with the highlight stands among the others, so the tiles can move.
-                (wall, cards) = place(part.tiles(&self.home, &cx).groups, part);
+                (wall, cards) = place(part.tiles(&self.home, &cx).groups, part, Some(&key));
                 at = Some(key);
             }
         }
         let at = at.filter(|_| focused);
-        grid.keep_line(previous, &wall);
+        grid.keep_line(previous, &wall, at.as_deref());
         grid.at = at
             .as_ref()
             .and_then(|key| wall.find(key))

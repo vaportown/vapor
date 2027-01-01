@@ -474,9 +474,13 @@ const LONG: &str = "The worker that holds the lock writes its number first, and 
 // [screen.select]
 #[test]
 fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
+    // Exercise both edges even when the status comes first in the column.
     let mut home = sample::busy();
-    // A short report and two rows per worker can fit without scrolling.
-    home.missions[1].brief = [LONG; 18].join(" ");
+    home.missions
+        .iter_mut()
+        .find(|m| m.id == "m1")
+        .unwrap()
+        .status = [LONG; 18].join(" ");
     let mut mission = opened(home, true, 80, 48);
     tap(&mut mission, "mission m1", 1_000);
     let mut found = opened(sample::busy(), true, 80, 48);

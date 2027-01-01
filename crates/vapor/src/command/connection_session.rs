@@ -496,6 +496,7 @@ fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below
         chapters: vec![],
         earlier: 0,
         mission: None,
+        mission_needs_you: false,
         log: None,
         assignment: None,
         members: vec![],

@@ -13,7 +13,7 @@ use vapor_store::{
     VaporStore,
     field::{
         Author,
-        stats::{Client, record},
+        stats::{Client, ReadTiming, record},
     },
 };
 
@@ -23,6 +23,7 @@ pub enum Output<'a> {
     Daemon {
         author: Author<'a>,
         skip_stats: bool,
+        timing: Option<ReadTiming>,
     },
     Standalone {
         author: Author<'a>,
@@ -49,7 +50,15 @@ pub fn reply(
     let elapsed = start.elapsed();
     let at = now_secs();
     let (client, json, skip) = match output {
-        Output::Daemon { author, skip_stats } => (Client::Vapor(author), true, skip_stats),
+        Output::Daemon {
+            author,
+            skip_stats,
+            timing,
+        } => (
+            timing.map_or(Client::Vapor(author), |t| Client::TimedRead(author, t)),
+            true,
+            skip_stats,
+        ),
         Output::Standalone { author, json } => (Client::Standalone(author), json, false),
     };
     let encoded = result.and_then(|mut board| {
@@ -57,7 +66,9 @@ pub fn reply(
             stats.recording = false;
         }
         let source = match client {
-            Client::Vapor(Author::Session(_)) => ProjectSource::SessionStart,
+            Client::Vapor(Author::Session(_)) | Client::TimedRead(Author::Session(_), _) => {
+                ProjectSource::SessionStart
+            }
             _ => ProjectSource::CurrentFolder,
         };
         board.project = Some(crate::board_project(project, source));

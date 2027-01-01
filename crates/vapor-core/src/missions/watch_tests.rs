@@ -109,6 +109,53 @@ fn report(b: &mut Bed, seconds: Secs, sample: Sample) {
 }
 
 #[test]
+fn a_gap_restarts_the_hold_without_erasing_a_change_or_replaying_it_twice() {
+    // [missions.wait] [missions.turn] A poll from before the gap cannot end the new hold.
+    let mut b = watched(
+        Kind::File,
+        Test::Changed,
+        false,
+        Rule {
+            for_secs: 120,
+            debounce_secs: 60,
+            cooldown_secs: 300,
+            ..on_build()
+        },
+    );
+    report(&mut b, 0, observation(Some(true), "a"));
+    report(&mut b, 60, observation(Some(true), "b"));
+    let revision = b.mission.revision;
+    report(&mut b, 60, observation(None, ""));
+    // Wait until the same rule is due again. The revision must be the
+    // only reason for rejecting this batch.
+    b.now += 60;
+    let late = BTreeMap::from([("build".into(), observation(Some(true), "late"))]);
+    assert_ne!(revision, b.mission.revision);
+    assert!(
+        b.view()
+            .sampled(b.mission.revision, "inspect", &late)
+            .is_some()
+    );
+    assert!(b.view().sampled(revision, "inspect", &late).is_none());
+    for elapsed in [0, 60] {
+        report(&mut b, elapsed, observation(Some(true), "b"));
+        assert!(b.manager.turn.is_none());
+    }
+    report(&mut b, 60, observation(Some(true), "b"));
+    assert!(b.turn().why.contains("inspect"));
+    b.answer(b.now + DAY, false, vec![]);
+    for _ in 0..4 {
+        report(&mut b, 60, observation(Some(true), "c"));
+        assert!(b.manager.turn.is_none());
+    }
+    report(&mut b, 60, observation(Some(true), "c"));
+    assert!(b.turn().why.contains("inspect"));
+    b.answer(b.now + DAY, false, vec![]);
+    report(&mut b, 360, observation(Some(true), "c"));
+    assert!(b.manager.turn.is_none());
+}
+
+#[test]
 fn an_initial_watch_stays_quiet_then_fires_only_on_a_distinct_edge() {
     let mut b = watched(Kind::File, Test::Ready, false, on_build());
     report(&mut b, 0, observation(Some(false), "0"));
@@ -231,6 +278,222 @@ fn track(state: &str, evidence: &str) -> Act {
         evidence: evidence.into(),
         next: "Read the remote tag.".into(),
     }
+}
+
+// [missions.recover] A worker's obstacle belongs to the manager. An
+// unrelated long timer must not postpone investigation for a year.
+#[test]
+fn mission_summary_keeps_responsibility_for_an_obstacle_with_the_manager() {
+    for state in ["blocked", "uncertain", "working"] {
+        let mut b = Bed::new();
+        b.wait(120);
+        b.answer(
+            b.now + 90 * DAY,
+            false,
+            vec![
+                timer("release", 120 * DAY),
+                track(state, "Waiting for evidence."),
+            ],
+        );
+        let review = if state == "working" { 90 * DAY } else { DAY };
+        assert_eq!(b.mission.status, Status::Active);
+        assert_eq!(b.mission.check_at, Some(b.now + review), "{state}");
+        assert!(b.manager.turn.is_none());
+        b.wait(review - 1);
+        assert!(b.manager.turn.is_none());
+        b.wait(1);
+        assert!(b.manager.turn.is_some());
+        assert!(b.manager.watches.rule("release").is_some());
+    }
+}
+
+// [missions.recover] A scheduled worker and the manager can both be due.
+#[test]
+fn mission_summary_preserves_a_follow_up_at_the_exact_worker_tick() {
+    for late in [0, 120] {
+        let mut b = Bed::new();
+        b.wait(120);
+        let due = b.now + DAY;
+        b.mission.run_at = Some(due);
+        b.mission.every_secs = Some(14 * DAY);
+        b.answer(
+            b.now + 90 * DAY,
+            false,
+            vec![track("blocked", "Needs verification.")],
+        );
+        assert_eq!(b.manager.look_at, Some(due));
+        b.wait(DAY + late);
+        assert_eq!(b.mission.run_at, Some(due + 14 * DAY));
+        assert_eq!(b.manager.workers.iter().filter(|w| w.scheduled).count(), 1);
+        assert!(b.manager.turn.is_some(), "late by {late}");
+    }
+}
+
+// [missions.recover] A persisted wait from an older release can extend
+// beyond the current investigation limit. Keep healthy waits intact.
+#[test]
+fn mission_summary_preserves_long_healthy_waits_on_restore_only() {
+    for state in ["blocked", "working"] {
+        let mut b = Bed::new();
+        b.wait(120);
+        b.answer(
+            b.now + 90 * DAY,
+            false,
+            vec![
+                timer("later", 90 * DAY),
+                track(state, "Verify the release."),
+            ],
+        );
+        b.manager.look_at = Some(b.now + 90 * DAY);
+        b.manager.watches.quiet = true;
+        b.manager = Manager::decode(&b.manager.json()).unwrap();
+        b.look();
+        if state == "blocked" {
+            assert_eq!(b.mission.check_at, Some(b.now + DAY));
+            b.wait(DAY);
+            assert!(b.manager.turn.is_some());
+        } else {
+            assert_eq!(b.mission.check_at, Some(b.now + 90 * DAY));
+        }
+    }
+}
+
+// [missions.wait] [missions.recover] An external wait can resolve an
+// uncertain effect. Keep the automatic investigation bounded even when
+// nothing matches, and never delay an explicit check or a fresh result.
+#[test]
+fn mission_summary_keeps_a_fixed_deadline_while_an_external_wait_collects_evidence() {
+    for wake in ["check", "match", "timeout", "deadline"] {
+        let mut rule = on_build();
+        if wake == "timeout" {
+            rule.after_secs = 2 * HOUR;
+        }
+        let mut b = watched(Kind::File, Test::Ready, true, rule);
+        let by = b.now + DAY;
+        b.act(Author::Chat, track("uncertain", "Verify the upload."))
+            .unwrap();
+        report(&mut b, 0, observation(Some(false), "start"));
+        assert_eq!(b.manager.look_at, Some(by));
+        report(&mut b, HOUR, observation(Some(false), "again"));
+        b.act(
+            Author::Chat,
+            Act::Track {
+                key: "second".into(),
+                state: "blocked".into(),
+                evidence: "Build unavailable.".into(),
+                next: "Check the runner.".into(),
+            },
+        )
+        .unwrap();
+        b.manager = Manager::decode(&b.manager.json()).unwrap();
+        b.wait(MINUTE);
+        assert_eq!(b.manager.look_at, Some(by));
+        assert_eq!(b.manager.turns, 0);
+        match wake {
+            "check" => {
+                b.manager.request_check(&b.mission, b.now);
+                b.mission.check_at = Some(b.now);
+                b.mission.revision += 1;
+                b.look();
+            }
+            "match" => report(&mut b, HOUR, observation(Some(true), "received")),
+            "timeout" => b.wait(HOUR - MINUTE),
+            _ => {
+                let left = by - b.now;
+                report(&mut b, left - 1, observation(Some(false), "still waiting"));
+                assert_eq!(b.manager.turns, 0);
+                assert_eq!(b.mission.check_at, Some(by));
+                b.wait(1);
+            }
+        }
+        assert_eq!(b.manager.turns, 1, "{wake}");
+        assert!(b.manager.turn.is_some(), "{wake}");
+        assert_eq!(
+            b.manager.watches.rule("inspect").is_some(),
+            matches!(wake, "check" | "deadline")
+        );
+    }
+}
+
+// [missions.wait] A timer can precede the first turn. It must not put an
+// outstanding request to investigate back to sleep.
+#[test]
+fn mission_summary_preserves_a_chat_follow_up_beside_the_first_timer() {
+    for first in [true, false] {
+        let mut b = Bed::new();
+        let mut actions = [
+            track("uncertain", "Check the receipt."),
+            timer("later", 90 * DAY),
+        ];
+        if !first {
+            actions.reverse();
+        }
+        for act in actions {
+            b.act(Author::Chat, act).unwrap();
+        }
+        assert_eq!(b.mission.check_at, Some(b.now + WRITING));
+        b.wait(WRITING);
+        assert!(b.manager.turn.is_some());
+        assert!(b.manager.watches.rule("later").is_some());
+    }
+}
+
+#[test]
+fn mission_summary_distinguishes_a_stall_from_an_unrelated_edit() {
+    let mut b = Bed::new();
+    b.wait(120);
+    b.answer(b.now + 300, false, vec![track("working", "Build queued.")]);
+    for unchanged in 1..=2 {
+        b.wait(300);
+        b.answer(b.now + 300, false, vec![]);
+        let shown = summary(&b.mission, &b.manager, MissionState::Resting, false, &[]);
+        assert_eq!(
+            shown.activity,
+            (unchanged == 2).then_some(MissionActivity::ManagerReview)
+        );
+    }
+    let due = b.manager.check_at;
+    b.act(
+        Author::Chat,
+        Act::Track {
+            key: "guide".into(),
+            state: "open".into(),
+            evidence: "Draft available.".into(),
+            next: "Read it.".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(b.manager.check_at, due);
+    b.act(Author::Chat, track("blocked", "Build failed."))
+        .unwrap();
+    // Group adjacent chat edits before starting the follow-up.
+    assert_eq!(b.manager.check_at, Some(b.now + WRITING));
+    b.wait(WRITING - 1);
+    assert!(b.manager.turn.is_none());
+    b.wait(1);
+    assert!(b.manager.turn.is_some());
+}
+
+#[test]
+fn mission_summary_a_quiet_judgment_rechecks_a_stall_without_moving_the_schedule() {
+    let mut b = Bed::new();
+    let first = T0 + 120;
+    b.mission.run_at = Some(first);
+    b.mission.every_secs = Some(14 * DAY);
+    b.manager.plan.judge = true;
+    b.wait(120);
+    b.answer(
+        b.now + 300,
+        false,
+        vec![track("blocked", "Build needs verification.")],
+    );
+    let run = first + 14 * DAY;
+    assert_eq!(b.mission.run_at, Some(run));
+    b.wait(300);
+    assert!(b.manager.turn.is_some());
+    b.answer(b.now + 90 * DAY, false, vec![]);
+    assert_eq!(b.mission.run_at, Some(run));
+    assert_eq!(b.mission.check_at, Some(b.now + DAY));
 }
 
 #[test]

@@ -5,11 +5,11 @@
 //! prompt. Browsing cannot open the terminal, acknowledge a request,
 //! or change a setting.
 use super::{Route, Screen, Which};
+use crate::missions;
 use serde::Serialize;
 use vapor_core::presentation;
 use vapor_proto::home::{
-    ClientUse, Home, LoginState, Mission, MissionState, Outlook, ReportPause, Role, Secs, Session,
-    SessionState, WakeMode,
+    ClientUse, Home, LoginState, Mission, Outlook, Role, Secs, Session, SessionState, WakeMode,
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -49,24 +49,6 @@ impl Balance {
     }
 }
 
-pub(super) fn mission_status(mission: &Mission, now: Secs) -> Option<&'static str> {
-    let state = match mission.state {
-        MissionState::NeedsYou => "Needs you",
-        MissionState::WaitingForUsage { .. } => "Waiting for usage",
-        MissionState::Working => "Working",
-        MissionState::Done => "Done",
-        MissionState::Resting => "Resting",
-        MissionState::Paused if mission.failed => "Failed",
-        MissionState::Paused => match crate::missions::report_pause(mission, now) {
-            Some(ReportPause::Limited) => "Paused at report time, stop limit reached",
-            Some(ReportPause::Resume { .. }) => "Paused at report time",
-            None => "Paused",
-        },
-        MissionState::Archived => return None,
-    };
-    Some(state)
-}
-
 pub(super) fn member<'a>(home: &'a Home, mission: &Mission, id: &str) -> Option<&'a Session> {
     home.session(id).filter(|s| {
         s.role == Some(Role::Worker) && s.mission.as_deref() == Some(mission.id.as_str())
@@ -99,10 +81,7 @@ pub(super) struct WorkerChoice {
 
 pub(super) fn workers(home: &Home) -> Vec<WorkerChoice> {
     let mut result = Vec::new();
-    for mission in &home.missions {
-        if mission.state == MissionState::Archived {
-            continue;
-        }
+    for mission in missions::in_order(home, false) {
         for id in &mission.workers {
             if let Some(session) = member(home, mission, id) {
                 let status = session_status(session);

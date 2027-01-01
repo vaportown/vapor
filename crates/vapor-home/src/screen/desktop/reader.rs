@@ -23,6 +23,7 @@ pub(super) enum Target {
     Request((String, String)),
     Missions,
     Mission(String),
+    ToggleLog,
     Worker(pages::Worker),
 }
 
@@ -196,12 +197,17 @@ impl Screen {
         Some(doc)
     }
 
-    pub(super) fn mission_document(&self, selected: Option<&Mission>, connected: bool) -> Document {
+    pub(super) fn mission_document(
+        &self,
+        selected: Option<&Mission>,
+        connected: bool,
+        show_log: bool,
+    ) -> Document {
         let mut doc = Document::default();
         if let Some(m) = selected {
             doc.linked(0, &m.title, "All missions", Target::Missions);
             self.mission_report(&mut doc, m, connected, true);
-            self.mission_details(&mut doc, m);
+            self.mission_details(&mut doc, m, show_log);
         } else {
             doc.line(0, "Missions", 12);
             let missions = missions::in_order(&self.home, false);
@@ -216,10 +222,8 @@ impl Screen {
     }
 
     fn mission_report(&self, doc: &mut Document, m: &Mission, connected: bool, detail: bool) {
-        let Some(state) = pages::mission_status(m, self.now) else {
-            return;
-        };
-        let mut status = state.to_owned();
+        let cx = self.cx(Which::Missions);
+        let mut status = missions::desktop_status(m, &self.home, &cx);
         if connected && let Some(when) = self.mission_time(m) {
             status.push_str("  ·  ");
             status.push_str(&when);
@@ -230,31 +234,52 @@ impl Screen {
             doc.mission_link(doc.rows.len(), m);
             doc.line(2, format!("{}  ·  {status}", m.title), 4);
         }
-        let report = if detail {
-            tiles::plain(missions::report(m))
-        } else {
-            missions::list_status(m)
-        };
-        let question = missions::request(m, &self.home);
-        let report = question.map_or(report.as_str(), |n| tiles::beside_request(&report, n));
+        // A paused mission keeps the question in its own detail. The
+        // list identifies the pause and the outstanding request.
+        let question = missions::request(m, &self.home)
+            .filter(|_| detail || m.state == MissionState::NeedsYou);
         if let Some(need) = question {
             doc.question(need);
         }
-        doc.line(
-            1,
-            if detail {
-                report.to_owned()
-            } else {
-                cut(report, 160)
-            },
-            14,
-        );
+        let beside = |text| question.map_or(text, |n| tiles::beside_request(text, n));
+        if !detail {
+            let text = missions::list_status(m, &cx);
+            doc.line(1, cut(beside(&text), vapor_core::missions::HEADLINE), 14);
+            return;
+        }
+        let status = if missions::updated_findings(m) {
+            doc.line(1, tiles::plain(beside(missions::report(m))), 8);
+            if !m.status.trim().is_empty() {
+                doc.line(2, "Manager report", 4);
+            }
+            &m.status
+        } else {
+            missions::report(m)
+        };
+        for update in missions::updates(m, beside(status), self.now) {
+            use missions::Update;
+            match update {
+                Update::Report(report) => {
+                    let heading = missions::report_heading(report, self.now);
+                    doc.line(1, format!("{heading} · {}", tiles::plain(&report.text)), 8);
+                }
+                Update::Status(Some(label), text) => {
+                    doc.line(3, format!("{label} · {}", tiles::plain(text)), 8);
+                }
+                Update::Status(None, text) => doc.line(1, tiles::plain(text), 8),
+                Update::Progress(text) => doc.line(3, text, 6),
+            }
+        }
     }
 
     fn mission_time(&self, m: &Mission) -> Option<String> {
         let time = |at| crate::forecast::clock(at, self.now, self.utc_offset);
         if let MissionState::WaitingForUsage { until: Some(at) } = m.state {
-            return (at > self.now).then(|| format!("Usage expected {}", time(at)));
+            return Some(if at > self.now {
+                format!("Usage expected {}", time(at))
+            } else {
+                "Waiting for a new usage reading.".into()
+            });
         }
         let next = missions::next_check(m)?;
         Some(if next <= self.now {
@@ -264,7 +289,7 @@ impl Screen {
         })
     }
 
-    fn mission_details(&self, doc: &mut Document, m: &Mission) {
+    fn mission_details(&self, doc: &mut Document, m: &Mission, show_log: bool) {
         if let Some(checks) = &m.checks {
             doc.line(2, checks.summary(), 6);
             if let Some(problem) = &checks.problem {
@@ -272,10 +297,6 @@ impl Screen {
             }
         }
         let report = missions::report(m);
-        if missions::updated_findings(m) && !m.status.trim().is_empty() {
-            doc.line(2, "Manager report", 4);
-            doc.line(1, tiles::plain(&m.status), 8);
-        }
         for finding in &m.findings {
             if !tiles::same_words(report, &finding.text) {
                 doc.line(1, &finding.text, 8);
@@ -311,14 +332,24 @@ impl Screen {
             doc.line(2, "Brief", 3);
             doc.line(1, tiles::plain(brief), 12);
         }
-        if let Some(log) = m
-            .log
-            .first()
-            .filter(|log| !tiles::same_words(&log.text, report))
-        {
-            let time = tiles::time(log.at, self.now, self.utc_offset);
-            doc.line(3, format!("{}  ·  {time}", log.by), 4);
-            doc.line(1, tiles::plain(&log.text), 12);
+        if !m.summary.incomplete {
+            let mut entries = missions::activity(m).peekable();
+            // A new note can stand on its own. A worker's diagnostics
+            // belong in the log, even if its report has only a pointer.
+            let note = entries.next_if(|log| {
+                m.log.first() == Some(*log)
+                    && !missions::covered(m, log)
+                    && !tiles::same_words(&log.text, report)
+            });
+            if entries.peek().is_some() {
+                let label = if show_log { "Hide log" } else { "Show log" };
+                doc.linked(2, "Activity", label, Target::ToggleLog);
+            }
+            for log in note.into_iter().chain(entries.filter(|_| show_log)) {
+                let time = tiles::time(log.at, self.now, self.utc_offset);
+                doc.line(3, format!("{}  ·  {time}", log.by), 4);
+                doc.line(1, tiles::plain(&log.text), 12);
+            }
         }
         doc.line(4, &m.folder, 8);
         if let Some((week, all)) = missions::used(m) {

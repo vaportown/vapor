@@ -142,6 +142,44 @@ fn grids_meet_the_heading_and_cover_each_shelf() {
     }
 }
 
+// [screen.rows] Long lists use the same space as short lists, including
+// after a wheel scroll moves the first visible card outside the first page.
+#[test]
+fn short_cards_meet_even_in_a_long_scrolling_grid() {
+    let mut home = sample::many(400);
+    for s in &mut home.sessions {
+        s.title = "Build".into();
+        s.state = SessionState::Done;
+        s.turn_end = None;
+        s.summary = "Tests passed.".into();
+    }
+    home.needs.clear();
+    home.live.clear();
+    home.recent.clear();
+    let mut screen = opened(home, true, 158, 42);
+    for i in [0, 180, 330, 22] {
+        screen.frame();
+        let place = &screen.tiles.wall.places[i];
+        let key = place.key.clone();
+        screen.tiles.scroll.offset = place.top;
+        screen.tiles.scroll.free = true;
+        screen.stale = true;
+        screen.frame();
+        let grid = &screen.tiles;
+        let start = grid.scroll.offset;
+        assert_eq!(grid.wall.find(&key).unwrap().top, start);
+        let end = start + grid.body.len();
+        for p in grid
+            .wall
+            .places
+            .iter()
+            .filter(|p| (start..end).contains(&p.top))
+        {
+            assert_eq!(p.rows, 2, "{p:?}");
+        }
+    }
+}
+
 // [screen.rows] A full-width tile paints under the scroll indicator.
 #[test]
 fn scrolling_session_cards_keep_their_scroll_indicator() {

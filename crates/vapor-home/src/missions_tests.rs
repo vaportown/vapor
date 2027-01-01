@@ -84,6 +84,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         checks: None,
         auto_stop: None,
         failed: false,
+        summary: Default::default(),
         report_pause: None,
     }
 }
@@ -2394,6 +2395,516 @@ fn a_team_policy_preserves_inspection_and_stopping_without_restarting_work() {
         "{shown}"
     );
     assert_eq!(part.action, Action::Open);
+}
+
+// [missions.list] A worker's update does not settle another worker's
+// problem. Put the plan with the evidence, above the original brief.
+#[test]
+fn mission_summary_shows_both_reports_and_the_managers_next_step() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "調査", MissionState::Resting);
+    row.brief = "Long brief. ".repeat(500);
+    row.next_check = Some(NOW + 120);
+    row.status = "Investigating the build.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "activity":"manager_review",
+        "latest":{"by":"w2","kind":"result","seq":7,"at":NOW - 60,"text":"Docs checked."},
+        "earlier":{"by":"w1","kind":"problem","seq":5,"at":NOW - 600,"text":"See log entry 5."},
+        "objectives":{"done":4,"remaining":2,"waiting":1,"uncertain":1,
+            "step":{"key":"build","evidence":"Run 237.","next":"Read the build log.","unchanged":3,"changed_at":NOW-100}}
+    }))
+    .unwrap();
+    home.missions.push(row);
+    for width in [40, 60, 80] {
+        let part = Missions::default();
+        let compact = draw(&part, &home, width);
+        assert!(
+            compact.contains("follow-up") && compact.contains("w2 1m"),
+            "{compact}"
+        );
+        let cue = if cx(width).narrow() {
+            "+ problem"
+        } else {
+            "earlier problem"
+        };
+        assert!(compact.contains(cue), "{compact}");
+        let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+        for expected in [
+            "w2 result #7",
+            "w1 problem #5",
+            "See log entry 5.",
+            "4 done",
+            "2 left",
+            "1 waiting",
+            "1 to verify",
+            "Evidence for build",
+            "Run 237.",
+            "Next for build",
+            "Read the build log.",
+            "3 manager checks",
+        ] {
+            assert!(preview.contains(expected), "{width} {expected}\n{preview}");
+        }
+        assert!(preview.find("Next for build") < preview.find("Long brief"));
+        assert!(!preview.contains("needs you") && !preview.contains("blocked"));
+    }
+}
+
+// [missions.list] A worker's report may be redacted, shortened or
+// labeled differently in the summary. The log tab keeps the originals.
+#[test]
+fn mission_summary_keeps_diagnostics_out_of_the_recent_preview() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Check the docs", MissionState::Resting);
+    row.status = "Checking the revision.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "latest":{"by":"w2","kind":"result","seq":8,"at":NOW - 20,"text":"Draft passed."},
+        "earlier":{"by":"w1","kind":"problem","seq":6,"at":NOW - 60,"text":"See log entry 6."}
+    }))
+    .unwrap();
+    row.log = vec![
+        LogLine {
+            at: NOW - 20,
+            kind: LogKind::Result,
+            by: "Worker 2".into(),
+            text: "Draft passed.".into(),
+        },
+        LogLine {
+            at: NOW - 60,
+            kind: LogKind::Decision,
+            by: "Manager".into(),
+            text: "Start w3.".into(),
+        },
+        LogLine {
+            at: NOW - 60,
+            kind: LogKind::Problem,
+            by: "Worker 1".into(),
+            text: "Diagnostics in full.".into(),
+        },
+    ];
+    home.missions.push(row);
+    let row = &home.missions[0];
+    for width in [40, 60, 80] {
+        let shown = text(&Missions::default().details(row, &home, &cx(width)));
+        assert_eq!(shown.matches("Draft passed.").count(), 1, "{shown}");
+        assert!(
+            shown.contains("Start w3.") && shown.contains("See log entry 6."),
+            "{shown}"
+        );
+        assert!(!shown.contains("Diagnostics"), "{shown}");
+    }
+    assert!(row.log[2].text.contains("Diagnostics"));
+}
+
+// [missions.list] Copying a sample card must leave its reports with the original mission.
+#[test]
+fn mission_summary_keeps_demo_reports_with_their_mission() {
+    let busy = crate::sample::busy();
+    let rough = crate::sample::rough();
+    assert_eq!(busy.missions.len(), rough.missions.len());
+    for (original, example) in busy.missions.iter().zip(&rough.missions) {
+        assert_eq!(example.id, original.id);
+        if example.title != original.title {
+            assert!(example.summary.is_empty(), "{}", example.title);
+        } else {
+            assert_eq!(example.summary, original.summary);
+        }
+    }
+
+    let home = crate::sample::packed();
+    assert!(home.missions[0].summary.is_empty());
+    assert!(home.missions[2].summary.latest.is_some());
+    let guides: Vec<_> = home
+        .missions
+        .iter()
+        .filter(|m| m.id.starts_with("guide-"))
+        .collect();
+    assert_eq!(guides.len(), 13);
+    for guide in guides {
+        assert!(guide.summary.is_empty());
+        assert!(guide.brief.starts_with(&guide.title));
+        assert!(guide.log.is_empty());
+        assert_eq!(list_status(guide, &cx(60)), guide.status);
+    }
+}
+
+// [missions.list] [screen.rows] A timestamp alone should never push
+// the next pair of missions off the screen. Keep it in the report.
+#[test]
+fn mission_summary_keeps_a_whole_update_when_only_the_age_would_wrap() {
+    let home = crate::sample::busy();
+    let mut issue = home.missions[2].clone();
+    let mut cx = Cx {
+        now: crate::sample::NOW,
+        tiles: true,
+        ..cx(47)
+    };
+    let compact = "w1 + problem · Six answered today, none left.";
+    assert_eq!(list_status(&issue, &cx), compact);
+    assert_eq!(card(&issue, &home, &cx).len(), 3);
+    let detail = text(&Missions::default().preview(&issue.id, &home, &cx));
+    assert!(detail.contains("w1 result #4 · 6h"), "{detail}");
+    cx.width = 46;
+    assert!(list_status(&issue, &cx).starts_with("w1 6h + problem"));
+    let report = issue.summary.latest.as_mut().unwrap();
+    report.text = "開発".repeat(7);
+    cx.width = 45;
+    assert_eq!(
+        list_status(&issue, &cx),
+        format!("w1 + problem · {}", "開発".repeat(7))
+    );
+    cx.width = 60;
+    assert!(list_status(&issue, &cx).starts_with("w1 6h · earlier problem"));
+}
+
+// [missions.list] [missions.fuel] A card shows the result and flags the problem.
+// Opening the mission shows both reports before the full usage history.
+#[test]
+fn mission_summary_keeps_both_reports_beside_the_fuel() {
+    let home = crate::sample::busy();
+    let issue = home.missions.iter().find(|m| m.id == "m2").unwrap();
+    for width in [38, 40, 60, 80] {
+        let cx = Cx {
+            now: crate::sample::NOW,
+            tiles: true,
+            ..cx(width)
+        };
+        let part = Missions::default();
+        let card = text(&part.tile(&issue.id, &home, &cx));
+        for word in ["w1", "problem", "Six"] {
+            assert!(card.contains(word), "{width} {word}: {card}");
+        }
+        assert!(!card.contains("46f") && !card.contains("46 fuel"), "{card}");
+        let detail = text(&part.preview(&issue.id, &home, &cx));
+        let result = detail.find("w1 result #4").unwrap();
+        let problem = detail.find("w1 problem #3").unwrap();
+        let usage = detail.find("46 fuel in 7 days").unwrap();
+        assert!(result < problem && problem < usage, "{detail}");
+        assert_eq!(detail.matches("Six answered today").count(), 1, "{detail}");
+        assert_eq!(detail.matches("Six issues need").count(), 1, "{detail}");
+        // Worker diagnostics belong in the log. The report has only a pointer.
+        let activity = detail.split_once("Activity").unwrap().1;
+        assert!(activity.contains("The first check timed out."), "{detail}");
+    }
+}
+
+// [missions.list] The last accepted review cannot vouch for missing
+// history. Keep the warning above the evidence, even in a narrow view.
+#[test]
+fn mission_summary_distinguishes_a_review_from_a_gap_in_history() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Check the guide", MissionState::Resting);
+    row.status = "Checking the log.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "incomplete":true,
+        "review":{"at":NOW-120,"seq":17,"read_through":15,"brief_revision":1,"headline":"Edition 3 passed."}
+    })).unwrap();
+    home.missions.push(row);
+    // A feed change can mark the history incomplete while a previous
+    // report and its log entry are cached in the open reader.
+    let sample = &crate::sample::busy().missions[2];
+    home.missions[0]
+        .summary
+        .latest
+        .clone_from(&sample.summary.latest);
+    home.missions[0].log.clone_from(&sample.log);
+    for width in [40, 60, 80] {
+        let part = Missions::default();
+        let list = draw(&part, &home, width);
+        assert!(list.contains("History incomplete"), "{width} {list}");
+        let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+        let words = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "History incomplete.",
+            "Manager review #17",
+            "read through #15",
+            "Last reviewed status",
+            "Edition 3 passed.",
+        ] {
+            assert!(words.contains(expected), "{width} {expected}\n{preview}");
+        }
+        assert!(words.find("History incomplete") < words.find("Manager review"));
+        assert!(!words.contains("Six answered today"), "{words}");
+    }
+}
+
+#[test]
+fn mission_summary_keeps_a_question_visible_after_a_report_pause() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Paused);
+    row.report_pause = Some(ReportPause::Resume { revision: 9 });
+    home.missions.push(row);
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.mission = Some("docs".into());
+    home.needs.push(need);
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(
+            screen.contains("needs you") && screen.contains("report"),
+            "{screen}"
+        );
+        assert_eq!(sign(&home.missions[0], &home), queue::sign(&home.needs[0]));
+        let actions: Vec<_> = Action::available(&home.missions[0], &home, NOW).collect();
+        assert!(!actions.contains(&Action::Set(MissionAct::Resume)));
+        assert!(actions.contains(&Action::Set(MissionAct::ResumeAfterReport { revision: 9 })));
+        assert!(!home.missions.iter().any(active));
+    }
+    home.needs.clear();
+    assert!(!draw(&Missions::default(), &home, 40).contains("needs you"));
+}
+
+// [missions.list] Results inform the row without replacing the manager's report or controls.
+#[test]
+fn mission_summary_tracks_the_latest_report_in_both_layouts() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.status = "Try again tomorrow.".into();
+    row.next_check = Some(NOW + 3_600);
+    let mut data = serde_json::to_value(&row).unwrap();
+    data["summary"] = serde_json::json!({
+        "activity": "landing",
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    for width in [40, 60, 80] {
+        for tiles in [false, true] {
+            let pane = Cx {
+                tiles,
+                ..tall(width, 40)
+            };
+            let part = Missions::default();
+            let lines = if tiles {
+                part.tile("docs", &home, &pane)
+            } else {
+                part.lines(&home, &pane)
+            };
+            let screen = text(&lines);
+            assert!(
+                screen.contains("landing") && screen.contains("Uploaded"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("w1 1m") && !screen.contains("tomorrow"),
+                "{screen}"
+            );
+        }
+        let preview = text(&Missions::default().preview("docs", &home, &beside(width, 50)));
+        assert!(
+            preview.contains("Uploaded")
+                && preview.contains("Status without this report")
+                && preview.contains("tomorrow")
+                && preview.contains("#5"),
+            "{preview}"
+        );
+    }
+    for state in [
+        MissionState::NeedsYou,
+        MissionState::WaitingForUsage { until: None },
+        MissionState::Paused,
+    ] {
+        home.missions[0].state = state;
+        let screen = draw(&Missions::default(), &home, 80);
+        assert!(
+            screen.contains("tomorrow") && !screen.contains("Uploaded"),
+            "{screen}"
+        );
+    }
+    home.missions[0].state = MissionState::Resting;
+    home.missions[0].checks = Some(vapor_proto::missions::Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "upload".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: Some("Replay failed.".into()),
+    });
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("Replay failed") && !screen.contains("Uploaded"),
+        "{screen}"
+    );
+    home.missions[0] = row;
+    home.missions[0].state = MissionState::Done;
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(screen.contains("checking"), "{screen}");
+    }
+    // Older records can lack a stop policy. The next check, if any,
+    // tells us whether the daemon still plans to run.
+    home.missions[0].next_check = None;
+    assert!(!home.missions.iter().any(active));
+    assert!(heading(&home, 80).contains("1 complete"));
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("complete") && !screen.contains("checking"),
+        "{screen}"
+    );
+    assert!(!Action::of(&home.missions[0]).contains(&Action::Set(MissionAct::CheckNow)));
+}
+
+// [missions.list] [missions.stop] The activity is only a hint between
+// turns. It cannot hide a pause, a request, or the end of the schedule.
+#[test]
+fn mission_summary_in_session_details_keeps_the_actual_state() {
+    let cx = cx(80);
+    let status = |m: &Mission, home: &Home| session_status(m, request(m, home).is_some(), &cx);
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.next_check = Some(NOW + 600);
+    for (activity, label) in [
+        (None, "resting"),
+        (Some(MissionActivity::Scheduled), "scheduled"),
+        (Some(MissionActivity::ManagerReview), "manager follow-up"),
+        (Some(MissionActivity::Landing), "landing"),
+    ] {
+        row.summary.activity = activity;
+        assert_eq!(status(&row, &home), format!("{label} · check in 10m"));
+    }
+    row.state = MissionState::Working;
+    assert!(status(&row, &home).starts_with("working"));
+    row.state = MissionState::NeedsYou;
+    assert!(status(&row, &home).starts_with("active, needs you"));
+    row.state = MissionState::Done;
+    assert_eq!(status(&row, &home), "done, still checking · check in 10m");
+    row.next_check = None;
+    assert_eq!(status(&row, &home), "brief complete");
+    row.state = MissionState::Paused;
+    row.report_pause = Some(ReportPause::Resume { revision: 9 });
+    assert_eq!(status(&row, &home), "paused at report time");
+    row.report_pause = Some(ReportPause::Limited);
+    assert_eq!(
+        status(&row, &home),
+        "paused at report time, stop limit reached"
+    );
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.mission = Some(row.id.clone());
+    need.kind = NeedKind::Question;
+    home.needs.push(need);
+    assert!(status(&row, &home).ends_with("needs you"));
+    row.failed = true;
+    assert_eq!(status(&row, &home), "failed, needs you");
+    row.state = MissionState::Archived;
+    assert_eq!(status(&row, &home), "archived");
+}
+
+// [missions.list] [missions.any-client] [missions.recover]
+// A new result must leave an operational warning visible on the row.
+#[test]
+fn mission_summary_prioritizes_a_warning_in_both_layouts() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.next_check = Some(NOW + 3_600);
+    row.status = "A weaker model had room.".into();
+    let mut data = serde_json::to_value(row).unwrap();
+    data["summary"] = serde_json::json!({
+        "status_first": true,
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    let part = Missions::default();
+    for state in [
+        MissionState::Resting,
+        MissionState::Working,
+        MissionState::Done,
+    ] {
+        home.missions[0].state = state;
+        for width in [40, 60, 80] {
+            for tiles in [false, true] {
+                let pane = Cx {
+                    tiles,
+                    ..tall(width, 40)
+                };
+                let lines = if tiles {
+                    part.tile("docs", &home, &pane)
+                } else {
+                    part.lines(&home, &pane)
+                };
+                let screen = text(&lines);
+                assert!(
+                    screen.contains("weaker") && !screen.contains("Uploaded"),
+                    "{screen}"
+                );
+            }
+            let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+            assert!(
+                preview.contains("Uploaded") && preview.contains("weaker"),
+                "{preview}"
+            );
+            assert!(
+                preview.find("weaker") < preview.find("Uploaded"),
+                "{preview}"
+            );
+        }
+    }
+}
+
+// [missions.list] A completed brief that still checks can get a fresh result.
+#[test]
+fn mission_summary_follows_a_completed_brief_until_checks_stop() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Done);
+    row.next_check = Some(NOW + 3_600);
+    row.status = "Old report.".into();
+    let mut data = serde_json::to_value(row).unwrap();
+    data["summary"] = serde_json::json!({
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(
+            screen.contains("checking") && screen.contains("Uploaded"),
+            "{screen}"
+        );
+    }
+    home.missions[0].next_check = None;
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("Old report") && !screen.contains("Uploaded"),
+        "{screen}"
+    );
+}
+
+// [missions.list] [screen.tap] The report never becomes a command.
+// After a reorder or a manager acknowledgement, taps still name the mission.
+#[test]
+fn mission_summary_follows_the_row_through_a_reorder_and_acknowledgement() {
+    for width in [40, 60, 80] {
+        let mut home = Home::empty();
+        let mut docs = mission("docs", "Docs", MissionState::Resting);
+        docs.next_check = Some(NOW + 300);
+        docs.summary.latest = Some(MissionReport {
+            by: "w1".into(),
+            at: NOW,
+            kind: EntryKind::Result,
+            seq: 4,
+            text: "Uploaded.".into(),
+        });
+        home.missions.push(docs);
+        let pane = tall(width, 40);
+        let mut part = Missions::default();
+        let rows = part.lines(&home, &pane);
+        let update = rows
+            .iter()
+            .find(|row| row.text().contains("Uploaded"))
+            .unwrap();
+        let tap = update.tap.clone().unwrap();
+        assert_eq!(tap, Tap("mission docs".into()));
+        home.missions
+            .push(mission("build", "Build", MissionState::Working));
+        home.missions[0].summary.latest = None;
+        home.missions[0].status = "Verified the upload.".into();
+        part.changed(&home, &pane);
+        assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
+        assert_eq!(part.chosen(), Some("docs"));
+        let screen = draw(&part, &home, width);
+        assert!(
+            screen.contains("Verified") && !screen.contains("Uploaded."),
+            "{screen}"
+        );
+        press_in(&mut part, &home, &pane, &[Code::Esc]);
+        assert_eq!(part.chosen(), Some("docs"));
+    }
 }
 
 // [missions.wait] [missions.stop]

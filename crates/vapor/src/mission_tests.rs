@@ -373,7 +373,10 @@ fn create_points_to_the_command_and_reports_an_older_daemon() {
                 .contains("vapor mission create")
         );
     }
-    let list = Request::List { all: false };
+    let list = Request::List {
+        all: false,
+        summary: false,
+    };
     let empty = Reply::Missions { missions: vec![] };
     assert!(words(&list, &empty, NOW, 0).contains("vapor mission create"));
     let create = request(&["create", "Write notes."]);
@@ -385,8 +388,38 @@ fn create_points_to_the_command_and_reports_an_older_daemon() {
 
 #[test]
 fn each_command_asks_for_one_thing() {
-    assert_eq!(request(&[]), Request::List { all: false });
-    assert_eq!(request(&["list", "--all"]), Request::List { all: true });
+    assert_eq!(
+        request(&[]),
+        Request::List {
+            all: false,
+            summary: false
+        }
+    );
+    assert_eq!(
+        request(&["list", "--all"]),
+        Request::List {
+            all: true,
+            summary: false
+        }
+    );
+    // [missions.list] Summary is a presentation choice, including on an
+    // older service. Only the existing --all option adds archived missions.
+    assert_eq!(
+        plan(&["list", "--summary"], "").unwrap(),
+        Plan::Summaries {
+            all: false,
+            json: false
+        }
+    );
+    assert_eq!(
+        plan(&["list", "--all", "--json", "--summary"], "").unwrap(),
+        Plan::Summaries {
+            all: true,
+            json: true
+        }
+    );
+    assert!(plan(&["show", "--summary"], "").is_err());
+    assert!(plan(&["list", "--summary", "ignored"], "").is_err());
     let mission = Some("Ship 0.8".to_owned());
     assert_eq!(
         request(&["resume", "m-0a1b2c3d", "--after-report", "9"]),
@@ -645,6 +678,7 @@ fn a_mission_reads_from_top_to_bottom() {
     };
     let shown = Shown {
         findings: Default::default(),
+        summary: Default::default(),
         expected_findings: None,
         links: Default::default(),
         plan: None,
@@ -780,11 +814,157 @@ Log
     assert!(fresh_log(&gap, 0, None, NOW, 0).contains("Missed 2"));
     let list = |shown| {
         let missions = vec![shown];
-        let list = Request::List { all: false };
+        let list = Request::List {
+            all: false,
+            summary: false,
+        };
         words(&list, &Reply::Missions { missions }, NOW, 0)
     };
+    // [missions.list] A report is distinct from the last manager answer.
+    let mut data = serde_json::to_value(&shown).unwrap();
+    data["state"] = serde_json::json!("resting");
+    data["summary"] = serde_json::json!({
+        "activity":"landing",
+        "latest":{"by":"w1", "kind":"result", "seq":4, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    // A future display hint should not prevent a check-in or be called
+    // a result. The scheduling state is still decoded strictly.
+    let mut future = data.clone();
+    future["summary"]["activity"] = serde_json::json!("future_activity");
+    let compatible: Shown = serde_json::from_value(future.clone()).unwrap();
+    assert!(compatible.summary.activity.is_none());
+    assert_eq!(compatible.summary.latest.unwrap().seq, 4);
+    for kind in ["future_report", "decision"] {
+        future["summary"]["latest"]["kind"] = serde_json::json!(kind);
+        let compatible: Shown = serde_json::from_value(future.clone()).unwrap();
+        assert!(compatible.summary.is_empty());
+        assert_eq!(compatible.state, MissionState::Resting);
+    }
+    future["summary"] = serde_json::Value::Null;
+    assert!(
+        serde_json::from_value::<Shown>(future.clone())
+            .unwrap()
+            .summary
+            .is_empty()
+    );
+    future["status"] = serde_json::json!("future_status");
+    assert!(serde_json::from_value::<Shown>(future).is_err());
+    let current: Shown = serde_json::from_value(data).unwrap();
+    // [missions.list] Keep evidence and the manager's words separate
+    // without copying prompts, checkout paths, histories or whole reports.
+    let mut old = shown.clone();
+    old.mission.status_line = "試".repeat(40_000);
+    old.mission.brief = "private brief".into();
+    old.workers[0].brief = "private assignment".into();
+    old.progress = Some(serde_json::json!({"watches":{"objectives":{
+        "proof":{"state":"uncertain","evidence":"PASSWORD=private","next":"Check the receipt.",
+            "changed_at":NOW - 60,"unchanged":2}
+    }}}));
+    let mut future = old.clone();
+    future.progress.as_mut().unwrap()["watches"]["objectives"]["proof"]["state"] = "future".into();
+    assert!(check_in(&future).summary.is_empty());
+    let mut archived = old.clone();
+    archived.mission.status = vapor_proto::missions::Status::Archived;
+    assert!(check_in(&archived).summary.is_empty());
+    let rows = vec![current.clone(), old];
+    let sent = Reply::Summaries {
+        missions: rows.iter().map(check_in).collect(),
+    };
+    let fallback = summary_reply(Reply::Missions { missions: rows }).unwrap();
+    let wire = serde_json::to_vec(&sent).unwrap();
+    assert!(!String::from_utf8_lossy(&wire).contains("private"));
+    let received = summary_reply(serde_json::from_slice(&wire).unwrap()).unwrap();
+    assert_eq!(received, fallback);
+    let compact = json_reply(&received).unwrap();
+    let records: serde_json::Value = serde_json::from_str(&compact).unwrap();
+    assert_eq!(records[0]["status"], "active");
+    assert_eq!(records[0]["state"], "resting");
+    assert_eq!(records[0]["check_at"], NOW + 1200);
+    assert_eq!(records[0]["headline"], shown.mission.status_line);
+    assert_eq!(records[0]["summary"]["latest"]["seq"], 4);
+    assert_eq!(records[0]["summary"]["activity"], "landing");
+    assert!(!compact.contains("private"));
+    for key in ["log", "brief", "workers", "folder", "progress"] {
+        assert!(records[1].get(key).is_none(), "{key}");
+    }
+    assert!(records[1]["headline"].as_str().unwrap().ends_with('…'));
+    assert!(records[1]["summary"]["latest"].is_null());
+    let older = &records[1]["summary"];
+    assert_eq!(older["objectives"]["uncertain"], 1);
+    assert_eq!(older["objectives"]["step"]["next"], "Check the receipt.");
+    assert_eq!(
+        older["objectives"]["step"]["evidence"],
+        "PASSWORD=[redacted]"
+    );
+    assert!(older["review"].is_null() && older["activity"].is_null());
+    let Reply::Summaries { missions: rows } = received else {
+        unreachable!()
+    };
+    let summary = list_rows(&rows, true, NOW, 0);
+    for words in [
+        "landing",
+        "w1 result #4",
+        "Uploaded the guide.",
+        "Status without this report  One worker fixes",
+    ] {
+        assert!(summary.contains(words), "{summary}");
+    }
+    assert!(!summary.contains("private"));
+    let mut gap = current.clone();
+    gap.summary = serde_json::from_value(serde_json::json!({
+        "incomplete":true, "latest":{"seq":4,"by":"w1","at":NOW,"kind":"result","text":"Uploaded the guide."}
+    })).unwrap();
+    for verbose in [true, false] {
+        let text = list_rows(&[check_in(&gap)], verbose, NOW, 0);
+        assert!(
+            text.contains("History incomplete") && !text.contains("Uploaded"),
+            "{text}"
+        );
+    }
+    let mut warning = serde_json::to_value(&current).unwrap();
+    warning["summary"]["status_first"] = serde_json::json!(true);
+    warning["status_line"] = serde_json::json!("A weaker model had room.");
+    let warning: Shown = serde_json::from_value(warning).unwrap();
+    for text in [
+        list_rows(&[check_in(&warning)], true, NOW, 0),
+        show(&warning, NOW, 0),
+    ] {
+        assert!(
+            text.contains("weaker") && text.contains("Uploaded"),
+            "{text}"
+        );
+        assert!(text.find("weaker") < text.find("Uploaded"), "{text}");
+    }
+    let short = list(warning);
+    assert!(
+        short.contains("weaker") && !short.contains("Uploaded"),
+        "{short}"
+    );
+    assert_eq!(
+        json_reply(&Reply::Summaries { missions: vec![] }).unwrap(),
+        "[]"
+    );
+    let detail = show(&current, NOW, 0);
+    assert!(
+        detail.contains("Uploaded the guide.")
+            && detail.contains("Status without this report")
+            && detail.contains("One worker fixes"),
+        "{detail}"
+    );
+    let one = list(current);
+    assert!(
+        one.contains("landing") && one.contains("w1") && one.contains("Uploaded"),
+        "{one}"
+    );
     let row = "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m";
     assert_eq!(list(shown.clone()), row);
+    let mut idle = shown.clone();
+    idle.workers[1].state = Some(SessionState::Done);
+    assert_eq!(list(idle.clone()), row);
+    idle.workers[0].state = Some(SessionState::Done);
+    assert!(list(idle.clone()).ends_with("working, check in 20m"));
+    idle.state = MissionState::Done;
+    assert!(list(idle).ends_with("brief complete, still checking, next check in 20m"));
     // [missions.stop] The same question can stay open when the check limit pauses the mission.
     let mut asking = shown.clone();
     asking.state = MissionState::NeedsYou;
@@ -1086,6 +1266,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
 
     let shown = Shown {
         findings: Default::default(),
+        summary: Default::default(),
         expected_findings: None,
         links: Default::default(),
         plan: None,

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import run
+from journeys import answers
 from terminal import Screen
 
 
@@ -62,6 +63,27 @@ class TrialExit(unittest.TestCase):
 
 
 class TrialTerminal(unittest.TestCase):
+    def test_resized_question_waits_for_its_own_frame(self):
+        def pane(cols):
+            left, right = "━━ ? Question ", " F6 fold · ←→ · ↵ send · Esc back ━━"
+            rule = left + "━" * (cols - len(left + right)) + right
+            return "client\n" + rule + "\n▸ Settings   Preferences   Options\n" + answers.ASKED
+        home = SimpleNamespace(app=Mock(), screens=[], say=Mock(), picture=Mock())
+        home.app.text.side_effect = [pane(99), pane(80).replace("Preferences", ""), pane(80)]
+        with patch("home.time.sleep"):
+            run.Home.front(home, answers.ASKED, *answers.OPTIONS, ready=lambda frame: answers.expanded_at(frame, 80), picture="resized")
+        home.picture.assert_called_once_with("resized", pane(80))
+        self.assertFalse(answers.expanded_at(pane(80) + "\n" + pane(99), 80))
+        self.assertFalse(answers.expanded_at(pane(80).replace("Esc back ━━", "Esc back"), 80))
+
+    def test_wrong_width_does_not_count_even_if_every_word_matches(self):
+        home = SimpleNamespace(app=Mock(), screens=[], say=Mock(), picture=Mock())
+        home.app.text.return_value = "━━ ? Question " + "━" * 49 + " F6 fold · ←→ · ↵ send · Esc back ━━"
+        with patch("home.time.monotonic", side_effect=[0, 21]), self.assertRaises(run.Miss):
+            run.Home.front(home, "F6 fold", "↵ send", ready=lambda frame: answers.expanded_at(frame, 80), picture="resized")
+        home.picture.assert_not_called()
+
+
     def test_only_the_rows_of_a_region_scroll(self):
         screen = Screen(cols=6, rows=5)
         screen.feed("\x1b[5;1Hbelow\x1b7\x1b[1;4r")

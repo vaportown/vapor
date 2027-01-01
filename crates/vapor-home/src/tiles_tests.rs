@@ -411,8 +411,15 @@ fn mission_titles_use_available_rows_before_a_gap_even_on_a_busy_home() {
                 "{cols}x{rows}, {}: {words}",
                 mission.id
             );
+            let update = if let Some(report) = &mission.summary.latest {
+                assert!(words.contains("problem"), "{cols}x{rows}: {words}");
+                assert!(!words.contains(&mission.status), "{cols}x{rows}: {words}");
+                &report.text
+            } else {
+                &mission.status
+            };
             assert!(
-                words.contains(&mission.status),
+                words.contains(update),
                 "{cols}x{rows}, {}: {words}",
                 mission.id
             );

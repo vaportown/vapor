@@ -926,6 +926,24 @@ def native(binary, reviewing=False):
         home.render_reader()
         next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
 
+    def open_report(app):
+        home = app.home
+        assert "Six answered today" in host["text_of"](home.reader.get_buffer())
+        index = next(i for i, link in enumerate(home.view["links"])
+                     if link["label"] == "Details"
+                     and "Answer new issues" in home.view["reader"][link["paragraph"]]["text"])
+        home.reader_buttons[index].emit("clicked")
+
+    def close_report(app):
+        home = app.home
+        # Check the GTK text after following the report from the short list.
+        text = host["text_of"](home.reader.get_buffer())
+        assert text.index("w1 result #4") < text.index("w1 problem #3")
+        assert text.count("Six answered today, none left.") == 1
+        assert "Status without these reports · Six issues need a reply" in text
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
+
     def open_worker(app):
         home = app.home
         # A v1 Home without the newer fields still offers its workers.
@@ -957,6 +975,12 @@ def native(binary, reviewing=False):
         assert not home.respond.get_visible() and home.missions.get_visible()
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         home.missions.emit("clicked")
+
+    def return_to_session(app):
+        home = app.home
+        assert "Six answered today" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        home.browse(None, home.packet["frame"], 1)
 
     def copy_title(app):
         buf = app.home.reader.get_buffer()
@@ -1203,10 +1227,12 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_mission_detail),
             (lambda app, _: app.home.view.get("mission") == "m0", close_mission_detail),
+            (lambda app, _: not app.home.view.get("mission"), open_report),
+            (lambda app, _: app.home.view.get("mission") == "m2", close_report),
             (lambda app, _: not app.home.view.get("mission"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
-             lambda app: app.home.browse(None, app.home.packet["frame"], 1)),
+             return_to_session),
             (lambda app, _: app.home.showing_session(), copy_title),
             (copied("Fix"), copy_paragraph),
             (copied("Fix the flaky upload test"), find_in_reader),

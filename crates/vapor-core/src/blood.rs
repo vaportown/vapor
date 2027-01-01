@@ -24,6 +24,13 @@ unsafe extern "C" {
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
     fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
     fn vapor_mission_v1(flags: u8, now: u64, report: u64, poll: u64) -> u8;
+    fn vapor_watch_v1(
+        flags: u8,
+        times: *const u64,
+        count: usize,
+        until: *mut u64,
+        len: usize,
+    ) -> u8;
     fn vapor_forecast_v1(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8;
     fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
     fn vapor_notice_v1(
@@ -209,6 +216,19 @@ pub(crate) fn mission(flags: u8, now: u64, report: u64, poll: u64) -> Option<u8>
         (mask @ 128..=143, 0) => Some(mask),
         _ => None,
     }
+}
+
+pub(crate) fn watch(flags: u8, times: &[u64; 9]) -> Option<(u8, u64)> {
+    let mut until = 0;
+    // SAFETY: Both buffers live for this call and are disjoint. The output
+    // holds a single initialized deadline. The library retains no pointers.
+    let (action, trap) = unsafe {
+        (
+            vapor_watch_v1(flags, times.as_ptr(), times.len(), &mut until, 1),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && action != 0).then_some((action, until))
 }
 
 pub(crate) fn forecast(previous: u64, latest: u64, now: u64, reset: Option<u64>) -> Option<bool> {

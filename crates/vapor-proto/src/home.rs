@@ -1269,6 +1269,11 @@ pub struct Mission {
     pub brief: String,
     pub folder: String,
     pub state: MissionState,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::missions::MissionSummary::is_empty"
+    )]
+    pub summary: crate::missions::MissionSummary,
     /// The manager's latest line on how the work is going.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,
@@ -1316,6 +1321,18 @@ pub struct Mission {
     /// Present only for a pause at the planned report time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_pause: Option<ReportPause>,
+}
+
+impl Mission {
+    /// A pause can leave a question open. Answering does not resume work.
+    pub fn request<'a>(&self, needs: &'a [Need]) -> Option<&'a Need> {
+        if !matches!(self.state, MissionState::NeedsYou | MissionState::Paused) {
+            return None;
+        }
+        needs
+            .iter()
+            .find(|need| need.mission.as_ref() == Some(&self.id) && need.kind.waits_for_person())
+    }
 }
 
 /// What a mission used: its chat, its manager, and all its workers, on every login. One fuel

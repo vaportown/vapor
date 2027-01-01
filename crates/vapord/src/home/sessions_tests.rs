@@ -2108,6 +2108,7 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
             );
         }
         let total = &metrics["stats"]["total"];
+        assert!(total["timed_reads"].as_u64().is_some_and(|n| n > 0));
         assert_eq!(total["repeat_peer_notes_30m"], 1);
         assert_eq!(total["files_after_peer_conflict_1h"], 1);
         assert_eq!(total["observed_handoffs"], 1);
@@ -2137,8 +2138,16 @@ fn field_uses_the_same_visible_conversations_as_session_search() {
     book.write(&hidden, 1, "Upload in a mission", None);
 
     let mut result = Vec::new();
-    project_chapters(&book.state, None, |_| true, |(_, c)| result.push(c.session));
-    assert_eq!(result, ["resumed"]);
+    project_chapters(
+        &book.state,
+        None,
+        |_| true,
+        |session, number, c| result.push(c.numbered(session, number)),
+    );
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].session, "resumed");
+    assert_eq!(result[0].number, 1);
+    assert_eq!(result[0].title, "Upload failed");
     assert_eq!(search(&book.state, "Upload").0.len(), 1);
 }
 

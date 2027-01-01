@@ -16,7 +16,7 @@ use crate::{
 use vapor_core::usage_outlook::when;
 use vapor_proto::{
     below::Details,
-    home::{Live, LogKind, Mission, Role, SessionState},
+    home::{Live, LogKind, Role, SessionState},
 };
 
 const OPEN: &str = "details.open";
@@ -384,16 +384,6 @@ fn status(data: &Details) -> &'static str {
     state(session.state).1
 }
 
-fn mission_status(mission: &Mission, cx: &Cx) -> String {
-    let state = missions::doing(mission.state, mission.workers.len(), cx.now, cx.utc_offset)
-        .unwrap_or_else(|| "resting".into());
-    let check = missions::check(mission, cx);
-    std::iter::once(state)
-        .chain(check)
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     let s = &data.session;
     let sign = tiles::sign_with(s, home, &data.live);
@@ -416,6 +406,13 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         Live::Doing(text) => Some(text.as_str()),
         _ => None,
     });
+    let progress = chat.map(|m| {
+        if rows < 24 && data.mission_needs_you {
+            missions::session_status(m, true, cx)
+        } else {
+            missions::list_status(m, cx)
+        }
+    });
     let words = if answered {
         // The reply can be as short as the branch name. A mission
         // manager's progress belongs to a different conversation.
@@ -424,7 +421,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         [
             waiting.as_deref(),
             change.as_deref(),
-            chat.map(|m| m.status.as_str()),
+            progress.as_deref(),
             Some(s.summary.as_str()),
             data.chapters.first().map(|c| c.summary.as_str()),
             activity,
@@ -511,7 +508,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     if rows >= 24
         && let Some(m) = &data.mission
     {
-        let status = mission_status(m, cx);
+        let status = missions::session_status(m, data.mission_needs_you, cx);
         let words = if chat.is_some() {
             format!("Mission chat · {status}")
         } else {
@@ -693,11 +690,16 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &format!(
                         "{} · {} · Updated {}",
                         m.id,
-                        mission_status(m, cx),
+                        missions::session_status(m, data.mission_needs_you, cx),
                         time(m.updated)
                     ),
                 );
-                add(&mut lines, Tone::Changed, &m.status);
+                lines.extend(missions::status_lines(
+                    m,
+                    &m.status,
+                    width.saturating_sub(2),
+                    cx.now,
+                ));
                 for line in &m.findings {
                     add(&mut lines, Tone::Text, &line.text);
                 }
