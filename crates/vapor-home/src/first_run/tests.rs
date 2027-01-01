@@ -352,7 +352,7 @@ impl Computer for Fake {
     }
 
     fn sign_in(&self, client: Client) -> Result<(), String> {
-        self.call(format!("sign in to {}", name(client)))
+        self.call(format!("sign in to {}", client.product_name()))
     }
 
     fn show_page(&self, program: Program) -> Result<(), String> {

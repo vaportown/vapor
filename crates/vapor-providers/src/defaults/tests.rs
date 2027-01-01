@@ -22,7 +22,11 @@ fn saved(home: &Path) -> Personal {
 // [prompt.default]
 #[test]
 fn the_order_accepts_each_subscription_once_and_never_a_metered_client() {
-    for order in ["['codex', 'agy', 'claude']", "['agy', 'claude', 'codex']"] {
+    for order in [
+        "['codex', 'agy', 'claude']",
+        "['agy', 'claude', 'codex']",
+        "['grok', 'claude', 'agy', 'codex']",
+    ] {
         let (home, path) = fixture(&format!("[defaults]\norder = {order} # keep\n"));
         let mut prefs = saved(home.path());
         assert!(prefs.error.is_none(), "{:?}", prefs.error);
@@ -57,6 +61,7 @@ fn each_login_client_keeps_its_own_family() {
         vec![Opus, Astra],
         vec![Sonnet, Sol],
         vec![Fable, Astra, Carbon],
+        vec![Opus, Astra, Neon, Grok],
     ] {
         let expected = read(home.path()).unwrap().map(|p| p.revision);
         let prefs = Personal {

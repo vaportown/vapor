@@ -216,11 +216,7 @@ pub(crate) fn add_turn(
 }
 
 const fn client(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::Claude => Writer::Claude.client(),
-        ProviderKind::Codex => Writer::Codex.client(),
-        ProviderKind::Antigravity => Writer::Antigravity.client(),
-    }
+    provider.as_str()
 }
 
 const fn numbers(t: &used::Tokens) -> Tokens {
@@ -653,10 +649,11 @@ impl Sources {
             self.missing.insert(key, (changed, at.now));
             return false;
         };
-        let writer = match provider {
-            ProviderKind::Claude => Writer::Claude,
-            ProviderKind::Codex => Writer::Codex,
-            ProviderKind::Antigravity => Writer::Antigravity,
+        let writer = Writer::subscription(provider);
+        let path = if provider == ProviderKind::Grok {
+            vapor_providers::grok::usage_path(&path)
+        } else {
+            path
         };
         self.missing.remove(&key);
         let owner = Owner {
@@ -948,17 +945,32 @@ fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
     if model.is_empty() || !model.chars().all(word) {
         return None;
     }
-    match client {
-        "claude" => Some(("anthropic", model)),
-        "codex" => Some(("openai", model)),
-        "antigravity" if model.starts_with("claude-") => {
-            let level = ["-low", "-medium", "-high", "-xhigh", "-max", "-persistent"];
-            let plain = level.iter().find_map(|end| model.strip_suffix(end));
-            Some(("anthropic", plain.unwrap_or(model)))
-        }
-        "antigravity" => Some(("google", model)),
-        _ => None,
-    }
+    let kind = ProviderKind::parse_str(client)?;
+    let (kind, model) = if kind == ProviderKind::Antigravity && model.starts_with("claude-") {
+        let level = ["-low", "-medium", "-high", "-xhigh", "-max", "-persistent"];
+        let plain = level.iter().find_map(|end| model.strip_suffix(end));
+        (ProviderKind::Claude, plain.unwrap_or(model))
+    } else {
+        (kind, model)
+    };
+    Some((vapor_providers::trail::provider(kind), model))
+}
+
+// [missions.fuel] An unsupported provider must not interrupt the other
+// clients' price queries. A missing program is a different failure.
+#[tokio::test]
+async fn an_unpriced_login_leaves_the_price_service_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent");
+    assert_eq!(
+        receipt(&path, "xai", "grok-5-beta", [1, 0, 0, 0, 0]).await,
+        Ok(None)
+    );
+    assert!(
+        receipt(&path, "openai", "test", [1, 0, 0, 0, 0])
+            .await
+            .is_err()
+    );
 }
 
 // [missions.fuel] A malformed success must never contribute to a mission total.

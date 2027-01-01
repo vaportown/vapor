@@ -31,6 +31,7 @@ impl Bench {
     fn new(provider: ProviderKind) -> Self {
         let home = test_dir();
         let path = home.join(match provider {
+            ProviderKind::Grok => unreachable!("JSONL clients only"),
             ProviderKind::Claude => format!(".claude/projects/-work-app/{ID}.jsonl"),
             ProviderKind::Codex => {
                 format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{ID}.jsonl")
@@ -379,6 +380,7 @@ fn antigravity(_: &Path) -> Vec<Value> {
 
 fn rows(client: ProviderKind, home: &Path) -> Vec<Value> {
     match client {
+        ProviderKind::Grok => unreachable!("JSONL clients only"),
         ProviderKind::Claude => claude(home),
         ProviderKind::Codex => codex(home),
         ProviderKind::Antigravity => antigravity(home),
@@ -798,6 +800,7 @@ fn mission_previews_and_first_requests_begin_with_the_brief_or_task() {
     let ordinary = "Review this heading.\n\nYour work:\n\nKeep it.";
     for client in CLIENTS {
         let request = |text: &str| match client {
+            ProviderKind::Grok => unreachable!("JSONL clients only"),
             ProviderKind::Claude => asks(text),
             ProviderKind::Codex => json!({"type":"event_msg","payload":{
                 "type":"item_completed","item":{"type":"UserMessage",

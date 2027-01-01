@@ -15,7 +15,7 @@ Read instructions shared with Vapor sessions on this computer.
   vapor guidance set TOPIC REV CLIENTS TEXT [--global] [--json]
   vapor guidance revoke TOPIC REV [--global] [--json]
 
-  vapor guidance set release.tests 0 claude,codex,agy \"Use disposable guests for upgrades.\"
+  vapor guidance set release.tests 0 claude,codex,agy,grok \"Use disposable guests for upgrades.\"
 
 In your own terminal, use --for with a login ID from vapor harness ls to see
 what a session on that login can read. Keep separate turns off future reads.
@@ -31,16 +31,15 @@ Guidance grants no permission and writes no client files.";
 const USAGE: &str = "Check the arguments with vapor guidance --help.";
 
 fn clients(s: &str) -> Result<Vec<ProviderKind>, String> {
-    use ProviderKind::*;
     if s == "all" {
-        return Ok(vec![Claude, Codex, Antigravity]);
+        return Ok(vapor_proto::home::Client::subscriptions()
+            .map(|(_, kind)| kind)
+            .collect());
     }
     s.split(',')
-        .map(|c| match c {
-            "claude" => Ok(Claude),
-            "codex" => Ok(Codex),
-            "agy" | "antigravity" => Ok(Antigravity),
-            _ => Err("Choose all or a list like claude,codex,agy.".into()),
+        .map(|name| {
+            ProviderKind::from_command(name)
+                .ok_or_else(|| "Choose all or a list like claude,codex,agy,grok.".into())
         })
         .collect()
 }
@@ -212,7 +211,7 @@ mod tests {
             "set",
             "release.test",
             "0",
-            "claude,codex,agy",
+            "claude,codex,agy,grok",
             "Use a guest.",
             "--global",
             "--json",

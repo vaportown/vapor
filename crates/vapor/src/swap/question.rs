@@ -248,6 +248,7 @@ impl Questions {
                 ]),
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
+                Control::QueuedDraft => Input::InPane,
                 Control::Preview
                     if matches!(panel.kind, Kind::Claude | Kind::Antigravity | Kind::Queue) =>
                 {
@@ -524,12 +525,15 @@ impl Questions {
         if let Some(panel) = &mut current
             && panel.kind == Kind::Queue
             && live.panel.kind == Kind::Queue
-            && panel.control == Control::Reveal
-            && live.panel.control == Control::Reveal
+            && matches!(panel.control, Control::Reveal | Control::QueuedDraft)
+            && matches!(live.panel.control, Control::Reveal | Control::QueuedDraft)
             && panel.pending == live.panel.pending
             && panel.body.is_empty()
         {
-            panel.clone_from(&live.panel);
+            // A recalled draft can change the available key while
+            // the announcement is off screen. Keep only the words.
+            panel.original.clone_from(&live.panel.original);
+            panel.body.clone_from(&live.panel.body);
         }
         let epoch = pty.screen.screen_epoch();
         if let Phase::Recovering(before) = live.phase {

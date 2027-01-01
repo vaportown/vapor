@@ -144,11 +144,7 @@ fn every_client_needs_its_own_included_pool_and_current_meter() {
         };
         assert_eq!(supports(model), allowed_model);
         let mut a = allowed(&bed).1;
-        a.provider = match client {
-            Client::Claude | Client::OpenCode => ProviderKind::Claude,
-            Client::Codex => ProviderKind::Codex,
-            Client::Antigravity => ProviderKind::Antigravity,
-        };
+        a.provider = client.provider().unwrap_or(ProviderKind::Claude);
         let u = spare(client, now);
         assert_eq!(
             capacity(&u, &a, model, Windows::SessionAndWeek, now).is_some(),
@@ -613,6 +609,24 @@ fn only_a_confirmed_single_window_can_fund_a_weekly_only_start() {
     assert_eq!(notes.mission_meter(&a), Some(weekly));
     notes.note_mission_meter(&a, false, None);
     assert_eq!(notes.mission_meter(&a), None);
+    a.provider = ProviderKind::Grok;
+    let grok = spare(Client::Grok, now);
+    assert!(capacity(&grok, &a, Family::Grok, weekly, now).is_some());
+    a.usage
+        .as_mut()
+        .unwrap()
+        .weekly
+        .as_mut()
+        .unwrap()
+        .window_secs = 30 * DAY;
+    assert_eq!(capacity(&grok, &a, Family::Grok, weekly, now), None);
+    a.usage
+        .as_mut()
+        .unwrap()
+        .weekly
+        .as_mut()
+        .unwrap()
+        .window_secs = 7 * DAY;
     a.provider = ProviderKind::Antigravity;
     notes.note_mission_meter(&a, true, None);
     assert_eq!(notes.mission_meter(&a), None);

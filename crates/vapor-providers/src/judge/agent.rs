@@ -15,8 +15,9 @@ use vapor_proto::{AccountRecord, ProviderKind};
 const INVALID: &str = "Invalid reply from the selected provider.";
 const LIMIT: usize = 128 * 1024;
 
-fn arguments(provider: ProviderKind) -> Vec<String> {
-    match provider {
+fn arguments(provider: ProviderKind) -> Option<Vec<String>> {
+    Some(match provider {
+        ProviderKind::Grok => return None,
         ProviderKind::Claude => CLAUDE_USAGE_FLAGS.into_iter()
             .chain([
                 "--disable-slash-commands", "--no-session-persistence", "--output-format", "json",
@@ -30,7 +31,7 @@ fn arguments(provider: ProviderKind) -> Vec<String> {
             r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#,
             "--input-format", "stream-json", "--output-format", "stream-json", "--print", "",
         ].map(str::to_owned).into(),
-    }
+    })
 }
 
 fn text(value: &str) -> Result<String, String> {
@@ -47,6 +48,7 @@ fn value_text(value: &Value) -> Result<String, String> {
 fn answer(provider: ProviderKind, output: &[u8]) -> Result<String, String> {
     let frame = |line: &[u8]| reply::decode(line).map_err(|_| INVALID);
     match provider {
+        ProviderKind::Grok => Err(INVALID.into()),
         ProviderKind::Claude => {
             let result = frame(output)?;
             review_status(&result)?;
@@ -141,8 +143,13 @@ pub fn complete(
         return Err("invalidRequest");
     }
     let provider = account.provider;
-    let (mut command, _directory) = isolated_command(provider, account, None, &arguments(provider))
-        .map_err(|_| "providerUnavailable")?;
+    let (mut command, _directory) = isolated_command(
+        provider,
+        account,
+        None,
+        &arguments(provider).ok_or("providerUnavailable")?,
+    )
+    .map_err(|_| "providerUnavailable")?;
     // Only the selected profile may override the subscription or destination.
     for key in [
         "OPENAI_BASE_URL",
@@ -183,11 +190,12 @@ mod tests {
 
     #[test]
     fn request_data_cannot_choose_client_options() {
-        let claude = arguments(ProviderKind::Claude);
+        assert!(arguments(ProviderKind::Grok).is_none());
+        let claude = arguments(ProviderKind::Claude).unwrap();
         assert!(claude.windows(2).any(|w| w == ["--tools", ""]));
         assert!(claude.contains(&"--strict-mcp-config".into()));
         assert!(claude.contains(&"--safe-mode".into()));
-        let codex = arguments(ProviderKind::Codex);
+        let codex = arguments(ProviderKind::Codex).unwrap();
         for capability in [
             "shell_tool",
             "unified_exec",
@@ -207,7 +215,7 @@ mod tests {
         assert!(codex.contains(&"mcp_servers={}".into()));
         assert!(codex.contains(&"--ignore-user-config".into()));
         assert!(codex.contains(&"--ignore-rules".into()));
-        let agy = arguments(ProviderKind::Antigravity);
+        let agy = arguments(ProviderKind::Antigravity).unwrap();
         assert!(agy.contains(&"--no-server".into()));
         let options = agy.windows(2).find(|w| w[0] == "--settings").unwrap();
         let settings: Value = serde_json::from_str(&options[1]).unwrap();

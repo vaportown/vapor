@@ -374,6 +374,63 @@ fn the_first_live_frame_already_has_the_final_scrollbar() {
     assert_eq!(screen.frame().thumbs, first);
 }
 
+// [screen.rows] A blank column has no list to scroll, even when the
+// pointer is over the place where sessions will appear.
+#[test]
+fn a_blank_column_does_not_store_wheel_events() {
+    for cols in [92, 158, 220] {
+        let mut screen = opened(sample::quiet(), true, cols, 24);
+        screen.frame();
+        let col = screen.columns.tiles.unwrap().0.from;
+        assert!(screen.tiles.area.is_empty());
+        assert!(screen.missions.area.is_empty());
+        let before = screen.scroll.clone();
+        let sessions = screen.tiles.scroll.clone();
+        let missions = screen.missions.scroll.clone();
+        screen.input(Input::Wheel { by: 4, col, row: 0 }, 1000);
+        screen.frame();
+        assert_eq!(screen.scroll, before);
+        assert_eq!(screen.tiles.scroll, sessions);
+        assert_eq!(screen.missions.scroll, missions);
+
+        let mut next = sample::many(40);
+        next.version += 1;
+        screen.daemon(all(next), 1500);
+        screen.frame();
+        assert!(!screen.tiles.body.is_empty());
+        assert_eq!(screen.tiles.scroll.offset, 0);
+    }
+}
+
+// [screen.rows] A wheel event over the empty session column must not
+// scroll the next feed before any of its cards have been measured.
+#[test]
+fn a_wheel_over_empty_space_keeps_the_first_session_frame_steady() {
+    let first = Day {
+        home: 3,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Resize(92, 19),
+        Act::Key(Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('g'))
+        }),
+        Act::Wheel(4, 48, 0),
+        Act::Wait(400),
+        Act::Day(Day {
+            home: 0,
+            words: vec![(0, 1), (1, 3), (1, 3), (1, 4)],
+            counts: [10, 4, 3, 0],
+        }),
+    ];
+    walk(
+        1,
+        Just((no_clients(Startup::Automatic), first, acts, false)),
+    );
+}
+
 fn no_clients(startup: Startup) -> Here {
     Here {
         rex: Rex::Connected,
@@ -1262,6 +1319,29 @@ fn text(screen: &mut Screen) -> String {
 
 fn draft(screen: &Screen) -> Value {
     screen.saved_parts()["prompt"]["field"]["text"].clone()
+}
+
+// [prompt.choice] [screen.widths]
+#[test]
+fn grok_starts_with_the_effort_shown_on_the_first_screen() {
+    use vapor_proto::home::{Effort, Family, Target};
+
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(sample::grok(), true, cols, 32);
+        screen.input(Input::Paste("Check the build".into()), 1_000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Grok 5 Beta · high")
+                && !shown.contains("Grok · Grok")
+                && !shown.contains("Grok 5 Beta 5"),
+            "{shown}"
+        );
+        let effects = press(&mut screen, Code::Enter, 2_000);
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Ask(_, HomeRequest::Start { choice, .. })
+                if choice.target == Target::Model(Family::Grok) && choice.effort == Some(Effort::High)
+        )), "{shown}");
+    }
 }
 
 // [prompt.choice] [screen.widths] [screen.guard]

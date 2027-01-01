@@ -80,15 +80,11 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
 /// Opens the sign-in that adds a login of `client`.
 pub(crate) async fn add(state: &DaemonState, client: Client) -> Reply {
     crate::home::connections::logins(state)?;
-    let login = match client {
-        Client::Claude => "claude",
-        Client::Codex => "codex",
-        Client::Antigravity => "antigravity",
-        Client::OpenCode => {
-            let say = "Run `vapor opencode login` in a terminal to connect OpenCode.";
-            return Err(No::new(Refusal::Failed, say));
-        }
+    let Some(provider) = client.provider() else {
+        let say = "Run `vapor opencode login` in a terminal to connect OpenCode.";
+        return Err(No::new(Refusal::Failed, say));
     };
+    let login = provider.as_str();
     // Keep the shared sign-in available to its sessions when adding another login.
     let private = client == Client::Antigravity
         && state.accounts().await.iter().any(|row| {

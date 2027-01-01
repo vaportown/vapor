@@ -25,9 +25,9 @@ Each summary uses the plan allowance of the login that writes it. Vapor uses Tra
 
 ## Pick a default model for each client
 
-Home tries **Codex → Claude → Antigravity** by default. With all three subscriptions available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.
+The source build tries **Codex → Claude → Antigravity → Grok** by default. With Codex available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.
 
-1. Under **Home starts with**, choose the order for your subscriptions. Home skips clients you haven’t set up.
+1. Under **Home starts with**, choose the client to move to the front. Repeat to arrange the others. Home skips clients you haven’t set up.
 2. Select **Codex**, then **Astra**. Select **Claude Code**, then **Opus**. You can save them in either order.
 3. Press Esc to return. Check the model above the prompt. To use Sonnet once, press Tab and choose it. To keep Sonnet for Claude Code, press Ctrl+S in the picker. Home keeps starting with Codex. Saving never sends your draft.
 
@@ -57,23 +57,24 @@ Vapor saves these choices in `~/.config/vapor/config.toml`. On Linux, a fresh se
 
 ```toml
 [defaults]
-order = ["codex", "claude", "agy"]
+order = ["codex", "claude", "agy", "grok"]
 codex = "astra"
 claude = "opus"
 agy = "neon"
 ```
 
-List each client once in `order`. A saved `home = "claude"` without `order` puts Claude first and keeps the default order for the other two. If you set both, put the client from `home` first in `order`.
+List each subscription client once in `order`. The source build adds [Grok Build](logins.md#use-grok-5-beta) last when it reads a three-client order. A saved `home = "claude"` without `order` puts Claude first and keeps the default order for the others. If you set both, put the client from `home` first in `order`.
 
 Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. Omit a model setting to use Automatic for that subscription.
 
 | Setting | Choices |
 | --- | --- |
-| `order` | `["codex", "claude", "agy"]` in any order |
-| `home` | `codex`, `claude`, `agy` |
+| `order` | `["codex", "claude", "agy", "grok"]` in any order |
+| `home` | `codex`, `claude`, `agy`, `grok` |
 | `codex` | `astra`, `sol`, `terra` |
 | `claude` | `opus`, `sonnet`, `fable` |
 | `agy` | `neon`, `carbon`, `helium`, `claude-opus`, `claude-sonnet` |
+| `grok` | `grok` for Grok 5 Beta |
 
 Vapor imports saved subscription choices once on upgrade. Values you put in the file take precedence. Recent folders and sessions stay separate. If a setting is invalid, fix the line Vapor names before saving again. A TOML syntax error also prevents update checks.
 
@@ -123,10 +124,10 @@ After you add a login, Vapor suggests **Best** for **Default effort** and select
 | **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. Vapor tries clients in your subscription order. Among eligible logins for a client, it prefers the one whose week resets first, unless the sessions there would soon use it up. The session keeps its effort there, and Ultra stays on or off. If you pick another effort in that client, the session keeps it when it comes back. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
 | **Close finished sessions** (`close-finished`) | With **Continue incomplete turns** on, closes a background Rex pane after a completion review and one minute at an empty prompt. See the conditions below. | Keeps the pane open. This switch starts off. | `settings.json` |
 | **Session details in Rex** (`session-details`) | Shows a summary below each interactive session in Rex. Press F6 to [read the details](notifications.md#read-details-in-a-rex-pane), including the brief and worker status in a mission. | Gives the rows and F6 back to the client. You can still expand a question with Ctrl+Q and then F6. | `settings.json` |
-| **Questions below their session** (`session-questions`) | Shows a question below Claude Code, Codex, or Antigravity, and below OpenCode in Rex. Press Ctrl+Q there to [answer it](notifications.md#answer-in-the-session-that-asks). | The question waits under **Needs you** only. | `settings.json` |
+| **Questions below their session** (`session-questions`) | Shows a question below Claude Code, Codex, Antigravity, or Grok Build, and below OpenCode in Rex. Press Ctrl+Q there to [answer it](notifications.md#answer-in-the-session-that-asks). | The question waits under **Needs you** only. | `settings.json` |
 | **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) a week before the latest end date or a day before the earliest, whichever comes first. | Vapor warns you and leaves renewal to you. | `settings.json` |
 
-For new Claude Code, Codex, and Antigravity sessions you start in Vapor, a final answer must confirm the whole request is complete. Vapor rereads the saved exchange and checks for open work, watches, and drafts. A session waiting for pull requests shows **Landing**. OpenCode stays open because Vapor cannot check its draft.
+For new Claude Code, Codex, Antigravity, and Grok Build sessions you start in Vapor, a final answer must confirm the whole request is complete. Vapor rereads the saved exchange and checks for open work, watches, and drafts. A session waiting for pull requests shows **Landing**. OpenCode stays open because Vapor cannot check its draft.
 
 Select **Done** to read the answer from the saved conversation. Press Ctrl+A to archive it in Closed or Ctrl+R to reopen it in Rex. If the answer changed or disappeared, Vapor offers to reopen the session.
 

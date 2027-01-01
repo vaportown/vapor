@@ -387,6 +387,23 @@ fn read_pane(provider: ProviderKind, lines: &[String], cols: usize) -> Option<Ap
             }
             codex(&rows, &after_blank, cols)
         }
+        ProviderKind::Grok => {
+            let (selected, count) = crate::grok_screen::permission(lines)?;
+            Some(unread(
+                provider,
+                ApprovalKind::Tool,
+                &Choices {
+                    first: "",
+                    selected,
+                    count,
+                    top: 0,
+                    known: false,
+                },
+                String::new(),
+                "Grok Build requests permission.",
+                "Choose an option in Grok Build.",
+            ))
+        }
         ProviderKind::Antigravity => antigravity(&rows, lines, cols),
     }?;
     // Text that hides or reorders what follows it can make a request read as something

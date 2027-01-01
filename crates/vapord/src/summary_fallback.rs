@@ -479,7 +479,7 @@ fn healthy(provider: ProviderKind, usage: &vapor_proto::UsageSnapshot, now: u64)
             .groups
             .iter()
             .any(vapor_providers::antigravity::is_gemini_group),
-        ProviderKind::Claude => false,
+        ProviderKind::Claude | ProviderKind::Grok => false,
     }
 }
 
@@ -529,7 +529,7 @@ pub(super) fn matches_report(
             };
             format!("group-{}-", group.name)
         }
-        ProviderKind::Claude => return false,
+        ProviderKind::Claude | ProviderKind::Grok => return false,
     };
     if !healthy(account.provider, usage, now)
         || usage.observed_at_secs != quote.observed_at
@@ -663,7 +663,7 @@ pub(super) async fn confirm(
                 crate::trail::agy_identity(raw)?,
             )
         }
-        ProviderKind::Claude => return None,
+        ProviderKind::Claude | ProviderKind::Grok => return None,
     };
     let previous = account.usage.as_ref()?;
     if !healthy(account.provider, &usage, now)

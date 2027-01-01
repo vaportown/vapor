@@ -1634,13 +1634,12 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
 // the switch receipt. Neither registration path should lose the conversation.
 #[tokio::test]
 async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_resume() {
-    use ProviderKind::{Antigravity, Claude, Codex};
     use vapor_proto::{
         AdoptSessionRequest, AttachTaskRequest, HandoffReceipt, SessionId, SwapEpoch,
     };
     for (attach, target) in [false, true]
         .into_iter()
-        .flat_map(|attach| [Claude, Codex, Antigravity].map(|target| (attach, target)))
+        .flat_map(|attach| ProviderKind::ALL.map(|target| (attach, target)))
     {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;

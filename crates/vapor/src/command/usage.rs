@@ -18,7 +18,8 @@ pub(super) fn or_help(command: &str, words: Vec<String>) -> Vec<String> {
         | ("history", "chapters")
         | ("sessions" | "session", "approve" | "input") => 1,
         // These programs print their own.
-        ("claude" | "codex" | "agy" | "antigravity" | "trail", _) => return words,
+        ("trail", _) => return words,
+        (name, _) if vapor_proto::ProviderKind::from_command(name).is_some() => return words,
         _ => 0,
     };
     if !asks_for_help(&words) {
@@ -75,6 +76,7 @@ mod tests {
             // Another program prints it.
             ("trail", "fuel --help", "fuel --help"),
             ("claude", "mcp --help", "mcp --help"),
+            ("grok", "usage --help", "usage --help"),
             // Nobody asks here.
             ("harness", "import", "import"),
             (

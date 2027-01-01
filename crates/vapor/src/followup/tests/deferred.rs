@@ -641,6 +641,7 @@ fn native_transcripts_recover_work_without_turning_a_message_into_a_request() {
             let time = format!("2026-12-13T01:00:0{n}Z");
             let id = format!("t{n}");
             let rows = match provider {
+                ProviderKind::Grok => unreachable!("only clients with line-oriented transcripts"),
                 ProviderKind::Antigravity => vec![
                     json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":n*2,"created_at":time,"content":format!("<USER_REQUEST>\n{request}\n</USER_REQUEST>")}),
                     json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":n*2+1,"created_at":time,"content":answer}),
@@ -660,6 +661,7 @@ fn native_transcripts_recover_work_without_turning_a_message_into_a_request() {
                 log.push('\n');
             }
             match provider {
+                ProviderKind::Grok => unreachable!("only clients with line-oriented transcripts"),
                 ProviderKind::Antigravity => antigravity_completed_turn(&log, Some(&log)),
                 ProviderKind::Claude => claude_completed_turn(&log),
                 ProviderKind::Codex => codex_completed_turn(&log),

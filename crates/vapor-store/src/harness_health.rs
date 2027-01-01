@@ -13,18 +13,9 @@ pub const HEALTH_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Upper bound on rows returned by a single query so snapshot assembly stays fast.
 pub const MAX_HEALTH_EVENTS_PER_QUERY: usize = 50_000;
 
-fn parse_provider(raw: &str) -> Option<ProviderKind> {
-    match raw {
-        "claude" => Some(ProviderKind::Claude),
-        "codex" => Some(ProviderKind::Codex),
-        "antigravity" => Some(ProviderKind::Antigravity),
-        _ => None,
-    }
-}
-
 fn row_to_event(row: &SqlRow) -> Option<HarnessHealthEvent> {
     let account_id = AccountId(row.get_string(0));
-    let provider = parse_provider(&row.get_string(1))?;
+    let provider = ProviderKind::parse_str(&row.get_string(1))?;
     let recorded_at_secs = row.get_u64(2);
     let kind = HarnessHealthEventKind::parse_str(&row.get_string(3))?;
     let value = row.get_i64(4);
@@ -125,6 +116,27 @@ impl VaporStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [usage.actions]
+    #[test]
+    fn health_history_keeps_every_subscription() {
+        let store = VaporStore::open_in_memory("test-host").unwrap();
+        for provider in ProviderKind::ALL {
+            let account = AccountId(format!("{}:work", provider.as_str()));
+            let event = HarnessHealthEvent {
+                account_id: account.clone(),
+                provider,
+                recorded_at_secs: 10,
+                kind: HarnessHealthEventKind::Attempt,
+                value: 1,
+            };
+            store.record_harness_health_event_at(&event, 10).unwrap();
+            assert_eq!(
+                store.load_harness_health_events_for(&account, 0).unwrap(),
+                [event]
+            );
+        }
+    }
 
     #[test]
     fn records_loads_and_prunes_harness_health_events() {

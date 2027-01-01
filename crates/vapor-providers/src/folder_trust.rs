@@ -119,7 +119,7 @@ pub fn trusted(
         let said = match provider {
             ProviderKind::Claude => claude_said(login.as_deref(), home),
             ProviderKind::Codex => codex_said(login.as_deref(), home)?,
-            ProviderKind::Antigravity => Said::new(),
+            ProviderKind::Antigravity | ProviderKind::Grok => Said::new(),
         };
         let mut places = own.iter().chain(roots);
         if places.any(|place| said.get(&normalize_folder(place)) == Some(&false)) {

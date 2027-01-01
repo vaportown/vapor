@@ -131,7 +131,8 @@ It uses a private terminal and a stand-in for Codex.
 On a disposable test machine, run `python3 -IB scripts/test-agy-questions.py target/debug` with `agy` on the path.
 For OpenCode, run `python3 -IB scripts/opencode-protocol.py /path/to/opencode` with the pinned binary.
 Both use local services in place of models. Check the form in `crates/vapor/tests/golden/opencode-question.json` when the pin changes.
-The [Clients workflow](.github/workflows/clients.yml) checks the latest Claude Code, Codex, and Antigravity dialogs, including the prompt after a page change.
+The [Clients workflow](.github/workflows/clients.yml) checks the latest Claude Code, Codex, and Antigravity dialogs, including page changes and a draft recalled from history.
+Grok Build uses `vapor ask`. The Home tests exercise those questions alongside the other clients. Run `cargo test --locked -p vapor-vt --test quoted_screens` to check that quoted questions stay inactive beside Grok's permission menu.
 
 ## Where changes belong
 

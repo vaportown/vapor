@@ -990,8 +990,12 @@ pub(crate) fn compact_text(need: &Need) -> &str {
     let text = need.text.trim_start();
     let prompt = match need.client {
         Some(Client::Codex) => vapor_vt::question::codex_prompt(text),
-        Some(Client::Claude | Client::Antigravity) if vapor_proto::below::is_part_of_form(need) => {
-            text.split_once('\n').map_or(text, |(_, body)| body)
+        Some(Client::Claude | Client::Antigravity) => {
+            if vapor_proto::below::is_part_of_form(need) {
+                text.split_once('\n').map_or(text, |(_, body)| body)
+            } else {
+                text
+            }
         }
         // OpenCode puts the short field name, even an empty one, on a
         // row of its own. The review has a blank line before the answers.
@@ -999,7 +1003,7 @@ pub(crate) fn compact_text(need: &Need) -> &str {
             Some((_, body)) if !body.starts_with('\n') => body,
             _ => text,
         },
-        _ => text,
+        Some(Client::Grok) | None => text,
     };
     // Descriptions and staged answers belong only in the open form.
     let prompt = prompt.trim_start();
@@ -1448,15 +1452,19 @@ impl Queue {
         let mut resume = draft(need).is_some();
         // Keep Other as the way back into the editor. A second tap on
         // that same button must never submit the draft.
-        if !self.below
-            && matches!(need.reply, Reply::One { .. })
+        if matches!(need.reply, Reply::One { .. } | Reply::Several { .. })
             && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
             && let Some(field) = self.written.get(&version(need))
         {
-            // Keep Other selected even if dictation retracts its last
-            // words between drawing the choices and pressing Enter.
+            // Both Home and Ctrl+Q return to Other, even if the last
+            // word was erased. Only Home adds a separate Send button
+            // for a single choice. Checkboxes already have one.
             resume = true;
-            if !self.hears(need) && !field.text().trim().is_empty() {
+            if !self.below
+                && matches!(need.reply, Reply::One { .. })
+                && !self.hears(need)
+                && !field.text().trim().is_empty()
+            {
                 shown.choices.insert(i + 1, Choice::Send);
             }
         }

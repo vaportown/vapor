@@ -209,7 +209,7 @@ fn text(e: rusqlite::Error) -> String {
 impl SqliteConn {
     /// Whether the database's path still leads to the file that this connection has open. On
     /// Unix a connection goes on with a file that was replaced.
-    pub(crate) fn file_current(&self) -> Result<bool, String> {
+    pub fn file_current(&self) -> Result<bool, String> {
         vapor_os::sqlite_files_current(&self.0, &[c"main"]).map_err(text)
     }
 
@@ -233,6 +233,27 @@ impl SqliteConn {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(text)?;
         conn.execute_batch("PRAGMA query_only=ON;").map_err(text)?;
+        Ok(Self(conn))
+    }
+
+    /// Read a client's snapshot without waiting on its writer or following
+    /// redirects. The caller supplies an absolute path with a resolved login
+    /// root and checks `file_current` before returning any of the data.
+    pub fn open_client_snapshot(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err("Choose a regular file in the login folder.".into());
+        }
+        sqlite_init();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(text)?;
+        conn.busy_timeout(Duration::ZERO).map_err(text)?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN")
+            .map_err(text)?;
         Ok(Self(conn))
     }
 

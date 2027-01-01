@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
     (home / "collapsed").write_text(
         "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n• Queued follow-up inputs\r\n"
-        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
+        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n"
         "  GPT-6.3-Astra persistent · ~")
     (home / "announced").write_text(
         "\x1b[2J\x1b[H  Your 2026 Codex Recap\r\n› Watch now\r\n  Don’t ask again for 2026\r\n"
@@ -177,7 +177,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         "› Start a new build\r\n\r\n\r\n? Which name?\r\n\r\n  Give it a short name.\r\n\r\n"
         "• Working (11s • esc to interrupt)\r\n\r\n"
         "• Queued follow-up inputs\r\n  ? 1 question · 19s\r\n    ⇧← to answer\r\n\r\n"
-        "› Ask Codex to do anything\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
+        "› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
         "  ← for agents    Persistent (11s) | ⚠ 1 · f2")
     (home / "fragment").write_text("\x1b[2J\x1b[H  Which device should show the first")
     prompt = queued + "  Which device should show the first frame?\r\n\r\n"

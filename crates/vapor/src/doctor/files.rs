@@ -30,6 +30,7 @@ fn instructions(client: ProviderKind) -> &'static [&'static str] {
         ProviderKind::Claude => &["CLAUDE.md"],
         ProviderKind::Codex => &[OVERRIDE, "AGENTS.md"],
         ProviderKind::Antigravity => &[],
+        ProviderKind::Grok => &["AGENTS.md"],
     }
 }
 

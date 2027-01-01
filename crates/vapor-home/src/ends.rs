@@ -71,7 +71,7 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     let mut words = Vec::new();
     if cx.pictures {
         words.push(crate::tiles::client_mark(client).or(20, ""));
-    } else if !cx.narrow() {
+    } else if !cx.narrow() && picker::without_client(client, family.name()).is_none() {
         let same = matches!(usual.target, Target::Model(f) if f.client() == client);
         let name = Token::new(tone(same), client.name());
         words.push(match client {

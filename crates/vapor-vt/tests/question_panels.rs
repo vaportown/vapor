@@ -201,6 +201,49 @@ fn collapsed(announcement: &str, count: &str) -> String {
     )
 }
 
+// [queue.unsure] History can fill the editor without any typing, even
+// with the exact words Codex shows on an empty line.
+#[test]
+fn the_queue_shortcut_needs_an_empty_live_prompt() {
+    let frame = collapsed("? Which build?", "1 question").replace('\n', "\r\n");
+    let mut screen = VtScreen::new(30, 80, 0);
+    let row = frame
+        .lines()
+        .position(|s| s.starts_with("› unsent"))
+        .unwrap()
+        + 1;
+    let mut read = |draft: &str, col| {
+        let text = frame.replace("unsent draft", draft);
+        let draw = format!("\x1b[2J\x1b[H{text}\x1b[{row};{col}H");
+        screen.feed(draw.as_bytes());
+        let panel = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert_eq!(panel.original, "Which build?");
+        panel.control
+    };
+    for hint in [
+        "Ask Codex to do anything",
+        "Type a message or /command",
+        "Ask a follow-up question",
+    ] {
+        let empty = format!("\x1b[2m{hint}\x1b[22m");
+        assert!(read(&empty, 3) == Control::Reveal);
+        assert!(read(hint, 3 + hint.len()) == Control::QueuedDraft);
+        assert!(read(hint, 3) == Control::QueuedDraft);
+        assert!(read(&format!("{empty}\r\n  private"), 3) == Control::QueuedDraft);
+        assert!(
+            read(&format!("\x1b[2m{}\x1b[22m{}", &hint[..3], &hint[3..]), 3)
+                == Control::QueuedDraft
+        );
+    }
+    assert!(read("", 3) == Control::Reveal);
+    assert!(read(" ", 4) == Control::QueuedDraft);
+}
+
 // [queue.first] [queue.unsure] A collapsed queue can name the question
 // without knowing which pane would receive a shortcut.
 #[test]
@@ -644,7 +687,7 @@ proptest::proptest! {
             ProviderKind::Codex, &screen, &screen.visible_lines()
         ).unwrap();
         proptest::prop_assert_eq!(panel.original, format!("Which version of {word}?"));
-        proptest::prop_assert!(panel.control == Control::Reveal);
+        proptest::prop_assert!(panel.control == Control::QueuedDraft);
     }
 
     #[test]

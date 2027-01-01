@@ -1325,6 +1325,21 @@ pub(crate) enum QueuedQuestion {
     Working,
 }
 
+/// [queue.unsure] Up can recall a whole draft without a single typed
+/// letter. Even a copy of the hint comes back in ordinary ink.
+pub(crate) fn queue_editor_empty(lines: &[String], screen: &crate::VtScreen) -> bool {
+    let Some(input) = editor(lines) else {
+        return false;
+    };
+    if !input.empty || input.row >= screen.rows() {
+        return false;
+    }
+    if lines[input.row].trim_end_matches(' ').ends_with(PROMPTS) {
+        return screen.cursor() == (input.row, 2);
+    }
+    screen.dim_from(input.row, 2)
+}
+
 /// The count and the rows just before the queue, outside the editor.
 pub(crate) fn queued_input(lines: &[String]) -> Option<(u32, &[String])> {
     let Queue { count, heading, .. } = queue(lines)?;

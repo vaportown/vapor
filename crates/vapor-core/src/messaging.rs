@@ -132,7 +132,7 @@ pub fn mode_in_session(
             MessageDeliveryMode::UrgentInterrupt
         }
         (MessageDeliveryMode::BtwSideChat, client)
-            if !supports_btw || client == Some(ProviderKind::Claude) =>
+            if !supports_btw || client.is_some_and(|client| !client.supports_btw()) =>
         {
             MessageDeliveryMode::MainTurn
         }
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_never_gets_a_side_question() {
+    fn clients_with_a_blocking_panel_never_get_a_side_question() {
         use MessageDeliveryMode::{BtwSideChat, MainTurn, UrgentInterrupt};
         use ProviderKind::{Antigravity, Claude, Codex};
         for (id, client, supports_btw, reached) in [
@@ -295,6 +295,8 @@ mod tests {
             ("shepherd/a/review/1", Some(Codex), true, BtwSideChat),
             ("msg/a", Some(Antigravity), true, BtwSideChat),
             ("msg/a", Some(Antigravity), false, MainTurn),
+            ("msg/a", Some(ProviderKind::Grok), true, MainTurn),
+            ("msg/a", Some(ProviderKind::Grok), false, MainTurn),
             ("msg/a", None, true, BtwSideChat),
             ("msg/a", None, false, MainTurn),
         ] {
@@ -308,7 +310,7 @@ mod tests {
                 assert_eq!(mode_in_session(id, mode, client, supports_btw), mode);
             }
         }
-        for client in [Claude, Codex, Antigravity] {
+        for client in ProviderKind::ALL {
             assert_eq!(
                 mode_in_session("msg/a", BtwSideChat, Some(client), true) == BtwSideChat,
                 client.supports_btw(),

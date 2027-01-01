@@ -1040,6 +1040,7 @@ fn check_private_echo(provider: ProviderKind) {
     let long = long_text();
     let count = long.chars().count();
     let (idle, placeholder, mark, folded) = match provider {
+        ProviderKind::Grok => unreachable!("only clients with a folded paste label"),
         ProviderKind::Codex => (
             CODEX_IDLE,
             "› Ask Codex to do anything",
@@ -2087,12 +2088,14 @@ fn a_blank_client_after_the_handoff_deadline_says_whether_vapor_pressed_enter() 
         (Codex, 164, true, true),
         (Claude, 80, true, true),
         (Antigravity, 80, true, false),
+        (ProviderKind::Grok, 80, true, false),
     ] {
         let small = format!(
             "\x1b[?1049h{}",
             match provider {
                 Claude => vapor_vt::samples::CLAUDE_IDLE,
                 Codex => vapor_vt::samples::CODEX_IDLE,
+                ProviderKind::Grok => vapor_vt::samples::GROK_IDLE,
                 Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE,
             }
         );
@@ -2175,6 +2178,9 @@ fn a_blank_client_after_the_handoff_deadline_says_whether_vapor_pressed_enter() 
                 vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft")
             }
             Claude => vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ My own draft"),
+            ProviderKind::Grok => vapor_vt::samples::GROK_IDLE
+                .replace("❯             ", "❯ My own draft")
+                .replace("Shift+Tab:mode", "Enter:send"),
             Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE.replace(">", "> My own draft"),
         };
         pty.draw(draft.as_bytes());
@@ -3415,10 +3421,12 @@ fn a_question_preview_tracks_the_client_and_its_active_pane() {
         questions.observe(&link, &mut pty, &view, router.selection());
         link.shown().0
     };
-    let queue = "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo";
+    let queue = "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo";
     let split = |s: &str| {
         let other = format!("{}› My draft\n\n  GPT-6 high · ~", "\n".repeat(8));
-        s.lines()
+        s.replace("\x1b[2m", "")
+            .replace("\x1b[22m", "")
+            .lines()
             .zip(other.lines())
             .map(|(l, r)| format!("{l:76}│{r}"))
             .collect::<Vec<_>>()
@@ -3461,45 +3469,65 @@ fn a_question_preview_tracks_the_client_and_its_active_pane() {
 fn a_draft_keeps_the_queued_title_without_offering_the_blocked_shortcut() {
     use crate::client::question::Link;
     use vapor_notify::question::{Answer, Input, Value};
-    let (mut pty, _tx, written, _) = idle_handoff_client();
-    pty.provider = ProviderKind::Codex;
-    let router = InputRouter::new(Arc::clone(&pty.writer));
-    let link = Link::default();
-    let mut questions = question::Questions::default();
-    let mut draw = |above: &str, draft: &str| {
-        let frame = format!(
-            "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
+    for (keys, draft) in [
+        ("private", "private"),
+        ("\x1b[A", "recalled"),
+        ("\x1b[A", "Ask Codex to do anything"),
+        ("\x1b[A\x01", "Ask Codex to do anything"),
+        ("", "already here"),
+        ("", "\x1b[2mAsk Codex to do anything\x1b[22m\n  second line"),
+    ] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let link = Link::default();
+        let mut questions = question::Questions::default();
+        let mut draw = |above: &str, draft: &str| {
+            let frame = format!(
+                "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
              • Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n\
              › {draft}\n\n  GPT-6.3 Astra persistent · ~/demo"
-        );
-        pty.draw(frame.replace('\n', "\r\n").as_bytes());
-        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
-        let view = ScreenView::read(&pty);
-        for _ in 0..2 {
-            questions.observe(&link, &mut pty, &view, router.selection());
+            );
+            pty.draw(frame.replace('\n', "\r\n").as_bytes());
+            pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+            let view = ScreenView::read(&pty);
+            for _ in 0..2 {
+                questions.observe(&link, &mut pty, &view, router.selection());
+            }
+            link.shown().0.unwrap()
+        };
+        let (title, empty) = ("? Which build?", "\x1b[2mAsk Codex to do anything\x1b[22m");
+        let first = draw(title, empty);
+        assert!(first.input == Input::Reveal);
+        if !keys.is_empty() {
+            router.forward(keys.as_bytes());
         }
-        link.shown().0.unwrap()
-    };
-    let (title, empty) = ("? Which build?", "Ask Codex to do anything");
-    let first = draw(title, empty);
-    assert!(first.input == Input::Reveal);
-    router.forward(b"private");
-    let held = draw(title, "private");
-    assert_eq!(held.original, "Which build?");
-    assert!(held.input == Input::InPane);
-    for id in [first.id, held.id] {
-        link.receive(Answer {
-            id,
-            value: Value::Reveal,
-            issued_ms: continuous_millis().unwrap(),
-        });
-        assert!(draw("• Ran tests", "private") == held);
+        let held = draw(
+            if keys.is_empty() {
+                "• Ran tests"
+            } else {
+                title
+            },
+            draft,
+        );
+        assert_eq!(held.original, "Which build?");
+        assert!(held.input == Input::InPane, "{draft:?}");
+        assert_ne!(held.id, first.id);
+        assert!(!held.accepts(&Value::Reveal));
+        for id in [first.id, held.id] {
+            link.receive(Answer {
+                id,
+                value: Value::Reveal,
+                issued_ms: continuous_millis().unwrap(),
+            });
+            assert!(draw("• Ran tests", draft) == held);
+        }
+        router.forward(b"\x15");
+        let back = draw(title, empty);
+        assert!(back.input == Input::Reveal);
+        assert!(back.id > held.id);
+        assert_eq!(written.text(), format!("{keys}\x15"));
     }
-    router.forward(b"\x15");
-    let back = draw(title, empty);
-    assert!(back.input == Input::Reveal);
-    assert!(back.id > held.id);
-    assert_eq!(written.text(), "private\x15");
 }
 
 // [queue.first] [queue.changed] Work can scroll the announcement away
@@ -3518,7 +3546,7 @@ fn a_queued_title_survives_progress_but_not_a_replacement() {
         let screen = format!(
             "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
              • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n\
-             › Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo"
+             › \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo"
         );
         pty.draw(screen.replace('\n', "\r\n").as_bytes());
         pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();

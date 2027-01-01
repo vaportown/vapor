@@ -128,6 +128,7 @@ impl Follower {
         let note: fn(&mut Running, &str) = match login.provider {
             ProviderKind::Claude => Running::note,
             ProviderKind::Codex => codex_running::note,
+            ProviderKind::Grok => return None,
             ProviderKind::Antigravity => agy_running::note,
         };
         let path = manager_turn::transcript(login, home, cwd, &self.id)?;
@@ -742,8 +743,9 @@ fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
         let words = if joined.is_some() { 1 } else { 2 };
         let value = joined.or_else(|| args.get(i + 1).map(String::as_str));
         let is_model = match (kind, name) {
-            (_, "--model") | (ProviderKind::Codex, "-m") => true,
-            (ProviderKind::Claude | ProviderKind::Antigravity, "--effort") => false,
+            (_, "--model") | (ProviderKind::Codex | ProviderKind::Grok, "-m") => true,
+            (ProviderKind::Claude | ProviderKind::Antigravity, "--effort")
+            | (ProviderKind::Grok, "--effort" | "--reasoning-effort") => false,
             (ProviderKind::Codex, "-c" | "--config")
                 if value.is_some_and(|v| v.starts_with("model_reasoning_effort=")) =>
             {
@@ -760,6 +762,26 @@ fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
 mod tests {
     use super::*;
     use vapor_proto::home::Family;
+
+    #[test]
+    fn grok_effort_survives_a_move_and_prompt_words_cannot_override_it() {
+        let kind = ProviderKind::Grok;
+        let args = [
+            "-m",
+            "grok-5-beta",
+            "--reasoning-effort=high",
+            "--",
+            "--effort",
+            "low",
+        ]
+        .map(str::to_owned);
+        let start = Kept::typed(kind, &args);
+        assert_eq!(start.effort(), Some("high"));
+        assert_eq!(start.model(), Some("grok-5-beta"));
+        let mut next = ["--effort", "medium"].map(str::to_owned).to_vec();
+        start.apply(kind, &mut next);
+        assert_eq!(next, ["--model", "grok-5-beta", "--effort", "high"]);
+    }
 
     fn kept(model: &str, effort: &str) -> Kept {
         Kept {

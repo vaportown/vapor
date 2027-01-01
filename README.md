@@ -1,6 +1,6 @@
 # Vapor
 
-Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor opens each agent in its own [Rex](https://www.superlogical.com/rex) pane and shows which ones need an answer. Use a subscription login, [an API key or cloud account](#use-an-api-or-cloud-account), or both.
+Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. A [source build](#build-from-source) also runs [Grok 5 Beta in Grok Build](docs/logins.md#use-grok-5-beta). Vapor opens each agent in its own [Rex](https://www.superlogical.com/rex) pane and shows which ones need an answer. Use a subscription login, [an API key or cloud account](#use-an-api-or-cloud-account), or both.
 
 [Install Vapor](#install) with one coding client. See the [Vapor documentation](https://vapor.town/docs) for each tool. [Try a first session](#start-a-session) or [build from source](#build-from-source).
 
@@ -51,7 +51,7 @@ For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenR
 
 ## Choose a model for each client
 
-With all three subscriptions available, Home starts with Astra in Codex. Run `vapor`, press F4, then press N for **New sessions**. Choose your subscription order under **Home starts with**. The default is Codex, Claude Code, then Antigravity. Pick a model for each client or [set the same defaults in one file](docs/settings.md#use-a-file-instead).
+With a Codex subscription available, Home starts with Astra in Codex. Run `vapor`, press F4, then press N for **New sessions**. Choose your subscription order under **Home starts with**. The source build tries Codex, Claude Code, Antigravity, and Grok Build in that order. Pick a model for each client or [set the same defaults in one file](docs/settings.md#use-a-file-instead).
 
 Check what a new session would use in the current folder without sending a prompt.
 
@@ -162,7 +162,7 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 For a subscription session, your login pays for Claude Code even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
-Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
+Use `vapor codex` for Codex or `vapor agy` for Antigravity. With a matching CLI and service built from source, [check your login for Grok 5 Beta](docs/logins.md#use-grok-5-beta) before running `vapor grok`. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
 
 ### Logins and setup without the screen
 
@@ -170,7 +170,7 @@ A login is one subscription set up on this machine. Commands call it a harness. 
 
 Switching Codex logins can change which `AGENTS.md` a session reads. Run `vapor doctor` to see what differs. [Keep a work login separate](docs/logins.md#keep-a-work-login-separate) to stop sessions moving to or from it.
 
-Share a preference once across Claude Code, Codex, and Antigravity. The source build lets you [preview what a login can read](docs/logins.md#share-a-preference-across-clients) with `vapor guidance --for LOGIN`. New logins of a selected client receive matching preferences automatically. **Keep separate** turns off future reads.
+Share a preference across subscription clients. The source build lets you [preview what a login can read](docs/logins.md#share-a-preference-across-clients) with `vapor guidance --for LOGIN`. New logins of a selected client receive matching preferences automatically. **Keep separate** turns off future reads.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
@@ -224,7 +224,7 @@ Open a session to see its fuel use below the latest exchange or in **Activity**.
 
 Vapor never switches to a saved [connection](docs/connections.md) at a limit. If the API or cloud service refuses a request, you decide whether to retry.
 
-[Paid fallback through OpenCode](docs/opencode.md#continue-in-opencode-at-a-subscription-limit) starts off. If you enable it and all three subscriptions are full, Home asks before spending. An interrupted personal session can continue automatically with Mistral 5 Flash. Vapor counts the OpenRouter charges toward your weekly limit on this computer.
+[Paid fallback through OpenCode](docs/opencode.md#continue-in-opencode-at-a-subscription-limit) starts off. If you enable it, Home asks before spending once Codex, Claude Code, Antigravity, and any Grok logins are full. An interrupted personal session can continue automatically with Mistral 5 Flash. Vapor counts the OpenRouter charges toward your weekly limit on this computer.
 
 At a subscription limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
 

@@ -278,6 +278,9 @@ pub enum Control {
     Preview,
     Recover(Recovery),
     Reveal,
+    /// The main prompt would receive the shortcut. Keep the queue
+    /// visible until the person clears the editor.
+    QueuedDraft,
     Text,
     /// Options are hidden above or below the pointer. Only the visible
     /// selection may be sent. Each scroll requires another observation.
@@ -791,6 +794,7 @@ fn read_panel(
         ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
         ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
         ProviderKind::Antigravity => crate::antigravity_screen::question_panel(lines),
+        ProviderKind::Grok => None,
     }
 }
 
@@ -1475,7 +1479,10 @@ pub fn read_live_question(
     screen: &crate::VtScreen,
     lines: &[String],
 ) -> Option<Question> {
-    let panel = read_inner(provider, lines, Some(screen))?;
+    let mut panel = read_inner(provider, lines, Some(screen))?;
+    if panel.control == Control::Reveal && !codex_screen::queue_editor_empty(lines, screen) {
+        panel.control = Control::QueuedDraft;
+    }
     if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
         let row = lines
             .iter()

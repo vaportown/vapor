@@ -4,7 +4,7 @@ An agent can ask you something with `vapor ask` and wait for your answer. You ca
 
 ## Answer in the session that asks
 
-Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. OpenCode can show Vapor questions below its client in Rex.
+Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. The source build also supports [Grok Build](logins.md#use-grok-5-beta). OpenCode can show Vapor questions below its client in Rex.
 
 ```text
 ── ? Question ──────────────────────────────────────── Expand · Ctrl+Q answer ──
@@ -15,6 +15,8 @@ Vapor puts the question below the client in the pane that asked it. This works w
 1. Press Ctrl+Q to turn to the question. Until then, you can keep typing in the client.
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
+
+If you leave a draft under **Other…** with Ctrl+Q, press Ctrl+Q again to return to the question. **Other…** stays selected. Press Enter to resume writing, then Enter to send. You can still use the arrow keys to choose a named answer.
 
 You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. The row shows the first words of the question and any time left. Press Ctrl+Q to reopen it. When no question waits, Ctrl+Q goes to the client again.
 

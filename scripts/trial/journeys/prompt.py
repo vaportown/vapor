@@ -4,6 +4,7 @@
 """The prompt and what it starts: the list of models, names, earlier prompts, selected text, a login without room, two Enters, and a restart
 of the screen."""
 import sys
+import time
 
 from home import choice, comes, until
 from journeys import journey
@@ -42,6 +43,62 @@ def models(home):
         me.sees(f"❯ Write a {client} note")
     me.key("down", "down", "down")
     me.sees("Describe the work")
+
+
+@journey("prompt.models", "prompt.start", "usage.actions", "queue.first", "queue.answer-once", limit=120, new=True)
+def grok(home):
+    """Start Grok 5 Beta once at high effort, then check what happens if billing changes before the next launch."""
+    home.login("codex")
+    home.login("grok")
+    home.approvals("off")
+    home.begin()
+    home.wait_for_logins(2)
+    me = home.screen()
+    me.sees("· Astra")
+    home.check(any("grok" in line.lower() and "(Pro)" in line for line in home.vapor("harness", "ls").splitlines()),
+               "Grok Build's plan was missing from the login list")
+    prompt = "Check the build"
+    home.plan(**{prompt: [["ask", "Which target?", ["Mac", "Linux"]], ["say", "Build finished."]]})
+    me.type(prompt)
+    me.key("tab")
+    me.sees("Grok 5 Beta", "EFFORT")
+    home.check("Grok 5 Beta 5" not in me.text(), "the model picker repeated Grok's version")
+    me.tap("5 Beta")
+    me.tap("high")
+    me.key("enter")
+    for width in (40, 60, 80):
+        me.size(width, 32)
+        me.sees(prompt, "Grok 5 Beta", "high")
+        me.picture("grok")
+    home.check(not home.calls("prompt"), "resizing sent the draft")
+    me.key("enter")
+    me.sees("Started Grok 5 Beta", "· Astra", "↵ open")
+    me.key("enter")  # Open the pane of the session that started.
+    home.front("Grok 5 Beta received", prompt, picture="grok-start")
+    started, = home.calls("prompt")
+    home.check(started["client"] == "grok" and started["prompt"] == prompt and choice(started["args"]) == ("grok-5-beta", "high"),
+               "Grok Build missed the prompt, model, or effort")
+    home.front("Which target?", "Mac", "Linux", "Ctrl+Q answer", picture="grok-question")
+    home.app.key("q", "ctrl")
+    home.front("Esc back")
+    home.app.key("right")
+    home.front("↵ send")
+    time.sleep(0.5)  # Questions wait for a reading interval before taking an answer.
+    home.app.key("enter")
+    text = home.front("Build finished.", picture="grok-answered")
+    answer, = home.calls("program ended")
+    home.check("Linux" in answer["text"] and "Ctrl+Q" not in text, "the answer didn't reach the Grok session")
+    home.meter("grok", extra="unlimited")
+    denied = home.run("vapor", "grok", "--here", "--", "Do not send")
+    home.check(denied.returncode != 0 and "pay-as-you-go" in denied.stderr, "Grok launched after billing changed")
+    home.check(len(home.calls("prompt")) == 1, "a second prompt reached a client")
+    home.meter("grok", extra="disabled")
+    prompt = "Check the label"
+    home.vapor("dispatch", "--choice", "grok", "--json", "--prompt-stdin", text=prompt)
+    until(lambda: len(home.calls("prompt")) >= 2, "the dispatch didn't reach a client", 30)
+    _, dispatched = home.calls("prompt")
+    home.check(dispatched["client"] == "grok" and dispatched["prompt"] == prompt and choice(dispatched["args"])[0] == "grok-5-beta",
+               "the model choice went to the wrong session")
 
 
 @journey("screen.select", "prompt.models", limit=100, new=True)
@@ -190,8 +247,8 @@ def start_with_astra(home):
     me.sees("· Astra")
     me.key("f4", "n")
     me.tap("Home starts with")
-    me.sees("Default subscription order", "Other orders")
-    me.tap("Claude → Codex → Antigravity")
+    me.sees("Default subscription order", "Move a client to the front")
+    me.tap("Claude → Codex → Antigravity → Grok")
     me.sees("Subscription order saved")
     me.key("esc", "esc")
     me.sees("· Opus")
@@ -205,10 +262,10 @@ def start_with_astra(home):
     me.key("esc", "f4")
     me.sees("New sessions")
     me.key("n")
-    me.sees("Home starts with", "Claude → Codex → Antigravity")
+    me.sees("Home starts with", "Claude → Codex → Antigravity → Grok")
     me.tap("Home starts with", row=-1)
     me.sees("HOME STARTS WITH", "( ) Codex")
-    me.tap("Codex → Claude → Antigravity")
+    me.tap("Codex → Claude → Antigravity → Grok")
     me.sees("Subscription order saved")
     me.picture("changed")
     me.key("esc", "esc")

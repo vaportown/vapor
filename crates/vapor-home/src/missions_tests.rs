@@ -283,12 +283,14 @@ fn mission_previews_name_the_question_for_every_client() {
     mission.state = MissionState::NeedsYou;
     let mut need = crate::sample::busy().needs.remove(1);
     need.mission = Some(mission.id.clone());
-    need.seen = "question-1".into();
     home.needs = vec![need];
     for client in Client::ALL {
-        let heading = crate::sample::form_heading(client);
-        home.needs[0].client = Some(client);
-        home.needs[0].text = format!("{heading}\nPublish the package?\n\nBuild details.");
+        let heading = crate::sample::set_question(
+            &mut home.needs[0],
+            client,
+            "Publish the package?",
+            Some("Build details."),
+        );
         let m = &home.missions[3];
         for width in [40, 60, 80] {
             let pane = Cx {
@@ -303,7 +305,9 @@ fn mission_previews_name_the_question_for_every_client() {
                     preview.contains("Publish the package?"),
                     "{client:?} {preview}"
                 );
-                assert!(!preview.contains(heading), "{client:?} {preview}");
+                if let Some(heading) = heading {
+                    assert!(!preview.contains(heading), "{client:?} {preview}");
+                }
                 assert!(!preview.contains("Build details."), "{client:?} {preview}");
             }
         }

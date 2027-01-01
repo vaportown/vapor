@@ -11,6 +11,8 @@ USAGE:
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
+  vapor grok [--here] [--session <session-id>] [--no-primer] [--effort <low|medium|high|max>]
+        [--resume <uuid>] [--] [prompt]
       Start a subscription session in this Rex pane or, from another local
       terminal, in a new Rex tab in the same folder. Use --here to stay here or
       to work over SSH. Commands such as `vapor claude -p` run where you type them.
@@ -19,6 +21,8 @@ USAGE:
       the session waits for its own login. With switching on, Vapor can copy a
       Claude conversation to the new login. If you type while Claude asks about
       the copy, Vapor leaves the answer to you.
+      Grok 5 Beta needs Grok Build 2, access to grok-5-beta, and pay-as-you-go
+      turned off. Answer Grok permission requests in its terminal.
       With --approvals auto, the client, a fixed rule, or a model can approve
       a request once. With --approvals review, you decide with the judge's
       advice. With --approvals off, you decide alone. Both review and off
@@ -85,7 +89,7 @@ USAGE:
   vapor opencode models [query] [--all] [--no-zdr] [--max-price <USD|off>] [--min-bench <0-100>] [--open-weight]
       List suggestions or search OpenRouter. A full model ID skips the default search filters.
   vapor opencode usage | credits | budget <USD|off> | resolve   Manage credits and weekly spending
-  vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy|grok>] <prompt...>
   vapor dispatch --choice <choice> [--ultra] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] (--prompt-stdin | -- <prompt...>)
   vapor dispatch --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
       Start a session on this computer. Use the first form inside an agent session.
@@ -125,7 +129,7 @@ USAGE:
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor grid [ARGS...]                    Queue commands with Vapor Grid (separate install)
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
-  vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
+  vapor trail advise --provider <codex|claude|agy|grok> --fuel <amount> [--model ID]
   vapor sessions                          List sessions
   vapor sessions input --help             Read a conversation, reply, or check delivery
   vapor sessions approve --help           Read or change automatic approvals for one session
@@ -140,13 +144,13 @@ USAGE:
       For an outside Claude conversation, Vapor checks local Claude profiles
       and ~/.claude, then opens the newest copy in its last recorded folder.
   vapor harness ls
-  vapor harness add [--id <id>] --provider <claude|codex|agy> [--label <label>] [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
+  vapor harness add [--id <id>] --provider <claude|codex|agy|grok> [--label <label>] [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
       Give an email or a label. Without --id, Vapor uses the email address
       in --email or --label to make the ID. If the login already exists,
       --label changes its label.
   vapor harness import
   vapor harness status
-  vapor harness health [--provider <claude|codex|agy>] [--json]
+  vapor harness health [--provider <claude|codex|agy|grok>] [--json]
       Compare recent errors, response times, and seven days of fuel use by login.
   vapor harness resets [--harness <harness-id>] [--since <days>] [--json]
       List resets and limits by login, including early resets and average use
@@ -159,8 +163,9 @@ USAGE:
       Vapor handles usage limits automatically.
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
-  vapor harness login <claude|codex|antigravity|harness-id> [--private] [--default]
+  vapor harness login <claude|codex|antigravity|grok|harness-id> [--private] [--default]
       Add a login, or sign in to one again. Run in your own terminal.
+      For Grok Build, use vapor harness login grok for each subscription.
       With Antigravity 1.6.7, --private keeps both logins ready. Antigravity
       stores the new sign-in in a folder only your user can open.
       Add --default to try it first for new Antigravity sessions. To choose

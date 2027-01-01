@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Provider adapters for Claude Code, Codex, and Antigravity (`agy`).
+//! Provider adapters for subscription clients.
 
 pub mod agy_login;
 pub mod agy_profile;
@@ -30,8 +30,14 @@ pub mod conversation;
 pub mod defaults;
 pub mod digest;
 pub mod folder_trust;
+pub mod grok;
 pub mod host_identity;
 pub mod import;
+mod installation;
+pub use installation::{
+    Installation, SessionProgram, inherited_profile, installation, installed_program, program,
+    service_path,
+};
 pub mod interrupted;
 pub mod judge;
 pub mod links;
@@ -59,6 +65,7 @@ pub mod used;
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
+pub use grok::GrokAdapter;
 pub use import::discover_local_accounts;
 pub use questions::available as question_is_public;
 
@@ -95,5 +102,6 @@ pub fn adapter_for(kind: ProviderKind) -> Box<dyn ProviderAdapter> {
         ProviderKind::Claude => Box::new(ClaudeAdapter::new()),
         ProviderKind::Codex => Box::new(CodexAdapter::new()),
         ProviderKind::Antigravity => Box::new(AntigravityAdapter::new()),
+        ProviderKind::Grok => Box::new(GrokAdapter),
     }
 }

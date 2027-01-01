@@ -18,12 +18,15 @@ pub enum ModelFamily {
     Terra,
     Hydrogen,
     Helium,
+    Grok,
 }
+
+pub const GROK_5_BETA: &str = "grok-5-beta";
 
 impl ModelFamily {
     pub fn tier(self) -> ModelTier {
         match self {
-            Self::Fable | Self::Astra | Self::Carbon => ModelTier::Frontier,
+            Self::Fable | Self::Astra | Self::Carbon | Self::Grok => ModelTier::Frontier,
             Self::Sonnet | Self::Terra | Self::Hydrogen | Self::Helium => ModelTier::Hydrogen,
             _ => ModelTier::Standard,
         }
@@ -33,6 +36,7 @@ impl ModelFamily {
         match self {
             Self::Fable | Self::Opus | Self::Sonnet => ProviderKind::Claude,
             Self::Sol | Self::Astra | Self::Terra => ProviderKind::Codex,
+            Self::Grok => ProviderKind::Grok,
             Self::Carbon | Self::Neon | Self::Hydrogen | Self::Helium => ProviderKind::Antigravity,
         }
     }
@@ -52,6 +56,7 @@ impl ModelFamily {
             ("gemini", "hydrogen") => Self::Hydrogen,
             ("gemini", "helium") => Self::Helium,
             ("gemini", "carbon") => Self::Carbon,
+            ("grok", "beta") => Self::Grok,
             _ => return None,
         };
         (!version.is_empty() || id == "gemini-helium").then_some((family, version))
@@ -62,6 +67,9 @@ impl ModelFamily {
 /// number, such as `gemini-helium`, has an empty version.
 pub(crate) fn release_parts(id: &str) -> Option<(&str, &str, Vec<u32>)> {
     if !id.is_ascii() || id.len() > 100 {
+        return None;
+    }
+    if id.starts_with("grok-") && id != GROK_5_BETA {
         return None;
     }
     // Some catalogs publish a dated snapshot as the only exact release ID.
@@ -134,6 +142,21 @@ fn valid_stamp(date: &str) -> Option<u32> {
         _ => return None,
     };
     (year >= 2000 && (1..=last).contains(&day)).then_some(n)
+}
+
+// [prompt.models] The subscription catalog must advertise this exact release.
+#[test]
+fn grok_release_does_not_accept_other_billing_routes() {
+    assert!(ModelFamily::release("grok-5-beta").is_some());
+    for id in [
+        "grok-5",
+        "grok-5-beta-fast",
+        "xai/grok-5-beta",
+        "auto",
+        "grok-4.7",
+    ] {
+        assert_eq!(ModelFamily::release(id), None);
+    }
 }
 
 #[cfg(test)]

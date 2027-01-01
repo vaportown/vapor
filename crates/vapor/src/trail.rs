@@ -8,8 +8,7 @@ use vapor_proto::ProviderKind;
 
 pub async fn run(args: Vec<String>) -> Result<i32, String> {
     if args.first().is_some_and(|s| s == "advise") {
-        let usage =
-            "vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model <exact-id>]";
+        let usage = "vapor trail advise --provider <codex|claude|agy|grok> --fuel <amount> [--model <exact-id>]";
         if crate::command::asks_for_help(&args) {
             println!("{usage}");
             return Ok(0);
@@ -27,6 +26,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
                         "openai" | "codex" => ProviderKind::Codex,
                         "anthropic" | "claude" => ProviderKind::Claude,
                         "google" | "antigravity" | "agy" => ProviderKind::Antigravity,
+                        "xai" | "grok" => ProviderKind::Grok,
                         _ => return Err(usage.to_owned()),
                     })
                 }
@@ -190,6 +190,8 @@ pub(crate) struct NativeSource {
     pub profile_key: String,
     pub kind: ProviderKind,
     pub explicit_id: Option<String>,
+    /// After a tab change the launch id stops identifying the live request.
+    pub request_after_ms: Option<u64>,
 }
 
 impl NativeSource {
@@ -227,12 +229,12 @@ impl NativeSource {
                 }
                 vapor_providers::trail::claude_subject(&auth, &self.profile)?
             }
-            ProviderKind::Antigravity => return None,
+            ProviderKind::Antigravity | ProviderKind::Grok => return None,
         };
         Some(vapor_providers::trail::account_key(self.kind, &subject))
     }
 
-    /// The unique primary Codex or Antigravity conversation UUID currently open by this
+    /// The unique primary conversation UUID currently open by this
     /// child, without requiring first-party subscription billing checks (so `codex resume`
     /// and non-default profiles still detect `/new` conversation switches).
     pub(crate) fn conversation_id(&self) -> Option<String> {
@@ -246,7 +248,7 @@ impl NativeSource {
         self.open_source(true)
     }
 
-    fn open_source(&self, require_openai_provider: bool) -> Option<(String, std::path::PathBuf)> {
+    fn open_source(&self, for_receipt: bool) -> Option<(String, std::path::PathBuf)> {
         #[cfg(test)]
         use tests::writable_files;
         #[cfg(not(test))]
@@ -297,6 +299,19 @@ impl NativeSource {
                 .join("projects")
                 .join(vapor_providers::claude::slug_for_cwd(&self.cwd)),
             ProviderKind::Codex => self.profile.join("sessions"),
+            ProviderKind::Grok => {
+                let (id, path) = vapor_providers::grok::current(
+                    &self.profile,
+                    &self.cwd,
+                    &files,
+                    self.request_after_ms,
+                )?;
+                // Rex checkpoints follow a confirmed tab change from the wrapper.
+                if for_receipt && self.explicit_id.as_ref() != Some(&id) {
+                    return None;
+                }
+                return Some((id, path));
+            }
             ProviderKind::Antigravity => self.profile.join("brain"),
         }
         .canonicalize()
@@ -328,7 +343,7 @@ impl NativeSource {
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
                 if self.kind == ProviderKind::Codex
-                    && !codex_rollout_matches(&path, id, require_openai_provider)
+                    && !codex_rollout_matches(&path, id, for_receipt)
                 {
                     continue;
                 }
@@ -499,6 +514,7 @@ impl MetadataIndex {
             let option = match source.kind {
                 ProviderKind::Claude => "--claude",
                 ProviderKind::Codex => "--codex",
+                ProviderKind::Grok => return Some(id),
                 ProviderKind::Antigravity => "--agy",
             };
             let mut cmd = Tracker::command(helper);
@@ -772,7 +788,7 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
             "OPENAI_BASE_URL",
             "CODEX_REMOTE_APP_SERVER_URL",
         ],
-        ProviderKind::Antigravity => return false,
+        ProviderKind::Antigravity | ProviderKind::Grok => return false,
     };
     let pays = |k: &str| {
         std::env::var_os(k).is_some() && !vapor_providers::claude_payer::is_left_out(k)
@@ -918,6 +934,7 @@ mod tests {
             bin: "claude".into(),
             cwd: "/workspace".into(),
             explicit_id: Some(id.clone()),
+            request_after_ms: None,
             pid: std::process::id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile: profile.clone(),
@@ -1020,6 +1037,38 @@ mod tests {
         RestoreWriter(WRITER.replace(Some((pid, paths.to_vec()))))
     }
 
+    // [sessions.open] Detecting a new tab and authorizing a Rex checkpoint
+    // are separate decisions. A launch UUID alone proves neither one.
+    #[test]
+    fn grok_recovery_waits_for_the_wrapper_to_confirm_its_writing_tab() {
+        use vapor_test_support::grok;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().canonicalize().unwrap();
+        let id = "0193e4e8-7cf5-4e92-814d-24141ff066bd";
+        let path = grok::snapshot(&profile, &profile, id, 1, &[grok::request("Check")]);
+        let mut source = NativeSource {
+            pid: 123,
+            bin: "grok".into(),
+            cwd: profile.to_string_lossy().into_owned(),
+            explicit_id: Some(grok::ASK.into()),
+            request_after_ms: None,
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile: profile.clone(),
+            kind: ProviderKind::Grok,
+        };
+        let lease = profile.join(format!("agent-host/session-leases/{id}.lock"));
+        let _writer = writer_for(source.pid, &[lease]);
+        assert_eq!(source.conversation_id().as_deref(), Some(id));
+        assert!(source.receipt_source().is_none());
+        source.explicit_id = Some(id.into());
+        assert_eq!(source.receipt_source(), Some((id.into(), path)));
+        source.request_after_ms = Some(5);
+        assert!(source.conversation_id().is_none());
+        source.request_after_ms = None;
+        let _gone = writer_for(source.pid, &[]);
+        assert!(source.receipt_source().is_none());
+    }
+
     /// `/cd` and a worktree move the file of a conversation to the project of another folder.
     #[test]
     fn a_claude_session_keeps_its_conversation_in_another_folder() {
@@ -1034,6 +1083,7 @@ mod tests {
             profile: profile.clone(),
             kind: ProviderKind::Claude,
             explicit_id: Some(id.to_owned()),
+            request_after_ms: None,
         };
         let file = |cwd| vapor_providers::claude::conversation_path(&profile, cwd, id);
         let found = |cwd| Some((id.to_owned(), file(cwd)));
@@ -1071,6 +1121,7 @@ mod tests {
             profile,
             kind: ProviderKind::Codex,
             explicit_id: None,
+            request_after_ms: None,
         };
         for (open, id) in [(&open[..1], ids[0]), (&open[..], ids[1])] {
             let _writer = writer_for(0, open);
@@ -1118,6 +1169,7 @@ mod tests {
                 profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
                 kind,
                 explicit_id: (kind == ProviderKind::Claude).then(|| id.to_owned()),
+                request_after_ms: None,
             };
             let mut seen = MetadataIndex::default();
             let calls = std::cell::Cell::new(0);
@@ -1191,6 +1243,7 @@ mod tests {
             bin: "codex".into(),
             cwd: "/repo".into(),
             explicit_id: None,
+            request_after_ms: None,
             pid: 0,
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile,
@@ -1229,6 +1282,7 @@ mod tests {
             profile,
             kind: ProviderKind::Antigravity,
             explicit_id: None,
+            request_after_ms: None,
         };
         assert_eq!(source.conversation_id().as_deref(), Some(id));
         // Its transcript doesn't exist before the first turn.
@@ -1285,6 +1339,7 @@ mod tests {
             bin: client.to_string_lossy().into_owned(),
             cwd: "/".into(),
             explicit_id: vapor_providers::trail::new_claude_id(&[]),
+            request_after_ms: None,
             pid: 0,
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile,
@@ -1343,6 +1398,7 @@ mod tests {
             bin: "codex".into(),
             cwd: "/".into(),
             explicit_id: None,
+            request_after_ms: None,
             pid: client.id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile: profile.clone(),
@@ -1383,6 +1439,7 @@ mod tests {
             bin: "codex".into(),
             cwd: "/repo".into(),
             explicit_id: None,
+            request_after_ms: None,
             pid: client.id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile: profile.clone(),
@@ -1628,6 +1685,7 @@ mod tests {
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             kind: ProviderKind::Claude,
             explicit_id: Some(id.to_owned()),
+            request_after_ms: None,
         };
 
         let helper_path = helper.clone();

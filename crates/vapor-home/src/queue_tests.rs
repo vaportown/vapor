@@ -156,6 +156,7 @@ fn compact_questions_show_the_prompt_for_every_client() {
     for client in Client::ALL {
         let prompts: &[&str] = match client {
             Client::Claude | Client::Antigravity => &["Question 1 of 2\nWhich build?"],
+            Client::Grok => &["Which build?"],
             Client::OpenCode => &["Target · 1 of 2\nWhich build?", "Target\nWhich build?"],
             Client::Codex => &[
                 "Question 1/2 (2 unanswered)\n\nWhich build?\n› 1. Desktop",
@@ -169,7 +170,7 @@ fn compact_questions_show_the_prompt_for_every_client() {
         for &prompt in prompts {
             let item = Need {
                 client: Some(client),
-                seen: "question-1".into(),
+                seen: sample::question_version(client, 1),
                 ..need("build", "Try", prompt, Reply::Text)
             };
             for width in [PHONE, 56, WIDE] {
@@ -218,8 +219,21 @@ fn short_questions_keep_their_distinguishing_words_beside_a_long_title() {
 #[test]
 fn a_question_summary_leaves_other_first_lines_alone() {
     let mut item = need("task", "Try", "Question 1 of 2\nHelp me pick.", Reply::Text);
+    // An explicit vapor ask keeps its own first line on every client.
+    for client in Client::ALL {
+        item.client = Some(client);
+        for title in [
+            "Question 1 of 2",
+            "1 of 2",
+            "Target · 1 of 2",
+            "Which build?",
+        ] {
+            item.text = format!("{title}\nHelp me pick.");
+            assert_eq!(compact_text(&item), item.text);
+        }
+    }
+    item.text = "Question 1 of 2\nHelp me pick.".into();
     item.client = Some(Client::Claude);
-    assert_eq!(compact_text(&item), item.text);
     item.seen = "question-2".into();
     item.kind = NeedKind::Permission;
     assert_eq!(compact_text(&item), item.text);
@@ -1111,8 +1125,11 @@ fn ticks_go_together_with_the_persons_own_words() {
     assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send    Later    Open\n   A"));
     assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Pass);
     queue.leave();
-    let drawn = "[✓ Unit tests]   · Lint    Other…    Send    Later    Open\n   A";
+    let drawn = "✓ Unit tests    · Lint   [Other…]   Send    Later    Open\n   A";
     assert!(draw(&queue, &home, WIDE).contains(drawn));
+    queue.enter(From::Above, &home, &cx(WIDE));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
 }
 
 // [queue.show-all]
@@ -4063,8 +4080,12 @@ fn the_current_question_and_only_its_controls_reach_the_screen() {
                 },
                 "Show question",
             ),
-            Client::OpenCode => (
-                "Format · 2 of 2\nWhich format?",
+            Client::Grok | Client::OpenCode => (
+                if client == Client::Grok {
+                    "Which format?"
+                } else {
+                    "Format · 2 of 2\nWhich format?"
+                },
                 Reply::One {
                     answers: answers(&[("0", "PNG"), ("1", "SVG")]),
                 },
@@ -4074,12 +4095,24 @@ fn the_current_question_and_only_its_controls_reach_the_screen() {
         for cols in [40, 60, 80, 120] {
             let mut item = need("form", "Images", "Which build?", Reply::Text);
             item.client = Some(client);
-            item.seen = "question-1".into();
+            item.seen = sample::question_version(client, 1);
             let mut screen = at_the_queue((cols, 24), feed([item.clone()]));
             item.text = text.into();
             item.reply = reply.clone();
-            item.seen = "question-2".into();
+            item.seen = sample::question_version(client, 2);
+            let next = item.seen.clone();
             screen.daemon(feed([item]), 3_000);
+            if client == Client::Grok {
+                // The previous vapor ask opened a text field. Home
+                // keeps that field until the person dismisses it.
+                let notice = screen.frame();
+                assert!(in_queue(notice, "It no longer").is_some());
+                assert!(in_queue(notice, "Which format?").is_none());
+                // A key already on the way cannot dismiss a new notice.
+                screen.input(pressed(Code::Esc), 3_200);
+                assert!(in_queue(screen.frame(), "It no longer").is_some());
+                screen.input(pressed(Code::Esc), 4_000);
+            }
             let page = screen.frame();
             let shows = |words| place(page, words).is_some();
             assert!(
@@ -4102,9 +4135,9 @@ fn the_current_question_and_only_its_controls_reach_the_screen() {
                     from: None,
                     need: Some("form".into()),
                 },
-                Client::Codex | Client::OpenCode => HomeRequest::Answer {
+                Client::Codex | Client::Grok | Client::OpenCode => HomeRequest::Answer {
                     need: "form".into(),
-                    seen: "question-2".into(),
+                    seen: next,
                     given: Given::One(
                         if client == Client::Codex {
                             "reveal"
@@ -4115,7 +4148,7 @@ fn the_current_question_and_only_its_controls_reach_the_screen() {
                     ),
                 },
             };
-            screen.input(Input::Tap { col, row }, 3_900);
+            screen.input(Input::Tap { col, row }, 5_000);
             screen.frame();
             let sent: Vec<_> = asked(&mut screen)
                 .into_iter()

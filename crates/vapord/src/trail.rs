@@ -146,6 +146,10 @@ pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Iden
     let Some(usage) = &account.usage else {
         return false;
     };
+    let provider = provider(account.provider);
+    if !vapor_providers::trail::accepts_usage(provider) {
+        return false;
+    }
     let mut meters: Vec<(String, &QuotaWindow)> = Vec::new();
     // AGY's top-level windows are derived maxima across groups and may change subject.
     if account.provider != ProviderKind::Antigravity {
@@ -175,7 +179,7 @@ pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Iden
     }
     let rows: Vec<_> = meters.into_iter().filter_map(|(bucket, w)| {
         let reset = w.resets_at_secs.filter(|&t| t > usage.observed_at_secs)?;
-        Some(serde_json::json!({"account":identity.key, "provider":provider(account.provider),
+        Some(serde_json::json!({"account":identity.key, "provider":provider,
             "bucket":bucket, "at":usage.observed_at_secs, "used":f64::from(w.used.0) / 100.0, "reset":reset,
             "plan":identity.plan}))
     }).collect();

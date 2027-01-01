@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Notice when Claude Code, Codex, or Antigravity changes under Vapor. clients.yml runs this every day.
+"""Notice when Claude Code, Codex, Antigravity, or Grok Build changes under Vapor. clients.yml runs this every day.
 
 Vapor reads their screens and records, and passes them options. This installs the newest version of each client and the
 one in clients.json, which somebody looked at last, both without a sign-in. It reports what the older one has and the
@@ -133,6 +133,12 @@ CLIENTS = {
          "a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
             {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
             "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
+         # Up recalls these exact words in ordinary ink. The shortcut
+         # belongs to the prompt until the person clears the draft.
+         "a queue above recalled text": Dialog("Ask Codex to do anything",
+             ("request_user_input_async", {"questions": [{"title": PARSER["question"]}]}),
+             "queued Which parser should stay?", "vapor-vt/src/codex_screen.rs",
+             ("\x1b[A", "preview Which parser should stay?")),
          # The question can follow a message that wrapped to the next line.
          "a queued write-in": Dialog(
              "Before you start on the next release, ask me to name the parser we should keep. "
@@ -150,6 +156,13 @@ CLIENTS = {
             {"question": PARSER["question"], "options": ["Old", "New"]},
             {"question": "Which lexer should stay?\n\n  Pick one.", "options": ["Old", "New"]}]}), "preview Which parser should stay?",
             "vapor-vt/src/antigravity_screen.rs", ("\x1b[C", "preview Which lexer should stay?"))}),
+    "grok": Client(
+        "Grok Build", "grok", "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+        "curl -fsSL https://x.ai/cli/unified/install.sh | bash -s {version}",
+        ["", "login", "whoami", "about", "models", "usage"], "unexpected argument '--{}'",
+        ["--model", "grok-5-beta", "--effort", "high", "--rules", "Words",
+         "--session-id", "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b"],
+        [("Choose a sign-in method", "")]),
 }
 
 # --- Our own words
@@ -272,7 +285,8 @@ def has(program, words):
 def surroundings(home):
     return {"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/bash",
             "USER": "somebody", "LOGNAME": "somebody", "LANG": "en_US.UTF-8", "TERM": "xterm-256color", "COLORTERM": "truecolor",
-            "CODEX_NON_INTERACTIVE": "1", "DISABLE_AUTOUPDATER": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+            "CODEX_NON_INTERACTIVE": "1", "DISABLE_AUTOUPDATER": "1", "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "GROK_DISABLE_AUTOUPDATER": "1", "GROK_DISABLE_API_KEY_AUTH": "1", "GROK_SIGN_IN_CHOOSER": "1"}
 
 
 def program(home, key):

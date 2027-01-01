@@ -59,7 +59,7 @@ fn main() {
             Control::Choices { labels, .. } => {
                 println!("question {prompt} | {}", labels.join(" | "))
             }
-            Control::Preview => println!("preview {prompt}"),
+            Control::Preview | Control::QueuedDraft => println!("preview {prompt}"),
             Control::Reveal => println!("queued {prompt}"),
             Control::Text => println!("text {prompt}"),
             _ => {}

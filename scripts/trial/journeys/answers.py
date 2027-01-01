@@ -367,6 +367,16 @@ def beside_the_work(home):
     home.front("Prefs, not", "and short")
     home.app.resize(80, 24)
     home.front("Prefs, not", "and short", "Esc back", picture="own-words")
+    # Enter on return must resume Other before any more typing.
+    # The first named answer must never take the draft's place.
+    home.app.key("q", "ctrl")
+    home.front("Ctrl+Q answer", "and short")
+    home.app.key("q", "ctrl")
+    home.front("Esc back", "and short")
+    time.sleep(0.5)
+    home.app.key("enter")
+    home.front("↵ send", "and short", "Esc back", picture="resume-other")
+    home.check(not home.calls("program ended"), "returning to the draft sent an answer")
     home.stop("vapord")
     home.app.type(" please")
     home.start_daemon()

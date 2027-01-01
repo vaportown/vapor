@@ -261,7 +261,7 @@ fn a_settled_card_without_a_digest_uses_only_a_current_final_reply() {
     recent.session.clone_from(&s.id);
     recent.moments = vec![moment(MomentKind::Said, "**Tests pass.**\n\nMore detail.")];
     home.recent = vec![recent];
-    for client in [Client::Claude, Client::Codex, Client::Antigravity] {
+    for (client, _) in Client::subscriptions() {
         s.client = client;
         let shown = |home: &Home| text(&tile(&s, home.recent(&s.id), home, &cx(40, 2)));
         assert_eq!(shown(&home)[1], "Tests pass.");
@@ -915,6 +915,18 @@ fn a_question_tile_shows_the_prompt_and_leaves_the_review_in_the_form() {
     use vapor_proto::home::Client;
     let session = session(SessionState::NeedsYou);
     let mut home = busy();
+    for client in Client::ALL {
+        let mut need = home.needs[0].clone();
+        need.session = Some(session.id.clone());
+        need.kind = NeedKind::Question;
+        crate::sample::set_question(&mut need, client, "Which build?", Some("Phone details"));
+        home.needs = vec![need];
+        assert_eq!(
+            doing(&session, &home, &cx(40, 12)),
+            "Which build?",
+            "{client:?}"
+        );
+    }
     for client in [Client::Claude, Client::Antigravity, Client::OpenCode] {
         for (text, expected) in [
             (

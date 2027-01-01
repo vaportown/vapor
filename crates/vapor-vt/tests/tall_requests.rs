@@ -52,6 +52,7 @@ impl Dialog {
         const BLANK: (&str, &str, &str) = ("", "", "");
         let (full, dashed) = ("─".repeat(cols), "╌".repeat(cols));
         let (above, first, next, below, choices) = match provider {
+            ProviderKind::Grok => unreachable!("clients with a numbered approval menu"),
             ClaudeCode => (
                 vec![
                     ("", full.as_str(), ""),

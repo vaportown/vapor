@@ -1799,22 +1799,11 @@ fn a_question_put_off_leaves_one_row() {
 #[test]
 fn a_folded_form_still_names_its_question() {
     for client in Client::ALL {
-        let header = match client {
-            Client::Claude | Client::Antigravity => "Question 1 of 2",
-            Client::OpenCode => "Drink · 1 of 2",
-            Client::Codex => "1 of 2",
-        };
+        let mut need = part(1);
+        let header = crate::sample::set_question(&mut need, client, "Which one do you want?", None);
+        need.until = Some(NOW + 3_600);
         for width in 40..=80 {
-            let mut pane = Pane::new(
-                width,
-                30,
-                vec![Need {
-                    client: Some(client),
-                    text: format!("{header}\nWhich one do you want?"),
-                    until: Some(NOW + 3_600),
-                    ..part(1)
-                }],
-            );
+            let mut pane = Pane::new(width, 30, vec![need.clone()]);
             assert!(pane.types(CTRL_Q).is_empty());
             let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
             assert_eq!(pane.types(&to_later), [later("part-1")]);
@@ -1833,7 +1822,7 @@ fn a_folded_form_still_names_its_question() {
                 assert!(pane.types(key).is_empty());
                 let full = pane.text();
                 assert!(
-                    full.contains("Which one") && full.contains(header),
+                    full.contains("Which one") && header.is_none_or(|s| full.contains(s)),
                     "{full}"
                 );
             }
@@ -2414,7 +2403,8 @@ fn words_written_after_an_answer_went_out_stay() {
             let (mut pane, asked) = back(begun);
             pane.types(CTRL_Q);
             if !begun.is_empty() {
-                pane.types(&format!("{RIGHT}{RIGHT}"));
+                assert!(pane.types("\r").is_empty());
+                assert!(pane.writes());
             }
             pane.types(more);
             pane.types(CTRL_Q);
@@ -2437,7 +2427,7 @@ fn words_written_after_an_answer_went_out_stay() {
 fn a_refusal_leaves_somebody_where_they_write() {
     let (mut pane, asked) = back("use Redis");
     pane.types(CTRL_Q);
-    pane.types(&format!("{RIGHT}{RIGHT}!"));
+    assert!(pane.types("!").is_empty());
     pane.hears(&asked[0], refused(Refusal::Gone, "Already answered."));
     pane.wait();
     pane.types(&format!("{LEFT}?"));
@@ -2475,7 +2465,7 @@ fn each_reply_is_about_its_own_answer() {
             let (mut pane, first) = back("use Redis");
             pane.types(CTRL_Q);
             // The second answer is another one, or what stands in the field.
-            pane.types(&format!("{RIGHT}{RIGHT}{more}x\x7f"));
+            assert!(pane.types(&format!("{more}x\x7f")).is_empty());
             let given = if own {
                 Given::Text(format!("use Redis{more}"))
             } else {
@@ -2514,7 +2504,7 @@ fn each_reply_is_about_its_own_answer() {
 #[test]
 fn an_answer_waits_for_the_daemon_also_in_an_open_field() {
     let name = text("What should it be called?");
-    let again = format!("{CTRL_Q}{RIGHT}{RIGHT}\r");
+    let again = format!("{CTRL_Q}\r");
     // The field of a question that takes only words is always open.
     for (need, opens) in [(name.clone(), ""), (name, CTRL_Q), (store(), &again)] {
         for (taken, goes_first) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -2551,13 +2541,12 @@ fn words_wait_for_every_answer_that_is_on_its_way() {
         )
     };
     let late = || refused(Refusal::Gone, "Already answered.");
-    let own = format!("{RIGHT}{RIGHT}\r");
     // Somebody answers, and once more because the daemon says nothing. If it takes only the
     // first answer, do any words stay?
     let cases = [
-        ("ask Ann\r", format!("{own}\r"), false),
-        ("ask Ann\r", format!("{own} first\r"), true),
-        ("ask Ann\r", "\r".into(), false),
+        ("ask Ann\r", "\r\r".to_owned(), false),
+        ("ask Ann\r", "\r first\r".into(), true),
+        ("ask Ann\r", format!("{LEFT}{LEFT}\r"), false),
         ("\r", "ask Ann\r".into(), true),
     ];
     for (first, second, stay) in cases {
@@ -2609,7 +2598,9 @@ fn words_sent_after_a_chosen_answer_stay_when_they_are_refused() {
         assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
         comes_back(&mut pane, "Which store");
         pane.types(CTRL_Q);
-        let words = pane.types(&format!("{RIGHT}{RIGHT}\r\r"));
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.writes());
+        let words = pane.types("\r");
         assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
         let late = refused(Refusal::Gone, "Already answered.");
         for (at, (to, reply)) in [(&chosen[0], HomeReply::Done), (&words[0], late)]
@@ -2638,7 +2629,7 @@ fn a_later_accepted_choice_settles_the_draft_at_any_withdrawal() {
     for gone in 0..=2 {
         let (mut pane, words) = back("ask Ann");
         pane.types(CTRL_Q);
-        let chosen = pane.types("\r");
+        let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
         assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
         let lost = refused(Refusal::Failed, "First failed.");
         for (at, (to, reply)) in [(&words[0], lost), (&chosen[0], HomeReply::Done)]
@@ -2671,7 +2662,7 @@ fn words_that_come_back_do_not_hide_behind_an_answer_on_its_way() {
     away(&mut pane);
     pane.types(&format!("{CTRL_Q}{CTRL_Q}"));
     assert_eq!(
-        pane.types("\r"),
+        pane.types(&format!("{LEFT}{LEFT}\r")),
         [answer("store", Given::One("0".into()))],
         "{}",
         pane.text()
@@ -3489,6 +3480,40 @@ fn the_reader_works_before_and_during_a_written_answer() {
     assert!(pane.text().contains("Build 70"), "{}", pane.text());
     assert!(pane.types(ESC).is_empty());
     assert!(pane.below.queue.page.is_none() && pane.below.here());
+}
+
+// [queue.person-answers] Returning to Other cannot choose the first
+// suggestion or change a tick, even before the person types again.
+#[test]
+fn enter_after_ctrl_q_reopens_other_without_answering() {
+    for client in Client::ALL {
+        for width in [40, 60, 80] {
+            for several in [false, true] {
+                let mut item = native("store", "Which store?", &["Redis", "Postgres", "Other…"]);
+                item.client = Some(client);
+                item.seen = crate::sample::question_version(client, 1);
+                if several {
+                    item.reply = Reply::Several {
+                        answers: answers(&["Redis", "Postgres", "Other…"]),
+                    };
+                }
+                let mut pane = Pane::new(width, 39, vec![item.clone()]);
+                pane.types(CTRL_Q);
+                assert!(pane.types("the ledger").is_empty());
+                pane.types(CTRL_Q);
+                assert!(!pane.below.here());
+                pane.types(CTRL_Q);
+                pane.wait();
+                assert!(!pane.writes());
+                assert!(pane.types("\r").is_empty(), "{client:?} {width}");
+                assert!(pane.writes(), "{}", pane.text());
+                assert_eq!(
+                    pane.types("\r"),
+                    [answer_to(&item, Given::Text("the ledger".into()))]
+                );
+            }
+        }
+    }
 }
 
 #[test]

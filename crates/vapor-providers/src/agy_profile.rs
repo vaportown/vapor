@@ -319,8 +319,8 @@ pub(crate) fn launch(
     }
     let home = vapor_os::paths::local_client_home().ok_or("Set HOME first.")?;
     local_config(&home, account).map_err(|e| e.to_string())?;
-    let program = crate::mission_routing::executable(&spec.program)
-        .ok_or("Vapor couldn't find Antigravity.")?;
+    let program =
+        crate::installation::executable(&spec.program).ok_or("Vapor couldn't find Antigravity.")?;
     spec.program = program
         .to_str()
         .ok_or("Check the path to Antigravity.")?

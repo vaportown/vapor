@@ -54,6 +54,7 @@ pub enum Harness {
     Claude,
     Codex,
     Agy,
+    Grok,
 }
 
 impl Harness {
@@ -62,6 +63,7 @@ impl Harness {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Grok => "grok",
         }
     }
 }

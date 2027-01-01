@@ -208,6 +208,7 @@ fn family(choices: &Choices, choice: ModelChoice, client: Option<Client>) -> Opt
         ModelChoice::Terra => Some(Family::Terra),
         ModelChoice::Carbon => Some(Family::Carbon),
         ModelChoice::Neon => Some(Family::Neon),
+        ModelChoice::Grok => Some(Family::Grok),
         ModelChoice::Hydrogen => None,
     }
 }
@@ -473,6 +474,16 @@ mod tests {
     }
 
     #[test]
+    fn every_subscription_can_dispatch_its_top_model() {
+        let home = choices(Target::Model(Family::Opus));
+        for (client, _) in Client::subscriptions() {
+            let model = strength::models(client)[0];
+            let choice: ModelChoice = serde_json::from_value(json!(model)).unwrap();
+            assert_eq!(family(&home, choice, None), Some(model));
+        }
+    }
+
+    #[test]
     fn a_request_that_names_no_model_gets_the_one_that_the_person_uses() {
         use ModelChoice::*;
         let mut opus = choices(Target::Model(Family::Opus));
@@ -483,6 +494,7 @@ mod tests {
             (Auto, Some(Client::Claude), Some(Family::Opus)),
             (Auto, Some(Client::Codex), Some(Family::Terra)),
             (Auto, Some(Client::Antigravity), Some(Family::Neon)),
+            (Auto, Some(Client::Grok), Some(Family::Grok)),
             (Frontier, None, Some(Family::Opus)),
             (Standard, Some(Client::Antigravity), Some(Family::Carbon)),
             (Light, Some(Client::Codex), Some(Family::Terra)),

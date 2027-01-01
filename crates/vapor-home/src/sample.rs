@@ -28,13 +28,45 @@ const fn on(day: Secs, hour: Secs) -> Secs {
     MIDNIGHT + day * DAY + hour * HOUR
 }
 
+/// A terminal redraw, a form from a hook or broker, or a stored vapor ask.
 #[cfg(test)]
-pub(crate) fn form_heading(client: Client) -> &'static str {
+pub(crate) fn question_version(client: Client, step: u64) -> String {
+    use vapor_proto::below::{native_version, terminal_version};
     match client {
+        Client::Codex => terminal_version(1, step, false),
+        Client::Claude | Client::Antigravity => native_version(step.into(), false),
+        Client::OpenCode => native_version(step.into(), true),
+        Client::Grok => step.to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_question(
+    need: &mut Need,
+    client: Client,
+    prompt: &str,
+    detail: Option<&str>,
+) -> Option<&'static str> {
+    need.client = Some(client);
+    need.seen = question_version(client, 1);
+    let heading = match client {
         Client::Codex => "1 of 2",
         Client::Claude | Client::Antigravity => "Question 1 of 2",
         Client::OpenCode => "Target · 1 of 2",
+        // A vapor ask has no page number or field label.
+        Client::Grok => {
+            need.text = prompt.into();
+            need.detail = detail.map(str::to_owned);
+            return None;
+        }
+    };
+    need.detail = None;
+    need.text = format!("{heading}\n{prompt}");
+    if let Some(detail) = detail {
+        need.text.push_str("\n\n");
+        need.text.push_str(detail);
     }
+    Some(heading)
 }
 
 /// Everything at once: four questions, twelve sessions, five missions beside two archived ones,
@@ -514,6 +546,30 @@ pub fn quiet() -> Home {
     QUIET.clone()
 }
 
+/// A Grok Build login with a weekly limit and access to Grok 5 Beta.
+pub fn grok() -> Home {
+    let mut home = quiet();
+    let mut rows = made([(
+        Client::Grok,
+        "A",
+        LoginState::Ready,
+        78,
+        (5, 13),
+        (100, 0),
+        0,
+        0,
+    )]);
+    rows[0].windows.truncate(1);
+    home.usage.logins.extend(rows);
+    home.usage.logins = with_codes(home.usage.logins);
+    home.usage.clients = clients(&home.usage.logins);
+    home.usage.curve = Some(all_of(&home.usage.logins));
+    home.models = models(true);
+    home.choices.default.target = Target::Model(Family::Grok);
+    home.choices.default.effort = Some(Effort::High);
+    home
+}
+
 fn quiet_day() -> Home {
     let mut home = Home::empty();
     home.version = 1;
@@ -526,10 +582,12 @@ fn quiet_day() -> Home {
         resets: Some(on(3, 5)),
         to_claim: 0,
     };
-    home.models = models();
+    home.models = models(false);
     home.settings = settings();
     home.choices.default.target = Target::Model(Family::Opus);
-    home.choices.personal.order = Some(vapor_proto::home::SubscriptionOrder::ALL[2]);
+    home.choices.personal.order = Some(
+        vapor_proto::home::SubscriptionOrder::default().prefer(vapor_proto::ProviderKind::Claude),
+    );
     home.choices.default.folder = Some("/src/api".into());
     home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
     home.choices.recent = [
@@ -1169,6 +1227,7 @@ fn login(client: Client) -> &'static str {
         Client::Claude => "claude-b",
         Client::Codex => "codex-a",
         Client::Antigravity => "antigravity-a",
+        Client::Grok => "grok-a",
         Client::OpenCode => "opencode",
     }
 }
@@ -1178,6 +1237,7 @@ const fn plan(client: Client) -> Option<&'static str> {
         Client::Claude => Some("Max 20x"),
         Client::Codex => Some("Pro"),
         Client::Antigravity => Some("Google AI Ultra"),
+        Client::Grok => Some("Pro"),
         Client::OpenCode => None,
     }
 }
@@ -1456,11 +1516,12 @@ pub fn name_models(home: &mut Home) {
     }
 }
 
-fn models() -> Vec<ModelRow> {
+fn models(grok: bool) -> Vec<ModelRow> {
     use Effort::{High, Low, Max, Medium, Persistent, Ultra, Xhigh};
     let release = |family| match family {
         Family::Opus => Some("claude-opus-5-6".to_owned()),
         Family::Astra => Some("gpt-6.3-astra".to_owned()),
+        Family::Grok => Some(vapor_core::mission_routing::GROK_5_BETA.to_owned()),
         _ => None,
     };
     let order = |family: Family| {
@@ -1468,12 +1529,14 @@ fn models() -> Vec<ModelRow> {
             Client::Claude if family == Family::Fable => &["claude-a"],
             Client::Claude => &["claude-b", "claude-a"],
             Client::Codex => &["codex-a", "codex-b"],
+            Client::Grok => &["grok-a"],
             Client::Antigravity | Client::OpenCode => &[],
         };
         logins.iter().map(|id| (*id).to_owned()).collect()
     };
     Client::ALL
         .into_iter()
+        .filter(|client| grok || *client != Client::Grok)
         .map(|client| ModelRow {
             client,
             models: Family::ALL
@@ -1489,6 +1552,7 @@ fn models() -> Vec<ModelRow> {
                     order: order(family),
                     efforts: match (client, family) {
                         (Client::OpenCode, _) => Vec::new(),
+                        (Client::Grok, _) => vec![Low, Medium, High, Max],
                         (_, Family::Astra) => {
                             vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
                         }

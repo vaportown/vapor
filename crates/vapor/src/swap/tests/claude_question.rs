@@ -227,7 +227,7 @@ fn an_open_paste_keeps_answers_out_of_the_client() {
         "  Question 1/1 (1 unanswered)\n  Which target?\n\n  › 1. Desktop\n    2. Phone\n\n  tab to add notes | enter to submit answer | esc to interrupt",
     );
     let queue = frame(
-        "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo",
+        "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo",
     );
     for (page, value) in [
         (text, Value::Text("Alpha".into())),

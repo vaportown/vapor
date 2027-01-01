@@ -231,6 +231,7 @@ fn composer(provider: ProviderKind, live: Live) -> Vec<&'static str> {
     let working = live == Live::Working;
     let draft = live == Live::Draft;
     match provider {
+        ProviderKind::Grok => vapor_vt::samples::grok_composer(working, draft),
         ProviderKind::ClaudeCode => {
             let mut rows = vec!["⏺ That is the whole file.", ""];
             if working {
@@ -283,6 +284,11 @@ fn composer(provider: ProviderKind, live: Live) -> Vec<&'static str> {
 
 fn expected(provider: ProviderKind, live: Live) -> ScreenClassification {
     match (provider, live) {
+        (ProviderKind::Grok, live) => ScreenClassification::Grok(match live {
+            Live::Idle => vapor_vt::GrokState::EmptyInputBox,
+            Live::Working => vapor_vt::GrokState::Working,
+            Live::Draft => vapor_vt::GrokState::Unknown,
+        }),
         (ProviderKind::ClaudeCode, Live::Idle) => {
             ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
         }
@@ -318,6 +324,7 @@ fn by_lines(provider: ProviderKind, lines: &[String]) -> ScreenClassification {
         ProviderKind::ClaudeCode => {
             ScreenClassification::ClaudeCode(classify_claude_code_lines(lines))
         }
+        ProviderKind::Grok => vapor_vt::classify_lines(provider, lines, None, None),
         ProviderKind::Codex => ScreenClassification::Codex(classify_codex_lines(lines)),
         ProviderKind::Antigravity => {
             ScreenClassification::Antigravity(classify_antigravity_lines(lines))
@@ -325,7 +332,8 @@ fn by_lines(provider: ProviderKind, lines: &[String]) -> ScreenClassification {
     }
 }
 
-const PROVIDERS: [ProviderKind; 3] = [
+const PROVIDERS: [ProviderKind; 4] = [
+    ProviderKind::Grok,
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
     ProviderKind::Antigravity,
@@ -404,6 +412,7 @@ fn quoted_text_with_a_shell_prompt_under_it_is_nobodys_screen() {
                 ProviderKind::ClaudeCode => {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
                 }
+                ProviderKind::Grok => ScreenClassification::Grok(vapor_vt::GrokState::Unknown),
                 ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
                 ProviderKind::Antigravity => {
                     ScreenClassification::Antigravity(AntigravityState::Unknown)
@@ -458,6 +467,10 @@ fn a_quote_directly_above_the_composer_never_reads_as_a_dialog_or_a_limit() {
                                 | ClaudeCodeState::Unknown
                         ) | ScreenClassification::Codex(
                             CodexState::EmptyInputBox | CodexState::Working | CodexState::Unknown
+                        ) | ScreenClassification::Grok(
+                            vapor_vt::GrokState::EmptyInputBox
+                                | vapor_vt::GrokState::Working
+                                | vapor_vt::GrokState::Unknown
                         ) | ScreenClassification::Antigravity(
                             AntigravityState::EmptyInputBox
                                 | AntigravityState::Working
@@ -487,13 +500,13 @@ fn a_quote_directly_above_the_composer_never_reads_as_a_dialog_or_a_limit() {
 // live question nor change its prompt, controls, or keyboard ownership.
 #[test]
 fn a_quoted_screen_does_not_change_the_question_below_it() {
-    use vapor_vt::ProviderKind::{Antigravity, ClaudeCode, Codex};
+    use vapor_vt::ProviderKind::{Antigravity, ClaudeCode, Codex, Grok};
     use vapor_vt::{client_prompts, client_rows, question::read_live_question};
 
     let questions = [
         (
             Codex,
-            "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo",
+            "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo",
         ),
         (
             Codex,
@@ -519,6 +532,36 @@ fn a_quoted_screen_does_not_change_the_question_below_it() {
                 .map(|(_, q)| q.replace("Which build?", "Old question?")),
         )
         .collect::<Vec<_>>();
+    // Grok has no native question reader. An example from any of the
+    // other clients cannot become a question or a way to approve a command.
+    let permission = vapor_vt::samples::command_request(Grok, 1);
+    for (_, form) in questions {
+        for width in [40, 60, 80, 120] {
+            for live in [
+                "",
+                vapor_vt::samples::GROK_IDLE,
+                vapor_vt::samples::GROK_WORKING,
+                &permission,
+            ] {
+                let mut screen = VtScreen::new(48, width, 0);
+                screen.feed(form.replace('\n', "\r\n").as_bytes());
+                screen.feed(b"\r\n\r\n");
+                screen.feed(live.trim_start_matches("\x1b[2J\x1b[H").as_bytes());
+                let lines = client_rows(Grok, &screen);
+                let prompts = client_prompts(Grok, &lines);
+                assert!(
+                    !prompts.working_question
+                        && prompts.dialog != Some(vapor_vt::ClientDialog::Question)
+                );
+                assert!(read_live_question(Grok, &screen, &lines).is_none());
+                let menu = read_approval_request(Grok, &screen);
+                assert!(menu.as_ref().and_then(|m| m.answerable()).is_none());
+                if live == permission && width >= 100 {
+                    assert!(menu.is_some());
+                }
+            }
+        }
+    }
     for (provider, form) in questions {
         for width in [40, 60, 80, 120] {
             let read = |history: &str| {

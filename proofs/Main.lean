@@ -32,12 +32,14 @@ private def parseProvider? (s : String) : Option ProviderKind :=
   match trimStr s with
   | "claude" => some .Claude
   | "codex" => some .Codex
+  | "grok" => some .Grok
   | "agy" | "antigravity" => some .Antigravity
   | _ => none
 
 private def formatProvider : ProviderKind → String
   | .Claude => "claude"
   | .Codex => "codex"
+  | .Grok => "grok"
   | .Antigravity => "agy"
 
 private def parseTier? (s : String) : Option ModelTier :=

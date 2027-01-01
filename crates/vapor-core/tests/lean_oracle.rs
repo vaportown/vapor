@@ -103,11 +103,7 @@ fn encode_bool(b: bool) -> &'static str {
 }
 
 fn encode_provider(p: ProviderKind) -> &'static str {
-    match p {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    }
+    p.command()
 }
 
 fn encode_tier(t: ModelTier) -> &'static str {
@@ -473,6 +469,7 @@ fn provider_strategy() -> impl Strategy<Value = ProviderKind> {
         Just(ProviderKind::Claude),
         Just(ProviderKind::Codex),
         Just(ProviderKind::Antigravity),
+        Just(ProviderKind::Grok),
     ]
 }
 

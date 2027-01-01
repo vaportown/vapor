@@ -4,6 +4,8 @@
 //! Helpers shared by the workspace's tests. Nothing here is built into a shipped binary.
 #![cfg(unix)]
 
+#[cfg(feature = "grok")]
+pub mod grok;
 pub mod vcr;
 
 use std::io::{PipeReader, PipeWriter, Read, Write};

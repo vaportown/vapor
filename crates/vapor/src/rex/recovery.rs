@@ -4,8 +4,7 @@
 //! Report a fixed command to Rex. A fresh wrapper verifies its private
 //! checkpoint before asking the original client to open the conversation.
 
-#[path = "recovery/options.rs"]
-mod client_options;
+mod options;
 mod recorder;
 
 pub(crate) use recorder::Recorder;
@@ -107,6 +106,8 @@ fn file_matches(item: &Checkpoint, root: &Path) -> bool {
                 && vapor_providers::codex::conversation_of(rel) == Some(id)
                 && crate::trail::codex_subscription_rollout(&root.join(rel), id)
         }
+        ProviderKind::Grok => vapor_providers::grok::transcript(root, &item.cwd, id)
+            .is_some_and(|path| path == root.join(rel)),
         ProviderKind::Antigravity => rel == &Path::new("conversations").join(format!("{id}.db")),
     }
 }
@@ -267,49 +268,6 @@ async fn restore_with_earlier_host(
     Ok(settings.continue_work && item.working && working)
 }
 
-/// Registration and the Rex recorder both save the session's launch choices.
-/// The initial file reading is only for the first client. Saving it would
-/// turn a temporary Off into a permanent opt-out on reopen.
-mod options {
-    use super::*;
-    use crate::swap::running::Kept;
-    use vapor_proto::AccountId;
-
-    pub(super) fn capture(
-        config: &RunnerConfig,
-        kind: ProviderKind,
-        login: &AccountId,
-        used: Option<&Kept>,
-    ) -> Option<Options> {
-        // A checkpoint restores a session without the person, so it takes all of them or none.
-        let (options, all) = known(config, kind, login, used);
-        all.then_some(options)
-    }
-
-    /// The options that can be saved, and whether these are all of them.
-    pub(super) fn known(
-        config: &RunnerConfig,
-        kind: ProviderKind,
-        login: &AccountId,
-        used: Option<&Kept>,
-    ) -> (Options, bool) {
-        let (mut options, all) = client_options::known(config, kind, login, used);
-        if let Some((reader, _)) = &config.settings {
-            let mode = match (reader.limit, reader.permissions.fixed) {
-                (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
-                (ApprovalMode::Review, Some(ApprovalMode::Review)) => "fixed-review",
-                (limit, _) => limit.as_str(),
-            };
-            options.permissions = if reader.permissions.no_copy {
-                format!("no-copy:{mode}")
-            } else {
-                mode.to_owned()
-            };
-        }
-        (options, all)
-    }
-}
-
 /// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
 /// is resolved only once the lease is known. The spawn report supplies that result.
 /// An option that Vapor doesn't know never discards the mode, the model, or the person's
@@ -339,7 +297,7 @@ pub(crate) fn launched_options(
     if let Some(launch) = launch {
         next.model = (!launch.model.is_empty()).then(|| launch.model.clone());
         next.effort = launch.effort.map(|level| level.name().to_owned());
-        if client_options::arguments(provider, &next).is_none() {
+        if options::arguments(provider, &next).is_none() {
             next.model = None;
             next.effort = None;
         }
@@ -362,7 +320,7 @@ pub(crate) fn kept_options(task: &TaskRecord) -> Option<Saved> {
 /// this release can't use: it is left out, and [`RunnerConfig::left_out`] names it.
 pub(crate) fn apply(config: &mut RunnerConfig, saved: &Options) -> Permissions {
     let mut opts = saved.clone();
-    let unknown = client_options::leave_out_unknown(config.provider, &mut opts);
+    let unknown = options::leave_out_unknown(config.provider, &mut opts);
     config.left_out.extend(unknown.into_iter().map(Into::into));
     // Nobody can tell how much a lost limit allowed, or whether an option that only another
     // release knows is one. Without these the client does no more than before.
@@ -381,9 +339,9 @@ pub(crate) fn apply(config: &mut RunnerConfig, saved: &Options) -> Permissions {
         .iter()
         .all(|name| no_limits.contains(&&**name))
     {
-        client_options::only_read(config.provider, &mut opts);
+        options::only_read(config.provider, &mut opts);
     }
-    let args = client_options::arguments(config.provider, &opts).unwrap_or_default();
+    let args = options::arguments(config.provider, &opts).unwrap_or_default();
     config.use_saved_args(args);
     config.pin_initial_provider = true;
     config.native_auto_review &= opts.native_review;
@@ -500,6 +458,57 @@ mod tests {
                 permissions = apply(&mut next, &checkpoint);
                 config = next;
             }
+        }
+    }
+
+    // [sessions.open] A settings reader saves an explicit choice, but cannot
+    // re-enable automatic actions when a Grok restriction cannot be restored.
+    #[test]
+    fn grok_reopens_a_restricted_session_with_approvals_off_even_under_fixed_auto() {
+        use crate::swap::settings::Reader;
+        use ApprovalMode::{Auto, Off};
+        use ProviderKind::Grok;
+
+        for no_copy in [false, true] {
+            let mut config = RunnerConfig::new(Grok, "/work");
+            config.approvals.mode = Auto;
+            config.extra_args = vec!["--sandbox=read-only".into(), "--effort=high".into()];
+            let permissions = Permissions {
+                fixed: Some(Auto),
+                no_copy,
+            };
+            let reader = Reader::start(&config, permissions, false, None, |_| None).unwrap();
+            let initial = reader.request().blocking_recv().unwrap().0;
+            config.use_settings(reader, initial);
+            let login = vapor_proto::AccountId("grok:example".into());
+            assert!(options::capture(&config, Grok, &login, None).is_none());
+
+            let saved = for_registration(&config);
+            assert_eq!(saved.mode.as_deref(), Some("plan"));
+            assert_eq!(saved.effort.as_deref(), Some("high"));
+            assert_eq!(
+                saved.permissions,
+                if no_copy { "no-copy:off" } else { "off" }
+            );
+            let mut reopened = RunnerConfig::new(Grok, "/work");
+            reopened.approvals.mode = Auto;
+            let restored = apply(&mut reopened, &saved);
+            assert_eq!(restored.no_copy, no_copy);
+            assert_eq!(restored.fixed, None);
+            assert_eq!(reopened.approvals.mode, Off);
+            assert!(!reopened.auto_continue && !reopened.auto_followup);
+            assert!(!reopened.native_auto_review && !reopened.auto_approve_folder);
+
+            config.extra_args.clear();
+            let saved = options::capture(&config, Grok, &login, None).unwrap();
+            assert_eq!(
+                saved.permissions,
+                if no_copy {
+                    "no-copy:fixed-auto"
+                } else {
+                    "fixed-auto"
+                }
+            );
         }
     }
 

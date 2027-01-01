@@ -3033,10 +3033,7 @@ mod tests {
             let mission = &mut screen.home.missions[0];
             mission.state = MissionState::NeedsYou;
             need.mission = Some(mission.id.clone());
-            need.client = Some(client);
-            need.seen = "question-1".into();
-            let heading = sample::form_heading(client);
-            need.text = format!("{heading}\nWhich build?\n\nBuild details.");
+            sample::set_question(&mut need, client, "Which build?", Some("Build details."));
             let target = reader::Target::Request(queue::version(&need));
             let session = need.session.clone().unwrap();
             screen.home.needs = vec![need];
@@ -3061,17 +3058,14 @@ mod tests {
         use vapor_proto::home::Client;
         for client in Client::ALL {
             let (mut screen, mut state) = open();
-            let heading = sample::form_heading(client);
             let questions = ["Which build?", "Which branch?"];
             let mut item = screen.home.needs[1].clone();
-            item.client = Some(client);
             item.from = "Build".into();
-            item.seen = "question-1".into();
             screen.home.needs = questions
                 .map(|ask| {
                     let mut field = item.clone();
                     field.id = ask.into();
-                    field.text = format!("{heading}\n{ask}");
+                    sample::set_question(&mut field, client, ask, None);
                     field
                 })
                 .into();

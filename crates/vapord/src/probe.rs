@@ -11,6 +11,8 @@
 //!   is missing or more than a few minutes old.
 //! - For [`ProviderKind::Codex`]: runs native `app-server` JSON-RPC probing via
 //!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`].
+//! - For [`ProviderKind::Grok`]: checks the same subscription around the usage and
+//!   model readings with [`vapor_providers::grok::probe`].
 //!
 //! Claude and Codex fall back to `<home_dir>/.config/vapor/usage.json`.
 
@@ -22,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use vapor_providers::model_cache::ObservedCatalog;
 
 use serde_json::Value;
 use tokio::process::Command;
@@ -53,18 +56,7 @@ pub async fn probe_local_usage(
     home_dir: &Path,
     now_secs: u64,
 ) -> Vec<AccountRecord> {
-    let agy_bin = resolve_agy_bin();
-    let claude_bin = resolve_claude_bin();
-    let codex_bin = resolve_codex_bin();
-    probe_local_usage_with_bins(
-        accounts,
-        home_dir,
-        now_secs,
-        &agy_bin,
-        &claude_bin,
-        &codex_bin,
-    )
-    .await
+    probe_with_programs(accounts, home_dir, now_secs, &Programs::installed()).await
 }
 
 /// Probes local usage using explicit binary paths for Antigravity, Claude, and Codex.
@@ -79,13 +71,26 @@ pub async fn probe_local_usage_with_bins(
     claude_bin: &str,
     codex_bin: &str,
 ) -> Vec<AccountRecord> {
+    probe_with_programs(
+        accounts,
+        home_dir,
+        now_secs,
+        &programs(agy_bin, claude_bin, codex_bin),
+    )
+    .await
+}
+
+async fn probe_with_programs(
+    accounts: &[AccountRecord],
+    home_dir: &Path,
+    now_secs: u64,
+    programs: &Programs,
+) -> Vec<AccountRecord> {
     probe_observations(
         accounts,
         home_dir,
         now_secs,
-        agy_bin,
-        claude_bin,
-        codex_bin,
+        programs,
         ProbeScope::default(),
     )
     .await
@@ -241,6 +246,7 @@ pub(crate) struct ProbeScope<'a> {
 
 pub(crate) struct Observation {
     pub account: AccountRecord,
+    pub catalog: Option<ObservedCatalog>,
     pub identity: Option<Identity>,
     /// Local continuity can survive a missing Trail payer. It never authorizes spending.
     pub subscription: Option<String>,
@@ -262,6 +268,8 @@ pub(crate) struct Observation {
 impl Observation {
     fn without_meter(account: AccountRecord) -> Self {
         Self {
+            catalog: (account.provider == ProviderKind::Grok)
+                .then(|| ObservedCatalog::new(&account, vec![])),
             account,
             identity: None,
             subscription: None,
@@ -277,15 +285,44 @@ impl Observation {
     }
 }
 
+/// Take the same executable for all checks of a login in one pass.
+/// Installation and overrides are independent of the probe's call sites.
+pub(crate) struct Programs(BTreeMap<ProviderKind, String>);
+
+impl Programs {
+    pub(crate) fn installed() -> Self {
+        Self(
+            ProviderKind::ALL
+                .map(|kind| (kind, vapor_providers::program(kind)))
+                .into(),
+        )
+    }
+
+    pub(crate) fn get(&self, kind: ProviderKind) -> &str {
+        self.0.get(&kind).map_or(kind.command(), String::as_str)
+    }
+
+    fn with(mut self, kind: ProviderKind, bin: &str) -> Self {
+        self.0.insert(kind, bin.to_owned());
+        self
+    }
+}
+
+// Preserve the public probe_local_usage_with_bins interface.
+pub(crate) fn programs(agy: &str, claude: &str, codex: &str) -> Programs {
+    Programs::installed()
+        .with(ProviderKind::Antigravity, agy)
+        .with(ProviderKind::Claude, claude)
+        .with(ProviderKind::Codex, codex)
+}
+
 /// Only native evidence can link a reading to a billing identity. The legacy capacity
 /// file remains useful to the pool but cannot bind Trail meters to a signed-in seat.
 pub(crate) async fn probe_observations(
     accounts: &[AccountRecord],
     home_dir: &Path,
     now_secs: u64,
-    agy_bin: &str,
-    claude_bin: &str,
-    codex_bin: &str,
+    programs: &Programs,
     scope: ProbeScope<'_>,
 ) -> Pass {
     if accounts.is_empty() {
@@ -321,17 +358,13 @@ pub(crate) async fn probe_observations(
             continue;
         }
         let fallback = Arc::clone(&capacity);
-        let bin = match account.provider {
-            ProviderKind::Claude => claude_bin,
-            ProviderKind::Codex => codex_bin,
-            ProviderKind::Antigravity
-                if account.has_agy_profile() || Some(&account.id) == agy_owner =>
-            {
-                agy_bin
-            }
-            ProviderKind::Antigravity => continue,
+        if account.provider == ProviderKind::Antigravity
+            && !account.has_agy_profile()
+            && Some(&account.id) != agy_owner
+        {
+            continue;
         }
-        .to_owned();
+        let bin = programs.get(account.provider).to_owned();
         let unique_profile = account.config_dir.as_ref().is_some_and(|dir| {
             accounts
                 .iter()
@@ -364,6 +397,7 @@ pub(crate) async fn probe_observations(
             let mut account = account;
             let mut fallback = fallback.as_ref().as_ref();
             let mut readiness_changed = false;
+            let mut catalog = None;
             let mut allows_usage = false;
             let mut summary_windows = None;
             let mut codex_included = false;
@@ -383,6 +417,76 @@ pub(crate) async fn probe_observations(
             };
             let profile = account.config_dir.as_deref().map(Path::new);
             let observed = match account.provider {
+                ProviderKind::Grok => {
+                    use vapor_proto::AccountReadiness;
+                    use vapor_providers::grok;
+                    // Never fill a failed subscription check from a cached capacity file.
+                    fallback = None;
+                    let enrolled = account.clone();
+                    let poll = move || {
+                        if !unique_profile {
+                            return Err(grok::ProbeError::Unavailable(grok::UNVERIFIED.into()));
+                        }
+                        let binary = grok::verified_program(&bin)?;
+                        grok::probe(&binary, &enrolled, now_secs, end.into_std())
+                    };
+                    let reading = timeout_at(end, crate::blocking::run(poll))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_else(|| {
+                            Err(grok::ProbeError::Unavailable(grok::UNVERIFIED.into()))
+                        });
+                    let before = vapor_core::lease::provider_readiness(&account);
+                    let recoverable = *before == AccountReadiness::SignedOut
+                        || vapor_providers::interrupted::account_held(&account);
+                    match reading {
+                        Err(why) => {
+                            failed(why.reason());
+                            if *before != AccountReadiness::Ready && !recoverable {
+                                return None;
+                            }
+                            account.readiness = match why {
+                                grok::ProbeError::SignedOut => AccountReadiness::SignedOut,
+                                grok::ProbeError::Unavailable(_)
+                                    if *before == AccountReadiness::SignedOut =>
+                                {
+                                    return None;
+                                }
+                                grok::ProbeError::Unavailable(_) => AccountReadiness::Limited {
+                                    reason: why.reason().into(),
+                                    resets_at_secs: None,
+                                },
+                            };
+                            account.usage = None;
+                            return Some((idx, Observation::without_meter(account)));
+                        }
+                        Ok(reading) => {
+                            catalog = Some(ObservedCatalog::new(&account, reading.models()));
+                            let key = grok::binding(&account)?.to_owned();
+                            let identity = Identity::from_key(key, Some(&reading.plan));
+                            login = identity.as_ref().and_then(|seat| {
+                                Login::confirmed(
+                                    stamp,
+                                    Some(&reading.email),
+                                    seat,
+                                    reading.usage.observed_at_secs,
+                                )
+                            });
+                            if !reading.offered {
+                                failed(grok::UNLISTED);
+                                account.readiness = AccountReadiness::Limited {
+                                    reason: grok::UNLISTED.into(),
+                                    resets_at_secs: None,
+                                };
+                            } else if recoverable {
+                                account.readiness = AccountReadiness::Ready;
+                            }
+                            allows_usage = reading.offered;
+                            Some((reading.usage, identity))
+                        }
+                    }
+                }
                 ProviderKind::Claude => {
                     use vapor_proto::AccountReadiness;
                     use vapor_providers::claude_auth;
@@ -683,6 +787,7 @@ pub(crate) async fn probe_observations(
                 idx,
                 Observation {
                     account,
+                    catalog,
                     identity: identity.filter(|_| !carried),
                     // A carried limit can have the old meter's clock. This reading goes
                     // on with a series of its plan. A new plan waits for a whole reading.
@@ -774,27 +879,11 @@ async fn claude_wrote(
 }
 
 pub(crate) fn resolve_agy_bin() -> String {
-    for key in ["VAPOR_AGY_BIN", "OH_AGY_BIN"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    "agy".to_string()
+    vapor_providers::program(ProviderKind::Antigravity)
 }
 
-pub(crate) use vapor_providers::claude_auth::bin as resolve_claude_bin;
-
 pub(crate) fn resolve_codex_bin() -> String {
-    if let Ok(val) = std::env::var("VAPOR_CODEX_BIN") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "codex".to_string()
+    vapor_providers::program(ProviderKind::Codex)
 }
 
 /// The use of a limit falls only when the limit starts over, and then by a lot. Claude Code's
@@ -1516,6 +1605,171 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use vapor_proto::{AccountId, AccountReadiness, HostId};
+
+    #[tokio::test]
+    #[ignore = "after the timed run: runs the Grok command fixture (scripts/long-tests.sh)"]
+    async fn grok_verifies_the_same_login_before_and_after_each_meter() {
+        use std::fs;
+        use vapor_providers::{grok, import};
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let bin = dir.join("grok");
+        vapor_test_support::write_ready_script(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+test "$CURSOR_CONFIG_DIR" = "$GROK_HOME/.cursor"
+test -z "${XAI_API_KEY-}${GROK_API_KEY-}${CURSOR_API_KEY-}"
+cd "$GROK_HOME"
+case "$*" in
+  --version) echo 'grok 2.0.31 (test) [unified]' ;;
+  'whoami --format json') cat who ;;
+  '--model grok-5-beta usage --json') cat usage ;;
+  models)
+    test ! -f after || cp after who
+    cat models ;;
+  *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let write = |name: &str, body: &str| fs::write(dir.join(name), body).unwrap();
+        let person = r#"{"isAuthenticated":true,"status":"authenticated","email":"dev@example.org","teamId":17}"#;
+        let meter = r#"{"status":"ok","plan":"Pro","period":"monthly","usedPercent":42.5,"resetsAt":"2026-06-08T00:00:00Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null}"#;
+        let listed = "Available models:\n  * grok-5-beta (default)\n";
+        write("who", person);
+        write("usage", meter);
+        write("models", listed);
+        let who = grok::whoami(&bin, dir, LOGIN_WITHIN).unwrap().unwrap();
+        let row = import::signed_in(ProviderKind::Grok, Some(dir), &who.email, Some(&who.key));
+        let bins = Programs::installed()
+            .with(ProviderKind::Grok, bin.to_str().unwrap())
+            .with(ProviderKind::Codex, bin.to_str().unwrap());
+        let read = async |account: AccountRecord| {
+            let mut pass = probe_observations(
+                std::slice::from_ref(&account),
+                dir,
+                1_780_272_000,
+                &bins,
+                ProbeScope::default(),
+            )
+            .await;
+            pass.observations.pop().unwrap()
+        };
+        // [prompt.models] A fresh Home must get the model with the first
+        // meter, before the next scheduled model refresh.
+        let state =
+            crate::DaemonState::new(Default::default(), None, None).with_home_dir(dir.to_owned());
+        state.upsert_account(row.clone()).await.unwrap();
+        let offer =
+            || vapor_providers::model_cache::offer(dir, &row.id, vapor_proto::home::Family::Grok);
+        assert!(offer().is_none());
+        write("usage", &meter.replace("2026-06-08", "2099-06-08"));
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert_eq!(offer().unwrap().release, "grok-5-beta");
+        let local = state.local_snapshot().await;
+        assert_eq!(local.accounts[0].login_email(), Some("dev@example.org"));
+        assert_eq!(local.accounts[0].login_plan(), Some("Pro"));
+        assert!(state.snapshot().await.accounts[0].login_plan().is_none());
+        // [missions.reserve] A monthly allowance can support a requested
+        // session. Only a verified week counts toward extra work.
+        let extra = |account: &AccountRecord| state.usage_notes().mission_meter(account);
+        assert_eq!(extra(&local.accounts[0]), None);
+        let tomorrow = vapor_os::time::rfc3339(vapor_os::time::now_secs() + 86_400);
+        let weekly = meter
+            .replace("monthly", "weekly")
+            .replace("2026-06-08T00:00:00Z", &tomorrow);
+        write("usage", &weekly);
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert_eq!(
+            extra(&state.local_snapshot().await.accounts[0]),
+            Some(vapor_core::missions::scaling::Windows::WeeklyOnly)
+        );
+        write(
+            "models",
+            "Available models:
+  - grok-5-beta-other
+",
+        );
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert!(offer().is_none(), "a lost beta cannot keep its old offer");
+        assert_eq!(extra(&state.local_snapshot().await.accounts[0]), None);
+        write("models", listed);
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert!(offer().is_some());
+        write("usage", &meter.replace("disabled", "unlimited"));
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert!(offer().is_none());
+        assert!(
+            state.local_snapshot().await.accounts[0]
+                .login_email()
+                .is_none()
+        );
+        let denied = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(extra(&denied), None);
+        assert!(
+            matches!(denied.readiness, AccountReadiness::Limited { reason, .. } if reason.contains("pay-as-you-go"))
+        );
+        // A restored Grok subscription never enters the comparison of Codex seats.
+        for name in ["a", "b"] {
+            state
+                .upsert_account(codex_account(&dir.join(name), name))
+                .await
+                .unwrap();
+        }
+        write("usage", &meter.replace("2026-06-08", "2099-06-08"));
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        let accounts = state.local_snapshot().await.accounts;
+        assert_eq!(
+            accounts.iter().find(|a| a.id == row.id).unwrap().readiness,
+            AccountReadiness::Ready
+        );
+
+        write("usage", meter);
+        let current = read(row.clone()).await;
+        assert_eq!(current.identity.unwrap().key, who.key);
+        let fresh = current.account;
+        assert_eq!(
+            fresh.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
+            BasisPoints(4250)
+        );
+        write("models", "Available models:\n  - grok-5-beta-other\n");
+        let denied = read(fresh.clone()).await.account;
+        assert!(
+            matches!(&denied.readiness,AccountReadiness::Limited {reason,..} if reason == grok::UNLISTED)
+        );
+        write("models", listed);
+        assert_eq!(
+            read(denied).await.account.readiness,
+            AccountReadiness::Ready
+        );
+        write("usage", &meter.replace("disabled", "unlimited"));
+        let blocked = read(fresh.clone()).await.account;
+        assert!(blocked.usage.is_none());
+        assert!(matches!(
+            blocked.readiness,
+            AccountReadiness::Limited { .. }
+        ));
+        write("usage", meter);
+        write("after", &person.replace("17", "18"));
+        let changed = read(fresh.clone()).await;
+        assert!(changed.identity.is_none());
+        assert!(changed.account.usage.is_none());
+        assert_eq!(changed.account.readiness, AccountReadiness::SignedOut);
+        write(
+            "who",
+            r#"{"status":"unauthenticated","isAuthenticated":false}"#,
+        );
+        assert_eq!(
+            read(fresh.clone()).await.account.readiness,
+            AccountReadiness::SignedOut
+        );
+        write("who", "{");
+        assert!(matches!(
+            read(fresh).await.account.readiness,
+            AccountReadiness::Limited { .. }
+        ));
+    }
 
     fn unique_temp_dir(label: &str) -> crate::TempDir {
         crate::TempDir::new(&format!("vapor-probe-test-{label}"))
@@ -4329,9 +4583,7 @@ exit 3
             &accounts,
             dir.path(),
             NOW,
-            "missing-agy",
-            bin.to_str().unwrap(),
-            "missing-codex",
+            &programs("missing-agy", bin.to_str().unwrap(), "missing-codex"),
             ProbeScope {
                 collect_identity: true,
                 payers: Some(&payers),
@@ -4408,13 +4660,12 @@ exit 3
         let mut slow = sample_account("claude:slow", "slow", ProviderKind::Claude);
         slow.config_dir = Some(home.path().to_str().unwrap().into());
         let accounts = [slow, codex_account(home.path(), "quick")];
+        let bins = programs("missing-agy", bin.to_str().unwrap(), "missing-codex");
         let pass = probe_observations(
             &accounts,
             home.path(),
             1_700_000_000,
-            "missing-agy",
-            bin.to_str().unwrap(),
-            "missing-codex",
+            &bins,
             ProbeScope::default(),
         );
         // A failed launch cannot create the marker. Report that failure
@@ -4456,13 +4707,12 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         let mut slow = sample_account("claude:slow", "slow", ProviderKind::Claude);
         slow.config_dir = Some(home.path().to_str().unwrap().into());
         let accounts = [slow];
+        let bins = programs("missing-agy", bin.to_str().unwrap(), "missing-codex");
         let pass = probe_observations(
             &accounts,
             home.path(),
             1_700_000_000,
-            "missing-agy",
-            bin.to_str().unwrap(),
-            "missing-codex",
+            &bins,
             ProbeScope::default(),
         );
         let asked = home.path().join("asked");
@@ -5018,9 +5268,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             std::slice::from_ref(recent),
             &home,
             now,
-            "missing-agy",
-            claude_bin.to_str().unwrap(),
-            "missing-codex",
+            &programs("missing-agy", claude_bin.to_str().unwrap(), "missing-codex"),
             ProbeScope {
                 collect_identity: true,
                 payers: Some(single.usage_payers()),

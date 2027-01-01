@@ -29,11 +29,18 @@ pub fn executable_path() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Trail 0.6.24 rejects other providers in both helper receipts and meter batches.
+/// An account may have a local key before Trail can price or index its work.
+pub fn accepts_usage(provider: &str) -> bool {
+    matches!(provider, "openai" | "anthropic" | "google")
+}
+
 pub fn provider(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "openai",
         ProviderKind::Claude => "anthropic",
         ProviderKind::Antigravity => "google",
+        ProviderKind::Grok => "xai",
     }
 }
 
