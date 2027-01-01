@@ -589,7 +589,7 @@ fn fuel_amounts_stay_in_details_for_every_list_size() {
             }
         }
     }
-    let shown = text(&facts(&home.missions[3], &home, 80, &cx(80)));
+    let shown = text(&facts(&home.missions[3], &home.fuel, 80, &cx(80)));
     assert!(
         shown.contains("118 fuel") && shown.contains("12,690 in all"),
         "{shown}"

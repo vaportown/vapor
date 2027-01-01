@@ -17,8 +17,8 @@ use crate::{markdown, queue, tiles};
 use vapor_core::missions::grouped as exact;
 use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, ReportPause,
-    Secs, Session, SessionState,
+    FuelHistory, Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need,
+    ReportPause, Secs, Session, SessionState,
 };
 
 use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport, MissionSummary};
@@ -265,7 +265,7 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
 }
 
 /// When Vapor looks at it again. A mission that waits for usage goes on when there is some.
-fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
@@ -545,7 +545,12 @@ fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
 }
 
 /// Where it works, how often, and on which models. Then what it used, and what fuel is.
-fn facts(mission: &Mission, home: &Home, width: usize, cx: &Cx) -> Vec<Line> {
+pub(crate) fn facts(
+    mission: &Mission,
+    histories: &[FuelHistory],
+    width: usize,
+    cx: &Cx,
+) -> Vec<Line> {
     let folder = tiles::folder(&mission.folder);
     let often = often(mission, cx).into_iter().flatten();
     let facts = [folder]
@@ -569,7 +574,7 @@ fn facts(mission: &Mission, home: &Home, width: usize, cx: &Cx) -> Vec<Line> {
         let words = format!("{used}% of its limit of {} in 7 days", exact(limit));
         lines.extend(words_in(Tone::Caution, flow(&words, width, 0)));
     }
-    if let Some(h) = home.fuel.iter().find(
+    if let Some(h) = histories.iter().find(
         |h| matches!(&h.subject, vapor_proto::work::Subject::Mission(id) if id == &mission.id),
     ) {
         lines.extend(
@@ -1115,7 +1120,7 @@ impl Missions {
             lines.extend(work);
         }
         lines.extend(tiles::prose(brief, width, BRIEF, Tone::Dim));
-        lines.extend(facts(mission, home, width, cx));
+        lines.extend(facts(mission, &home.fuel, width, cx));
         lines.extend(self.workers(mission, home, cx));
         lines.extend(
             mission
@@ -1626,7 +1631,7 @@ impl Part for Missions {
             lines.extend(finding_lines(mission, home, width));
         }
         lines.extend(work(mission, home, width));
-        lines.extend(facts(mission, home, width, cx));
+        lines.extend(facts(mission, &home.fuel, width, cx));
         lines.push(Line::blank());
         let brief = tiles::prose(brief(mission), width, usize::from(cx.rows / 3), Tone::Dim);
         if !brief.is_empty() {

@@ -130,7 +130,7 @@ fn read_optional(path: &Path) -> Option<Result<String, String>> {
     }
 }
 
-fn saved_settings(home: Option<&Path>) -> SavedSettings {
+pub(super) fn saved_settings(home: Option<&Path>) -> SavedSettings {
     match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
         None => SavedSettings::default(),
         Some(Ok(text)) => {

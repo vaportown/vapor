@@ -107,7 +107,7 @@ impl Cache {
             _ => home.version,
         };
         let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
-        let fuel = crate::fuel::session(home, &session.id).filter(|_| page != Page::History);
+        let fuel = crate::fuel::session(&home.fuel, &session.id).filter(|_| page != Page::History);
         // A review or handoff can arrive without a new line in the conversation.
         let work = home.work.iter().filter(|card| {
             page != Page::History

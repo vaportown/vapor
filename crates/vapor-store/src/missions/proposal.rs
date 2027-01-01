@@ -116,7 +116,7 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
     else {
         return Err("A session can ask to change the title, brief, schedule, worker count, or auto-stop. Leave out other settings.".into());
     };
-    let mut lines = vec![format!("{:?} ({})", m.title, m.id)];
+    let mut lines = vec![format!("Saved title {:?} ({})", m.title, m.id)];
     if let Some(change) = auto_stop {
         let next = change.apply(m.auto_stop);
         if next != m.auto_stop {
@@ -142,7 +142,7 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
     if let Some(name) = title
         && name.trim() != m.title
     {
-        lines.push(format!("Title → {:?}", name.trim()));
+        lines.push(format!("Proposed title {:?}", name.trim()));
     }
     if let Some(n) = max_workers
         && *n != m.max_workers
@@ -258,6 +258,26 @@ fn permission(
 }
 
 impl VaporStore {
+    /// Context for the person's review. Look up the immutable proposal
+    /// before using a notification's mission reference. No notification
+    /// fields supplied by an agent can name a brief to include.
+    pub fn mission_under_review(
+        &self,
+        notification: &str,
+    ) -> Result<Option<MissionRecord>, String> {
+        self.read_missions(|conn| {
+            let pending = conn.query_cached(
+                "SELECT mission_id,base FROM mission_edits WHERE notification=?1",
+                &[notification.into()],
+            )?;
+            let Some(row) = pending.first() else {
+                return Ok(None);
+            };
+            let mission = get(conn, row.text(0))?;
+            Ok((base(&mission)? == row.text(1)).then_some(mission))
+        })
+    }
+
     /// An identical retry waits for the same answer. Another session cannot replace it.
     pub fn propose_mission_edit(
         &self,

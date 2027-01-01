@@ -7,6 +7,7 @@
 //! memory and never advance the cursors that account for usage or limits.
 
 use super::*;
+use std::sync::Arc;
 use vapor_proto::home::{self as wire, FuelEvent, FuelHistory};
 use vapor_proto::missions::mission_of;
 use vapor_proto::work::Subject;
@@ -280,6 +281,39 @@ pub(super) struct Charts {
 }
 
 impl Board {
+    /// An expanded Rex pane needs a chart but is not a Home screen.
+    /// Only the validated long poll holds a strong reference. Cancellation
+    /// drops it without marking a question seen or claiming an editor.
+    pub(in crate::home) fn pane_reader(&self, id: &str) -> Arc<()> {
+        let mut panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = panes.get(id).and_then(|reader| reader.upgrade()) {
+            return open;
+        }
+        let open = Arc::new(());
+        // A new poll normally resumes before the next scan. Wake the
+        // meter only when it hasn't already seen this session.
+        if panes.insert(id.into(), Arc::downgrade(&open)).is_none() {
+            self.wake.notify_one();
+        }
+        open
+    }
+
+    pub(in crate::home) fn add_panes(&self, readers: &mut Vec<String>) {
+        let mut panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+        if panes.is_empty() {
+            return;
+        }
+        panes.retain(|id, reader| {
+            if reader.strong_count() == 0 {
+                return false;
+            }
+            readers.push(id.clone());
+            true
+        });
+        readers.sort_unstable();
+        readers.dedup();
+    }
+
     pub(in crate::home) fn charts(
         &self,
         missions: &[wire::Mission],
@@ -315,7 +349,8 @@ impl Books {
                     .insert(id.clone(), mission(id, week, at.now));
             }
         }
-        let readers = state.home_signal().looks.readers();
+        let mut readers = state.home_signal().looks.readers();
+        state.used().add_panes(&mut readers);
         self.readers.retain(|id, _| readers.contains(id));
         if readers.is_empty() {
             self.chart_prices.clear();
@@ -520,6 +555,29 @@ impl Charts {
 mod tests {
     use super::*;
     use vapor_proto::missions::{FACET, facet};
+
+    // [sessions.live] Retrying a poll and opening a second screen
+    // never create extra chart cursors. A closed pane leaves no reader.
+    #[test]
+    fn only_open_readers_ask_for_their_own_chart() {
+        let board = Board::default();
+        let readers = || {
+            let mut ids = vec!["in Home".into()];
+            board.add_panes(&mut ids);
+            ids
+        };
+        let home = board.pane_reader("in Home");
+        let first = board.pane_reader("in Rex");
+        let second = board.pane_reader("in Rex");
+        assert_eq!(readers(), ["in Home", "in Rex"]);
+        drop((home, first));
+        assert_eq!(readers(), ["in Home", "in Rex"]);
+        drop(second);
+        let next = board.pane_reader("in Rex");
+        assert_eq!(readers(), ["in Home", "in Rex"]);
+        drop(next);
+        assert_eq!(readers(), ["in Home"]);
+    }
 
     // [sessions.live] A transcript can be replaced after discovery. Never
     // try to read a directory or a pipe on the shared meter thread.

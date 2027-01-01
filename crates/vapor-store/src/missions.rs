@@ -1898,8 +1898,18 @@ impl VaporStore {
 
     /// The newest entries of a mission's log, in the order they were written.
     pub fn mission_log(&self, id: &str, limit: usize) -> Result<Vec<Entry>, String> {
+        self.mission_log_through(id, i64::MAX as u64, limit)
+    }
+
+    /// New entries cannot move the boundary of a page already being read.
+    pub fn mission_log_through(
+        &self,
+        id: &str,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<Entry>, String> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.read_missions(|conn| entries(conn, id, i64::MAX as u64, limit))
+        self.read_missions(|conn| entries(conn, id, through.min(i64::MAX as u64), limit))
     }
 
     /// Keep the turn's unread entries fixed even if someone wrote while the client started.

@@ -28,6 +28,19 @@ pub struct Hit {
     pub cell: u16,
 }
 
+/// The last visible page can include a few lines of the next step.
+/// Down from its text reaches the choices in one press. Once a choice
+/// has focus the arrows move among the choices as usual.
+pub(crate) fn leaves_last_page(frame: &Frame, which: Which, code: Code) -> bool {
+    matches!(code, Code::Down | Code::PageDown)
+        && which == Which::Queue
+        && frame.pages.is_some_and(|pages| pages.at_end())
+        && frame.target().is_some_and(|at| {
+            let row = &frame.rows[at];
+            row.which == which && page_key(&row.key).is_some()
+        })
+}
+
 /// Finds what stands at this cell.
 pub fn hit(frame: &Frame, col: u16, y: u16) -> Option<Hit> {
     let narrow = frame.cols <= 50;

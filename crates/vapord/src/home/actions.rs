@@ -450,6 +450,20 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
     rex_link::ready(state).await?;
     let cut_off = crate::tasks::cut_off(&task);
     let block = if !reopening {
+        // The reply that opens a pane can beat the layout that shows it. In
+        // particular, a person can open a chat as soon as a mission is made.
+        if let Some(block) = task.rex_block.as_deref()
+            && opened_here(&task)
+            && !rex_link::layout(state).is_some_and(|layout| layout.pane(block).is_some())
+        {
+            rex_link::appears(state, block).await;
+            if !state
+                .get_task(&task.id)
+                .is_some_and(|now| now.rex_block == task.rex_block && ended(&now).is_none())
+            {
+                return Err(unknown());
+            }
+        }
         let layout = rex_link::layout(state).unwrap_or_default();
         match task.rex_block {
             Some(block) if layout.pane(&block).is_some() => block,

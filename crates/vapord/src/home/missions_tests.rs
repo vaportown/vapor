@@ -36,6 +36,91 @@ async fn new_mission(state: &DaemonState, key: &str) -> String {
     }
 }
 
+// [sessions.live] Don't join records by folder or by a one-sided
+// association. A replaced worker doesn't inherit other workers' panes.
+#[tokio::test]
+async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
+    use crate::home::pane::project;
+    use vapor_proto::{
+        home::{Chapter, FuelHistory, WorkStatus},
+        work::{self, Subject},
+    };
+
+    let (_home, state) = state();
+    let id = new_mission(&state, "first").await;
+    let (chat, _) = session(&state, "manager", Some((&id, Role::Chat))).await;
+    let (worker, _) = session(&state, "worker", Some((&id, Role::Worker))).await;
+    let (other, _) = session(&state, "other", None).await;
+    let mut home = crate::home::read(&state);
+    let m = home.missions.iter_mut().find(|m| m.id == id).unwrap();
+    m.chat = Some(chat.clone());
+    m.workers = vec![worker.clone(), other.clone()];
+    home.work_status = WorkStatus::Current;
+    for (n, subject) in [
+        Subject::Session(worker.clone()),
+        Subject::Mission(id.clone()),
+        Subject::Session(chat.clone()),
+        Subject::Session(other.clone()),
+        Subject::Mission("unrelated".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        home.fuel.push(FuelHistory {
+            subject: subject.clone(),
+            start: 1,
+            step: 60,
+            microfuel: vec![n as u64],
+            partial: false,
+            events: vec![],
+        });
+        home.work.push(work::Card {
+            id: n as u64,
+            owner: subject,
+            title: n.to_string(),
+            status: String::new(),
+            next: String::new(),
+        });
+    }
+    for (n, session) in [&worker, &other, &worker, &chat].into_iter().enumerate() {
+        home.chapters.push(Chapter {
+            session: session.clone(),
+            number: n as u32 + 1,
+            title: n.to_string(),
+            summary: n.to_string(),
+            at: n as u64,
+        });
+    }
+    let compact = project(&home, &worker, false).unwrap();
+    assert!(compact.fuel.is_empty());
+    assert_eq!(compact.chapters.len(), 1);
+    assert_eq!(compact.chapters[0].number, 3);
+    assert_eq!(compact.earlier, 1);
+    let full = project(&home, &worker, true).unwrap();
+    assert_eq!(full.fuel.len(), 2);
+    assert_eq!(full.fuel[0].subject, Subject::Session(worker.clone()));
+    assert_eq!(full.fuel[1].subject, Subject::Mission(id.clone()));
+    assert_eq!(full.chapters.len(), 2);
+    assert_eq!(full.earlier, 0);
+    assert_eq!(full.mission.unwrap().id, id);
+    assert_eq!(full.members.len(), 1);
+    assert!(full.members[0].chat);
+    assert_eq!(full.work.iter().map(|c| c.id).collect::<Vec<_>>(), [0, 1]);
+
+    home.missions
+        .iter_mut()
+        .find(|m| m.id == id)
+        .unwrap()
+        .workers
+        .clear();
+    let detached = project(&home, &worker, true).unwrap();
+    assert!(detached.mission.is_none() && detached.members.is_empty());
+    assert_eq!(detached.work.len(), 1);
+    assert_eq!(detached.fuel.len(), 1);
+    assert_eq!(detached.fuel[0].subject, Subject::Session(worker));
+    assert_eq!(detached.chapters.len(), 2);
+}
+
 // [missions.stop] Exercise the public requests through the daemon and
 // retry a lost acceptance after a different mission tries to claim the key.
 #[tokio::test]
@@ -1772,14 +1857,209 @@ fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
     assert_eq!(model_for(&[], None), opus);
 }
 
+// [missions.chat] A title already shortened on disk is the exact saved
+// title. Only a matching current brief adds the full line for the person.
+#[tokio::test]
+async fn a_saved_ellipsis_keeps_its_source_separate_from_the_proposed_title() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "title-context").await;
+    let db = state.vapor_store().unwrap();
+    let line = format!(
+        "Check every lane {} including the final lane",
+        "twice ".repeat(25)
+    );
+    let change = Edit {
+        title: Some("Check every lane…".into()),
+        brief: Some(format!("## {line}\nUnrelated private note.")),
+        ..Edit::default()
+    };
+    let now = DaemonState::now_secs();
+    db.edit_mission(&id, &change, Author::Person, None, now)
+        .unwrap();
+    let m = db.mission_record(&id).unwrap().unwrap();
+    let rename = Edit {
+        title: Some("List all lanes".into()),
+        ..Edit::default()
+    };
+    let (outside, _) = session(&state, "outside", None).await;
+    let notification = db
+        .propose_mission_edit(&state.host_id().0, &m, &outside, &rename, now)
+        .unwrap();
+    let row = db.notification(&notification).unwrap().unwrap();
+    assert!(!row.content.body.unwrap().contains("final lane"));
+    assert!(row.content.detail.is_none());
+    let needs = super::super::needs::read(&state);
+    let note = needs.iter().find(|n| n.id == notification).unwrap();
+    assert!(note.unchecked, "a mission edit must wait for a choice");
+    assert!(note.text.contains("Check every lane…") && note.text.contains("List all lanes"));
+    assert_eq!(
+        note.detail,
+        Some(format!("First line of the brief {line:?}"))
+    );
+    assert!(title_context(&db, "unrelated").is_none());
+    db.edit_mission(&id, &rename, Author::Person, None, now + 1)
+        .unwrap();
+    assert!(title_context(&db, &notification).is_none());
+}
+
+// [sessions.live]
+#[tokio::test]
+async fn expanding_a_mission_restores_the_ends_of_the_brief_and_log() {
+    use vapor_store::missions::NewEntry;
+    let (_home, state) = state();
+    let id = new_mission(&state, "full-details").await;
+    let db = state.vapor_store().unwrap();
+    let now = DaemonState::now_secs();
+    let brief = "界".repeat(BRIEF + 200) + " final line";
+    let words = "naïve ".repeat(WORDS) + " final note";
+    let edit = Edit {
+        brief: Some(brief.clone()),
+        ..Edit::default()
+    };
+    db.edit_mission(&id, &edit, Author::Person, None, now)
+        .unwrap();
+    db.add_to_mission(
+        &id,
+        &NewEntry {
+            author: Author::Person,
+            kind: EntryKind::Note,
+            text: words.clone(),
+            session: None,
+            key: None,
+        },
+        now + 1,
+    )
+    .unwrap();
+    let mut row = read(&state, &[], &[]).remove(0);
+    assert_ne!(row.brief, brief);
+    assert_ne!(row.log[0].text, words);
+    assert!(complete(&db, &mut row, None, &Home::empty(), |_, _| {}).is_none());
+    assert_eq!(row.brief, brief);
+    assert_ne!(row.log[0].text, words);
+    let mut row = read(&state, &[], &[]).remove(0);
+    let page = complete(&db, &mut row, Some(0), &Home::empty(), |_, _| {}).unwrap();
+    assert_eq!((page.older, page.newer), (None, None));
+    assert_eq!(row.log[0].text, words);
+    assert_eq!(row.log[1].text, brief);
+}
+
+// [sessions.live] Use the full assignments from this mission. A manager
+// can replace a worker before the next Home reading, even in the same second.
+#[tokio::test]
+async fn only_the_same_team_can_supply_the_full_worker_briefs() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "reader-team").await;
+    let db = state.vapor_store().unwrap();
+    let mut listed = db.list_missions(Some(&id), 0).unwrap().remove(0);
+    let worker = |n, stage: Stage| -> Hired {
+        serde_json::from_value(json!({
+            "name": format!("w{n}"), "session": format!("session-{n}"),
+            "stage": stage, "model": "sol",
+            "brief": format!("Run the suite.\nRead the last report for job {n}."),
+        }))
+        .unwrap()
+    };
+    let mut manager = Manager {
+        workers: std::iter::once(worker(1, Stage::Open))
+            .chain((2..=LINES + 2).map(|n| worker(n, Stage::Queued)))
+            .collect(),
+        ..Manager::default()
+    };
+    listed.manager = manager.json();
+    let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
+    assert_eq!(row.waiting.len(), LINES);
+    let mut whole = row.clone();
+    let home = vapor_proto::home::Home::empty();
+    let mut found = Vec::new();
+    assert!(fill_briefs(&listed, &mut whole, &home, |session, brief| {
+        found.push((session.to_owned(), brief.to_owned()));
+    }));
+    assert_eq!(
+        found,
+        [("session-1".into(), manager.workers[0].brief.clone())]
+    );
+    assert_eq!(whole.waiting.len(), LINES + 1);
+    assert!(
+        whole
+            .waiting
+            .last()
+            .unwrap()
+            .ends_with(&manager.workers.last().unwrap().brief)
+    );
+
+    manager.workers[0].session = Some("replacement".into());
+    listed.manager = manager.json();
+    let mut stale = row.clone();
+    assert!(!fill_briefs(&listed, &mut stale, &home, |_, _| panic!(
+        "wrong team"
+    )));
+    assert_eq!(stale, row);
+}
+
+// [sessions.live] Read every entry, even with a write between pages.
+#[tokio::test]
+async fn older_log_pages_keep_the_boundary_the_person_already_read() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "older-entries").await;
+    // In addition to the brief, a mission can start with a note that its
+    // chat couldn't open. Keep both entries when checking the oldest page.
+    let expected: Vec<_> = log(&state, &id)
+        .into_iter()
+        .map(|entry| entry.text)
+        .chain((1..=2 * LINES).map(|i| format!("Report {i}")))
+        .collect();
+    let db = state.vapor_store().unwrap();
+    let now = DaemonState::now_secs();
+    let add = |i| {
+        db.add_to_mission(
+            &id,
+            &NewEntry {
+                author: Author::Person,
+                kind: EntryKind::Note,
+                text: format!("Report {i}"),
+                session: None,
+                key: None,
+            },
+            now + i as u64,
+        )
+        .unwrap()
+    };
+    for i in 1..=2 * LINES {
+        add(i);
+    }
+    let read_page = |through| {
+        let mut row = read(&state, &[], &[]).remove(0);
+        let page = complete(&db, &mut row, Some(through), &Home::empty(), |_, _| {}).unwrap();
+        assert_eq!(page.through, through);
+        assert!(row.log.len() <= LINES);
+        (page, row.log)
+    };
+    let (latest, mut entries) = read_page(0);
+    assert!(latest.newer.is_none());
+    add(2 * LINES + 1);
+    let (middle, next) = read_page(latest.older.unwrap());
+    entries.extend(next);
+    let (first, initial) = read_page(middle.older.unwrap());
+    entries.extend(initial);
+    assert!(first.older.is_none());
+    let actual: Vec<_> = entries.iter().rev().map(|line| &line.text).collect();
+    assert_eq!(actual, expected.iter().collect::<Vec<_>>());
+    let (_, newer) = read_page(first.newer.unwrap());
+    assert_eq!(&newer, &entries[LINES..2 * LINES]);
+}
+
 #[test]
-fn a_prompt_gives_a_short_title() {
+fn an_automatic_title_keeps_the_first_line_up_to_the_saved_limit() {
     assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
     assert_eq!(title(" \n"), "Mission");
     assert_eq!(title("Use TOKEN=hunter2."), "Use TOKEN=[redacted].");
-    let long = title(&"word ".repeat(40));
+    let words = "word ".repeat(40);
+    assert_eq!(title(&words), words.trim());
+    let limit = vapor_notify::record::MAX_TITLE;
+    assert_eq!(title(&"界".repeat(limit)), "界".repeat(limit));
+    let long = title(&"word ".repeat(50));
     assert!(
-        long.ends_with("word…") && long.chars().count() <= 61,
+        long.ends_with("word…") && long.chars().count() <= limit,
         "{long}"
     );
 }

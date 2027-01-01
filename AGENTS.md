@@ -65,6 +65,19 @@ The trial runs a private Rex server and stand-ins for Claude Code and Vapor Brow
 python3 -B scripts/trial/run.py --bins "$BINS" --out /tmp/vapor-reset-trial --require usage.reset-sign-in usage.free-reset
 ```
 
+On the same kind of guest, check the summary and question rows with Claude Code, Codex, and
+Antigravity stand-ins. The trial keeps a draft while reading, turns the summary off and back on,
+and expands and answers a question. It also checks two pending questions, a daemon restart,
+a mission edit, and the full assignment in both the mission chat and the worker’s pane.
+Include Claude Code’s classic screen.
+
+```sh
+python3 -B scripts/trial/run.py --bins "$BINS" --out /tmp/vapor-pane-trial --require \
+  answers.session-details answers.session-details-classic \
+  answers.below-its-client answers.below-its-client-classic \
+  answers.beside-the-work answers.beside-the-work-classic answers.two-below missions.read-an-edit
+```
+
 ## Where changes belong
 
 | Crate | Responsibility |

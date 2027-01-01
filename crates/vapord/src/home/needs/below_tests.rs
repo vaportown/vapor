@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::time::{advance, timeout};
 use tower::ServiceExt;
 use vapor_events::Timestamp;
-use vapor_proto::below::{ACT, READ};
+use vapor_proto::below::{ACT, DETAILS, Pane, READ};
 use vapor_proto::home::{Given, Refusal};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttentionKind, ProviderKind, SessionId, TaskState,
@@ -201,6 +201,99 @@ async fn waits(request: impl Future) -> bool {
     timeout(Duration::from_secs(5), request).await.is_err()
 }
 
+// [sessions.live] The pane is the wrapper's own. It can neither
+// inspect another session nor mark a question as visible just by reading.
+#[tokio::test(start_paused = true)]
+async fn the_reader_follows_its_rex_pane_and_setting_without_touching_questions() {
+    let dir = crate::TempDir::new("session-details");
+    let state = state().with_home_dir(dir.to_path_buf());
+    let one = Session::on(&state, "s1", "codex:work", Some("pane")).await;
+    let other = Session::new(&state, "s2").await;
+    let id = ask(&state, "Which store?", Some(&one.id), 1, CHOICE);
+    let read = async |s: &Session, have| {
+        let body = s.send(DETAILS, &s.says(have, Some(&id))).await.unwrap();
+        serde_json::from_slice::<Pane>(&body).unwrap()
+    };
+    let pane = read(&one, None).await;
+    let data = pane.details.unwrap();
+    assert_eq!(data.session.id, one.id);
+    assert!(data.session.login.is_none());
+    assert!(data.session.archive_revision.is_none());
+    assert!(data.mission.is_none());
+    assert!(read(&other, None).await.details.is_none());
+    assert_eq!(
+        other.send(DETAILS, &one.says(None, None)).await,
+        Err(StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        one.send(DETAILS, &other.says(None, None)).await,
+        Err(StatusCode::FORBIDDEN)
+    );
+    let set = async |key, on| {
+        let set = HomeRequest::Set {
+            to: [(key, on)].into(),
+            quality: None,
+            local_model: None,
+            confirm: false,
+        };
+        assert_eq!(carry_out(&state, set).await, HomeReply::Done);
+    };
+    let mut held = Box::pin(read(&one, Some(pane.version)));
+    assert!(waits(&mut held).await);
+    set(Setting::SessionDetails, false).await;
+    let off = timeout(Duration::from_secs(4), held).await.unwrap();
+    assert!(off.details.is_none());
+    assert_eq!(one.read(None, None).await.needs[0].id, id);
+    set(Setting::SessionQuestions, false).await;
+    set(Setting::SessionDetails, true).await;
+    let back = read(&one, Some(off.version)).await;
+    assert_eq!(back.details.unwrap().session.id, one.id);
+    assert!(one.read(None, None).await.needs.is_empty());
+}
+
+// [sessions.live] A chart follows the open reader without creating a
+// Home screen, holding the editor or keeping a cursor after cancellation.
+#[tokio::test(start_paused = true)]
+async fn a_pane_only_requests_a_chart_while_reading_its_details() {
+    let dir = crate::TempDir::new("pane-fuel");
+    let state = state().with_home_dir(dir.to_path_buf());
+    let one = Session::on(&state, "s1", "codex:work", Some("pane")).await;
+    let read = async |expanded, have| {
+        let request = vapor_proto::below::PaneRead {
+            format: wire::FORMAT,
+            session_id: one.name.into(),
+            instance: INSTANCE.into(),
+            expanded,
+            have,
+            log_through: None,
+        };
+        let body = one.send(DETAILS, &request).await.unwrap();
+        serde_json::from_slice::<Pane>(&body).unwrap()
+    };
+    let charts = || {
+        let mut ids = Vec::new();
+        state.used().add_panes(&mut ids);
+        ids
+    };
+    for expanded in [false, true, false] {
+        let pane = read(expanded, None).await;
+        assert!(pane.details.is_some());
+        let mut held = Box::pin(read(expanded, Some(pane.version)));
+        assert!(waits(&mut held).await);
+        assert_eq!(
+            charts(),
+            if expanded {
+                vec![one.id.clone()]
+            } else {
+                vec![]
+            }
+        );
+        assert!(!state.home_signal().looks.working_in(&one.id));
+        drop(held);
+        assert!(charts().is_empty());
+    }
+}
+
 // [queue.person-answers] An agent could answer itself.
 #[cfg(unix)]
 #[tokio::test]
@@ -215,7 +308,7 @@ async fn only_the_process_that_runs_a_session_gets_its_questions() {
     let mut unmarked = [read.clone(), answer.clone()];
     let mut cat = std::process::Command::new("cat");
     let mut child = cat.stdin(std::process::Stdio::piped()).spawn().unwrap();
-    for (path, body) in [(READ, &read), (ACT, &answer)] {
+    for (path, body) in [(READ, &read), (ACT, &answer), (DETAILS, &read)] {
         for (who, peer, token) in [
             ("the person", OUTSIDE, "person"),
             ("the person in the session", wrapper(), "person"),
@@ -234,7 +327,7 @@ async fn only_the_process_that_runs_a_session_gets_its_questions() {
     // The same wrapper, through a listener on another interface.
     let app = crate::events_v2::routes(state.clone(), HostRule::Remote, Some("remote".into()));
     let app = app.with_state(state.clone());
-    for (path, body) in [(READ, &read), (ACT, &answer)] {
+    for (path, body) in [(READ, &read), (ACT, &answer), (DETAILS, &read)] {
         let mut request = axum::http::Request::post(path.trim_start_matches("/v2"))
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", one.token))
@@ -259,7 +352,7 @@ async fn only_the_process_that_runs_a_session_gets_its_questions() {
 async fn a_wrapper_with_another_format_hears_that_and_nothing_else() {
     let one = Session::new(&state(), "s1").await;
     for format in [wire::FORMAT - 1, wire::FORMAT + 1] {
-        for path in [READ, ACT] {
+        for path in [READ, ACT, DETAILS] {
             let mut body = json!({
                 "format": format, "session_id": "s1", "instance": INSTANCE, "request": "all",
             });

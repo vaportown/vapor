@@ -143,7 +143,7 @@ THEMES = {"dark": {"foreground": "#d6deeb", "background": "#0f1419", "cursor": "
           "light": {"foreground": "#24292f", "background": "#ffffff", "cursor": "#0550ae", "scheme": "light"}}
 KEYS = {"enter": "enter", "esc": "escape", "tab": "tab", "space": "space", "up": "arrow_up", "down": "arrow_down", "left": "arrow_left",
         "right": "arrow_right", "backspace": "backspace", "delete": "delete", "home": "home", "end": "end", "pageup": "page_up", "pagedown": "page_down",
-        "f4": "f4"}
+        "f4": "f4", "f6": "f6"}
 NAMED = {"-": "minus", "=": "equal", "[": "bracket_left", "]": "bracket_right", "\\": "backslash", ";": "semicolon",
          "'": "quote", ",": "comma", ".": "period", "/": "slash", "`": "backquote", " ": "space"}
 SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))

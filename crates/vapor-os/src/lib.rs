@@ -53,6 +53,8 @@ pub fn sqlite_files_current(
     Ok(true)
 }
 
+#[cfg(feature = "pty-handover")]
+pub mod client_pty;
 #[cfg(feature = "local-reply")]
 pub mod codex;
 pub mod command_output;
