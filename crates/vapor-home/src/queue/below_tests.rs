@@ -1337,6 +1337,25 @@ fn up_from_the_first_page_reaches_the_choices_below_a_session() {
     }
 }
 
+// [queue.show-all] [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_without_a_default_return_to_the_same_page_below_a_session() {
+    let mut question = long();
+    question.unchecked = true;
+    question.text = "Check this edit.\n".repeat(59);
+    let mut pane = Pane::new(40, 24, vec![question]);
+    assert_eq!(pane.types(CTRL_Q), []);
+    assert_eq!(pane.types("\r"), []);
+    let start = pane.text();
+    assert!(start.contains("▸   Check this edit."), "{start}");
+    assert_eq!(pane.types("\x1b[A"), []);
+    let choices = pane.text();
+    assert!(choices.contains("▸   Other…    Later"), "{choices}");
+    assert!(choices.contains("←→ choose"), "{choices}");
+    assert_eq!(pane.types(DOWN), []);
+    assert_eq!(pane.text(), start);
+}
+
 // [queue.first]
 #[test]
 fn a_low_window_leads_to_the_answers() {
