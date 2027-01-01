@@ -19,6 +19,9 @@ pub const ADDRESS_USED: &str = "This reply address is in use. Choose a new corre
 pub const WORK_CHANGED: &str = "The work changed. Read it again before sending.";
 pub const QUESTION_GONE: &str = "The question is no longer available.";
 
+/// Use the same wait for the sender's reminder and the recipient's backlog.
+pub const DELAYED_SECS: u64 = 30 * 60;
+
 /// [sessions.open] Automatic close and delivery must agree about which
 /// questions can produce a warning, including after a reset or reply.
 pub(crate) fn first_unclaimed(
@@ -66,7 +69,7 @@ impl Sender<'_> {
         wrapper: &str,
         now: u64,
     ) -> Result<Option<InboxMessage>, String> {
-        let Some(original) = first_unclaimed(conn, wrapper, now, 30 * 60)? else {
+        let Some(original) = first_unclaimed(conn, wrapper, now, DELAYED_SECS)? else {
             return Ok(None);
         };
         if crate::missions::rests(conn, self.record, now)? {
