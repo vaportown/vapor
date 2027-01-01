@@ -2529,6 +2529,50 @@ fn an_answer_named_after_a_button_has_its_own_label_and_tap() {
     }
 }
 
+// [queue.first] [queue.person-answers] [queue.unsure] An answer can
+// have the same words as a control. Only a confirmed answer menu
+// belongs in the desktop picker and gets the "send" hint.
+#[test]
+fn question_controls_and_answers_keep_their_roles() {
+    use vapor_proto::below::terminal_version;
+    let check = |version: &str, buttons: &[(&str, &str)], enter: &str| {
+        let reply = Reply::One {
+            answers: answers(buttons),
+        };
+        let mut item = need("build", "Try", "Which step?", reply);
+        item.seen = version.into();
+        let home = home([item]);
+        let hint = foot(&entered(&home), &home, WIDE);
+        assert!(hint.ends_with(enter), "{hint}");
+        #[cfg(feature = "desktop")]
+        {
+            let mut queue = Queue::default();
+            let cx = cx(WIDE);
+            let ready = enter == "↵ send";
+            let offer = queue.desktop_question(&home, &cx);
+            assert_eq!(offer.is_some(), ready, "{buttons:?}");
+            let send = queue.desktop_answer(&home, &cx, &home.needs[0], 0);
+            assert_eq!(send.is_some(), ready, "{buttons:?}");
+        }
+    };
+    let menu = terminal_version(1, 1, false);
+    check(&menu, &[("reveal", "Show question")], "↵ show");
+    check(&menu, &[("pick-1", "Clear draft to cursor")], "↵ choose");
+    check(
+        &menu,
+        &[("pick-1", "Choose option 1"), ("pick-2", "Next option")],
+        "↵ choose",
+    );
+    check(
+        "question-1-1",
+        &[("pick-1", "An unfamiliar action")],
+        "↵ choose",
+    );
+    let options = [("pick-1", "Show question"), ("pick-2", "Next option")];
+    check(&terminal_version(1, 2, true), &options, "↵ send");
+    check("question-1", &[("0", "Next option")], "↵ send");
+}
+
 // [queue.first] [queue.changed] Check the selected item as the wrapper
 // replaces a count or the first page, including on the narrow screen.
 #[test]

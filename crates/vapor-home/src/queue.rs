@@ -24,6 +24,7 @@ use crate::{markdown, tiles};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use vapor_proto::below::is_terminal_control;
 use vapor_proto::home::{
     Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
     Refusal, Reply, Secs, Session, SessionSection, SessionState,
@@ -1780,6 +1781,7 @@ impl Part for Queue {
                     || a.covers.is_some()
                     || a.opens
                     || a.id == OTHER
+                    || is_terminal_control(need, &a.id)
                     || a.label.chars().any(char::is_control)
                     || answers
                         .iter()
@@ -2009,7 +2011,8 @@ impl Part for Queue {
                 };
                 let enter = match answer.opens {
                     true => "↵ open",
-                    false if ticks(need, n) => "↵ choose",
+                    false if answer.id == "reveal" => "↵ show",
+                    false if ticks(need, n) || is_terminal_control(need, &answer.id) => "↵ choose",
                     false => "↵ send",
                 };
                 (does, enter)

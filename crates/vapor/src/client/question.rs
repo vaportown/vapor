@@ -137,19 +137,22 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
     assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
-// [queue.first] A running daemon can predate the read-only form.
-// It rejects the new input before offering it. Retry only this one
-// display, once, using the old preview with the same text and ID.
-fn older_preview(status: u16, report: &mut Report) -> bool {
-    if status == 400
-        && report.took.is_none()
-        && let Some(form) = &mut report.form
-        && form.input == Input::InPane
-    {
-        form.input = Input::Preview;
-        return true;
+// [queue.first] A running daemon may reject a new input before
+// offering it. Retry the display once with the same prompt, ID and
+// buttons. Receipts always travel alone and are never retried here.
+fn older_form(status: u16, report: &mut Report) -> bool {
+    if status != 400 || report.took.is_some() {
+        return false;
     }
-    false
+    let Some(form) = &mut report.form else {
+        return false;
+    };
+    form.input = match &mut form.input {
+        Input::InPane => Input::Preview,
+        Input::Answers(labels) => Input::Choices(std::mem::take(labels)),
+        _ => return false,
+    };
+    true
 }
 
 #[test]
@@ -165,27 +168,36 @@ fn an_older_daemon_can_show_the_page_without_retrying_answers() {
         took: None,
     };
     for status in [200, 403, 404, 409, 500] {
-        assert!(!older_preview(status, &mut report));
+        assert!(!older_form(status, &mut report));
     }
     report.took = Some(Took {
         id: 1,
         pressed: true,
     });
-    assert!(!older_preview(400, &mut report));
+    assert!(!older_form(400, &mut report));
     report.took = None;
-    assert!(older_preview(400, &mut report));
-    assert!(!older_preview(400, &mut report));
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
     let shown = report.form.as_ref().unwrap();
     assert_eq!(shown.id, 2);
     assert_eq!(shown.original, "Which platform?");
     assert!(shown.input == Input::Preview);
+    let labels = vec!["Mac".into(), "Phone".into()];
+    report.form.as_mut().unwrap().input = Input::Answers(labels.clone());
+    assert!(!older_form(409, &mut report));
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
+    let shown = report.form.as_ref().unwrap();
+    assert!(shown.input == Input::Choices(labels));
+    assert_eq!(shown.id, 2);
+    assert_eq!(shown.original, "Which platform?");
     for input in [
         Input::Reveal,
         Input::Text,
         Input::Choices(vec!["Mac".into()]),
     ] {
         report.form.as_mut().unwrap().input = input;
-        assert!(!older_preview(400, &mut report));
+        assert!(!older_form(400, &mut report));
     }
 }
 
@@ -242,7 +254,7 @@ pub(super) fn watch(
                     )
                     .await
                     .ok()?;
-                    if !older_preview(response.status, &mut report) {
+                    if !older_form(response.status, &mut report) {
                         break response;
                     }
                 };

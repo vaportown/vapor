@@ -128,7 +128,7 @@ impl Questions {
                     Input::WithOther(labels[..labels.len() - 1].to_vec())
                 }
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
-                Control::Choices { labels, .. } => Input::Choices(labels.clone()),
+                Control::Choices { labels, .. } => Input::Answers(labels.clone()),
                 Control::Window { selected, total } => Input::Choices(
                     window(panel, *selected, *total)
                         .into_iter()
@@ -182,7 +182,10 @@ impl Questions {
             let secret = hides(&form.original)
                 || hides(&rows.concat())
                 || hides(&rows.join(" "))
-                || matches!(&form.input, Input::Choices(labels) | Input::WithOther(labels) if labels.iter().any(|s| hides(s)));
+                || form
+                    .input
+                    .labels()
+                    .is_some_and(|labels| labels.iter().any(|s| hides(s)));
             if panel.kind == Kind::Claude {
                 // Without a form, Home shows the client's redacted report.
                 return (form.valid() && !secret).then_some(form);
@@ -1048,6 +1051,7 @@ mod tests {
         }
         for size in [(80, 199), (79, 200), (16, 40)] {
             let form = Questions::form(1, size, &panel).unwrap();
+            assert!(matches!(form.input, Input::Choices(_)));
             assert!(form.accepts(&Value::Choice(1)));
         }
     }
@@ -1093,7 +1097,7 @@ mod tests {
             Questions::form(1, (40, 100), &panel)
         };
         let shown = form(ASK).unwrap();
-        assert!(shown.input == Input::Choices(vec!["Old".into(), "New".into()]));
+        assert!(shown.input == Input::Answers(vec!["Old".into(), "New".into()]));
         assert_eq!(
             shown.original,
             "Which parser should stay?\n\nOld\nUse the old one\n\nNew\nUse the new one"
@@ -1193,6 +1197,8 @@ mod tests {
         let q = "2 of 2\nPick a color\n› 1. Red\n  2. Blue\nf9 submit ⌃] skip option 1/4 ⇧→ prev question";
         let live = offer(q, Value::Choice(2));
         assert!(live.panel.submit == Submit::F9);
+        let form = Questions::form(1, (40, 100), &live.panel).unwrap();
+        assert!(matches!(form.input, Input::Choices(_)));
         assert!(matches!(
             live.step(Some(&live.panel), Codex, &[]),
             Step::Scroll(FolderStep::MoveDown, 2)

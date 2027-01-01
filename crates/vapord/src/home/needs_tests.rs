@@ -1529,6 +1529,8 @@ async fn the_next_prompt_cannot_inherit_an_old_questions_choices() {
         _ = &mut earlier => panic!("the first poll ended before an answer"),
         mut items = until(&state, |ns| ns[0].reply != wire::Reply::Pane) => items.remove(0),
     };
+    // Older wrappers used the same IDs for answers and editor controls.
+    assert!(vapor_proto::below::is_terminal_control(&first, "pick-1"));
     prompts(&state, "q1", None);
     assert!(read(&state).is_empty());
     client_question(&state);

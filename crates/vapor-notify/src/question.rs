@@ -28,7 +28,10 @@ pub struct Form {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Input {
+    /// Can include scrolling, recovery, or a menu from an older wrapper.
     Choices(Vec<String>),
+    /// Every button selects a named answer on a complete menu.
+    Answers(Vec<String>),
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
     Text,
@@ -74,42 +77,51 @@ fn distinct(labels: &[String]) -> bool {
     })
 }
 
+impl Input {
+    /// Use the same labels for redaction, validation and dispatch.
+    pub fn labels(&self) -> Option<&[String]> {
+        match self {
+            Self::Choices(labels) | Self::Answers(labels) | Self::WithOther(labels) => Some(labels),
+            Self::Text | Self::Reveal | Self::InPane | Self::Preview => None,
+        }
+    }
+}
+
 impl Form {
     pub fn valid(&self) -> bool {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
-            && match &self.input {
-                Input::Choices(labels) | Input::WithOther(labels) => {
-                    (1..=32).contains(&labels.len())
-                        && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
-                }
-                _ => true,
-            }
+            && self.input.labels().is_none_or(|labels| {
+                (1..=32).contains(&labels.len())
+                    && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
+            })
     }
 
     /// [queue.unsure] An older wrapper can send identical first rows for
     /// different choices. Keep the original offer for renewal checks, but
     /// use the same controls to display and accept an answer.
     pub fn controls(&self) -> &Input {
-        match &self.input {
-            Input::Choices(labels) | Input::WithOther(labels) if !distinct(labels) => {
-                &Input::InPane
-            }
-            input => input,
+        if self.input.labels().is_some_and(|labels| !distinct(labels)) {
+            &Input::InPane
+        } else {
+            &self.input
         }
     }
 
     pub fn accepts(&self, value: &Value) -> bool {
-        match (self.controls(), value) {
-            (Input::Choices(labels) | Input::WithOther(labels), Value::Choice(i)) => {
-                (1..=labels.len()).contains(i)
+        let input = self.controls();
+        match value {
+            Value::Choice(i) => input
+                .labels()
+                .is_some_and(|labels| (1..=labels.len()).contains(i)),
+            Value::Reveal => *input == Input::Reveal,
+            Value::Text(s) => {
+                matches!(input, Input::Text | Input::WithOther(_))
+                    && s.len() <= 4000
+                    && s.trim() == s
+                    && valid(s, false)
             }
-            (Input::Reveal, Value::Reveal) => true,
-            (Input::Text | Input::WithOther(_), Value::Text(s)) => {
-                s.len() <= 4000 && s.trim() == s && valid(s, false)
-            }
-            _ => false,
         }
     }
 }

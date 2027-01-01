@@ -123,6 +123,24 @@ pub fn native_version(nonce: u128, staged: bool) -> String {
     format!("{prefix}{nonce:032x}")
 }
 
+// A terminal menu can also scroll, resize, or change an editor. Older
+// wrappers used the same button IDs for those steps and for answers.
+const ANSWERS: &str = "question-answers-";
+
+/// Bind the meaning of the buttons to the exact form being displayed.
+#[must_use]
+pub fn terminal_version(nonce: u128, form: u64, answers: bool) -> String {
+    let prefix = if answers { ANSWERS } else { "question-" };
+    format!("{prefix}{nonce:032x}-{form}")
+}
+
+/// Keep controls and unclassified menus out of an answer-only review.
+/// A real answer may have the same words as a control.
+#[must_use]
+pub fn is_terminal_control(need: &Need, id: &str) -> bool {
+    id == "reveal" || id.starts_with("pick-") && !need.seen.starts_with(ANSWERS)
+}
+
 /// Whether another question follows the answer to this one at once.
 #[must_use]
 pub fn is_part_of_form(need: &Need) -> bool {

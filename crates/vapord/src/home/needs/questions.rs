@@ -47,7 +47,8 @@ struct Live {
 }
 impl Live {
     fn seen(&self) -> String {
-        format!("question-{:032x}-{}", self.revision, self.form.id)
+        let answers = matches!(self.form.input, Input::Answers(_) | Input::WithOther(_));
+        vapor_proto::below::terminal_version(self.revision, self.form.id, answers)
     }
 }
 
@@ -105,24 +106,26 @@ impl Questions {
         }
         need.seen = live.seen();
         if live.sent.is_some() {
-            need.text = "Waiting for the client to confirm your answer.".into();
+            need.text = "Waiting for confirmation from the client.".into();
             need.reply = wire::Reply::One { answers: vec![] };
             return;
         }
         need.text = live.form.original.clone();
         let controls = live.form.controls();
         need.reply = match controls {
-            Input::Choices(labels) | Input::WithOther(labels) => wire::Reply::One {
-                answers: labels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                    .chain(
-                        matches!(controls, Input::WithOther(_))
-                            .then(|| say(OTHER, "Write an answer…")),
-                    )
-                    .collect(),
-            },
+            Input::Answers(labels) | Input::Choices(labels) | Input::WithOther(labels) => {
+                wire::Reply::One {
+                    answers: labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
+                        .chain(
+                            matches!(controls, Input::WithOther(_))
+                                .then(|| say(OTHER, "Write an answer…")),
+                        )
+                        .collect(),
+                }
+            }
             Input::Reveal => wire::Reply::One {
                 answers: vec![say("reveal", "Show question")],
             },
@@ -292,7 +295,7 @@ pub(super) async fn submit(
         Ok(Ok(false)) => Err(changed()),
         _ => Err(No::new(
             Refusal::Failed,
-            "The client didn't confirm your answer. Vapor won't repeat it.",
+            "The client didn't confirm this step. Vapor won't repeat it.",
         )),
     }
 }
@@ -436,7 +439,7 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     .unwrap();
     let report: Report = serde_json::from_value(json!({
         "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
-        "form":{"id":1, "original":"Which file?", "input":{"choices":["A","B"]}}
+        "form":{"id":1, "original":"Which file?", "input":{"answers":["A","B"]}}
     }))
     .unwrap();
     let ready = PollReady::default();
@@ -449,6 +452,7 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     ready.open();
     questions.show("s1", Some(7), &mut row);
     assert_eq!(row.kind, NeedKind::Question);
+    assert!(!vapor_proto::below::is_terminal_control(&row, "pick-1"));
 
     // A screen can have the version of a form that the same wrapper renews.
     let next = PollReady::default();
@@ -493,6 +497,7 @@ fn a_read_only_question_shows_the_current_prompt_without_accepting_input() {
             "Which file?",
             json!({"with_other":["Keep it", "Keep  it"]}),
         ),
+        (5, "Which menu?", json!({"answers":["Next", "Next"]})),
     ] {
         let report: Report = serde_json::from_value(json!({
             "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
