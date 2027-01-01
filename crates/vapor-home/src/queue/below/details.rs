@@ -252,14 +252,16 @@ impl Panel {
     }
 
     pub fn tick(&mut self) {
-        // Relative times in the details and the next mission check change by the minute.
+        // The second line of a closed chat can show the age of a report.
+        // The third line also shows the next check for workers.
         self.document = None;
         self.dirty |= self.open
-            || self.data.as_ref().is_some_and(|d| {
-                self.height >= 3 && d.mission.is_some()
-                    || self.height >= 2
-                        && matches!(d.session.state, SessionState::WaitingForUsage { .. })
-            });
+            || self.height >= 2
+                && self.data.as_ref().is_some_and(|d| {
+                    matches!(d.session.state, SessionState::WaitingForUsage { .. })
+                        || d.mission.is_some()
+                            && (self.height >= 3 || d.session.role == Some(Role::Chat))
+                });
     }
 
     fn scroll(&mut self, by: isize) {
@@ -424,7 +426,13 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
             .mission
             .as_ref()
             .filter(|_| s.role == Some(Role::Chat))
-            .map(|m| missions::list_status(m, cx));
+            .map(|m| {
+                if rows < 24 && data.mission_needs_you {
+                    missions::session_status(m, true, cx)
+                } else {
+                    missions::list_status(m, cx)
+                }
+            });
         let waiting = matches!(s.state, SessionState::WaitingForUsage { .. })
             .then(|| tiles::doing(s, home, cx));
         let words = [
@@ -458,7 +466,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     if rows >= 24
         && let Some(m) = &data.mission
     {
-        let status = missions::session_status(m, home, cx);
+        let status = missions::session_status(m, data.mission_needs_you, cx);
         let words = if s.role == Some(Role::Chat) {
             format!("Mission chat · {status}")
         } else {
@@ -637,7 +645,7 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &format!(
                         "{} · {} · Updated {}",
                         m.id,
-                        missions::session_status(m, home, cx),
+                        missions::session_status(m, data.mission_needs_you, cx),
                         time(m.updated)
                     ),
                 );

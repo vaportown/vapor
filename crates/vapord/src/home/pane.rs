@@ -252,6 +252,7 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         chapters,
         earlier,
         mission: mission.cloned(),
+        mission_needs_you: mission.is_some_and(|m| m.request(&home.needs).is_some()),
         log: None,
         assignment: None,
         members,

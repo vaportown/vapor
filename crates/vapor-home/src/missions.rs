@@ -210,12 +210,7 @@ fn any(home: &Home, now: Secs) -> bool {
 
 // [missions.stop] A pause can leave a question open. Its answer does not resume work.
 fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
-    if !matches!(mission.state, MissionState::NeedsYou | MissionState::Paused) {
-        return None;
-    }
-    home.needs
-        .iter()
-        .find(|need| need.mission.as_ref() == Some(&mission.id) && queue::stops(need))
+    mission.request(&home.needs)
 }
 
 /// The sign of a session in the same state, as `tiles::sign` has it.
@@ -369,7 +364,7 @@ fn pause(mission: &Mission, now: Secs) -> &'static str {
 }
 
 /// The session reader has room for both the state and the next check.
-pub(crate) fn session_status(mission: &Mission, home: &Home, cx: &Cx) -> String {
+pub(crate) fn session_status(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
     let state = match mission.state {
         MissionState::Resting => mission
             .summary
@@ -378,7 +373,7 @@ pub(crate) fn session_status(mission: &Mission, home: &Home, cx: &Cx) -> String 
             .into(),
         MissionState::Done => completion(mission).into(),
         MissionState::NeedsYou => request_status(active(mission)).into(),
-        MissionState::Paused if request(mission, home).is_some() => {
+        MissionState::Paused if needs_you => {
             format!("{}, needs you", pause(mission, cx.now))
         }
         MissionState::Paused => pause(mission, cx.now).into(),
@@ -398,7 +393,7 @@ pub(crate) fn overview<'a>(home: &'a Home, cx: &Cx) -> Vec<(&'a str, String)> {
     in_order(home, false)
         .into_iter()
         .map(|mission| {
-            let mut text = session_status(mission, home, cx);
+            let mut text = session_status(mission, request(mission, home).is_some(), cx);
             let update = list_status(mission, cx);
             if !update.is_empty() {
                 text.push('\n');

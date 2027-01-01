@@ -2606,6 +2606,7 @@ fn mission_summary_tracks_the_latest_report_in_both_layouts() {
 #[test]
 fn mission_summary_in_session_details_keeps_the_actual_state() {
     let cx = cx(80);
+    let status = |m: &Mission, home: &Home| session_status(m, request(m, home).is_some(), &cx);
     let mut home = Home::empty();
     let mut row = mission("docs", "Docs", MissionState::Resting);
     row.next_check = Some(NOW + 600);
@@ -2616,39 +2617,30 @@ fn mission_summary_in_session_details_keeps_the_actual_state() {
         (Some(MissionActivity::Landing), "landing"),
     ] {
         row.summary.activity = activity;
-        assert_eq!(
-            session_status(&row, &home, &cx),
-            format!("{label} · check in 10m")
-        );
+        assert_eq!(status(&row, &home), format!("{label} · check in 10m"));
     }
     row.state = MissionState::Working;
-    assert!(session_status(&row, &home, &cx).starts_with("working"));
+    assert!(status(&row, &home).starts_with("working"));
     row.state = MissionState::NeedsYou;
-    assert!(session_status(&row, &home, &cx).starts_with("active, needs you"));
+    assert!(status(&row, &home).starts_with("active, needs you"));
     row.state = MissionState::Done;
-    assert_eq!(
-        session_status(&row, &home, &cx),
-        "done, still checking · check in 10m"
-    );
+    assert_eq!(status(&row, &home), "done, still checking · check in 10m");
     row.next_check = None;
-    assert_eq!(session_status(&row, &home, &cx), "brief complete");
+    assert_eq!(status(&row, &home), "brief complete");
     row.state = MissionState::Paused;
     row.report_pause = Some(ReportPause::Resume { revision: 9 });
-    assert_eq!(session_status(&row, &home, &cx), "paused at report time");
+    assert_eq!(status(&row, &home), "paused at report time");
     row.report_pause = Some(ReportPause::Limited);
-    assert_eq!(
-        session_status(&row, &home, &cx),
-        "paused at report, stop limit reached"
-    );
+    assert_eq!(status(&row, &home), "paused at report, stop limit reached");
     let mut need = crate::sample::busy().needs.remove(0);
     need.mission = Some(row.id.clone());
     need.kind = NeedKind::Question;
     home.needs.push(need);
-    assert!(session_status(&row, &home, &cx).ends_with("needs you"));
+    assert!(status(&row, &home).ends_with("needs you"));
     row.failed = true;
-    assert_eq!(session_status(&row, &home, &cx), "failed, needs you");
+    assert_eq!(status(&row, &home), "failed, needs you");
     row.state = MissionState::Archived;
-    assert_eq!(session_status(&row, &home, &cx), "archived");
+    assert_eq!(status(&row, &home), "archived");
 }
 
 // [missions.list] [missions.any-client] [missions.recover]

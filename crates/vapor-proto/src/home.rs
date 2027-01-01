@@ -1307,6 +1307,18 @@ pub struct Mission {
     pub report_pause: Option<ReportPause>,
 }
 
+impl Mission {
+    /// A pause can leave a question open. Answering does not resume work.
+    pub fn request<'a>(&self, needs: &'a [Need]) -> Option<&'a Need> {
+        if !matches!(self.state, MissionState::NeedsYou | MissionState::Paused) {
+            return None;
+        }
+        needs
+            .iter()
+            .find(|need| need.mission.as_ref() == Some(&self.id) && need.kind.waits_for_person())
+    }
+}
+
 /// What a mission used: its chat, its manager, and all its workers, on every login. One fuel
 /// is one US cent at the price of the API, rounded up, so whatever was used is at least 1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1135,6 +1135,56 @@ async fn a_worker_dialog_identifies_its_mission_without_claiming_an_answer() {
         );
         assert_eq!(mission.progress.as_ref().unwrap()["open_request"], true);
     }
+
+    // [sessions.live] A mission chat can show that a worker needs an
+    // answer without receiving that worker's prompt or controls.
+    let (chat, _) = session(&state, "dialog-chat", Some((&id, Role::Chat))).await;
+    let mut pane_home = crate::home::read(&state);
+    let m = pane_home.missions.iter_mut().find(|m| m.id == id).unwrap();
+    m.chat = Some(chat.clone());
+    m.workers = vec![worker.clone()];
+    m.state = MissionState::Paused;
+    m.next_check = None;
+    let mut question = need.clone();
+    question.from = "Private worker request".into();
+    for expanded in [false, true] {
+        pane_home.needs = vec![question.clone()];
+        let project = |h: &Home| crate::home::pane::project(h, &chat, expanded).unwrap();
+        let pending = project(&pane_home);
+        assert!(pending.mission_needs_you);
+        let encoded = serde_json::to_string(&pending).unwrap();
+        assert!(!encoded.contains("Private worker request"));
+        assert!(
+            crate::home::pane::project(&pane_home, &worker, expanded)
+                .unwrap()
+                .mission_needs_you
+        );
+        pane_home.needs.clear();
+        let cleared = project(&pane_home);
+        assert!(!cleared.mission_needs_you);
+        assert_eq!(cleared.mission, pending.mission);
+        let old = serde_json::to_string(&cleared).unwrap();
+        assert!(!old.contains("mission_needs_you"));
+        assert_eq!(
+            serde_json::from_str::<vapor_proto::below::Details>(&old).unwrap(),
+            cleared
+        );
+        pane_home.needs = vec![question.clone()];
+        pane_home.needs[0].kind = NeedKind::Review;
+        assert!(!project(&pane_home).mission_needs_you);
+        pane_home.needs[0] = question.clone();
+        pane_home.needs[0].mission = Some("other".into());
+        assert!(!project(&pane_home).mission_needs_you);
+    }
+    pane_home.needs = vec![question];
+    pane_home
+        .missions
+        .iter_mut()
+        .find(|m| m.id == id)
+        .unwrap()
+        .chat = None;
+    let detached = crate::home::pane::project(&pane_home, &chat, true).unwrap();
+    assert!(detached.mission.is_none() && !detached.mission_needs_you);
 }
 
 #[tokio::test]
