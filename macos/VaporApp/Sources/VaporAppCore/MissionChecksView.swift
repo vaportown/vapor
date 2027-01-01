@@ -935,10 +935,7 @@ final class MissionChecksController: NSObject, NSWindowDelegate {
         model: MissionChecksModel,
         onOpenMission: @escaping @MainActor (String) -> Void = { _ in },
         onChooseFolder: @escaping @MainActor () -> String? = MissionChecksView.defaultChooseFolder,
-        presentWindow: @escaping @MainActor (NSWindow) -> Void = { window in
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-        }
+        presentWindow: @escaping @MainActor (NSWindow) -> Void = { $0.presentVaporWindow() }
     ) {
         self.model = model
         self.onOpenMission = onOpenMission
