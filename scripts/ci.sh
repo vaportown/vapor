@@ -54,6 +54,10 @@ long() { # part
 
 restore() { # part
   local id
+  if ! python3 -IB scripts/ci-times.py can-restore; then
+    echo "This run compiles everything."
+    return 0
+  fi
   # A fork's branch can be called main too, so the run has to belong to this repository.
   id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=build-$1&per_page=100" --jq '
     [.artifacts[] | select(.expired | not)

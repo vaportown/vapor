@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,12 +48,13 @@ with tempfile.TemporaryDirectory() as temp:
         (repo / name).write_text(name)
     outside = root / "outside"
     outside.write_text("unchanged")
-    (repo / "link").symlink_to("../outside")
+    (repo / "scripts").mkdir()
+    shutil.copyfile(script, repo / "scripts/ci-times.py")
     marker = repo / "target/.saved-from"
     first = commit().decode().strip()
     saved = {}
     for i, name in enumerate(("app/images", "app/images/a b", "app/helper", "store/build.rs", "store/one",
-                              "store/two", "mode", "old\nname", "link")):
+                              "store/two", "mode", "old\nname")):
         value = 1_600_000_000_000_000_001 + i
         os.utime(repo / name, ns=(value, value), follow_symlinks=False)
         saved[name] = stamp(name)
@@ -78,7 +80,7 @@ with tempfile.TemporaryDirectory() as temp:
     restore()
     for name in changed:
         assert stamp(name) > max(saved.values()), name
-    for name in ("app/images", "app/images/a b", "store/one", "link"):
+    for name in ("app/images", "app/images/a b", "store/one"):
         assert stamp(name) == saved[name], name
     assert outside.stat().st_mtime_ns == external_time
     assert not (repo / "store/two").exists()
@@ -113,5 +115,25 @@ with tempfile.TemporaryDirectory() as temp:
     times.unlink()
     times.symlink_to(outside)
     run(sys.executable, "-IB", script, "restore", success=False)
+    assert outside.stat().st_mtime_ns == external_time
+    times.unlink()
+
+    # Cargo follows a symlink to read its modification time. A newly linked source
+    # can therefore look older than an executable built from different contents.
+    (repo / ".gitattributes").unlink()
+    commit()
+    os.utime(repo / "store/one", (10, 10))
+    run(sys.executable, "-IB", script, "save")
+    run(sys.executable, "-IB", script, "can-restore")
+    # No repository or credentials. The shell must stop before querying for a build.
+    for target in ("../store/one", "../../outside"):
+        (repo / "app/helper").unlink()
+        (repo / "app/helper").symlink_to(target)
+        commit()
+        if target == "../store/one":
+            assert (repo / "app/helper").stat().st_mtime == 10
+        run(sys.executable, "-IB", script, "restore", success=False)
+        result = run("bash", script.with_name("ci.sh"), "restore", "test")
+        assert b"compiles everything" in result, result
     assert outside.stat().st_mtime_ns == external_time
     print("CI input times cover edits, removals, links, checkout rules, and older builds.")

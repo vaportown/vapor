@@ -73,7 +73,12 @@ if __name__ == "__main__":
         marker.write_text(commit + "\n")
         times = {name: (identity, os.lstat(name).st_mtime_ns) for name, identity in entries.items()}
         saved.write_text(json.dumps({"commit": commit, "entries": times}))
-    elif sys.argv[1:] == ["restore"]:
-        restore(marker.read_text().strip(), entries)
+    elif sys.argv[1:] in (["can-restore"], ["restore"]):
+        # Cargo sees the target's time through a symlink. Even a new link can
+        # point to a file older than the build, including outside the checkout.
+        if any(identity.startswith("120000 ") for identity in entries.values()):
+            sys.exit("The checkout contains a symbolic link.")
+        if sys.argv[1] == "restore":
+            restore(marker.read_text().strip(), entries)
     else:
-        sys.exit("Choose save or restore.")
+        sys.exit("Choose save, can-restore, or restore.")
