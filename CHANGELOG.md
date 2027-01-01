@@ -19,7 +19,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Finish signing in.** In Needs you, choose **Open browser** to return to a pending Claude renewal or Antigravity switch. Check the time left or cancel the sign-in from the same row.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
-- **Recover a switch between logins.** Vapor can recognize a Codex handoff that stayed in the editor. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
+- **Recover a switch between logins.** Vapor gives Codex time to redraw its editor before sending a handoff. If you start typing, you control when to send. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
 
 ## 0.8.27 (prerelease)
 
