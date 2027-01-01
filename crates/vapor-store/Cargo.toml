@@ -26,6 +26,7 @@ vapor-os = { workspace = true, features = ["sqlite"] }
 libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [features]
+blood = ["vapor-notify/blood"]
 # Test builds only: every new store is a copy of one migrated database (see `template`).
 test-template = ["vapor-os/sqlite-backup"]
 

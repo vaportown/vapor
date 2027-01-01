@@ -1,0 +1,140 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Compare the production transition with a specification phrased in
+/// visible states. Content validation and durable effects have store tests.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Inbox { Open, Later, Read, ReadLater, Closed }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Update { Same, New, Seen, Delay, Timer, Deadline, OldAnswer, Reply, Withdraw }
+
+@derive(Copy)
+pub struct InboxSpec {}
+
+impl verify.Named<Update> for InboxSpec {
+    fn action_name(_m: Self, a: Update) -> str {
+        match a {
+            .Same => "same", .New => "new", .Seen => "seen", .Delay => "delay",
+            .Timer => "timer", .Deadline => "deadline", .OldAnswer => "old",
+            .Reply => "reply", .Withdraw => "withdraw",
+        }
+    }
+}
+
+impl verify.Model<Inbox, Update> for InboxSpec {
+    fn init(_m: Self, mut out: Vec<Inbox>) { out.push(.Open) }
+    fn actions(_m: Self, _s: Inbox, mut out: Vec<Update>) {
+        out.push(.Same)
+        out.push(.New)
+        out.push(.Seen)
+        out.push(.Delay)
+        out.push(.Timer)
+        out.push(.Deadline)
+        out.push(.OldAnswer)
+        out.push(.Reply)
+        out.push(.Withdraw)
+    }
+    fn step(_m: Self, s: Inbox, a: Update) -> Option<Inbox> {
+        if s is Inbox.Closed { return .Some(s) }
+        let read = s is Inbox.Read || s is Inbox.ReadLater
+        let later = s is Inbox.Later || s is Inbox.ReadLater
+        match a {
+            .Same => .Some(s), .OldAnswer => .Some(s),
+            .New => if read { .Some(.Read) } else { .Some(.Open) },
+            .Timer => if read { .Some(.Read) } else { .Some(.Open) },
+            .Seen => if later { .Some(.ReadLater) } else { .Some(.Read) },
+            .Delay => if read { .Some(.ReadLater) } else { .Some(.Later) },
+            .Deadline => .Some(.Closed), .Reply => .Some(.Closed), .Withdraw => .Some(.Closed),
+        }
+    }
+    fn check(_m: Self, _s: Inbox, mut _broken: Vec<verify.FailureId>) {}
+}
+
+@derive(Copy)
+pub struct InboxHost { pub flags: u8, pub ignore_version: bool }
+
+impl verify.Sut<Inbox, Update> for InboxHost {
+    fn reset(mut r: Self) { r.flags = 0 }
+    fn apply(mut r: Self, a: Update) fails { verify.Refused } {
+        let op = match a {
+            .Same => REPORT, .New => CHANGE, .Seen => ACKNOWLEDGE, .Delay => SNOOZE,
+            .Timer => DUE, .Deadline => DUE, .OldAnswer => ANSWER, .Reply => ANSWER,
+            .Withdraw => RESOLVE,
+        }
+        let extra = if a is Update.Deadline { 8u8 }
+            else if op == ANSWER && !r.ignore_version { 16u8 } else { 0u8 }
+        let arg = if a is Update.Delay { 20u64 } else if a is Update.OldAnswer { 2u64 } else { 3u64 }
+        let decision = notification(op, r.flags | extra, 10, 3, 10, 10, arg)
+        if decision == MARK { r.flags = r.flags | 2u8 }
+        if decision == POSTPONE { r.flags = r.flags | 4u8 }
+        if decision == REFRESH || decision == WAKE { r.flags = r.flags & 3u8 }
+        if decision == EXPIRE || decision == CLOSE || decision == CHECK_ANSWER { r.flags = 1 }
+        assert decision != 0
+    }
+    fn observe(r: Self) -> Inbox {
+        match r.flags {
+            0 => .Open, 1 => .Closed, 2 => .Read, 4 => .Later,
+            _ => { assert r.flags == 6; .ReadLater },
+        }
+    }
+}
+
+test "[queue.changed] every notification edge matches the inbox model" {
+    let spec = verify.spec<InboxSpec, Inbox, Update>(InboxSpec {})
+    let graph = spec.try_explore(.{ name: "inbox" })
+    graph.verdict.assert_proved()
+    let host = InboxHost { flags: 0, ignore_version: false }
+    let good = spec.try_conform(graph.space, mut host, .{ name: "inbox" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = good
+    assert states == 5 && edges == 45
+    let stale = InboxHost { flags: 0, ignore_version: true }
+    let drift = spec.try_conform(graph.space, mut stale, .{ name: "inbox" })
+    verify.breaks("ignored-version", drift, op: .Some("old"), kind: .Some(.ConformDrift)).assert_caught()
+}
+
+test "[queue.answer-once] a later action cannot reopen the first resolution" {
+    for flags in 0u8..32u8 {
+        for op in 1u8..10u8 {
+            let reply = notice(op, flags | 1u8, 0, 0, 0, 0, 0)
+            let repeat = op == DUE || op == RESOLVE || op == AS_ANSWERED || op == NEXT_TIME
+            assert reply == (if repeat { NOTHING } else { FINISHED })
+        }
+    }
+    assert notice(0, 0, 0, 0, 0, 0, 0) == 0
+    assert notice(10, 0, 0, 0, 0, 0, 0) == 0
+    assert notice(1, 32, 0, 0, 0, 0, 0) == 0
+    assert notice(AS_ANSWERED, 0, 0, 0, 0, 0, 0) == BAD_REASON
+    assert notice(ANSWER, 16, 0, 1, 0, 0, 0) == STALE
+    assert notice(ANSWER, 16, 0, 0, 0, 0, 0) == CHECK_ANSWER
+}
+
+test "the first timer wins and expiry takes precedence over a reminder" {
+    verify.property(seed: 7261, trials: 2048) { mut t =>
+        let now = t.draw<u64>()
+        let due = t.draw<u64>()
+        let wake = t.draw<u64>()
+        let first = if wake < due { wake } else { due }
+        let time = notification(NEXT_TIME, 12, now, 0, wake, due, 0)
+        let effect = notification(DUE, 12, now, 0, wake, due, 0)
+        let scheduled = if time == AT_EXPIRY { due } else { wake }
+        first == scheduled && (effect != NOTHING) == (first <= now) && (effect == EXPIRE) == (due <= now)
+    }
+    assert notice(DUE, 12, 0, 0, 0, 0, 0) == EXPIRE
+    assert notice(DUE, 4, 0, 0, 0, 0, 0) == WAKE
+    assert notice(NEXT_TIME, 0, 0, 0, 0, 0, 0) == NOTHING
+    assert notice(SNOOZE, 0, 1, 0, 0, 0, 604800001) == POSTPONE
+    assert notice(SNOOZE, 0, 1, 0, 0, 0, 604800002) == BAD_TIME
+    assert notice(SNOOZE, 0, std.u64.MAX, 0, 0, 0, 1) == BAD_TIME
+    assert notice(SNOOZE, 0, std.u64.MAX - 1, 0, 0, 0, std.u64.MAX) == POSTPONE
+}
+
+test "[queue.changed] replay a stale answer" (seed: u64, mut t: std.Tape) {
+    let revision = t.pick(5000)
+    let prior = t.pick(5000)
+    let observed = if t.pick(2) == 0 { prior } else { revision }
+    let reply = notice(ANSWER, 16, 0, revision, 0, 0, observed)
+    assert (reply == CHECK_ANSWER) == (observed == revision)
+}

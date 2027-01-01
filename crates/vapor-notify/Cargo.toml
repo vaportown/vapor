@@ -10,7 +10,11 @@ repository.workspace = true
 # lifecycle as one state machine, the answer rules, and the permission menu that a
 # session's wrapper shares with the daemon. The store keeps the rows and the daemon
 # serves them.
+[features]
+blood = ["dep:vapor-core", "vapor-core/blood"]
+
 [dependencies]
+vapor-core = { workspace = true, optional = true }
 vapor-events = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

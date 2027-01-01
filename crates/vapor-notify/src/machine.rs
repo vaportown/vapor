@@ -19,6 +19,8 @@ use vapor_events::Timestamp;
 
 use crate::record::{Content, Given, How, Reason, State};
 
+mod decision;
+
 /// The longest a snooze may last.
 pub const MAX_SNOOZE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -149,12 +151,26 @@ pub fn step(
     command: &Command<'_>,
     now: Timestamp,
 ) -> Result<(Lifecycle, Effect), Refusal> {
+    let plan = decision::plan(life, content, command, now);
+    apply(life, content, command, now, plan)
+}
+
+fn apply(
+    life: &Lifecycle,
+    content: &Content,
+    command: &Command<'_>,
+    now: Timestamp,
+    plan: Option<decision::Decision>,
+) -> Result<(Lifecycle, Effect), Refusal> {
+    use decision::Decision::*;
+    let invalid = || Refusal::Invalid("Vapor could not check this notification.".into());
+    let plan = plan.ok_or_else(invalid)?;
     let mut next = life.clone();
     if let Some(resolution) = &life.resolution {
-        return match command {
-            // A repeated resolve, or a timer that fires late, changes nothing.
-            Command::Resolve { .. } | Command::Due => Ok((next, Effect::Nothing)),
-            _ => Err(Refusal::Resolved(resolution.clone())),
+        return match (plan, command) {
+            (Nothing, Command::Resolve { .. } | Command::Due) => Ok((next, Effect::Nothing)),
+            (Finished, _) => Err(Refusal::Resolved(resolution.clone())),
+            _ => Err(invalid()),
         };
     }
     let resolve = |next: &mut Lifecycle, reason: Reason, given: Option<&Given>| {
@@ -168,47 +184,42 @@ pub fn step(
             at: now,
         });
     };
-    let effect = match command {
-        Command::Report { changed } => {
+    let effect = match (plan, command) {
+        (Count, Command::Report { changed: false })
+        | (Refresh, Command::Report { changed: true }) => {
             next.count = next.count.saturating_add(1);
-            if *changed {
+            if plan == Refresh {
                 next.updated = later(life.updated, now);
                 // The person put off what it said before, and has not read this.
                 next.snoozed_until = None;
             }
             Effect::Updated
         }
-        Command::Acknowledge if life.state == State::Acknowledged => Effect::Nothing,
+        (Nothing, Command::Acknowledge | Command::Due) => Effect::Nothing,
         // Seen, still open and still counted.
-        Command::Acknowledge => {
+        (Mark, Command::Acknowledge) => {
             next.state = State::Acknowledged;
             Effect::Acknowledged
         }
-        Command::Snooze { until } => {
-            if *until <= now || until.millis() - now.millis() > MAX_SNOOZE_MS {
-                return Err(Refusal::Invalid(
-                    "a snooze ends after now and within 7 days".into(),
-                ));
-            }
+        (BadTime, Command::Snooze { .. }) => {
+            return Err(Refusal::Invalid(
+                "a snooze ends after now and within 7 days".into(),
+            ));
+        }
+        (Postpone, Command::Snooze { until }) => {
             next.snoozed_until = Some(*until);
             Effect::Snoozed
         }
-        Command::Due => {
-            let expires = content.request.as_ref().and_then(|request| request.expires);
-            if expires.is_some_and(|at| at <= now) {
-                resolve(&mut next, Reason::Expired, None);
-                Effect::Resolved(Reason::Expired)
-            } else if life.snoozed_until.is_some_and(|until| until <= now) {
-                next.snoozed_until = None;
-                Effect::SnoozeEnded
-            } else {
-                Effect::Nothing
-            }
+        (Expire, Command::Due) => {
+            resolve(&mut next, Reason::Expired, None);
+            Effect::Resolved(Reason::Expired)
         }
-        Command::Answer { seen, .. } if seen.is_some_and(|seen| seen != life.updated) => {
-            return Err(Refusal::Stale);
+        (Wake, Command::Due) => {
+            next.snoozed_until = None;
+            Effect::SnoozeEnded
         }
-        Command::Answer { given, .. } => {
+        (Stale, Command::Answer { .. }) => return Err(Refusal::Stale),
+        (CheckAnswer, Command::Answer { given, .. }) => {
             let request = content.request.as_ref().ok_or_else(|| {
                 Refusal::Invalid("this notification asks nothing to answer".into())
             })?;
@@ -216,17 +227,21 @@ pub fn step(
             resolve(&mut next, Reason::Answered, Some(given));
             Effect::Answered
         }
-        Command::Resolve {
-            reason: Reason::Answered,
-        } => {
+        (
+            BadReason,
+            Command::Resolve {
+                reason: Reason::Answered,
+            },
+        ) => {
             return Err(Refusal::Invalid(
                 "a notification resolves as answered only through an answer".into(),
             ));
         }
-        Command::Resolve { reason } => {
+        (Close, Command::Resolve { reason }) if *reason != Reason::Answered => {
             resolve(&mut next, *reason, None);
             Effect::Resolved(*reason)
         }
+        _ => return Err(invalid()),
     };
     Ok((next, effect))
 }
@@ -234,11 +249,7 @@ pub fn step(
 /// When the record next needs the clock: its expiry or the end of its snooze, whichever
 /// is first. `None` once resolved.
 pub fn due_at(life: &Lifecycle, content: &Content) -> Option<Timestamp> {
-    if life.state == State::Resolved {
-        return None;
-    }
-    let expires = content.request.as_ref().and_then(|r| r.expires);
-    [expires, life.snoozed_until].into_iter().flatten().min()
+    decision::due_at(life, content)
 }
 
 #[cfg(test)]
@@ -439,6 +450,156 @@ mod tests {
         Report(bool),
     }
 
+    #[test]
+    fn a_missing_or_mismatched_rule_cannot_write_an_answer() {
+        let c = content();
+        let before = open(t(0));
+        let given = choose("staging");
+        let command = Command::Answer {
+            given: &given,
+            seen: Some(before.updated),
+        };
+        for plan in [
+            None,
+            Some(decision::Decision::Close),
+            Some(decision::Decision::Wake),
+        ] {
+            assert!(matches!(
+                apply(&before, &c, &command, t(1), plan),
+                Err(Refusal::Invalid(_))
+            ));
+        }
+        let closed = step(&before, &c, &command, t(1)).unwrap().0;
+        assert!(matches!(
+            apply(
+                &closed,
+                &c,
+                &command,
+                t(1),
+                Some(decision::Decision::CheckAnswer)
+            ),
+            Err(Refusal::Invalid(_))
+        ));
+        assert_eq!(
+            step(&closed, &c, &command, t(2)),
+            Err(Refusal::Resolved(closed.resolution.unwrap()))
+        );
+    }
+
+    #[test]
+    fn expiry_at_the_snooze_deadline_resolves_once_without_a_reminder() {
+        let mut c = content();
+        c.request.as_mut().unwrap().expires = Some(t(3));
+        let snoozed = step(&open(t(0)), &c, &Command::Snooze { until: t(3) }, t(0))
+            .unwrap()
+            .0;
+        assert_eq!(due_at(&snoozed, &c), Some(t(3)));
+        let (closed, effect) = step(&snoozed, &c, &Command::Due, t(3)).unwrap();
+        assert_eq!(effect, Effect::Resolved(Reason::Expired));
+        assert_eq!(effect.events(), &["notification.resolved"]);
+        assert_eq!(due_at(&closed, &c), None);
+        assert_eq!(
+            step(&closed, &c, &Command::Due, t(9)),
+            Ok((closed, Effect::Nothing))
+        );
+    }
+
+    #[cfg(feature = "blood")]
+    #[test]
+    fn the_linked_rule_agrees_on_every_command_and_clock_boundary() {
+        let given = choose("staging");
+        let invalid = choose("unknown");
+        let zero = Timestamp::from_millis(0);
+        let max = Timestamp::from_millis(u64::MAX);
+        let mut c = content();
+        for now in [zero, t(0), max] {
+            let at = [
+                None,
+                Some(zero),
+                Some(t(0)),
+                Some(t(1)),
+                Some(now),
+                Some(max),
+            ];
+            let plain = open(t(0));
+            let mut seen = plain.clone();
+            seen.state = State::Acknowledged;
+            let closed = step(
+                &plain,
+                &c,
+                &Command::Resolve {
+                    reason: Reason::Cleared,
+                },
+                now,
+            )
+            .unwrap()
+            .0;
+            for mut life in [plain, seen, closed] {
+                for snooze in at {
+                    life.snoozed_until = snooze;
+                    for expiry in at {
+                        c.request.as_mut().unwrap().expires = expiry;
+                        let expected = if life.state == State::Resolved {
+                            None
+                        } else {
+                            snooze.into_iter().chain(expiry).min()
+                        };
+                        assert_eq!(due_at(&life, &c), expected);
+                        for command in [
+                            Command::Report { changed: false },
+                            Command::Report { changed: true },
+                            Command::Acknowledge,
+                            Command::Snooze { until: now },
+                            Command::Snooze {
+                                until: after(now, 1),
+                            },
+                            Command::Snooze {
+                                until: after(now, MAX_SNOOZE_MS),
+                            },
+                            Command::Snooze {
+                                until: after(now, MAX_SNOOZE_MS + 1),
+                            },
+                            Command::Due,
+                            Command::Answer {
+                                given: &given,
+                                seen: None,
+                            },
+                            Command::Answer {
+                                given: &given,
+                                seen: Some(life.updated),
+                            },
+                            Command::Answer {
+                                given: &given,
+                                seen: Some(t(1)),
+                            },
+                            Command::Answer {
+                                given: &invalid,
+                                seen: Some(t(1)),
+                            },
+                            Command::Answer {
+                                given: &invalid,
+                                seen: Some(life.updated),
+                            },
+                            Command::Resolve {
+                                reason: Reason::Answered,
+                            },
+                            Command::Resolve {
+                                reason: Reason::Cleared,
+                            },
+                        ] {
+                            let expected = decision::reference(&life, &c, &command, now);
+                            assert_eq!(decision::plan(&life, &c, &command, now), Some(expected));
+                            assert_eq!(
+                                step(&life, &c, &command, now),
+                                apply(&life, &c, &command, now, Some(expected))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn op() -> impl Strategy<Value = Op> {
         prop_oneof![
             any::<bool>().prop_map(Op::Report),
@@ -483,6 +644,8 @@ mod tests {
                     },
                     Op::Resolve(i) => Command::Resolve { reason: Reason::ALL[*i] },
                 };
+                let plan = decision::reference(&before, &c, &command, now);
+                prop_assert_eq!(decision::plan(&before, &c, &command, now), Some(plan));
                 match step(&before, &c, &command, now) {
                     Ok((next, effect)) => {
                         prop_assert!(next.count >= before.count);

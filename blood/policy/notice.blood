@@ -1,0 +1,72 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Pure decisions for one notification. A reference to a choice, command,
+/// or response body never leaves the caller. An answer still needs its
+/// request-specific checks before the store can commit a resolution.
+namespace vaporpolicy
+
+pub const REPORT: u8 = 1
+pub const CHANGE: u8 = 2
+pub const ACKNOWLEDGE: u8 = 3
+pub const SNOOZE: u8 = 4
+pub const DUE: u8 = 5
+pub const ANSWER: u8 = 6
+pub const RESOLVE: u8 = 7
+pub const AS_ANSWERED: u8 = 8
+pub const NEXT_TIME: u8 = 9
+
+pub const NOTHING: u8 = 1
+pub const COUNT: u8 = 2
+pub const REFRESH: u8 = 3
+pub const MARK: u8 = 4
+pub const POSTPONE: u8 = 5
+pub const WAKE: u8 = 6
+pub const EXPIRE: u8 = 7
+pub const CHECK_ANSWER: u8 = 8
+pub const CLOSE: u8 = 9
+pub const FINISHED: u8 = 10
+pub const BAD_TIME: u8 = 11
+pub const STALE: u8 = 12
+pub const BAD_REASON: u8 = 13
+pub const AT_SNOOZE: u8 = 14
+pub const AT_EXPIRY: u8 = 15
+
+/// Bits distinguish a missing timestamp from the Unix epoch.
+@budget(max_heap_allocs: 0)
+@export("vapor_notice_v1")
+pub fn notice(op: u8, flags: u8, now: u64, updated: u64, until: u64, expires: u64, arg: u64) -> u8 {
+    notification(op, flags, now, updated, until, expires, arg)
+}
+
+pub fn notification(op: u8, flags: u8, now: u64, updated: u64, until: u64, expires: u64, arg: u64) -> u8 {
+    if op < REPORT || op > NEXT_TIME || flags > 31 { return 0 }
+    let closed = (flags & 1u8) != 0
+    let acknowledged = (flags & 2u8) != 0
+    let snoozed = (flags & 4u8) != 0
+    let timed = (flags & 8u8) != 0
+    let versioned = (flags & 16u8) != 0
+    if closed {
+        if op == DUE || op == RESOLVE || op == AS_ANSWERED || op == NEXT_TIME { return NOTHING }
+        return FINISHED
+    }
+    if op == NEXT_TIME {
+        if timed && (!snoozed || expires <= until) { return AT_EXPIRY }
+        return if snoozed { AT_SNOOZE } else { NOTHING }
+    }
+    if op == REPORT { return COUNT }
+    if op == CHANGE { return REFRESH }
+    if op == ACKNOWLEDGE { return if acknowledged { NOTHING } else { MARK } }
+    if op == SNOOZE {
+        return if arg > now && arg - now <= 604800000u64 { POSTPONE } else { BAD_TIME }
+    }
+    if op == DUE {
+        if timed && expires <= now { return EXPIRE }
+        return if snoozed && until <= now { WAKE } else { NOTHING }
+    }
+    if op == ANSWER {
+        return if versioned && arg != updated { STALE } else { CHECK_ANSWER }
+    }
+    if op == AS_ANSWERED { return BAD_REASON }
+    CLOSE
+}
