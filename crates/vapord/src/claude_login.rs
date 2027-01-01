@@ -317,10 +317,11 @@ pub(crate) fn settle(state: &DaemonState, key: &str) {
 
 /// What a person can do about any sign-in that Vapor can't renew.
 pub(crate) fn sign_in_yourself(id: &AccountId) -> String {
-    format!(
-        "In Usage, open this login and press “Sign in again…”. Or run `vapor harness login {}`.",
-        id.0
-    )
+    let mut hint = "In Usage, open this login and press “Sign in again…”.".to_owned();
+    if let Some(command) = crate::home::usage::login_command(&id.0, None) {
+        hint.push_str(&format!(" Or run `{command}`."));
+    }
+    hint
 }
 
 /// The canonical folder of a Claude profile on this machine that one harness owns.
@@ -529,8 +530,8 @@ impl DaemonState {
         let turn = self.session_turn().lock().await;
         let pane = crate::rex_link::waiting_sign_in(self, &id.0).await;
         drop(turn);
-        match pane {
-            Ok(None) => {}
+        let outcome = match pane {
+            Ok(None) => self.attempt(&account, manual, &bin, browser, guard.clone()).await,
             Ok(Some(block))
                 if !manual
                     || (!guard.cancelled()
@@ -538,25 +539,11 @@ impl DaemonState {
             {
                 return Ok(refused(id, "Finish the sign-in in Claude Code."));
             }
-            _ => {
-                let why = "Vapor couldn't check the sign-in in Rex. Check Claude Code before starting another sign-in.";
-                if manual {
-                    guard.if_current(|| {
-                        let expiry = self.claude_logins().reading(id).map(|r| r.expiry);
-                        tell(
-                            self,
-                            &key(id),
-                            content(id, &account.label, expiry, Self::now_secs(), Some(why)),
-                        );
-                    });
-                }
-                return Ok(refused(id, why));
-            }
-        }
-        let (result, expires_before) = match self
-            .attempt(&account, manual, &bin, browser, guard.clone())
-            .await
-        {
+            // An uncertain pane is a failed check just like an unreachable
+            // browser. Leave the request and give automatic attempts the same backoff.
+            _ => Err("Vapor couldn't check the sign-in in Rex. Check Claude Code before starting another sign-in.".into()),
+        };
+        let (result, expires_before) = match outcome {
             Err(busy) if busy == PROFILE_BUSY => return Ok(refused(id, PROFILE_BUSY)),
             other => other.unwrap_or_else(|reason| (Err(reason), None)),
         };

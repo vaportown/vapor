@@ -49,7 +49,7 @@ If an earlier release paused a login, signing in keeps that pause. Open the logi
 
 If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
 
-The sign-in address contains a one-time code. Keep it private. Vapor stores it in a restricted temporary directory and removes that directory when renewal ends. It omits the address and browser error text that could include it from notifications and command output. If the daemon shuts down during renewal, it closes the tab and hides the window.
+The sign-in address contains a one-time code. Keep it private. Vapor stores it in a restricted temporary directory and removes that directory when renewal ends. It omits the address and browser error text that could include it from notifications and command output. When renewal ends, Vapor hides the window and closes the tab if it can confirm the tab belongs to that sign-in. After a service restart, choose **Renew sign-in** to start a new attempt.
 
 ## When Vapor cannot renew
 
@@ -59,8 +59,9 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | A sign-in screen | Finish signing in to the account named in **Needs you**. An automatic request closes the tab and opens a notification. |
 | No authorization or no completion | Check that Vapor Browser is running and can load the page. The button can stay disabled for up to 15 seconds. Claude Code has up to ten minutes to complete the login. |
 | The date didn’t advance or the new sign-in is already due for renewal | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
-| Claude asks for a verification code | Open the link in the newest email from Claude to see the code. Choose **Open browser** in **Needs you** and enter the code on Claude’s page in Vapor Browser. Keep it out of chat. |
-| You cancelled or the ten minutes ran out | Choose **Renew sign-in** and request a new code. To use Claude Code’s own sign-in, choose **Sign in again…** in Usage. |
+| Claude asks for a verification code | Open the link in the newest email from Claude to see the code. For a browser renewal, choose **Open browser** in **Needs you**. Enter the code on Claude’s sign-in page. Keep it out of chat. |
+| You cancelled or the ten minutes ran out | Choose **Renew sign-in** and request a new code. To use Claude Code’s own sign-in, choose **Use Claude Code…**. |
+| Rex is missing or stopped | Run `vapor harness login <harness-id>` in a terminal. This works without a session. |
 
 Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** starts a browser renewal. **Use Claude Code…** opens Claude Code’s own sign-in in a Rex tab. If Claude Code is waiting in that tab, either action takes you back to it. While a browser renewal waits for you, **Open browser** takes you back to that page. Choose **Cancel sign-in** to try the other method.
 

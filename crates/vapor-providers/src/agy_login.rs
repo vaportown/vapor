@@ -125,9 +125,7 @@ pub const STOPPED: &str = "Vapor stopped the harness switch because the daemon i
 
 #[must_use]
 pub fn sign_in_message(email: &str) -> String {
-    format!(
-        "If Google asks for a code, enter it in Vapor Browser. Sign in as {email} for Antigravity."
-    )
+    format!("Use Vapor Browser. Enter codes on Google’s page. Sign in as {email} for Antigravity.")
 }
 
 /// One visible button observed on the OAuth page.
@@ -443,9 +441,9 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
     let start = client.now();
     let deadline = start + SWITCH_TIMEOUT;
     let tab = client
-        .open_tab(url, target.browser_profile, start + PAGE_TIMEOUT)
+        .open_sign_in_tab(url, target.browser_profile, start + PAGE_TIMEOUT)
         .map_err(|_| SwitchFailure::new(NOT_OPENED))?;
-    let mut window = SignInTab::new(client, &tab, target.browser_profile);
+    let mut window = SignInTab::new(client, &tab);
 
     let mut chose_account = false;
     let mut consented_at: Option<Instant> = None;
@@ -480,7 +478,11 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
         }
 
         let obs = client
-            .eval_js(&tab, GOOGLE_PAGE_INSPECTION_JS, window.inspect_by(deadline))
+            .eval_js(
+                &tab.id,
+                GOOGLE_PAGE_INSPECTION_JS,
+                window.inspect_by(deadline),
+            )
             .ok()
             .and_then(|v| serde_json::from_str::<GooglePageObservation>(v.as_str()?).ok());
         let state = obs.as_ref().map_or(GooglePageState::Loading, |p| {

@@ -2136,8 +2136,9 @@ fn sign_in_page() -> Need {
     let mut login = Need {
         session: None,
         from: "Claude work".into(),
-        text: "If Claude asks for a code, enter it in Vapor Browser. Sign in as builder+work@example.org."
-            .into(),
+        text:
+            "Use Vapor Browser. Enter codes on Claude’s page. Sign in as builder+work@example.org."
+                .into(),
         until: Some(NOW + 600),
         ..step()
     };
@@ -2217,6 +2218,103 @@ fn a_sign_in_page_can_be_reached_with_one_tap() {
     }
 }
 
+// [queue.next] [queue.show-all] [screen.tap]
+#[test]
+fn a_sign_in_window_opens_even_if_the_instructions_scroll() {
+    for keys in [false, true] {
+        let mut screen = at_the_queue((27, 12), feed([sign_in_page()]));
+        assert!(in_queue(screen.frame(), "Next").is_some());
+        let (col, row) = in_queue(screen.frame(), "Open browser").unwrap();
+        if keys {
+            screen.input(pressed(Code::Left), 3_000);
+            screen.frame();
+            screen.input(pressed(Code::Enter), 3_500);
+        } else {
+            screen.input(Input::Tap { col, row }, 3_500);
+        }
+        assert!(
+            matches!(&asked(&mut screen)[..],
+            [HomeRequest::Answer { need, given: Given::One(id), .. }]
+                if need == "step" && id == "open"),
+            "{:?}",
+            on_screen(screen.frame())
+        );
+    }
+}
+
+// [queue.show-all] Only returning to the waiting window is navigation.
+#[test]
+fn a_sign_in_requires_reading_to_cancel_or_start_a_new_attempt() {
+    let mut offer = sign_in_page();
+    let Reply::One { answers } = &mut offer.reply else {
+        unreachable!()
+    };
+    answers[1].id = "dismiss".into();
+    answers[1].label = "Dismiss".into();
+    for (item, label) in [(sign_in_page(), "Cancel sign-in"), (offer, "Open browser")] {
+        let mut screen = at_the_queue((27, 12), feed([item]));
+        let (col, row) = in_queue(screen.frame(), label).unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
+        assert!(place(screen.frame(), "Read these rows first.").is_some());
+    }
+}
+
+// [queue.next] [screen.letters] [screen.widths]
+#[test]
+fn a_sign_in_hint_keeps_the_window_controls_on_screen() {
+    for start in [(27, 12), (40, 12), (140, 36)] {
+        for input in [
+            Input::Paste("sample-pin".into()),
+            Input::PasteStopped("sample".into()),
+            pressed(Code::Char('7')),
+        ] {
+            let mut screen = at_the_queue(start, feed([sign_in_page()]));
+            let stopped = matches!(input, Input::PasteStopped(_));
+            screen.input(input, 3_000);
+            screen.frame();
+            if stopped {
+                assert!(screen.paste_stopped());
+                screen.input(pressed(Code::Esc), 3_050);
+                assert!(!screen.paste_stopped());
+            }
+            screen.resize(27, 12);
+            let controls = |screen: &mut Screen| {
+                let frame = screen.frame();
+                assert!(
+                    in_queue(frame, "Cancel sign-in").is_some(),
+                    "{start:?} {:?}",
+                    on_screen(frame)
+                );
+                in_queue(frame, "Open browser").unwrap()
+            };
+            let (col, row) = controls(&mut screen);
+            assert!(asked(&mut screen).is_empty());
+            screen.input(Input::Tap { col, row }, 3_700);
+            let number = screen
+                .effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Ask(
+                        n,
+                        HomeRequest::Answer {
+                            given: Given::One(id),
+                            ..
+                        },
+                    ) if id == "open" => Some(n),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{start:?} stopped={stopped} {:?}",
+                        on_screen(screen.frame())
+                    )
+                });
+            screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 3_800);
+            controls(&mut screen);
+        }
+    }
+}
+
 // [queue.changed] [screen.tap]
 #[test]
 fn a_sign_in_replaced_during_a_tap_does_not_cancel_the_next_attempt() {
@@ -2249,7 +2347,13 @@ fn a_sign_in_answer_points_to_the_window_and_keeps_the_row() {
         panic!("no opening action")
     };
     let said = queue.reply_to(&to, HomeReply::Done, &home, &cx(PHONE));
-    assert_eq!(said, say("Follow the steps in the sign-in window."));
+    assert_eq!(
+        said,
+        Did::And(Then::SignIn {
+            request: version(&home.needs[0]),
+            opened: true
+        })
+    );
     assert_eq!(draw(&queue, &home, PHONE), before);
 }
 
@@ -2265,7 +2369,7 @@ fn a_sign_in_window_hint_ends_with_its_attempt_even_if_the_reply_is_late() {
             .any(|spot| says(&spot.what).contains("Follow the steps"))
     };
     for late in [false, true] {
-        let mut screen = at_the_queue((40, 36), feed([sign_in_page()]));
+        let mut screen = at_the_queue((80, 36), feed([sign_in_page()]));
         screen.input(pressed(Code::Enter), 3_000);
         let number = screen
             .effects()

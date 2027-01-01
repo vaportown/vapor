@@ -42,7 +42,9 @@ async fn browser_reply(
 async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command() {
     use SignInError::{Cancelled, Gone, Unavailable};
     use axum::http::StatusCode;
-    use vapor_providers::browser::{HttpBrowserClient, SignInError, SignInWindow};
+    use vapor_providers::browser::{
+        BrowserTransport, HttpBrowserClient, SignInError, SignInWindow,
+    };
 
     for (mode, expected) in [
         ("waiting", Ok(())),
@@ -72,6 +74,9 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
                     Json(json!({"ok":false, "error":message})),
                 )
             };
+            if ask.get("openTab").is_some() {
+                return ok(json!({"tabId":"tab-1","profile":"work"}));
+            }
             if ask.get("listTabs").is_some() {
                 let profile = if mode == "first reused"
                     || (mode == "old reused" && listed.swap(true, Ordering::Relaxed))
@@ -124,13 +129,18 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
         let result = crate::blocking::run(move || {
             let client = HttpBrowserClient::new(&format!("http://127.0.0.1:{port}"), None);
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut page = SignInWindow::show(&client, "tab-1", "work", "Sign in", false, end)?;
+            let tab = client
+                .open_sign_in_tab("https://example.org", "work", end)
+                .unwrap();
+            let mut page = SignInWindow::show(&client, &tab, "Sign in", false, end)?;
             page.reopen(&client, end)
         })
         .await
         .unwrap();
         let calls = calls.lock().unwrap();
         assert_eq!(result, expected, "{mode}");
+        assert!(calls[0].get("openTab").is_some());
+        let calls = &calls[1..];
         assert_eq!(calls[0], json!({"listTabs":{"profile":"work"}}));
         if mode == "first reused" {
             assert_eq!(calls.len(), 1);
@@ -159,6 +169,56 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
                 assert_eq!(calls.get(2), result.is_ok().then_some(&present(true)));
             }
         }
+    }
+}
+
+// [queue.changed] A browser restart can reuse both the profile and the tab number.
+#[tokio::test]
+async fn a_sign_in_checks_the_identity_from_open_tab_before_showing_it() {
+    use vapor_providers::browser::{
+        BrowserTransport, HttpBrowserClient, SignInError, SignInWindow,
+    };
+    for (opened, listed, expected) in [
+        (Some("initial"), Some("different"), Err(SignInError::Gone)),
+        (Some("initial"), None, Err(SignInError::Gone)),
+        (Some("initial"), Some("initial"), Ok(())),
+        (None, None, Ok(())),
+    ] {
+        let (port, calls) = browser(move |ask| {
+            let mut tab = json!({"tabId":"1","profile":"work"});
+            if ask.get("openTab").is_some() {
+                if let Some(id) = opened {
+                    tab["sessionId"] = id.into();
+                }
+                return json!({"ok":true,"data":tab});
+            }
+            if ask.get("listTabs").is_some() {
+                if let Some(id) = listed {
+                    tab["sessionId"] = id.into();
+                }
+                return json!({"ok":true,"data":[tab]});
+            }
+            tab["waitToken"] = "fixture".into();
+            tab["presentation"] = json!({"mode":"shown"});
+            json!({"ok":true,"data":tab})
+        })
+        .await;
+        let result = crate::blocking::run(move || {
+            let client = HttpBrowserClient::new(&format!("http://127.0.0.1:{port}"), None);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let tab = client
+                .open_sign_in_tab("https://example.org", "work", end)
+                .unwrap();
+            SignInWindow::show(&client, &tab, "Sign in", false, end).map(|_| ())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().any(|rpc| rpc.get("presentWindow").is_some()),
+            expected.is_ok()
+        );
     }
 }
 

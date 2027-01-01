@@ -271,6 +271,7 @@ pub(crate) async fn waiting_sign_in(
 /// Opens the sign-in of `login`, or finds the pane in which an earlier one still waits. One that
 /// failed makes room for it.
 ///
+/// The caller holds the opening turn and has checked that Rex is ready.
 /// A sign-in has no session wrapper to report its pane. Rex returns the original
 /// answer when we promptly repeat the same opening key on the same server.
 pub(crate) async fn open_sign_in(
@@ -278,7 +279,6 @@ pub(crate) async fn open_sign_in(
     login: String,
     mut pane: NewPane,
 ) -> Result<String, No> {
-    ready(state).await?;
     let link = state.rex_link();
     let server = started(state);
     // A sign-in ends with its Rex. What runs in that pane later is the person's.

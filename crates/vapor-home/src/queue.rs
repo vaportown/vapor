@@ -61,7 +61,6 @@ const HIDE: Secs = 10;
 const CLEAR: Secs = 2;
 /// After an answer that opened a window. Without it, the item looks as if nothing had happened.
 const GOES_ON: &str = "The item goes away when it's done.";
-const SIGN_IN_HINT: &str = "Enter codes on the sign-in page. Esc returns to the prompt.";
 /// For an item that no single key may answer.
 const CHOOSE: &str = "Press ← or → to choose an answer first.";
 /// The same when the answers take several rows.
@@ -633,6 +632,17 @@ pub(crate) fn sign_in(need: &Need) -> bool {
     need.kind == NeedKind::SignIn
         && need.session.is_none()
         && answers(need).iter().any(|answer| answer.opens)
+}
+
+/// [queue.next] Only a waiting sign-in offers cancellation. Returning
+/// to its window doesn't start, approve, or cancel a sign-in.
+fn returns_to_sign_in(need: &Need, given: &Given) -> bool {
+    sign_in(need)
+        && !need.care
+        && !need.unchecked
+        && matches!(given, Given::One(id) if id == "open")
+        && opens(need, given)
+        && answers(need).iter().any(|a| a.id == "cancel_sign_in")
 }
 
 /// The same for the foot, which has more room.
@@ -1394,7 +1404,9 @@ impl Queue {
     }
 
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
-        if let Some(row) = self.unread(shown, cx) {
+        if let Some(row) = self.unread(shown, cx)
+            && !returns_to_sign_in(shown.need, &given)
+        {
             return self.review(shown, cx, row);
         }
         self.send_reviewed(shown, given, home, cx)
@@ -2356,7 +2368,10 @@ impl Part for Queue {
             )
             && !matches!(key.code, Code::Char('?' | '/'))
         {
-            return Did::And(Then::Say(SIGN_IN_HINT.into()));
+            return Did::And(Then::SignIn {
+                request: version(need),
+                opened: false,
+            });
         }
         let last = shown.choices.len() - 1;
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
@@ -2587,7 +2602,10 @@ impl Part for Queue {
             return Did::Pass;
         };
         if sign_in(need) {
-            return Did::And(Then::Say(SIGN_IN_HINT.into()));
+            return Did::And(Then::SignIn {
+                request: version(need),
+                opened: false,
+            });
         }
         let shown = self.shown(need, home, cx);
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
@@ -2885,16 +2903,16 @@ impl Part for Queue {
             if let Some(index) = sent {
                 if self.sent[index].opens {
                     let sent = self.sent.remove(index);
-                    let hint = if home
-                        .needs
-                        .iter()
-                        .any(|n| n.id == sent.version.0 && sign_in(n))
-                    {
-                        "Follow the steps in the sign-in window."
-                    } else {
-                        GOES_ON
+                    let Some(need) = home.needs.iter().find(|n| is(n, &sent.version)) else {
+                        return Did::Done;
                     };
-                    return Did::And(Then::Say(hint.into()));
+                    if sign_in(need) {
+                        return Did::And(Then::SignIn {
+                            request: sent.version,
+                            opened: true,
+                        });
+                    }
+                    return Did::And(Then::Say(GOES_ON.into()));
                 }
                 let sent = &mut self.sent[index];
                 sent.taken = true;

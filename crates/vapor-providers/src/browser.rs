@@ -20,6 +20,15 @@ pub(crate) use verification_fields;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Browser can reuse the same number within a profile after a restart.
+/// A persistent tab can also report a unique ID that survives redirects.
+#[derive(Clone)]
+pub struct SignInPage {
+    pub id: String,
+    profile: String,
+    session: Option<String>,
+}
+
 /// The calls Vapor makes to Vapor Browser. Tests replace it with a mock that keeps
 /// virtual time.
 pub trait BrowserTransport {
@@ -44,6 +53,19 @@ pub trait BrowserTransport {
         deadline: Instant,
     ) -> Result<(), String>;
 
+    fn open_sign_in_tab(
+        &self,
+        url: &str,
+        profile: &str,
+        deadline: Instant,
+    ) -> Result<SignInPage, String> {
+        Ok(SignInPage {
+            id: self.open_tab(url, profile, deadline)?,
+            profile: profile.into(),
+            session: None,
+        })
+    }
+
     /// Only an explicit request to open the browser takes focus at once.
     /// Older browsers show the window without issuing a receipt.
     fn present_sign_in(
@@ -63,8 +85,7 @@ pub trait BrowserTransport {
     /// could have assigned to another page after a restart.
     fn sign_in_state(
         &self,
-        _tab: &str,
-        _profile: &str,
+        _page: &SignInPage,
         _receipt: Option<&str>,
         _deadline: Instant,
     ) -> Result<SignInState, SignInError> {
@@ -108,8 +129,7 @@ impl SignInError {
 /// Keep Browser's receipt in memory with the tab it identifies. It never
 /// belongs in a Home request, a notification, or an error.
 pub struct SignInWindow {
-    tab: String,
-    profile: String,
+    page: SignInPage,
     message: String,
     receipt: Option<String>,
 }
@@ -117,18 +137,16 @@ pub struct SignInWindow {
 impl SignInWindow {
     pub fn show<T: BrowserTransport + ?Sized>(
         client: &T,
-        tab: &str,
-        profile: &str,
+        page: &SignInPage,
         message: &str,
         focus: bool,
         deadline: Instant,
     ) -> Result<Self, SignInError> {
         // Browser can restart and reuse the tab number even before the first handoff.
-        client.sign_in_state(tab, profile, None, deadline)?;
-        let receipt = client.present_sign_in(tab, profile, message, focus, deadline)?;
+        client.sign_in_state(page, None, deadline)?;
+        let receipt = client.present_sign_in(&page.id, &page.profile, message, focus, deadline)?;
         Ok(Self {
-            tab: tab.into(),
-            profile: profile.into(),
+            page: page.clone(),
             message: message.into(),
             receipt,
         })
@@ -141,7 +159,7 @@ impl SignInWindow {
     ) -> Result<SignInState, SignInError> {
         // A lost status reply need not end a sign-in. Leave time for one
         // more read within the same deadline. Never retry a cancellation.
-        let poll = |by| client.sign_in_state(&self.tab, &self.profile, self.receipt.as_deref(), by);
+        let poll = |by| client.sign_in_state(&self.page, self.receipt.as_deref(), by);
         match poll(deadline.min(client.now() + CHECK / 2)) {
             Err(SignInError::Unavailable) if client.now() < deadline => poll(deadline),
             state => state,
@@ -154,8 +172,13 @@ impl SignInWindow {
         deadline: Instant,
     ) -> Result<(), SignInError> {
         let status = self.state(client, deadline)?;
-        let next =
-            client.present_sign_in(&self.tab, &self.profile, &self.message, true, deadline)?;
+        let next = client.present_sign_in(
+            &self.page.id,
+            &self.page.profile,
+            &self.message,
+            true,
+            deadline,
+        )?;
         // Showing an active handoff keeps its receipt. After Done, showing
         // the same tab starts a new handoff with a fresh receipt.
         if status == SignInState::Waiting && self.receipt != next {
@@ -174,8 +197,7 @@ const CHECK: Duration = Duration::from_secs(2);
 /// or a pending callback doesn't take the window away from the person.
 pub(crate) struct SignInTab<'a, T: BrowserTransport + ?Sized> {
     client: &'a T,
-    tab: &'a str,
-    profile: &'a str,
+    page: &'a SignInPage,
     pub(crate) shown: bool,
     lost: bool,
     person: Option<SignInWindow>,
@@ -183,11 +205,10 @@ pub(crate) struct SignInTab<'a, T: BrowserTransport + ?Sized> {
 }
 
 impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
-    pub(crate) fn new(client: &'a T, tab: &'a str, profile: &'a str) -> Self {
+    pub(crate) fn new(client: &'a T, page: &'a SignInPage) -> Self {
         Self {
             client,
-            tab,
-            profile,
+            page,
             shown: false,
             lost: false,
             person: None,
@@ -212,7 +233,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
         let by = self.inspect_by(deadline);
         match &self.person {
             Some(window) => window.state(self.client, by),
-            None => self.client.sign_in_state(self.tab, self.profile, None, by),
+            None => self.client.sign_in_state(self.page, None, by),
         }
         .map(|_| ())
     }
@@ -232,7 +253,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
         }
         let reply = self
             .client
-            .eval_js(self.tab, expression, self.inspect_by(deadline));
+            .eval_js(&self.page.id, expression, self.inspect_by(deadline));
         Ok(!matches!(reply, Ok(Value::Bool(false))))
     }
 
@@ -243,8 +264,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
     ) -> Result<SignInProgress, SignInError> {
         let window = SignInWindow::show(
             self.client,
-            self.tab,
-            self.profile,
+            self.page,
             &message,
             false,
             self.inspect_by(deadline),
@@ -292,9 +312,9 @@ impl<T: BrowserTransport + ?Sized> Drop for SignInTab<'_, T> {
         if self.shown {
             let _ = self
                 .client
-                .show_window(self.tab, false, None, self.client.now() + CHECK);
+                .show_window(&self.page.id, false, None, self.client.now() + CHECK);
         }
-        self.client.close_tab(self.tab);
+        self.client.close_tab(&self.page.id);
     }
 }
 
@@ -367,6 +387,16 @@ impl BrowserTransport for HttpBrowserClient {
     }
 
     fn open_tab(&self, url: &str, profile: &str, deadline: Instant) -> Result<String, String> {
+        self.open_sign_in_tab(url, profile, deadline)
+            .map(|page| page.id)
+    }
+
+    fn open_sign_in_tab(
+        &self,
+        url: &str,
+        profile: &str,
+        deadline: Instant,
+    ) -> Result<SignInPage, String> {
         let body = json!({
             "openTab": {
                 "url": url,
@@ -388,11 +418,26 @@ impl BrowserTransport for HttpBrowserClient {
                 .unwrap_or("openTab failed");
             return Err(err.to_string());
         }
-        resp.get("data")
-            .and_then(|d| d.get("tabId"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| "openTab response missing data.tabId".to_string())
+        let data = &resp["data"];
+        let id = data["tabId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("openTab response missing data.tabId")?;
+        if !data["profile"].is_null() && data["profile"] != profile {
+            return Err("Browser opened a different profile.".into());
+        }
+        let session = match &data["sessionId"] {
+            Value::Null => None,
+            Value::String(value) if !value.trim().is_empty() && value.len() <= 256 => {
+                Some(value.clone())
+            }
+            _ => return Err("Browser returned an invalid tab identity.".into()),
+        };
+        Ok(SignInPage {
+            id: id.into(),
+            profile: profile.into(),
+            session,
+        })
     }
 
     fn eval_js(&self, tab_id: &str, expression: &str, deadline: Instant) -> Result<Value, String> {
@@ -487,14 +532,13 @@ impl BrowserTransport for HttpBrowserClient {
 
     fn sign_in_state(
         &self,
-        tab: &str,
-        profile: &str,
+        page: &SignInPage,
         receipt: Option<&str>,
         deadline: Instant,
     ) -> Result<SignInState, SignInError> {
+        let (tab, profile) = (page.id.as_str(), page.profile.as_str());
         let Some(receipt) = receipt else {
-            // Before handoff, and on older browsers, only the profile
-            // and tab number can identify the page.
+            // A missing ID cannot confirm a page that had one when it opened.
             let reply = self.sign_in_rpc(json!({"listTabs":{"profile":profile}}), deadline)?;
             let tabs = reply["data"]
                 .as_array()
@@ -502,7 +546,14 @@ impl BrowserTransport for HttpBrowserClient {
                 .ok_or(SignInError::Unavailable)?;
             return tabs
                 .iter()
-                .any(|t| t["tabId"] == tab && t["profile"] == profile)
+                .any(|t| {
+                    t["tabId"] == tab
+                        && t["profile"] == profile
+                        && match &page.session {
+                            Some(id) => t["sessionId"] == id.as_str(),
+                            None => t["sessionId"].is_null(),
+                        }
+                })
                 .then_some(SignInState::Waiting)
                 .ok_or(SignInError::Gone);
         };

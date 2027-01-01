@@ -40,6 +40,21 @@ fn records(state: &DaemonState, all: bool) -> Vec<NotificationRow> {
         .collect()
 }
 
+// [usage.actions] The fallback can be copied into a terminal.
+#[test]
+fn a_sign_in_command_displays_only_a_login_that_is_one_shell_word() {
+    for login in [
+        "claude:one;two",
+        "claude:one two",
+        "--private",
+        "claude:one\ntwo",
+    ] {
+        let help = sign_in_yourself(&AccountId(login.into()));
+        assert!(help.contains("Sign in again…"));
+        assert!(!help.contains("vapor harness login"), "{help}");
+    }
+}
+
 #[test]
 fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
     let now = 1_000_000;
@@ -318,6 +333,76 @@ async fn a_signed_out_reading_drops_the_facet_and_the_record() {
         !state.local_snapshot().await.accounts[0]
             .facets
             .contains_key(FACET)
+    );
+}
+
+// [queue.next] A previous sign-in can outlive the daemon. Failure to check
+// its pane must leave a retry, including when the first attempt was automatic.
+#[tokio::test]
+async fn a_sign_in_that_rex_cannot_check_gets_a_request_and_a_retry_delay() {
+    use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
+    use vapor_proto::home::{LoginAct, Rex};
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let id = AccountId("claude:work".into());
+    state.upsert_account(claude_row(&id.0, None)).await.unwrap();
+    let requests = fake.serve(groups(), |ask| {
+        if ask["run"] == "look" {
+            return Some(json!({"no":"code=refused status=409"}));
+        }
+        let mut answer = willing(ask)?;
+        if ask["run"] == "open" {
+            let group =
+                json!({"id":"made-Sessions", "name":"Sessions", "tabs":[tab("w-9", "b-new")]});
+            answer["layout"] = json!({"groups":[groups()[0],group]});
+        }
+        if ask["run"] == "focus" {
+            answer["done"]["shown"] = true.into();
+        }
+        Some(answer)
+    });
+    until(&state, Rex::Connected).await;
+    crate::home::usage::act(&state, id.0.clone(), LoginAct::SignIn)
+        .await
+        .unwrap();
+    let guard = begin(&state, &id).unwrap();
+    let expires = Expiry::from(DaemonState::now_secs() + DAY);
+    state
+        .note_claude_logins(vec![(id.clone(), Some(expires))])
+        .await;
+    assert!(records(&state, false).is_empty());
+    let outcome = state
+        .renew_with(
+            &id,
+            false,
+            guard,
+            "unused".into(),
+            Arc::new(|| panic!("cannot open a second login")),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.reason.unwrap().contains("Rex"));
+    assert_eq!(records(&state, false).len(), 1);
+    let failed_at = lock(&state.claude_logins().failed)[&id].0;
+    assert_eq!(
+        plan(
+            Some(expires),
+            failed_at + 1,
+            false,
+            true,
+            Some(failed_at),
+            None
+        ),
+        Plan::Notify
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["run"] == "look")
+            .count(),
+        1
     );
 }
 

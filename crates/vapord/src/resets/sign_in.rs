@@ -86,14 +86,12 @@ pub(crate) async fn open(state: &DaemonState, id: &AccountId, warning: &Notifica
                 Err(SignInError::Gone | SignInError::Cancelled) => {}
             }
         }
-        let tab = browser.open_tab(USAGE_PAGE, &profile, until).ok()?;
-        match SignInWindow::show(browser.as_ref(), &tab, &profile, AGAIN, true, until) {
+        let tab = browser.open_sign_in_tab(USAGE_PAGE, &profile, until).ok()?;
+        match SignInWindow::show(browser.as_ref(), &tab, AGAIN, true, until) {
             Ok(page) => Some((page, true)),
             Err(error) => {
-                if error != SignInError::Gone
-                    && browser.sign_in_state(&tab, &profile, None, until).is_ok()
-                {
-                    browser.close_tab(&tab);
+                if error != SignInError::Gone && browser.sign_in_state(&tab, None, until).is_ok() {
+                    browser.close_tab(&tab.id);
                 }
                 None
             }

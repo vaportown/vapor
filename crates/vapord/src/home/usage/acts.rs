@@ -171,6 +171,26 @@ fn was_claimed(answer: io::Result<ClaimResetResponse>) -> Result<(), No> {
     Err(No::new(Refusal::Failed, say.unwrap_or_else(none)))
 }
 
+/// [usage.actions] Show a command only when every word can be copied
+/// literally to a shell. A login supplied by another machine can contain
+/// spaces, control characters, or shell operators.
+pub(crate) fn login_command(login: &str, flag: Option<&'static str>) -> Option<String> {
+    let args = login_args(login, flag);
+    let safe = |word: &&str| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":@.+_-".contains(&b))
+    };
+    (!login.starts_with('-') && args.iter().all(safe)).then(|| format!("vapor {}", args.join(" ")))
+}
+
+fn login_args<'a>(login: &'a str, flag: Option<&'a str>) -> Vec<&'a str> {
+    let mut command = vec!["harness", "login", login];
+    command.extend(flag);
+    command
+}
+
 /// Opens the client's own sign-in in a pane, and brings that forward.
 async fn sign_in(
     state: &DaemonState,
@@ -196,8 +216,23 @@ async fn sign_in(
                 ));
             }
         }
-        let mut command = vec!["harness", "login", &login];
-        command.extend(flag);
+        // Offer a terminal command only before sending anything to Rex.
+        // A lost reply might mean the sign-in has already opened.
+        if let Err(no) = rex_link::ready(&state).await {
+            use vapor_proto::home::Rex;
+            if matches!(
+                rex_link::status(&state),
+                Rex::NotInstalled | Rex::NotRunning
+            ) && let Some(command) = login_command(&login, flag)
+            {
+                return Err(No::new(
+                    Refusal::Rex,
+                    format!("Run `{command}` in a terminal. Rex can't open a pane."),
+                ));
+            }
+            return Err(no);
+        }
+        let command = login_args(&login, flag);
         let pane = NewPane {
             key: rex_link::random(),
             group: OurGroup::Sessions,
@@ -380,6 +415,34 @@ mod tests {
         assert_eq!(opens.next().unwrap()["key"], opens.next().unwrap()["key"]);
         assert!(opens.next().is_none());
         assert!(!asked.iter().any(|ask| ask["run"] == "focus"));
+    }
+
+    // [usage.actions] The same command works from a terminal without Rex or a session.
+    #[tokio::test]
+    async fn a_sign_in_without_rex_shows_the_command_for_that_login() {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        fake.say("Error: no Rex server is running at /fixture/s.sock, and autostart is disabled");
+        until(&state, Rex::NotRunning).await;
+        for (name, flag, words) in [
+            ("claude:work", None, "claude:work"),
+            ("codex:a", None, "codex:a"),
+            ("agy:work", Some("--private"), "agy:work --private"),
+            ("agy:work", Some("--default"), "agy:work --default"),
+        ] {
+            let no = sign_in(&state, "Sign in".into(), name.into(), flag)
+                .await
+                .unwrap_err();
+            assert_eq!(no.0, Refusal::Rex);
+            assert!(
+                no.1.contains(&format!("`vapor harness login {words}`")),
+                "{no:?}"
+            );
+        }
+        let no = sign_in(&state, "Sign in".into(), "nonstandard;name".into(), None)
+            .await
+            .unwrap_err();
+        assert!(!no.1.contains("nonstandard;name"));
     }
 
     #[tokio::test]

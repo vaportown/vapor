@@ -143,13 +143,13 @@ impl Signer {
     pub fn renewed_by(&self, after: Option<&Value>, now_secs: u64) -> Result<Expiry, String> {
         let Some(next) = after.and_then(Self::from_status) else {
             return Err(
-                "Claude Code reports no sign-in after the renewal. Run /login in a Claude Code session on this harness."
+                "Claude Code reports no sign-in after renewal. In Needs you, choose “Use Claude Code…”."
                     .into(),
             );
         };
         if next.email != self.email {
             return Err(
-                "Claude Code reports a different email after the renewal. Run /login in a Claude Code session on this harness to fix it."
+                "Claude Code reports a different email after renewal. In Needs you, choose “Use Claude Code…” and sign in with the intended email."
                     .into(),
             );
         }
@@ -513,12 +513,12 @@ pub fn renew_message(label: &str) -> String {
 }
 
 pub fn sign_in_message(email: &str) -> String {
-    format!("If Claude asks for a code, enter it in Vapor Browser. Sign in as {email}.")
+    format!("Use Vapor Browser. Enter codes on Claude’s page. Sign in as {email}.")
 }
 
 pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
 /// Claude chooses the organization on its own; the authorize page offers no choice.
-pub const ORG_CHANGED: &str = "Claude Code reports a different organization after the renewal, so this harness may now be signed in to a different organization. Run /login in a Claude Code session on this harness to fix it.";
+pub const ORG_CHANGED: &str = "Claude Code reports a different organization after renewal. Before resuming work, select the intended organization. Choose “Use Claude Code…” in Needs you or run /login in a session for this login.";
 pub const SHORT_SIGN_IN: &str = "The new Claude sign-in is already due for renewal.";
 pub const NOT_RUNNING: &str = "Vapor Browser is not running. Open it and try again.";
 pub const NOT_OPENED: &str = "Vapor Browser could not open the sign-in page.";
@@ -557,9 +557,9 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
     // Browser errors are dropped, never quoted: Vapor Browser's navigation errors
     // include the URL, which carries OAuth state.
     let tab = client
-        .open_tab(url, who.profile, start + PAGE_TIMEOUT)
+        .open_sign_in_tab(url, who.profile, start + PAGE_TIMEOUT)
         .map_err(|_| Failure::new(NOT_OPENED))?;
-    let mut window = SignInTab::new(client, &tab, who.profile);
+    let mut window = SignInTab::new(client, &tab);
     let mut authorize_since: Option<Instant> = None;
     let mut clicked_at: Option<Instant> = None;
     let mut known = false;
@@ -591,7 +591,7 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
             ));
         }
         let page = client
-            .eval_js(&tab, PAGE_INSPECTION_JS, window.inspect_by(deadline))
+            .eval_js(&tab.id, PAGE_INSPECTION_JS, window.inspect_by(deadline))
             .ok()
             .and_then(|v| serde_json::from_str::<PageObservation>(v.as_str()?).ok());
         let state = page
@@ -631,7 +631,7 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                         .map_err(|_| Failure::new(NOT_SHOWN))?;
                     client
                         .show_window(
-                            &tab,
+                            &tab.id,
                             true,
                             Some(&renew_message(who.label)),
                             window.inspect_by(deadline),
@@ -775,6 +775,25 @@ mod tests {
         }
         assert!(before.renewed_by(None, now).is_err());
         assert!(Signer::from_status(&json!({"loggedIn": true, "email": "no-at"})).is_none());
+    }
+
+    // [queue.next] Renewing can be the first thing a person does on this machine.
+    #[test]
+    fn a_sign_in_with_a_missing_or_changed_account_needs_no_session_to_recover() {
+        let before = Signer {
+            email: EMAIL.into(),
+            org_id: Some("work".into()),
+            expiry: None,
+        };
+        for after in [
+            None,
+            Some(json!({"loggedIn": false})),
+            Some(json!({"loggedIn": true, "email": "other@example.org", "orgId": "work"})),
+            Some(json!({"loggedIn": true, "email": EMAIL, "orgId": "other"})),
+        ] {
+            let reason = before.renewed_by(after.as_ref(), 0).unwrap_err();
+            assert!(reason.contains("Use Claude Code…"), "{reason}");
+        }
     }
 
     #[test]
@@ -965,8 +984,7 @@ mod tests {
         }
         fn sign_in_state(
             &self,
-            _: &str,
-            _: &str,
+            _: &crate::browser::SignInPage,
             _: Option<&str>,
             _: Instant,
         ) -> Result<crate::browser::SignInState, crate::browser::SignInError> {
