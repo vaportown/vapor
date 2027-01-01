@@ -474,6 +474,17 @@ def native(binary, reviewing=False):
         assert needs.get_label().startswith("Needs you (")
         needs.emit("clicked")
 
+    def filtered(section):
+        # Opening the menu can transfer focus. Wait for the window and the
+        # latest size to come back before using another frame-bound control.
+        def ready(app, _):
+            home = app.home
+            return (home.view and home.view["filter"] == section and home.visible
+                    and app.window.is_active() and home.width == app.window.get_width()
+                    and not home.filter.get_popover().get_mapped()
+                    and home.current_results() and not home.waiting and not home.queue)
+        return ready
+
     def all_sessions(app):
         home = app.home
         rows = home.rows
@@ -483,6 +494,7 @@ def native(binary, reviewing=False):
         home.pick_filter(None, "old", home.packet["frame"], 0)
         assert not any(i and i["op"] == "filter" for i in [home.waiting, *home.queue])
         home.pick_filter(None, home.packet["epoch"], home.packet["frame"], 0)
+        assert any(i and i["op"] == "filter" and i["section"] == 0 for i in [home.waiting, *home.queue])
 
     def empty_search(app):
         home = app.home
@@ -522,8 +534,17 @@ def native(binary, reviewing=False):
         home = app.home
         home.browse(None, home.packet["frame"], 4)
 
+    def check_missions(home):
+        # Check the GTK text itself both before and after visiting a worker.
+        text = host["text_of"](home.reader.get_buffer())
+        assert text.index("w1 result #4") < text.index("w1 problem #3")
+        assert text.count("Six answered today, none left.") == 1
+        assert "Status without these reports · Six issues need a reply" in text
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+
     def open_worker(app):
         home = app.home
+        check_missions(home)
         assert home.workers.get_visible() and not home.missions.get_visible()
         assert home.view["selected"] == home.rows[0]["id"]
         home.workers.popup()
@@ -546,6 +567,11 @@ def native(binary, reviewing=False):
         assert not home.respond.get_visible() and home.missions.get_visible()
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         home.missions.emit("clicked")
+
+    def return_to_session(app):
+        home = app.home
+        check_missions(home)
+        home.browse(None, home.packet["frame"], 1)
 
     def copy_title(app):
         buf = app.home.reader.get_buffer()
@@ -699,8 +725,8 @@ def native(binary, reviewing=False):
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
             (has_text(snippet), filter_sessions),
-            (lambda app, _: app.home.view["filter"] == 1, all_sessions),
-            (lambda app, _: app.home.view["filter"] == 0, empty_search),
+            (filtered(1), all_sessions),
+            (filtered(0), empty_search),
             (lambda app, _: app.home.view["query"] == "no such session 723489", clear_search),
             (lambda app, _: not app.home.view["query"] and app.home.rows, find_session),
             (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
@@ -710,7 +736,7 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view.get("workers"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
-             lambda app: app.home.browse(None, app.home.packet["frame"], 1)),
+             return_to_session),
             (lambda app, _: app.home.showing_session(), copy_title),
             (copied("Fix"), copy_paragraph),
             (copied("Fix the flaky upload test"), find_in_reader),
