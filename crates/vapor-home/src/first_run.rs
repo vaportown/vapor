@@ -232,7 +232,7 @@ impl Act {
             Self::Add(clients) => computer.add(clients).map(|()| None),
             Self::Service => computer.add(&[]).map(|()| None),
             Self::SignIn(client) => computer.sign_in(*client).map(|()| {
-                let client = name(*client);
+                let client = client.product_name();
                 Some(format!("Sign in to {client} in the pane that opened."))
             }),
             Self::Install(program) => computer.show_page(*program).map(|()| match program {
@@ -242,7 +242,7 @@ impl Act {
                 }
                 Program::Client(client) => Some(format!(
                     "Install {} as its page says, then come back here.",
-                    name(*client)
+                    client.product_name()
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
@@ -340,16 +340,9 @@ impl Act {
     }
 }
 
-fn name(client: Client) -> &'static str {
-    match client {
-        Client::Claude => "Claude Code",
-        other => other.name(),
-    }
-}
-
 /// `A`, `A and B`, or `A, B, and C`.
 fn names(clients: &[Client]) -> String {
-    let names: Vec<_> = clients.iter().map(|client| name(*client)).collect();
+    let names: Vec<_> = clients.iter().map(|client| client.product_name()).collect();
     match names.as_slice() {
         [first, second] => format!("{first} and {second}"),
         [first @ .., last] if !first.is_empty() => format!("{}, and {last}", first.join(", ")),
@@ -1795,7 +1788,7 @@ impl Page<'_> {
             Found::SignedOut => ("not signed in", Some(Act::SignIn(client)), "Sign in"),
             Found::SignedIn => ("signed in", Some(Act::Add(vec![client])), "Add"),
         };
-        let name_of = format!("{:<13}", name(client));
+        let name_of = format!("{:<13}", client.product_name());
         // The button says as much, so words without room stay away and aren't cut.
         let room = usize::from(self.cx.width).saturating_sub(name_of.len() + 2 + word.len());
         let state = if state.len() > room { "" } else { state };
@@ -1803,7 +1796,7 @@ impl Page<'_> {
             Piece::new(Tone::Text, name_of),
             Piece::new(Tone::Dim, state),
         ];
-        let mut line = Line::new(name(client), left);
+        let mut line = Line::new(client.product_name(), left);
         if let Some(act) = act {
             line.right = vec![Piece::tap(
                 Tone::Text,
@@ -1815,7 +1808,7 @@ impl Page<'_> {
                 act,
                 line: self.lines.len(),
                 button: None,
-                row: Some(name(client).into()),
+                row: Some(client.product_name().into()),
             });
         }
         self.lines.push(line);
@@ -1841,7 +1834,7 @@ impl Page<'_> {
             let label = format!("Add {}", names(&signed_in));
             self.buttons(&[(Act::Add(signed_in), label.as_str())]);
         } else if let Some(client) = signed_out.first() {
-            let label = format!("Sign in to {}", name(*client));
+            let label = format!("Sign in to {}", client.product_name());
             self.buttons(&[(Act::SignIn(*client), label.as_str())]);
         }
         self.gap();

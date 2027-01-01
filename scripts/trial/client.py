@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""A stand-in for `claude`, `codex`, and `agy`. It draws the screens that Vapor recognizes, keeps the records that the real
+"""A stand-in for `claude`, `codex`, `agy`, and `grok`. It draws the screens that Vapor recognizes, keeps the records that the real
 clients keep, and never talks to anybody.
 
 What it does with a prompt comes from ~/.trial/plan.json. The first key that the prompt contains gives a list of steps, and
@@ -25,8 +25,10 @@ HOME = os.environ["HOME"]
 X = f"{HOME}/.trial"
 CFG = {"claude": os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude",
        "codex": os.environ.get("CODEX_HOME") or f"{HOME}/.codex",
+       "grok": os.environ.get("GROK_HOME") or f"{HOME}/.grok",
        "agy": f"{HOME}/.gemini/antigravity-cli"}[NAME]
-VERSION = {"claude": "2.1.357 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2"}[NAME]
+VERSION = {"claude": "2.1.357 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2",
+           "grok": "grok 2.0.31 [unified]"}[NAME]
 PROFILE = f"{CFG}/.claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else f"{HOME}/.claude.json"
 # After an answer Claude Code writes into the empty editor what the person could ask next, in dim ink. The real one begins after the
 # second or third answer. A letter in dim ink has a number far behind its own here, so that a row keeps its width.
@@ -340,6 +342,54 @@ def codex_quiet():
     return None
 
 
+def plan(prompt, fallback):
+    plans = read(f"{X}/plan.json", {})
+    return next((list(steps) for key, steps in plans.items() if key in prompt), fallback)
+
+
+def question(prompt, choices=(), options=()):
+    return ["vapor", "ask", prompt, *[arg for choice in choices for arg in ("--choice", choice)], *options]
+
+
+def grok():
+    """One Grok Build subscription, through the first request in the new pane."""
+    if os.environ.get("GROK_DISABLE_API_KEY_AUTH") != "1":
+        raise ValueError("A Grok subscription must leave API-key sign-in off")
+    if ARGS == ["login"]:
+        if os.environ.get("GROK_SIGN_IN_CHOOSER") != "1":
+            raise ValueError("Choose the Grok or Cursor account in the client")
+        return sign_in()
+    signed_in = LOGIN["signed_in"]
+    if ARGS == ["whoami", "--format", "json"]:
+        out({"status": "authenticated" if signed_in else "unauthenticated", "isAuthenticated": signed_in, "email": LOGIN.get("email")})
+    elif not signed_in:
+        return 1
+    elif ARGS == ["--model", "grok-5-beta", "usage", "--json"]:
+        out({"status": "ok", "plan": "Pro", "period": "weekly", "usedPercent": used("week"), "resetsAt": stamp(reset("week", 604800)),
+             "payAsYouGo": {"mode": LOGIN.get("extra", "disabled")}, "partialFailure": None})
+    elif ARGS == ["models"]:
+        print("Available models:")
+        for model in LOGIN.get("offers", ["grok-5-beta"]):
+            print(f"  - {model}")
+    elif "--" in ARGS and sys.stdin.isatty() and opt("--session-id") and os.environ.get("VAPOR_SESSION_ID"):
+        prompt = " ".join(ARGS[ARGS.index("--") + 1:])
+        steps = plan(prompt, [])
+        note("prompt", prompt=prompt, conversation=opt("--session-id"), args=ARGS)
+        out(f"Grok 5 Beta received {prompt}")
+        for what, *more in steps:
+            if what == "ask":
+                answer = subprocess.check_output(question(*more), stdin=subprocess.DEVNULL, text=True)
+                note("program ended", text=answer)
+            elif what == "say":
+                out(more[0])
+            else:
+                raise ValueError(f"Grok Build doesn't implement {what}")
+        sys.stdin.readline()
+    else:
+        return 2
+    return 0
+
+
 def agy_quiet():
     if ARGS[:1] == ["conversations"]:
         note("conversations")
@@ -409,7 +459,9 @@ def manager(prompt, schema):
     elif "whether Vapor follows up on a coding agent" in prompt:
         turns = read(f"{X}/follow-ups.json", [])
         hit = next((t for t in turns if t["when"] in prompt), None)
-        answer = hit["answer"] if hit else {"decision": "done", "rationale": "The work is complete.", "prompt": ""}
+        # A brief reply like “Done.” leaves no next step and proves no completion.
+        answer = hit["answer"] if hit else {"independent": "none", "blocked_on": "none", "complete": False,
+                                             "request_quote": "", "answer_quote": "", "rationale": "No step remains in the reply."}
         time.sleep(2)
         note("follow-up answers", answer=answer)
     elif '"current_chapter":' in (last := prompt.strip().rsplit("\n", 1)[-1]):
@@ -1174,7 +1226,8 @@ class Client:
         self.until = time.time() + secs if secs is not None else None
 
     def start(self, prompt):
-        plans = read(f"{X}/plan.json", {})  # Before the note, because a journey that sees the note may write the next plan at once.
+        # A journey that sees the note may write the next plan at once.
+        steps = plan(prompt, [["work", 3], ["say", "Done."]])
         note("prompt", prompt=prompt, conversation=self.id)
         self.first = self.first or prompt
         self.said.append(("user", prompt))
@@ -1186,7 +1239,7 @@ class Client:
         if full:  # A refusal needs its way from the server, too.
             self.steps = [["work", 0.4], ["refused", *max(full)]]
             return self.next()
-        self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
+        self.steps = steps
         self.next()
 
     def save_late(self, refused):
@@ -1245,7 +1298,7 @@ class Client:
                 self.menu, self.pointer = asked, 0
                 self.go("menu")
         elif what == "ask":
-            args = ["vapor", "ask", more[0]] + sum((["--choice", c] for c in (more[1] if len(more) > 1 else [])), []) + (more[2] if len(more) > 2 else [])
+            args = question(*more)
             self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.go("work", "Asking")
         elif what == "shell":
@@ -1609,7 +1662,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if ARGS[:1] == ["update"]:
         sys.exit(0)
-    code = {"claude": claude_quiet, "codex": codex_quiet, "agy": agy_quiet}[NAME]()
+    code = {"claude": claude_quiet, "codex": codex_quiet, "agy": agy_quiet, "grok": grok}[NAME]()
     if code is None:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             note("no terminal")

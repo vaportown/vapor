@@ -304,6 +304,7 @@ pub(super) fn opens(kind: ProviderKind, args: &[String]) -> bool {
         args,
         match kind {
             ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
+            ProviderKind::Grok => &["--resume", "-r"],
             ProviderKind::Codex => &["resume", "fork"],
             ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
         },
@@ -359,6 +360,7 @@ pub(super) fn on_screen(kind: ProviderKind, lines: &[String]) -> Option<Mode> {
             let (before, _) = foot.split_once(" \u{b7} ")?;
             Mode::antigravity(before.split_whitespace().next_back()?)
         }
+        ProviderKind::Grok => vapor_vt::grok_permission_mode(lines).and_then(Mode::claude),
         // Its record says it at once.
         ProviderKind::Codex => None,
     }

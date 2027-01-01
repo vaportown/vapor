@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 18
+public let homeWireFormat: UInt32 = 19
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected

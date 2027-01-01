@@ -916,20 +916,15 @@ impl Pick {
 
 // ---- Words ----
 
-/// The number of a release as people say it, such as `5.6` or `7`.
-pub(crate) fn number(id: &str) -> Option<String> {
-    let (_, version) = choice::release(id)?;
-    version_number(version)
+/// Keep the full model name unless its first word is already the client label.
+pub(crate) fn without_client(client: Client, model: &str) -> Option<&str> {
+    model.strip_prefix(client.name())?.strip_prefix(' ')
 }
 
-pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
-    // The last part is the date of a snapshot.
-    version.truncate(3);
-    while version.len() > 1 && version.last() == Some(&0) {
-        version.pop();
-    }
-    let parts: Vec<_> = version.iter().map(u32::to_string).collect();
-    (!parts.is_empty()).then(|| parts.join("."))
+/// The number of a release as people say it, such as `5.6` or `7`.
+pub(crate) fn number(id: &str) -> Option<String> {
+    let (family, version) = choice::release(id)?;
+    choice::version_number(family, version)
 }
 
 /// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
@@ -978,7 +973,9 @@ pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
     if pick.ultra == Some(true) && !choice.ultra {
         return Some(match family.client() {
             Client::Claude | Client::Codex => "No login with room offers Ultra.".into(),
-            Client::Antigravity | Client::OpenCode => format!("{} has no Ultra.", family.name()),
+            Client::Antigravity | Client::Grok | Client::OpenCode => {
+                format!("{} has no Ultra.", family.name())
+            }
         });
     }
     if pick.effort == Some(Effort::Persistent) && choice.effort != pick.effort {
@@ -1359,7 +1356,11 @@ fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<Str
         };
         let client = family.client().name();
         let full = full(family, home);
-        vec![format!("{client} · {full}{mark}"), client.into()]
+        if without_client(family.client(), &full).is_some() {
+            vec![format!("{full}{mark}"), client.into()]
+        } else {
+            vec![format!("{client} · {full}{mark}"), client.into()]
+        }
     };
     let both = |words: [&str; 2]| words.map(str::to_owned).to_vec();
     match (name, choice.target) {
@@ -1676,6 +1677,8 @@ pub(crate) mod tests {
         assert_eq!(said("claude-opus-6-20261224"), "6");
         assert_eq!(said("gpt-6.3.1-astra"), "6.3.1");
         assert_eq!(said("gemini-helium"), "");
+        assert_eq!(said("grok-5-beta"), "");
+        assert_eq!(full(Family::Grok, &crate::sample::grok()), "Grok 5 Beta");
     }
 
     /// The day of the drawings, with room for every model.

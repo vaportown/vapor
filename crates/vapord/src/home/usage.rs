@@ -158,7 +158,10 @@ impl Notes {
         // Codex probe checks the complete one- or two-window reply.
         // Claude must also confirm the plan and matching reset.
         let complete = |usage: &UsageSnapshot| {
-            let Some(reset) = usage.weekly.as_ref().and_then(|w| w.resets_at_secs) else {
+            let Some(week) = &usage.weekly else {
+                return false;
+            };
+            let Some(reset) = week.resets_at_secs else {
                 return false;
             };
             // For both kinds of Claude subscription the native probe also
@@ -167,6 +170,14 @@ impl Notes {
             included
                 && match account.provider {
                     ProviderKind::Codex => true,
+                    // Grok confirms one window. Monthly plans and accounts without
+                    // the beta can never supply weekly spare capacity.
+                    ProviderKind::Grok => {
+                        !session
+                            && account.readiness == AccountReadiness::Ready
+                            && vapor_providers::grok::binding(account).is_some()
+                            && week.window_secs == 7 * 86_400
+                    }
                     ProviderKind::Claude if session => {
                         claude == Some(SummaryWindows::SessionAndWeek)
                     }

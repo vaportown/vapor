@@ -8,9 +8,9 @@ mod opus;
 pub use opus::OpusAllowance;
 pub use vapor_os::time::parse_rfc3339_to_unix_secs;
 
-use crate::stage::{
-    HandoffAction, HandoffHistory, HandoffSource, generate_handoff_id, handoff_json_path,
-};
+use crate::stage::{HandoffAction, HandoffSource};
+#[cfg(test)]
+use crate::stage::{generate_handoff_id, handoff_json_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,8 +129,6 @@ pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "quota will reset",
     "resource_exhausted (code 429)",
 ];
-
-const MAX_RECENT_TURNS: usize = 20;
 
 /// The folder of all conversations: their logs, and the documents that the agent writes.
 const PRIVATE_FOLDER: &str = ".gemini/antigravity-cli/brain";
@@ -646,7 +644,7 @@ fn names_a_log(value: &str) -> bool {
     LOG_PATHS.iter().any(|path| lower.contains(path))
 }
 
-fn contains_private_transcript_path(value: &str) -> bool {
+pub(crate) fn contains_private_transcript_path(value: &str) -> bool {
     value.to_ascii_lowercase().contains(PRIVATE_FOLDER) || names_a_log(value)
 }
 
@@ -692,81 +690,21 @@ impl AntigravityAdapter {
         target_account: &AccountRecord,
         screen_tail: &str,
         handoff_dir: &Path,
-        mut source: HandoffSource<'_>,
+        source: HandoffSource<'_>,
     ) -> Result<HandoffBundle, String> {
-        let dir_str = handoff_dir.to_string_lossy();
-        if contains_private_transcript_path(&dir_str) {
-            return Err(format!(
-                "refusing to write handoff into private transcript directory: {dir_str}"
-            ));
-        }
-        let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
-        let mut unread = None;
-        if let Some(path) = source.path {
-            match crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS) {
-                Ok(asked) => history = asked,
-                Err(_) => unread = Some(source.unread(&mut history)),
-            }
-        }
-        let mut active_prompt = history.last_request();
-        let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
-        let background_note = unread.or(inherited);
-        let (mut recent_turns, last_final_answer_index) = history.finish();
-        for turn in &mut recent_turns {
-            turn.text = without_log_paths(&turn.text);
-        }
-
-        let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);
-        let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
-        let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
-        let note = background_note.as_deref();
-        // Codex can replace pasted text with a character count. Keep the
-        // screen copy in the file so the editor can show the complete request.
-        let continuation_prompt = if target_account.provider == ProviderKind::Codex {
-            source.action.prompt(cwd, &handoff_path, &[note])
-        } else {
-            let screen = &redacted_screen_tail;
-            build_continuation_prompt(source.action, &handoff_path, cwd, note, screen)
-        };
-
-        let bundle = HandoffBundle {
-            handoff_id,
-            session_id: session_id.clone(),
-            cwd: cwd.to_string(),
-            source_provider: source_account.provider,
-            source_account: source_account.id.clone(),
-            target_provider: target_account.provider,
-            target_account: target_account.id.clone(),
-            active_prompt: active_prompt.as_deref().map(without_log_paths),
-            recent_turns,
-            last_final_answer_index,
-            background_note,
-            redacted_screen_tail,
-            staged_transcript_path: None,
-            watermark: None,
-            continuation_prompt,
-        };
-
-        source
-            .action
-            .save(handoff_dir, bundle)
-            .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))
+        crate::stage::portable_handoff(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            handoff_dir,
+            source,
+        )
     }
 }
 
-fn resolve_agy_bin_with(lookup_env: impl Fn(&str) -> Option<String>) -> String {
-    for key in ["VAPOR_AGY_BIN", "OH_AGY_BIN"] {
-        if let Some(val) = lookup_env(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    "agy".to_string()
-}
-
-fn build_continuation_prompt(
+pub(crate) fn build_continuation_prompt(
     action: HandoffAction,
     handoff_path: &Path,
     cwd: &str,
@@ -845,7 +783,7 @@ impl AntigravityAdapter {
         ];
 
         let mut spec = SpawnSpec {
-            program: resolve_agy_bin_with(|key| std::env::var(key).ok()),
+            program: crate::program(ProviderKind::Antigravity),
             argv,
             env,
             cwd: cwd.to_string(),
@@ -1313,31 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn adapter_spawn_spec_and_bin_resolution() {
-        assert_eq!(
-            resolve_agy_bin_with(|k| {
-                if k == "VAPOR_AGY_BIN" {
-                    Some("/opt/bin/vapor-agy".into())
-                } else if k == "OH_AGY_BIN" {
-                    Some("/opt/bin/oh-agy".into())
-                } else {
-                    None
-                }
-            }),
-            "/opt/bin/vapor-agy"
-        );
-        assert_eq!(
-            resolve_agy_bin_with(|k| {
-                if k == "OH_AGY_BIN" {
-                    Some("/opt/bin/oh-agy".into())
-                } else {
-                    None
-                }
-            }),
-            "/opt/bin/oh-agy"
-        );
-        assert_eq!(resolve_agy_bin_with(|_| None), "agy");
-
+    fn adapter_spawn_spec() {
         let adapter = AntigravityAdapter::new();
         assert_eq!(adapter.kind(), ProviderKind::Antigravity);
         assert!(!adapter.supports_images());

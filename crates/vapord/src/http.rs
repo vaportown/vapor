@@ -2082,7 +2082,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn a_named_launch_never_decodes_as_an_unpinned_request(
-            name in proptest::prop_oneof![".{0,64}", "claude|codex|antigravity|agy|Codex"],
+            name in proptest::prop_oneof![".{0,64}", "claude|codex|antigravity|agy|grok|Codex"],
             host in proptest::prop_oneof![".{0,32}", "[ \t]{0,4}"],
             keyed: bool,
             automatic: bool,
@@ -2097,7 +2097,7 @@ mod tests {
                 body["receipt"] = serde_json::json!({"id":"0123456789abcdef0123456789abcdef","action":"check"});
             }
             let parsed = serde_json::from_value::<RoutedDispatchRequest>(body);
-            let valid = matches!(name.as_str(), "claude" | "codex" | "antigravity")
+            let valid = vapor_proto::ProviderKind::ALL.iter().any(|kind| kind.as_str() == name)
                 && keyed && !host.trim().is_empty() && automatic && !ultra;
             proptest::prop_assert_eq!(parsed.is_ok(), valid);
             if let Ok(request) = parsed {

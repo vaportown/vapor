@@ -260,11 +260,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// own model stands in for it.
     pub(super) fn home(&self) -> ProviderKind {
         let start = self.config.started.as_ref();
-        let start = start.and_then(|(_, start)| {
-            use ProviderKind::{Antigravity, Claude, Codex};
-            let mut kinds = [Claude, Codex, Antigravity].into_iter();
-            kinds.find(|kind| model_cache::client(*kind) == start.family.client())
-        });
+        let start = start.and_then(|(_, start)| start.family.client().provider());
         self.home.get().or(start).unwrap_or(self.config.provider)
     }
 
@@ -331,6 +327,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let (client, args) = (self.config.provider, &self.config.extra_args);
             let id = match client {
                 ProviderKind::Claude => claude::resumed_conversation(args).map(|(_, id)| id),
+                ProviderKind::Grok => vapor_providers::grok::resume_id(args),
                 ProviderKind::Codex => codex::named_conversation(args).map(str::to_owned),
                 ProviderKind::Antigravity => None,
             };

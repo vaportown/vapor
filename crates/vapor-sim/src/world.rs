@@ -19,7 +19,7 @@ use vapor_proto::{
     SessionId, SwapEpoch, TranscriptWatermark, UsageSnapshot,
 };
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, ProviderKind as VtProviderKind,
+    AntigravityState, ClaudeCodeState, CodexState, GrokState, ProviderKind as VtProviderKind,
     ScreenClassification, VtScreen, classify,
 };
 
@@ -363,6 +363,7 @@ impl SimWorld {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
                     | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
                     | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
+                    | ScreenClassification::Grok(GrokState::UsageLimitRefusal)
             );
             assert!(
                 limit_observed,
@@ -553,6 +554,7 @@ impl SimWorld {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
                         | ScreenClassification::Codex(CodexState::EmptyInputBox)
                         | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox)
+                        | ScreenClassification::Grok(GrokState::EmptyInputBox)
                 );
                 assert!(
                     is_ready,
@@ -862,6 +864,7 @@ const fn to_vt_provider(provider: ProviderKind) -> VtProviderKind {
         ProviderKind::Claude => VtProviderKind::ClaudeCode,
         ProviderKind::Codex => VtProviderKind::Codex,
         ProviderKind::Antigravity => VtProviderKind::Antigravity,
+        ProviderKind::Grok => VtProviderKind::Grok,
     }
 }
 
@@ -870,6 +873,7 @@ const fn vt_limit_payload(provider: ProviderKind) -> &'static [u8] {
         ProviderKind::Claude => vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
         ProviderKind::Codex => vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes(),
         ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT.as_bytes(),
+        ProviderKind::Grok => vapor_vt::samples::GROK_USAGE_LIMIT.as_bytes(),
     }
 }
 
@@ -878,6 +882,7 @@ const fn vt_ready_payload(provider: ProviderKind) -> &'static [u8] {
         ProviderKind::Claude => vapor_vt::samples::CLAUDE_IDLE.as_bytes(),
         ProviderKind::Codex => vapor_vt::samples::CODEX_IDLE.as_bytes(),
         ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE.as_bytes(),
+        ProviderKind::Grok => vapor_vt::samples::GROK_IDLE.as_bytes(),
     }
 }
 
@@ -886,6 +891,7 @@ const fn vt_working_payload(provider: ProviderKind) -> &'static [u8] {
         ProviderKind::Claude => vapor_vt::samples::CLAUDE_WORKING.as_bytes(),
         ProviderKind::Codex => vapor_vt::samples::CODEX_WORKING.as_bytes(),
         ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_WORKING.as_bytes(),
+        ProviderKind::Grok => vapor_vt::samples::GROK_WORKING.as_bytes(),
     }
 }
 
@@ -897,6 +903,59 @@ mod tests {
         let now = world.clock.advance_secs(TICK_STEP_SECS);
         world.step_session(0, now);
         world.verify_all_invariants();
+    }
+
+    // [limit.safe] Include each client's own fragmented refusal and editor
+    // without changing the streams or account sets at older pinned seeds.
+    #[test]
+    fn every_subscription_can_take_its_turn_in_a_switch() {
+        for provider in ProviderKind::ALL {
+            let faults = FaultConfig {
+                limit_trigger_prob: 1.0,
+                queued_prompt_prob: 1.0,
+                vt_fragment_prob: 1.0,
+                ..FaultConfig::none()
+            };
+            let mut world = SimWorld::new(105, faults);
+            let now = world.clock.now_secs();
+            let session = &mut world.sessions[0];
+            let was = session.rotation.active_lease().unwrap().token;
+            world.ledger.release(was).unwrap();
+            for id in ["first", "second"] {
+                world
+                    .ledger
+                    .upsert_account(make_account(id, provider, None, true, now, 1, 5));
+            }
+            let login = world
+                .ledger
+                .acquire(
+                    &AcquireLeaseRequest {
+                        provider,
+                        session_id: session.session_id.clone(),
+                        host_id: session.host_id.clone(),
+                        tier: session.tier,
+                        exclude_accounts: vec![],
+                        allow_model_fallback: false,
+                        allow_cross_provider: false,
+                        has_queued_images: false,
+                        ttl_secs: DEFAULT_LEASE_TTL_SECS,
+                    },
+                    now,
+                    &world.policy,
+                )
+                .unwrap();
+            let original = login.account_id.clone();
+            session.provider = provider;
+            session.rotation = InPlaceRotation::new(Some(login));
+            for _ in 0..4 {
+                tick(&mut world);
+            }
+            let active = world.sessions[0].rotation.active_lease().unwrap();
+            assert_eq!(active.provider, provider);
+            assert_ne!(active.account_id, original);
+            assert_eq!(world.total_swaps_committed, 1);
+            assert_eq!(world.total_prompts_delivered, 4);
+        }
     }
 
     // Check the lease a preview can actually obtain.

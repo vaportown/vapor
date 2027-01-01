@@ -12,11 +12,7 @@ use vapor_os::{paths, private_file};
 use vapor_proto::home::{Client, Effort, Family, Personal, SubscriptionOrder};
 use vapor_proto::settings::Quality;
 
-const CLIENTS: [(&str, Client); 3] = [
-    ("codex", Client::Codex),
-    ("claude", Client::Claude),
-    ("agy", Client::Antigravity),
-];
+use vapor_proto::ProviderKind;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const TOO_LARGE: &str = "Reduce Vapor's config.toml to 1 MiB or less.";
@@ -77,6 +73,7 @@ fn load(path: &Path) -> Result<String, String> {
 /// Stable family names shared by the file and agent inspection.
 pub fn model_name(family: Family) -> &'static str {
     match family {
+        Family::Grok => "grok",
         Family::Fable => "fable",
         Family::Opus => "opus",
         Family::Sonnet => "sonnet",
@@ -104,25 +101,18 @@ fn family(name: &str) -> Option<Family> {
 }
 
 fn client(key: &str) -> Option<Client> {
-    CLIENTS.into_iter().find(|(k, _)| key == *k).map(|(_, c)| c)
+    ProviderKind::from_command(key)
+        .filter(|kind| kind.command() == key)
+        .map(Client::subscription)
 }
 
 fn order(value: &Item) -> Option<SubscriptionOrder> {
     let list = value.as_array()?;
-    if list.len() != CLIENTS.len() {
-        return None;
-    }
-    let parse = |v: &toml_edit::Value| match v.as_str()? {
-        "antigravity" => Some(Client::Antigravity),
-        key => client(key),
-    };
-    SubscriptionOrder::ALL.into_iter().find(|order| {
-        order
-            .clients()
-            .map(Some)
-            .into_iter()
-            .eq(list.iter().map(parse))
-    })
+    list.iter()
+        .map(|v| ProviderKind::from_command(v.as_str()?))
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()
 }
 
 fn at(raw: &str, span: Option<Range<usize>>, action: &str) -> String {
@@ -201,7 +191,7 @@ fn ultra(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
                 "Choose a Claude Code or Codex model for Ultra.",
             ));
         };
-        if family.client() == Client::Antigravity
+        if !matches!(family.client(), Client::Claude | Client::Codex)
             || prefs.ultra.contains(&family)
             || prefs
                 .efforts
@@ -234,14 +224,18 @@ fn decode(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
                     at(
                         raw,
                         value.span(),
-                        "List codex, claude, and agy once each in order.",
+                        "List codex, claude, agy, and grok once each in order.",
                     )
                 })?);
             }
             "home" => {
                 prefs.home = value.as_str().and_then(client);
                 if prefs.home.is_none() {
-                    return Err(at(raw, value.span(), "Set home to codex, claude, or agy."));
+                    return Err(at(
+                        raw,
+                        value.span(),
+                        "Set home to codex, claude, agy, or grok.",
+                    ));
                 }
             }
             "effort" => {
@@ -266,6 +260,7 @@ fn decode(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
                         let action = match client {
                             Client::Codex => "Set codex to astra, sol, or terra.",
                             Client::Claude => "Set claude to fable, opus, or sonnet.",
+                            Client::Grok => "Use grok = \"grok\" for Grok 5 Beta.",
                             _ => "Set agy to neon, carbon, helium, claude-opus, or claude-sonnet.",
                         };
                         prefs.problems.insert(client, at(raw, value.span(), action));

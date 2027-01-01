@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::Range;
-use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex, Grok};
 
 /// Codex's bounded native reviewer launch options.
 ///
@@ -136,7 +136,7 @@ impl Mode {
         for (_, name, value) in options(kind, args) {
             let value = value.trim().trim_matches(['"', '\'']);
             match (kind, name) {
-                (Claude, "--permission-mode") => mode = Self::claude(value),
+                (Claude | Grok, "--permission-mode") => mode = Self::claude(value),
                 (Antigravity, "--mode") => mode = Self::antigravity(value),
                 (Codex, "sandbox_mode") => {
                     mode = match value {
@@ -167,10 +167,11 @@ impl Mode {
     pub fn args(self, kind: ProviderKind) -> &'static [&'static str] {
         match (kind, self) {
             (_, Self::Free) | (Antigravity, Self::Ask) => &[],
-            (Claude, Self::Plan | Self::Read) => &["--permission-mode", "plan"],
-            (Claude, Self::Refuse) => &["--permission-mode", "dontAsk"],
-            (Claude, Self::Ask) => &["--permission-mode", "default"],
-            (Claude, Self::Edit) => &["--permission-mode", "acceptEdits"],
+            (Grok, Self::Auto) => &["--permission-mode", "auto"],
+            (Claude | Grok, Self::Plan | Self::Read) => &["--permission-mode", "plan"],
+            (Claude | Grok, Self::Refuse) => &["--permission-mode", "dontAsk"],
+            (Claude | Grok, Self::Ask) => &["--permission-mode", "default"],
+            (Claude | Grok, Self::Edit) => &["--permission-mode", "acceptEdits"],
             (Claude, Self::Auto) => &CLAUDE_AUTO_REVIEW_ARGS,
             (Antigravity, Self::Plan | Self::Read | Self::Refuse) => &["--mode", "plan"],
             (Antigravity, Self::Edit) => &["--mode", "accept-edits"],
@@ -214,7 +215,8 @@ pub fn left_open(kind: ProviderKind, args: &[String]) -> bool {
             "--restricted",
         ],
         Codex => &["--profile", "-p"],
-        Antigravity => &[],
+        Grok if !crate::grok::can_switch_clients(args) => return false,
+        Antigravity | Grok => &[],
     };
     let mut own = args.iter().take_while(|arg| arg.as_str() != "--");
     options(kind, args).is_empty()
@@ -252,7 +254,9 @@ fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, 
         let words = if joined.is_some() { 1 } else { 2 };
         let value = joined.unwrap_or_else(|| args.get(at + 1).copied().unwrap_or_default());
         let (words, option) = match (kind, name) {
-            (Claude, "--permission-mode") | (Antigravity, "--mode") => (words, Some((name, value))),
+            (Claude | Grok, "--permission-mode") | (Antigravity, "--mode") => {
+                (words, Some((name, value)))
+            }
             (Codex, "--sandbox" | "-s") => (words, Some(("sandbox_mode", value))),
             (Codex, "--ask-for-approval" | "-a") => (words, Some(("approval_policy", value))),
             (Codex, "-c" | "--config") => {
@@ -261,7 +265,7 @@ fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, 
                 let known = ["sandbox_mode", "approval_policy", "approvals_reviewer"];
                 (words, known.contains(&key).then_some((key, value)))
             }
-            (Claude | Antigravity, "--dangerously-skip-permissions")
+            (Claude | Antigravity | Grok, "--dangerously-skip-permissions")
             | (
                 Codex,
                 "--approve-for-me"
@@ -302,7 +306,7 @@ mod tests {
     /// A client that is started in a mode is read back in it, or in one that may do less.
     #[test]
     fn a_mode_that_goes_to_another_client_never_grows() {
-        for kind in [Claude, Codex, Antigravity] {
+        for kind in ProviderKind::ALL {
             for mode in ALL {
                 let args: Vec<_> = mode.args(kind).iter().map(|s| s.to_string()).collect();
                 let given = Mode::of(kind, &args);
@@ -310,7 +314,7 @@ mod tests {
                     Mode::Free => assert_eq!(given, None),
                     Mode::Plan | Mode::Read => assert!(given.unwrap().only_reads()),
                     Mode::Ask if kind == Antigravity => assert_eq!(given, None),
-                    Mode::Ask | Mode::Refuse if kind != Claude => {
+                    Mode::Ask | Mode::Refuse if !matches!(kind, Claude | Grok) => {
                         assert!(given.unwrap().only_reads())
                     }
                     _ => assert_eq!(given, Some(mode)),

@@ -158,11 +158,7 @@ impl Entry<'_> {
 }
 
 fn client_name(client: ProviderKind) -> &'static str {
-    match client {
-        ProviderKind::Claude => "Claude Code",
-        ProviderKind::Codex => "Codex",
-        ProviderKind::Antigravity => "Antigravity",
-    }
+    client.product_name()
 }
 
 fn launch(client: ProviderKind) -> &'static str {
@@ -170,6 +166,7 @@ fn launch(client: ProviderKind) -> &'static str {
         ProviderKind::Claude => "vapor claude",
         ProviderKind::Codex => "vapor codex",
         ProviderKind::Antigravity => "vapor agy",
+        ProviderKind::Grok => "vapor grok",
     }
 }
 

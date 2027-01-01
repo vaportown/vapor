@@ -159,7 +159,7 @@ impl CodexNotices {
 /// Remember when the refusal or picker first appeared across writer
 /// retries and redraws. Later input and work belong to the original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CodexLimit {
+pub(super) struct ScreenRefusal {
     pub(super) generation: u64,
     pub(super) seen_ms: u64,
     pub(super) writer_seen: bool,
@@ -176,7 +176,7 @@ pub(super) struct LimitLatch {
     /// The line about the wait that Vapor wrote last into the pane.
     pub(super) said: String,
     /// A person who takes over a limit screen keeps the original editor.
-    pub(super) codex_limit: Option<CodexLimit>,
+    pub(super) screen_refusal: Option<ScreenRefusal>,
     /// Staging again for the same refusal must not report or claim twice.
     pub(super) reported: bool,
     /// A walk of the pool found no harness to take over. Another walk would retry every
@@ -239,6 +239,13 @@ pub(super) fn switch_screen_state(class: ScreenClassification) -> vapor_proto::S
             CodexState::UsageLimitRefusal => Wire::UsageLimitRefusal,
             CodexState::RateLimitWarning => Wire::RateLimitWarning,
             CodexState::EmptyInputBox => Wire::EmptyInputBox,
+        },
+        ScreenClassification::Grok(state) => match state {
+            GrokState::Unknown => Wire::Unknown,
+            GrokState::Working => Wire::Working,
+            GrokState::EmptyInputBox => Wire::EmptyInputBox,
+            GrokState::UsageLimitRefusal => Wire::UsageLimitRefusal,
+            GrokState::CommandApprovalPrompt => Wire::CommandApprovalPrompt,
         },
         ScreenClassification::Antigravity(state) => match state {
             AntigravityState::Unknown => Wire::Unknown,
@@ -388,7 +395,7 @@ pub(super) fn set_aside_keys(
     if let Some(first) = first {
         first.selection = generation;
     }
-    if let Some(first) = &mut limit.codex_limit {
+    if let Some(first) = &mut limit.screen_refusal {
         first.generation = generation;
     }
     if provider == ProviderKind::Antigravity {
@@ -404,6 +411,7 @@ impl Park {
             view.classification,
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
                 | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                | ScreenClassification::Grok(GrokState::UsageLimitRefusal)
                 | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
         ) || view.at_empty_prompt
             || view.elsewhere)

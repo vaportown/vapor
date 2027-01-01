@@ -21,8 +21,8 @@ use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use crate::claude::slug_for_cwd;
 use crate::claude_usage::civil_from_days;
 use crate::digest::agy;
+use crate::installation::executable;
 use crate::judge::{strict_frame, successful_frame};
-use crate::mission_routing::executable;
 use crate::used::{self, Tokens};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -147,12 +147,7 @@ const MANAGER: &str = "vapor-manager";
 
 /// Whether this client is on this computer.
 pub fn installed(provider: ProviderKind) -> bool {
-    executable(match provider {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    })
-    .is_some()
+    executable(provider.command()).is_some()
 }
 
 /// A turn to run.
@@ -202,6 +197,7 @@ impl Job<'_> {
         let mut input = self.prompt.to_owned();
         let mut forget = None;
         match provider {
+            ProviderKind::Grok => return Err("Grok Build cannot isolate a manager turn.".into()),
             ProviderKind::Claude => {
                 command.args(CLAUDE).args(self.model);
                 command.arg("--json-schema").arg(self.shape);
@@ -859,13 +855,8 @@ fn answer(message: &str) -> Result<(ManagerAnswer, Secs), String> {
 /// The folder in which a login's client keeps its files.
 fn own_folder(login: &AccountRecord, home: &Path) -> PathBuf {
     let own = login.config_dir.as_deref().filter(|dir| !dir.is_empty());
-    own.map(PathBuf::from).unwrap_or_else(|| {
-        home.join(match login.provider {
-            ProviderKind::Claude => ".claude",
-            ProviderKind::Codex => ".codex",
-            ProviderKind::Antigravity => ".gemini/antigravity-cli",
-        })
-    })
+    own.map(PathBuf::from)
+        .unwrap_or_else(|| home.join(crate::installation(login.provider).folder))
 }
 
 /// The file in which a login's client keeps the conversation `id` that it had in `cwd`.
@@ -899,6 +890,7 @@ pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Op
             let newest = its.max_by_key(|at| at.metadata().and_then(|meta| meta.modified()).ok());
             newest.map(|at| at.path())
         }
+        ProviderKind::Grok => crate::grok::transcript(&own, cwd, id),
         ProviderKind::Antigravity => {
             let logs = format!("brain/{id}/.system_generated/logs/transcript.jsonl");
             Some(own.join(logs)).filter(|path| path.is_file())

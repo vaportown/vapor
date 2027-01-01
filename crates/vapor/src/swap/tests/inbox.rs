@@ -1348,6 +1348,46 @@ fn check_approval_repaint(mode: crate::approvals::ApprovalMode, draw: ApprovalDr
     }
 }
 
+// [sessions.open] A Grok pane can start or select another conversation.
+#[test]
+fn grok_new_clear_and_session_pickers_invalidate_the_previous_turn() {
+    let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+    let router = InputRouter::new(sink);
+    let commands = [
+        &b"/new\r"[..],
+        b"/clear\r",
+        b"/resume\r",
+        b"/resume other\r",
+        b"/resume 0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b\r",
+        b"/sessions\r",
+        b"/fork\r",
+        b"/home\r",
+        b"/welcome\r",
+        b"/dashboard\r",
+        b"/delete\r",
+        b"\x06",
+        b"\x0e",
+        b"\x12",
+        b"\x1c",
+    ];
+    for (index, command) in commands.into_iter().enumerate() {
+        router.forward(command);
+        assert_eq!(
+            router.conversation_resets(ProviderKind::Grok),
+            index as u64 + 1
+        );
+    }
+    router.forward(b"\x1b[200~/new\x1b[201~\r");
+    router.forward(b"Explain /new\r");
+    router.forward(b"/ne\x0ew\r");
+    assert_eq!(
+        router.conversation_resets(ProviderKind::Grok),
+        commands.len() as u64 + 1
+    );
+    assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
+    assert_eq!(router.conversation_resets(ProviderKind::Codex), 1);
+}
+
 #[test]
 fn input_router_detects_new_and_clear_conversation_reset_commands() {
     let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));

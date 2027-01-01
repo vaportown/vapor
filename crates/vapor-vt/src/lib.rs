@@ -14,6 +14,8 @@ mod codex_screen;
 mod dialog;
 mod dock;
 pub mod folder_question;
+mod grok_screen;
+pub use grok_screen::permission_mode as grok_permission_mode;
 mod imports_question;
 mod menu_end;
 pub mod osc7501;
@@ -37,7 +39,7 @@ pub use approval::{
     read_approval_request_lines,
 };
 pub use classify::{
-    AntigravityState, ClaudeCodeState, CodexState, LimitMenu, LimitedModel, PromptEcho,
+    AntigravityState, ClaudeCodeState, CodexState, GrokState, LimitMenu, LimitedModel, PromptEcho,
     ProviderKind, ScreenClassification, antigravity_gemini_editor, antigravity_limit_id,
     antigravity_limit_started, antigravity_retry_interrupted, classify, classify_antigravity,
     classify_antigravity_lines, classify_claude_code, classify_claude_code_lines, classify_codex,

@@ -63,7 +63,7 @@ impl Spinner {
             None | Some(Local | OpenRouter) => 2,
             Some(Sonnet | Terra | Helium | AntigravitySonnet | Mistral) => 3,
             Some(Opus | Sol | Neon | AntigravityOpus | Glm) => 4,
-            Some(Fable | Astra | Carbon | DeepSeek) => 5,
+            Some(Fable | Astra | Carbon | DeepSeek | Grok) => 5,
             Some(Kimi) => 6,
         };
         // Output comes in batches. Never infer it from a tool's output,
@@ -85,6 +85,7 @@ impl Spinner {
         let path = match self.client {
             Client::Claude => [0, 3, 4, 5, 7, 6, 2, 1],
             Client::Codex => [6, 2, 1, 0, 7, 5, 4, 3],
+            Client::Grok => [0, 3, 6, 1, 4, 7, 2, 5],
             Client::Antigravity => [0, 4, 2, 7, 3, 1, 5, 6],
             Client::OpenCode => [0, 3, 1, 4, 2, 5, 6, 7],
         };

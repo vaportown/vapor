@@ -77,6 +77,9 @@ impl Counts {
     }
 
     pub(crate) async fn quote(self, path: &Path, provider: &str, model: &str) -> Option<Receipt> {
+        if !vapor_providers::trail::accepts_usage(provider) {
+            return Some(Receipt::Unpriced);
+        }
         let body = serde_json::to_vec(&json!({
             "provider":provider,"model":model,"input":self.input,"output":self.output,
             "cache_read":self.cache_read,"cache_write":self.cache_write,"cache_write_1h":self.hour,

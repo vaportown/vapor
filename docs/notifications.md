@@ -4,7 +4,7 @@ An agent can ask you something with `vapor ask` and wait for your answer. You ca
 
 ## Answer in the session that asks
 
-Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. OpenCode can show Vapor questions below its client in Rex.
+Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. The source build also supports [Grok Build](logins.md#use-grok-5-beta). OpenCode can show Vapor questions below its client in Rex.
 
 ```text
 ── ? Question ──────────────────────────────────────── Expand · Ctrl+Q answer ──

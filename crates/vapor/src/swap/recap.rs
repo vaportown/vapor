@@ -75,7 +75,7 @@ pub(super) fn keep_launch_request(
         return Ok(false);
     }
     bundle.active_prompt = Some(match bundle.source_provider {
-        ProviderKind::Antigravity => without_log_paths(request),
+        ProviderKind::Antigravity | ProviderKind::Grok => without_log_paths(request),
         ProviderKind::Claude | ProviderKind::Codex => request.to_owned(),
     });
     let note = bundle.background_note.get_or_insert_default();

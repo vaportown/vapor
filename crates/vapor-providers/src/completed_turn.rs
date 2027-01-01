@@ -3,8 +3,8 @@
 
 //! Reading the latest completed assistant turn from a wrapped client's transcript.
 //!
-//! Pure parsers over Claude Code JSONL, and over the tail of Codex rollout JSONL and Antigravity
-//! `transcript.jsonl` files. Each parser fails closed (`None`) whenever the conversation
+//! Claude Code, Codex, and Antigravity write JSONL. Grok stores each branch
+//! in SQLite and reports the outcome separately. Each reader returns None if the conversation
 //! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
 //! tool call, or a user message with no assistant reply yet.
 
@@ -57,7 +57,7 @@ pub fn can_follow(at_ms: u64, since_ms: u64) -> bool {
     at_ms + rest_of_its_second >= since_ms
 }
 
-fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
+pub(crate) fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(provider.as_bytes());
     digest.update(b"\0completed\0");
@@ -446,7 +446,7 @@ impl TurnTail {
             ProviderKind::Codex => (self.clipped_codex.as_ref())
                 .and_then(|revision| self.local_check().waiting(revision))
                 .unwrap_or_else(|| crate::codex::turn_status(&self.records).waiting()),
-            ProviderKind::Antigravity => false,
+            ProviderKind::Antigravity | ProviderKind::Grok => false,
         }
     }
 
@@ -526,7 +526,11 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
     if provider != ProviderKind::Codex {
-        let (records, revision) = follow::read_at(provider, path, false)?;
+        let (records, revision) = if provider == ProviderKind::Grok {
+            crate::grok::read_at(path, at_limit)?
+        } else {
+            follow::read_at(provider, path, false)?
+        };
         return Ok(TurnTail {
             provider,
             revision,
@@ -621,6 +625,47 @@ fn tail_has_boundary(tail: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) id: Option<(u64, u64)>,
+    pub(crate) len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = path.symlink_metadata()?;
+        Ok(Self {
+            id: vapor_os::private_file::file_identity(&meta),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    pub(crate) fn companion(provider: ProviderKind, path: &Path) -> Option<Self> {
+        let other = match provider {
+            ProviderKind::Claude | ProviderKind::Codex => return None,
+            ProviderKind::Antigravity => path.with_file_name("transcript_full.jsonl"),
+            ProviderKind::Grok => crate::grok::usage_path(path),
+        };
+        Self::read(&other).ok()
+    }
+}
+
+/// Files whose changes can complete or retract a worker's answer. Compare
+/// them independently since either writer can replace a file at the same size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TurnStamp(FileStamp, Option<FileStamp>);
+
+impl TurnStamp {
+    pub fn read(provider: ProviderKind, path: &Path) -> Option<Self> {
+        Some(Self(
+            FileStamp::read(path).ok()?,
+            FileStamp::companion(provider, path),
+        ))
+    }
+}
+
 /// Reads the latest completed turn from a verified conversation file `path` on disk. The first
 /// read of a long conversation takes a moment. A caller who can't wait uses
 /// [`poll_completed_turn`].
@@ -630,6 +675,7 @@ pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<Comple
         ProviderKind::Claude => claude_completed_turn(&follow::read(provider, path, true).ok()?),
         ProviderKind::Codex => poll_completed_turn(provider, path).ok()?,
         ProviderKind::Antigravity => antigravity::read(path, true).ok()?,
+        ProviderKind::Grok => crate::grok::completed(path).ok()?,
     }
 }
 
@@ -643,6 +689,7 @@ pub fn poll_completed_turn(
         ProviderKind::Claude => claude_completed_turn,
         ProviderKind::Codex => codex_completed_turn,
         ProviderKind::Antigravity => return antigravity::read(path, false),
+        ProviderKind::Grok => return crate::grok::completed(path),
     };
     let window = read_turn_tail(provider, path)?;
     Ok(window.for_automation().and_then(parse))

@@ -218,12 +218,9 @@ pub(super) fn wait_for_replacement_admission(
                 }
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
-                starting &= matches!(
-                    view.classification,
-                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
-                        | ScreenClassification::Codex(CodexState::Unknown)
-                        | ScreenClassification::Antigravity(AntigravityState::Unknown)
-                ) && !view.model_change
+                starting &= view.classification
+                    == ScreenClassification::unknown(to_vt_provider(rep.provider))
+                    && !view.model_change
                     && rep.native_activity() == SessionActivity::Idle
                     && rep.delivery_refusal(false, false).is_none();
             }

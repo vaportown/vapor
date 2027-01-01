@@ -12,7 +12,7 @@ set -euo pipefail
 packages() { # part
   local core programs plain
   core=(vapor-core vapor-proto vapor-vt vapor-providers)
-  programs=(vapor vapor-runtime vapor-os vapord vapor-store)
+  programs=(vapor vapor-runtime vapor-os vapord vapor-store vapor-test-support)
   # Cargo.toml optimizes these for their own tests. Where only others are tested, that takes longer than it saves.
   plain=(--config=profile.test.package.{vapor-core,vapor-home,vapor-providers,vapor-search}.opt-level=0)
   case "$1" in

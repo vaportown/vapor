@@ -553,7 +553,7 @@ fn read_panel(
     match provider {
         ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
         ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
-        ProviderKind::Antigravity => None,
+        ProviderKind::Antigravity | ProviderKind::Grok => None,
     }
 }
 

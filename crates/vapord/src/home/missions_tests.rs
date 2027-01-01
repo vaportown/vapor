@@ -3558,11 +3558,8 @@ async fn mission_summary_accepts_worker_receipts_from_every_client() {
         let (task_id, token) =
             session(&state, &format!("test-{i}"), Some((&id, Role::Worker))).await;
         let mut task = state.get_task(&task_id).unwrap();
-        task.provider = match client {
-            Client::Claude | Client::OpenCode => ProviderKind::Claude,
-            Client::Codex => ProviderKind::Codex,
-            Client::Antigravity => ProviderKind::Antigravity,
-        };
+        // OpenCode uses the wrapper's provider. Its saved choice identifies the client.
+        task.provider = client.provider().unwrap_or(ProviderKind::Claude);
         task.facets
             .insert("vapor.choice".into(), json!(Started::new(family, None)));
         state.hold_tasks().upsert(task);

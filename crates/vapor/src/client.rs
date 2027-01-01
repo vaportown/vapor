@@ -522,7 +522,7 @@ impl LocalPoolStore {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
-        vapor_providers::onboarding::guard_agy_edit(
+        vapor_providers::onboarding::guard_login_edit(
             &guard.ledger,
             &mut account,
             matches!(edit, AccountEdit::Add),
@@ -2710,13 +2710,10 @@ impl VaporClient {
 
 fn infer_provider_from_id(id: &str) -> ProviderKind {
     let lower = id.to_ascii_lowercase();
-    if lower.starts_with("codex") {
-        ProviderKind::Codex
-    } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
-        ProviderKind::Antigravity
-    } else {
-        ProviderKind::Claude
-    }
+    ProviderKind::ALL
+        .into_iter()
+        .find(|p| lower.starts_with(p.command()) || lower.starts_with(p.as_str()))
+        .unwrap_or(ProviderKind::Claude)
 }
 
 /// The inbox route of wrapper session `session`, or of one message in it. A message id
@@ -3576,6 +3573,15 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_daemon_preserves_the_login_client() {
+        for provider in ProviderKind::ALL {
+            for name in [provider.command(), provider.as_str()] {
+                assert_eq!(infer_provider_from_id(&format!("{name}:work")), provider);
+            }
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::TcpListener;
     use vapor_proto::{

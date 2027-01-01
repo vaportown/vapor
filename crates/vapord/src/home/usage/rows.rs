@@ -264,10 +264,10 @@ impl Facts {
         if duplicate_readiness(&row.readiness) {
             return Some("This login is set up twice, and Vapor uses the other one".into());
         }
-        if account_held(row)
-            && let AccountReadiness::Limited { reason, .. } = provider_readiness(row).as_ref()
+        if let Some(reason) =
+            vapor_providers::interrupted::hold_reason(row.provider, &provider_readiness(row))
         {
-            return Some(reason.clone());
+            return Some(reason.to_owned());
         }
         let unsure = *state == LoginState::Unknown && row.readiness != AccountReadiness::Ready;
         let known = self.trouble.get(&row.id).cloned();
@@ -399,6 +399,8 @@ fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
     let active = |slot: ExclusiveSlotMeta| slot.state == ExclusiveSlotState::Active;
     if ExclusiveSlotMeta::from_record(row).is_some_and(|slot| !active(slot)) {
         LoginState::Parked
+    } else if account_held(row) {
+        LoginState::Unknown
     } else if empty_until(row, now).is_some() {
         LoginState::Empty
     } else if row.readiness != AccountReadiness::Ready || row.usage.is_none() {
@@ -1653,6 +1655,28 @@ mod tests {
         assert_eq!(words(&unverified, &[]).as_deref(), who);
         let other = Some("This login is set up twice, and Vapor uses the other one");
         assert_eq!(words(&twice, &[slow]).as_deref(), other);
+    }
+
+    // [usage.login] Having a meter is different from being able to use the model.
+    #[test]
+    fn a_login_without_the_grok_beta_contributes_no_room_to_the_forecast() {
+        use vapor_providers::grok::UNLISTED;
+        let ready = row("ready", ProviderKind::Grok, 5_000, DAY);
+        let alone = read(std::slice::from_ref(&ready), false).outlook;
+        let mut missing = row("missing", ProviderKind::Grok, 9_000, DAY);
+        missing.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: UNLISTED.into(),
+        };
+        let usage = read(&[ready, missing], false);
+        assert_eq!(usage.outlook, alone);
+        let skipped = usage
+            .logins
+            .iter()
+            .find(|login| login.id == "missing")
+            .unwrap();
+        assert_eq!(skipped.state, LoginState::Unknown);
+        assert_eq!(skipped.trouble.as_deref(), Some(UNLISTED));
     }
 
     #[test]

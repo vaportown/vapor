@@ -152,6 +152,21 @@ pub fn remember(choices: &mut Choices, choice: &Choice) {
     }
 }
 
+/// The release number to append to the family name in the model picker or a session.
+pub fn version_number(family: Family, mut version: Vec<u32>) -> Option<String> {
+    // The name Grok 5 Beta includes the version before the channel.
+    if family == Family::Grok {
+        return None;
+    }
+    // The last part is the date of a snapshot.
+    version.truncate(3);
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    let parts: Vec<_> = version.iter().map(u32::to_string).collect();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 /// The family that an exact model belongs to, and its version for comparing two of them.
 ///
 /// Antigravity serves Helium as `gemini-helium`, with no version. A name without one is
@@ -162,6 +177,7 @@ pub fn release(id: &str) -> Option<(Family, Vec<u32>)> {
         "claude" => Client::Claude,
         "gpt" => Client::Codex,
         "gemini" => Client::Antigravity,
+        "grok" => Client::Grok,
         _ => return None,
     };
     release_for_parts(client, maker, name, version)
@@ -184,6 +200,7 @@ fn release_for_parts(
     version: Vec<u32>,
 ) -> Option<(Family, Vec<u32>)> {
     match (client, maker) {
+        (Client::Grok, "grok") => Some((Family::Grok, version)),
         (Client::Claude, "claude") | (Client::Codex, "gpt") | (Client::Antigravity, "gemini") => {
             Family::ALL
                 .into_iter()
@@ -213,6 +230,13 @@ pub fn family_for(client: Client, model: &str) -> Option<Family> {
             return false;
         }
         let target = family.name();
+        if model
+            .split(" · ")
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+        {
+            return true;
+        }
         if let Some((first, second)) = target.split_once(' ') {
             words.windows(2).any(|pair| {
                 pair[0].eq_ignore_ascii_case(first) && pair[1].eq_ignore_ascii_case(second)
@@ -247,6 +271,16 @@ mod tests {
     use proptest::prelude::*;
     use vapor_proto::home::Home;
     use vapor_proto::settings::Quality;
+
+    #[test]
+    fn grok_beta_display_and_exact_release_choose_the_same_model() {
+        for name in ["Grok 5 Beta", "grok-5-beta", "Grok 5 Beta · high"] {
+            assert_eq!(family_for(Client::Grok, name), Some(Family::Grok));
+        }
+        for name in ["grok-5-beta-paid", "grok-5", "Grok 4", "xai/grok-5-beta"] {
+            assert_eq!(family_for(Client::Grok, name), None);
+        }
+    }
 
     fn usual(choices: &Choices, family: Family) -> Effort {
         effort(choices, family, None, None).unwrap()
@@ -374,7 +408,13 @@ mod tests {
     fn a_default_covers_the_client_the_model_and_the_effort() {
         let mut choices = Home::empty().choices;
         let first = Client::ALL.map(|client| first_model(&choices, client));
-        let models = [Family::Opus, Family::Astra, Family::Neon, Family::Mistral];
+        let models = [
+            Family::Opus,
+            Family::Astra,
+            Family::Neon,
+            Family::Grok,
+            Family::Mistral,
+        ];
         assert_eq!(first, models);
         choices.models.push(Family::DeepSeek);
         assert_eq!(first_model(&choices, Client::OpenCode), Family::Mistral);

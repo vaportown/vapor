@@ -476,6 +476,7 @@ impl LivePty {
     pub(super) fn editor_is_free(&self, view: &ScreenView) -> bool {
         let editor = match view.classification {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+            | ScreenClassification::Grok(GrokState::UsageLimitRefusal)
             | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => true,
             ScreenClassification::Codex(
                 CodexState::UsageLimitRefusal | CodexState::EmptyInputBox,

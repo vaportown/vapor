@@ -14,3 +14,8 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 vapor-os = { workspace = true }
+sha2 = { workspace = true, optional = true }
+vapor-store = { workspace = true, optional = true, features = ["test-template"] }
+
+[features]
+grok = ["dep:sha2", "dep:vapor-store"]

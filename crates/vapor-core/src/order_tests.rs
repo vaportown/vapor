@@ -27,6 +27,7 @@ fn client(id: &str) -> ProviderKind {
     match id {
         "X" | "Y" => ProviderKind::Codex,
         "G" => ProviderKind::Antigravity,
+        "R" => ProviderKind::Grok,
         _ => ProviderKind::Claude,
     }
 }
@@ -38,6 +39,13 @@ fn a_paid_handoff_requires_full_subscriptions_even_for_the_last_login() {
     let all = [week("X", 0., 2.), week("A", 0., 2.), week("G", 0., 2.)];
     assert!(subscriptions_exhausted(&all, NOW));
     assert!(!subscriptions_exhausted(&all[..2], NOW));
+    let mut with_grok = all.to_vec();
+    with_grok.push(week("R", 10., 2.));
+    assert!(!subscriptions_exhausted(&with_grok, NOW));
+    with_grok[3] = week("R", 0., 2.);
+    assert!(subscriptions_exhausted(&with_grok, NOW));
+    with_grok.remove(0);
+    assert!(!subscriptions_exhausted(&with_grok, NOW));
     assert!(!subscriptions_exhausted(&all, hours(2.)));
     let mut pool = all.to_vec();
     for other in [
@@ -162,13 +170,25 @@ fn when_antigravity_is_full_the_default_order_prefers_codex_over_an_earlier_clau
 
 // [limit.other-client] The choice must reach both the full and short-turn paths.
 #[test]
-fn all_six_orders_skip_the_full_client_and_never_promote_a_metered_login() {
+fn every_order_skips_the_full_client_and_never_promotes_a_metered_login() {
     use ProviderKind::*;
-    for order in SubscriptionOrder::ALL {
-        let mut clients = [("A", Claude), ("X", Codex), ("G", Antigravity)];
+    let mut orders = vec![SubscriptionOrder::default()];
+    for _ in 1..ProviderKind::ALL.len() {
+        for order in orders.clone() {
+            for preferred in ProviderKind::ALL {
+                let next = order.prefer(preferred);
+                if !orders.contains(&next) {
+                    orders.push(next);
+                }
+            }
+        }
+    }
+    assert_eq!(orders.len(), 24);
+    for order in orders {
+        let mut clients = [("A", Claude), ("X", Codex), ("G", Antigravity), ("R", Grok)];
         clients.sort_by_key(|&(_, c)| order.position(c));
-        let [(a, _), (b, _), (c, _)] = clients;
-        for (own, next, last) in [(a, b, c), (b, a, c), (c, a, b)] {
+        let [(a, _), (b, _), (c, _), (d, _)] = clients;
+        for (own, next, last) in [(a, b, c), (b, a, d), (c, a, b), (d, a, c)] {
             let session = Session { order, ..on(own) };
             for left in [8.0, 95.0] {
                 let mut logins = [
@@ -1065,7 +1085,8 @@ fn some_login() -> impl Strategy<Value = Login> {
     let client = prop_oneof![
         Just(ProviderKind::Claude),
         Just(ProviderKind::Codex),
-        Just(ProviderKind::Antigravity)
+        Just(ProviderKind::Antigravity),
+        Just(ProviderKind::Grok)
     ];
     let time = || some_time(2 * DAY);
     let door = prop_oneof![
@@ -1103,7 +1124,7 @@ fn some_pool() -> impl Strategy<Value = (Session, Vec<Login>)> {
         any::<bool>(),
         any::<bool>(),
         (on, on, on),
-        0..SubscriptionOrder::ALL.len(),
+        prop::sample::select(ProviderKind::ALL.to_vec()),
     )
         .prop_map(|(mut logins, away, opus, settings, rank)| {
             for (login, id) in logins.iter_mut().zip("abcdef".chars()) {
@@ -1117,7 +1138,7 @@ fn some_pool() -> impl Strategy<Value = (Session, Vec<Login>)> {
                 opus,
                 switch_logins: settings.0,
                 other_clients: settings.1,
-                order: SubscriptionOrder::ALL[rank],
+                order: SubscriptionOrder::default().prefer(rank),
                 claim_resets: settings.2,
             };
             (session, logins)
@@ -1135,17 +1156,19 @@ fn some_offer(login: &Login) -> Offered {
 proptest! {
     #[test]
     fn the_order_accepts_each_subscription_exactly_once_on_the_wire(
-        indices in proptest::collection::vec(0usize..4, 0..6)
+        indices in proptest::collection::vec(0usize..5, 0..7)
     ) {
-        let clients = ["codex", "claude", "antigravity", "opencode"];
+        let clients = ["codex", "claude", "antigravity", "grok", "opencode"];
         let raw: Vec<_> = indices.iter().map(|i| clients[*i]).collect();
         let value = serde_json::to_value(&raw).unwrap();
         let parsed = serde_json::from_value::<SubscriptionOrder>(value.clone());
         let mut sorted = indices;
         sorted.sort();
-        prop_assert_eq!(parsed.is_ok(), sorted == [0, 1, 2]);
+        prop_assert_eq!(parsed.is_ok(), sorted == [0, 1, 2] || sorted == [0, 1, 2, 3]);
         if let Ok(order) = parsed {
-            prop_assert_eq!(serde_json::to_value(order).unwrap(), value);
+            let mut expected = raw;
+            if expected.len() == 3 { expected.push("grok"); }
+            prop_assert_eq!(serde_json::to_value(order).unwrap(), serde_json::json!(expected));
         }
     }
 

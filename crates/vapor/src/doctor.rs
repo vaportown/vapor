@@ -301,11 +301,7 @@ fn rex_check(rex: Option<Rex>) -> Check {
 
 fn login_checks(pool: &PoolSnapshot, home: &Path) -> Vec<Check> {
     let (mut checks, mut set_up) = (Vec::new(), 0);
-    for client in [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-    ] {
+    for client in ProviderKind::ALL {
         let rows = logins::rows(pool.clone(), client, home);
         if !rows.is_empty() && logins::program(client, home).is_none() {
             checks.push(Check::error(

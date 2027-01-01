@@ -17,7 +17,7 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 pub const UNVERIFIED: &str = "Claude sign-in unverified";
 
 /// Names the folder of a login to `claude`.
-const FOLDER: &str = "CLAUDE_CONFIG_DIR";
+pub(crate) const FOLDER: &str = "CLAUDE_CONFIG_DIR";
 
 /// Claude Code's settings, which also name the account.
 const SETTINGS: &str = ".claude.json";
@@ -360,11 +360,7 @@ pub fn local_profile(home: &Path, profile: &Path) -> bool {
 }
 
 pub fn bin() -> String {
-    std::env::var("VAPOR_CLAUDE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| "claude".into())
+    crate::program(ProviderKind::Claude)
 }
 
 pub fn readiness(status: Option<&Value>) -> AccountReadiness {
@@ -388,12 +384,7 @@ pub fn enrolled_profile<'a>(row: &'a AccountRecord, home: &Path) -> Option<&'a P
 /// started, the variable names the folder of that session's login, so there it says nothing
 /// about the person.
 pub fn inherited_profile() -> Option<PathBuf> {
-    if std::env::var_os("VAPOR_ACCOUNT_ID").is_some() {
-        return None;
-    }
-    std::env::var_os(FOLDER)
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+    crate::inherited_profile(vapor_proto::ProviderKind::Claude)
 }
 
 /// Whether native status can qualify a harness enrolled with no directory. Only the

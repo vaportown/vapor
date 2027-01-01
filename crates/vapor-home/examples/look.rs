@@ -50,7 +50,7 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|grok|awake|unlocked|low]
      [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -160,6 +160,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("grok", "grok", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
         ("keys", "busy", "", "down ?", ""),
         ("issue", "quiet", "", "? ctrl+b", ""),
@@ -204,6 +205,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("grok", "grok", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
         ("many", "many", "", "", ""),
         ("morning", "morning", "", "", ""),
@@ -590,6 +592,7 @@ impl Shot {
                 (Client::Claude, found),
                 (Client::Codex, found),
                 (Client::Antigravity, Found::NotInstalled),
+                (Client::Grok, Found::NotInstalled),
             ],
         }
     }
@@ -628,6 +631,7 @@ impl Shot {
             "used-up" => (full(None), ""),
             "instead" => (full(Some(Family::Astra)), ""),
             "careful" => (sample::careful(), ""),
+            "grok" => (sample::grok(), ""),
             "quiet" | "awake" | "unlocked" | "key" | "remote-control" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "connections" => (sample::connections(), "Check the build"),

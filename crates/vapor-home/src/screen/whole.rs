@@ -1264,6 +1264,29 @@ fn draft(screen: &Screen) -> Value {
     screen.saved_parts()["prompt"]["field"]["text"].clone()
 }
 
+// [prompt.choice] [screen.widths]
+#[test]
+fn grok_starts_with_the_effort_shown_on_the_first_screen() {
+    use vapor_proto::home::{Effort, Family, Target};
+
+    for cols in [40, 60, 80, 120] {
+        let mut screen = opened(sample::grok(), true, cols, 32);
+        screen.input(Input::Paste("Check the build".into()), 1_000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Grok 5 Beta · high")
+                && !shown.contains("Grok · Grok")
+                && !shown.contains("Grok 5 Beta 5"),
+            "{shown}"
+        );
+        let effects = press(&mut screen, Code::Enter, 2_000);
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Ask(_, HomeRequest::Start { choice, .. })
+                if choice.target == Target::Model(Family::Grok) && choice.effort == Some(Effort::High)
+        )), "{shown}");
+    }
+}
+
 // [prompt.choice] [screen.widths] [screen.guard]
 #[test]
 fn a_fresh_screen_can_start_without_adding_a_login_and_follows_a_moved_choice() {

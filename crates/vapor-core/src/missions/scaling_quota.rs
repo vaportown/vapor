@@ -9,7 +9,7 @@
 use super::*;
 use crate::ranking::{RESERVE, account_limit_until, per_token};
 use vapor_proto::home::{LoginState, Outlook, Usage};
-use vapor_proto::{AccountReadiness, AccountRecord, ProviderKind, QuotaWindow};
+use vapor_proto::{AccountReadiness, AccountRecord, QuotaWindow};
 
 /// How quickly to admit independent assignments. The forecast is checked
 /// again at each admission. Never bank unused opportunities.
@@ -88,11 +88,7 @@ pub fn capacity(
     {
         return None;
     }
-    let client = match account.provider {
-        ProviderKind::Claude => Client::Claude,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    };
+    let client = Client::subscription(account.provider);
     if client != model.client() {
         return None;
     }
@@ -141,7 +137,11 @@ pub fn capacity(
         (Some(w), Windows::SessionAndWeek) => remaining(w, 5 * HOUR)?,
         // On a single-window plan, apply the foreground cushion to
         // the week itself. Never manufacture a full short balance.
-        (None, Windows::WeeklyOnly) if matches!(client, Client::Claude | Client::Codex) => balance,
+        (None, Windows::WeeklyOnly)
+            if matches!(client, Client::Claude | Client::Codex | Client::Grok) =>
+        {
+            balance
+        }
         _ => return None,
     };
     // The screen may round a model limit or show only its week. Keep

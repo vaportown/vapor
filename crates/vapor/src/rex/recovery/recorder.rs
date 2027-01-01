@@ -82,7 +82,7 @@ struct Client {
     provider: ProviderKind,
     profile: PathBuf,
     options: Options,
-    claude: Option<String>,
+    explicit_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -195,7 +195,7 @@ impl Recorder {
                 provider: account.provider,
                 profile: profile(account)?,
                 options: options::capture(config, account.provider, &account.id, used)?,
-                claude: native.map(str::to_owned),
+                explicit_id: native.map(str::to_owned),
             }))
         })();
         self.generation = self.generation.wrapping_add(1);
@@ -386,7 +386,8 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
             cwd: owner.cwd.clone(),
             profile_key: profile_key.clone(),
             kind: client.provider,
-            explicit_id: client.claude.clone(),
+            explicit_id: client.explicit_id.clone(),
+            request_after_ms: None,
         };
         source.receipt_source()?
     };
@@ -505,7 +506,7 @@ mod tests {
                     permissions: "no-copy:fixed-auto".into(),
                     ..Options::default()
                 },
-                claude: Some(ID.into()),
+                explicit_id: Some(ID.into()),
             };
             let (tx, rx) = mpsc::channel();
             let (notify, ready) = mpsc::channel();
@@ -542,7 +543,7 @@ mod tests {
                     provider: ProviderKind::Claude,
                     profile,
                     options: Options::default(),
-                    claude: Some(id.into()),
+                    explicit_id: Some(id.into()),
                 };
                 tx.send(Change::Client(2, Some(Box::new(replacement))))
                     .unwrap();

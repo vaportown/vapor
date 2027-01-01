@@ -366,6 +366,7 @@ pub fn apply(
     let expected = match kind {
         ProviderKind::Claude => "claude",
         ProviderKind::Antigravity => "agy",
+        ProviderKind::Grok => return Applied::Skipped("Grok handles approvals"),
         ProviderKind::Codex => return Applied::Skipped("Codex uses TUI approval review"),
     };
     if Path::new(&spec.program).file_name() != Some(std::ffi::OsStr::new(expected)) {
@@ -439,6 +440,7 @@ pub fn apply(
                 Applied::Added
             }
         }
+        ProviderKind::Grok => Applied::Skipped("Grok handles approvals"),
         ProviderKind::Codex => Applied::Skipped("Codex uses TUI approval review"),
     }
 }

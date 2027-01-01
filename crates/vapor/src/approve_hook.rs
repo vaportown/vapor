@@ -212,7 +212,7 @@ pub(crate) fn format_hook_output(
             })
             .to_string(),
         ),
-        (ProviderKind::Claude, false) | (ProviderKind::Codex, _) => None,
+        (ProviderKind::Claude, false) | (ProviderKind::Codex | ProviderKind::Grok, _) => None,
     }
 }
 
@@ -264,7 +264,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let req = match provider {
         ProviderKind::Antigravity => parse_antigravity_payload(&payload),
         ProviderKind::Claude => parse_claude_payload(&payload),
-        ProviderKind::Codex => None,
+        ProviderKind::Codex | ProviderKind::Grok => None,
     };
     let Some(req) = req else {
         emit_fallback(None);

@@ -69,15 +69,7 @@ pub fn default_log_path(home: &Path) -> PathBuf {
     home.join("Library").join("Logs").join("vapord.log")
 }
 
-/// Returns the default `PATH` for the `LaunchAgent` so `vapord` launched under
-/// `launchd` can locate `claude`, `codex`, `agy`, and `vapor`.
-pub fn default_launch_agent_path(home: &Path) -> String {
-    let local_bin = home.join(".local").join("bin");
-    format!(
-        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        local_bin.to_string_lossy()
-    )
-}
+pub use vapor_providers::service_path as default_launch_agent_path;
 
 /// Expands a leading `~` or `~/` against `home`.
 pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {

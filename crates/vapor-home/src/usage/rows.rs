@@ -60,6 +60,8 @@ pub(crate) const fn client(client: Client, cells: usize) -> &'static str {
         (11.., client) => client.name(),
         (6.., Client::Claude) => "Claude",
         (6.., Client::Codex) => "Codex",
+        (4.., Client::Grok) => "Grok",
+        (_, Client::Grok) => "Grk",
         (6.., Client::Antigravity) => "Antgrv",
         (6.., Client::OpenCode) => "OpnCde",
         (_, Client::Claude) => "Cld",

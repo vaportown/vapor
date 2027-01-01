@@ -148,7 +148,7 @@ def claude_full(home):
                  "Write the letter": [["work", 1], ["say", "The letter is written."]], GOES_ON: [["work", 900]]})
     names = ["Fix the upload", "Sort the photos", "Test the door", "Write the letter"]
     me = home.screen()
-    me.sees("Cdx ana")  # The first login is called "Codex (default)" until Vapor has read whose it is. The line in the pane says the name.
+    me.sees("Astra", "ana 14%")  # Wait for the first reading of the default Codex login.
     for name in names:
         home.start_session(name, "opus", "max")
     until(lambda: len(home.calls("prompt")) == 4 and any(r["step"] == "helpers" for r in home.calls("step")) and any(r["more"] == ["The letter is written."] for r in home.calls("step")),
@@ -200,10 +200,16 @@ def claude_full(home):
     tasks = open(tasks[1]).read() if tasks else ""
     home.check(all(i in tasks for i in ids), f"the conversation that it names doesn't have these tasks: {cut}")
     home.check("part_60.rs" in Path(bundle["staged_transcript_path"]).read_text(), "the file's conversation lacks the last step")
-    me.tap("Fix the upload")
-    home.front("Opened Codex, " + now[upload]["login"], picture="in-codex")
 
-    me.tap("Write the letter")
+    def open_pane(name):
+        me.tap(name)
+        me.sees("‹ Back", "Rex")
+        me.key("ctrl+r")
+
+    open_pane("Fix the upload")
+    home.front("Opened Codex, " + now[upload]["login"], picture="in-codex")
+    me.key("esc")
+    open_pane("Write the letter")
     home.front("The letter is written.")
     since = time.time()
     home.app.type("Shorten the letter")
@@ -212,6 +218,7 @@ def claude_full(home):
     now = all_on("codex", old.keys(), 4)
     home.check("Shorten the letter" in handed(now[letter])["active_prompt"], "the message got lost on the way")
 
+    me.key("esc")
     talks, texts = {s: c["id"] for s, c in now.items()}, 4
     for login in ("ana@example.com", "ben@example.com", "carl@example.com"):  # In the order in which their weeks end.
         weak = [strength(c) for c in now.values() if strength(c)[:2] != ("astra", "max")]

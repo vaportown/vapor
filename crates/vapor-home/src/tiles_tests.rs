@@ -261,7 +261,7 @@ fn a_settled_card_without_a_digest_uses_only_a_current_final_reply() {
     recent.session.clone_from(&s.id);
     recent.moments = vec![moment(MomentKind::Said, "**Tests pass.**\n\nMore detail.")];
     home.recent = vec![recent];
-    for client in [Client::Claude, Client::Codex, Client::Antigravity] {
+    for (client, _) in Client::subscriptions() {
         s.client = client;
         let shown = |home: &Home| text(&tile(&s, home.recent(&s.id), home, &cx(40, 2)));
         assert_eq!(shown(&home)[1], "Tests pass.");

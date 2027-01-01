@@ -1005,7 +1005,7 @@ fn the_prompt_the_shape_and_the_types_agree() {
     assert_eq!(models(&bench), json!(["opus", "astra"]));
     bench.mission.models.clear();
     bench.models.clear();
-    assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
+    assert_eq!(models(&bench), json!(["opus", "astra", "neon", "grok"]));
 }
 
 // [missions.any-client] An old list cannot authorize a replacement.
@@ -1096,6 +1096,7 @@ fn only_claude_code_gets_tools_and_they_only_read() {
         assert!(call.input.contains("Decide."));
         let given = args.iter().filter(|arg| *arg == "--add-dir").count();
         match provider {
+            ProviderKind::Grok => unreachable!("manager clients only"),
             ProviderKind::Claude => {
                 assert!(has(&["--tools", "Read,Glob,Grep"]) && has(&["--restricted"]));
                 assert!(has(&["--strict-mcp-config"]) && has(&["--permission-prompts", "none"]));
@@ -1229,6 +1230,7 @@ fn run(call: Call) -> Outcome {
 /// What each client prints when its turn ends with `message`.
 fn said(provider: ProviderKind, message: &str) -> Vec<String> {
     let frames = match provider {
+        ProviderKind::Grok => unreachable!("manager clients only"),
         ProviderKind::Claude => vec![
             json!({"type": "result", "subtype": "success", "is_error": false, "result": message}),
         ],

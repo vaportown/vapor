@@ -69,15 +69,33 @@ def history(home, *logins):
 @journey("usage.line", "usage.forecast", limit=120)
 def one_week(home):
     """The panel with a week behind it: the login lasts until its reset, or it runs out before. The heading and the login's row both say so."""
-    for name, resets, used, words, heading in (("lasts", 30, 60, r"to \w{3} reset", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
-        home.login("claude", week=used, week_resets=resets, five=20)
+    week(home, "claude")
+
+
+@journey("usage.line", "usage.forecast", "usage.login", limit=120, new=True)
+def grok_week(home):
+    """The weekly Grok plan shows the unused allowance and predicts a pause when that week runs out."""
+    week(home, "grok")
+
+
+def week(home, client):
+    login = f"{client}:ana-example"
+    day = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+    hour = r"\d{1,2}(?::\d{2})?(?:am|pm)"
+    # The caption can wrap below the balance. Its pause starts at the limit and ends at the reset.
+    pause = rf"limit ~((?:{day} )?{hour}).*Sessions may pause \1–{day} {hour}"
+    for name, resets, used, words, heading in (
+        ("lasts", 30, 60, rf"\bresets {day}\b", r"(\d+)% expires \w"),
+        ("runs-out", 120, 75, "empty ~", pause),
+    ):
+        home.login(client, week=used, week_resets=resets, five=20)
         if name == "lasts":
             home.begin()
             home.wait_for_logins(1)
         home.stop("vapord")
-        history(home, ("claude:ana-example", resets, used))
+        history(home, (login, resets, used))
         home.start_daemon()
-        home.act(do="login", id="claude:ana-example", act="read_again")
+        home.act(do="login", id=login, act="read_again")
         me = home.screen(name)
         me.sees(" ana ", "%/h")
         until(lambda: any(" ana " in row and re.search(words, row) for row in me.rows()),
@@ -85,9 +103,9 @@ def one_week(home):
         me.picture(name)
 
         def line():
-            return next((row for row in me.rows() if "USAGE" in row), "")
+            return me.text(54).partition("USAGE")[2].partition("Login")[0].strip()
         said = until(lambda: re.search(heading, line()), lambda: f"the heading says: {line()}")
-        home.say(line().strip())
+        home.say(line())
         if name == "lasts":
             home.check(0 < int(said[1]) <= 100 - used, f"it says {said[0]}, and only {100 - used}% are left")
         me.tap(ROW.format("ana"), row=-1, cols=54)
