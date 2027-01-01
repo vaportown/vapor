@@ -19,7 +19,7 @@ const SIZE: TermSize = TermSize {
     cols: 240,
 };
 /// How long a client has to draw the request, and later its own screen again.
-const LIMIT: Duration = Duration::from_secs(2);
+pub(super) const LIMIT: Duration = Duration::from_secs(2);
 /// How long a screen has to stand that still shows only a part, or nothing.
 const STANDS: Duration = Duration::from_millis(200);
 /// The least time between the starts of two looks. It doubles while the same menu waits.
@@ -72,6 +72,18 @@ impl Looks {
 
     pub(super) const fn question(&self) -> bool {
         matches!(self.on, Some(Look::Question { .. }))
+    }
+
+    pub(super) const fn returning(&self) -> bool {
+        matches!(self.on, Some(Look::Back { .. }))
+    }
+
+    /// [queue.changed] Return to the pane on the next pass, even
+    /// when the client continues to show a question.
+    pub(super) fn finish_question(&mut self) {
+        if let Some(Look::Question { until, .. }) = &mut self.on {
+            *until = Instant::now();
+        }
     }
 
     pub(super) const fn folder(&self) -> bool {

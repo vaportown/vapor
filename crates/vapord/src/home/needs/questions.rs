@@ -44,10 +44,60 @@ struct Live {
     ready: PollReady,
     waiting: Option<oneshot::Sender<q::Answer>>,
     sent: Option<oneshot::Sender<bool>>,
+    reading: Option<(u64, oneshot::Sender<HomeReply>)>,
 }
 impl Live {
     fn seen(&self) -> String {
         format!("question-{:032x}-{}", self.revision, self.form.id)
+    }
+
+    fn dispatch(
+        &mut self,
+        pid: Option<u32>,
+        request: &str,
+        seen: &str,
+        value: Value,
+    ) -> Result<u64, No> {
+        if Some(self.pid) != pid
+            || !matches!(&self.binding, Binding::Shown(id) if id == request)
+            || self.seen() != seen
+            || !self.ready.is_open()
+            || self.sent.is_some()
+            || self.reading.is_some()
+            || self.last.elapsed() >= HOLD
+        {
+            return Err(changed());
+        }
+        // [queue.changed] Keep the poll and revision when the terminal
+        // could not verify the edit. Home can correct it in the same field.
+        if let (Input::WithDraft { room, .. }, Value::Text(text)) = (&self.form.input, &value) {
+            if let Some(why) = vapor_vt::question::edit_problem(text, *room) {
+                return Err(No::new(
+                    Refusal::Failed,
+                    format!("{why} Choose Open to finish in Codex."),
+                ));
+            }
+            if vapor_core::typed_input::check(text).is_err() {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Choose Open to type this answer in Codex.",
+                ));
+            }
+        }
+        if !self.form.accepts(&value) {
+            return Err(changed());
+        }
+        let issued_ms = vapor_os::terminal::continuous_millis().ok_or_else(changed)?;
+        self.waiting
+            .take()
+            .ok_or_else(changed)?
+            .send(q::Answer {
+                id: self.form.id,
+                value,
+                issued_ms,
+            })
+            .map_err(|_| changed())?;
+        Ok(issued_ms)
     }
 }
 
@@ -71,6 +121,7 @@ impl Questions {
                 // Close the poll. Only the same wrapper renewing the exact
                 // form in offer() can restore controls with this draft.
                 live.waiting = None;
+                live.reading = None;
             } else {
                 table.remove(session);
             }
@@ -91,7 +142,11 @@ impl Questions {
         // [queue.changed] A poll can time out before its renewal reaches us.
         // Retain only the version so the screen can keep a private draft.
         if !(live.ready.is_open() && live.waiting.is_some() && live.last.elapsed() < HOLD
-            || live.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
+            || live.sent.as_ref().is_some_and(|sent| !sent.is_closed())
+            || live
+                .reading
+                .as_ref()
+                .is_some_and(|(_, reply)| !reply.is_closed()))
         {
             if shown {
                 need.seen = live.seen();
@@ -111,17 +166,20 @@ impl Questions {
         }
         need.text = live.form.original.clone();
         need.reply = match &live.form.input {
-            Input::Choices(labels) | Input::WithOther(labels) => wire::Reply::One {
-                answers: labels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                    .chain(
-                        matches!(live.form.input, Input::WithOther(_))
-                            .then(|| say(OTHER, "Write an answer…")),
-                    )
-                    .collect(),
-            },
+            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. } => {
+                wire::Reply::One {
+                    answers: labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
+                        .chain(match live.form.input {
+                            Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
+                            Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
+                            _ => None,
+                        })
+                        .collect(),
+                }
+            }
             Input::Reveal => wire::Reply::One {
                 answers: vec![say("reveal", "Show question")],
             },
@@ -214,9 +272,32 @@ impl Questions {
                 ready,
                 waiting: Some(tx),
                 sent: None,
+                reading: None,
             },
         );
         Ok((true, Some(rx)))
+    }
+
+    /// [queue.changed] A reply goes directly to the waiting screen once
+    /// the same poll can accept an edit. Do not store it in the table.
+    fn opened(&self, session: &str, ready: &PollReady, draft: Option<q::Draft>) {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ready.open();
+        if let Some(live) = table.get_mut(session)
+            && Arc::ptr_eq(&ready.0, &live.ready.0)
+            && let Some((issued, reply)) = live.reading.take()
+            && let Some(draft) = draft
+            && draft.issued_ms == issued
+            && let Input::WithDraft { room, .. } = live.form.input
+            && q::valid_text(&draft.text)
+            && vapor_core::typed_input::check(&draft.text).is_ok()
+            && vapor_core::secrets::redact_secrets(&draft.text) == draft.text
+        {
+            let _ = reply.send(HomeReply::AnswerDraft {
+                text: wire::AnswerDraft(draft.text),
+                room,
+            });
+        }
     }
 
     fn send(
@@ -228,17 +309,7 @@ impl Questions {
         answer: Given,
     ) -> Result<oneshot::Receiver<bool>, No> {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let live = table
-            .get_mut(session)
-            .filter(|l| {
-                Some(l.pid) == pid
-                    && matches!(&l.binding, Binding::Shown(id) if id == request)
-                    && l.seen() == seen
-                    && l.ready.is_open()
-                    && l.sent.is_none()
-                    && l.last.elapsed() < HOLD
-            })
-            .ok_or_else(changed)?;
+        let live = table.get_mut(session).ok_or_else(changed)?;
         let value = match answer {
             Given::One(s) if s == "reveal" => Value::Reveal,
             Given::One(s) => Value::Choice(
@@ -249,23 +320,42 @@ impl Questions {
             Given::Text(s) => Value::Text(s),
             _ => return Err(changed()),
         };
-        if !live.form.accepts(&value) {
-            return Err(changed());
-        }
-        let issued_ms = vapor_os::terminal::continuous_millis().ok_or_else(changed)?;
+        live.dispatch(pid, request, seen, value)?;
         let (sent, rx) = oneshot::channel();
-        live.waiting
-            .take()
-            .ok_or_else(changed)?
-            .send(q::Answer {
-                id: live.form.id,
-                value,
-                issued_ms,
-            })
-            .map_err(|_| changed())?;
         live.sent = Some(sent);
         Ok(rx)
     }
+
+    fn read(
+        &self,
+        session: &str,
+        pid: Option<u32>,
+        request: &str,
+        seen: &str,
+    ) -> Result<oneshot::Receiver<HomeReply>, No> {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let live = table.get_mut(session).ok_or_else(changed)?;
+        let issued = live.dispatch(pid, request, seen, Value::ReadDraft)?;
+        let (reply, rx) = oneshot::channel();
+        live.reading = Some((issued, reply));
+        Ok(rx)
+    }
+}
+
+pub(crate) async fn read_answer(state: &DaemonState, need: String, seen: String) -> Reply {
+    let row = find(state, need).await?;
+    let session = question(&row).ok_or_else(changed)?;
+    let task = state.get_task(session).ok_or_else(changed)?;
+    let rx = state
+        .notifications()
+        .menus
+        .questions
+        .read(session, task.pid, &row.id, &seen)?;
+    timeout(Duration::from_millis(q::LIFETIME_MS), rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(changed)
 }
 
 // [queue.changed] [queue.answer-once]
@@ -321,6 +411,7 @@ impl Drop for Poll {
                 .is_some_and(oneshot::Sender::is_closed)
         {
             live.waiting = None;
+            live.reading = None;
             drop(table);
             touch(&self.state);
         }
@@ -334,7 +425,7 @@ pub(crate) async fn report(
     peer: Option<Extension<ConnectInfo<Peer>>>,
     body: Bytes,
 ) -> Result<Json<q::Reply>, StatusCode> {
-    let r: Report = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut r: Report = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !matches!(rule, HostRule::Loopback(_) | HostRule::Socket)
         || !matches!(writer,Writer::Wrapper{session} if session==r.session_id)
         || !valid_instance(&r.instance)
@@ -345,6 +436,7 @@ pub(crate) async fn report(
         return Err(StatusCode::BAD_REQUEST);
     }
     let reader = state.clone();
+    let draft = r.draft.take();
     let ready = PollReady::default();
     let pending = ready.clone();
     let (changed, wait, id) = crate::blocking::run(move || {
@@ -374,7 +466,11 @@ pub(crate) async fn report(
     let Some(mut poll) = wait else {
         return Ok(Json(q::Reply { answer: None }));
     };
-    ready.open();
+    state
+        .notifications()
+        .menus
+        .questions
+        .opened(&id, &ready, draft);
     touch(&state);
     if changed {
         let preview = state
@@ -420,6 +516,112 @@ pub(crate) async fn report(
         .ok()
         .and_then(Result::ok);
     Ok(Json(q::Reply { answer }))
+}
+
+// [queue.changed] [queue.person-answers] The draft belongs only to
+// the screen that asked for it while this revision was waiting.
+#[test]
+fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
+    let questions = Questions::default();
+    let mut need: Need = serde_json::from_value(json!({
+        "id":"n", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let mut report = json!({
+        "session_id":"s", "instance":"0123456789abcdef0123456789abcdef",
+        "form":{"id":7, "original":"Which size?", "input":{"with_draft":{"labels":["Small","Large"],"room":[6,70]}}}
+    });
+    let offer = |r: &serde_json::Value| {
+        let ready = PollReady::default();
+        let mut r: Report = serde_json::from_value(r.clone()).unwrap();
+        let draft = r.draft.take();
+        let poll = questions
+            .offer("s", 1, r, ready.clone())
+            .unwrap()
+            .1
+            .unwrap();
+        (poll, ready, draft)
+    };
+    let (mut first, ready, _) = offer(&report);
+    ready.open();
+    questions.show("s", Some(1), &mut need);
+    let seen = need.seen.clone();
+    let read = |pid, seen: &str| questions.read("s", Some(pid), "n", seen);
+    assert!(read(2, &seen).is_err());
+    assert!(read(1, "old").is_err());
+    let mut result = read(1, &seen).unwrap();
+    let request = first.try_recv().unwrap();
+    assert!(request.value == Value::ReadDraft);
+    assert!(read(1, &seen).is_err());
+    report["draft"] = json!({"issued_ms":request.issued_ms,"text":"My size"});
+    let (mut next, ready, draft) = offer(&report);
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    questions.opened("s", &ready, draft);
+    assert_eq!(
+        result.try_recv().unwrap(),
+        HomeReply::AnswerDraft {
+            text: wire::AnswerDraft("My size".into()),
+            room: (6, 70),
+        }
+    );
+    questions.show("s", Some(1), &mut need);
+    assert_eq!(need.seen, seen);
+    assert!(!serde_json::to_string(&need).unwrap().contains("My size"));
+    for invalid in [
+        "Two  spaces",
+        "Other",
+        &"x".repeat(71),
+        &("abc ".repeat(249) + "abcd"),
+    ] {
+        let refused = questions
+            .send("s", Some(1), "n", &seen, Given::Text(invalid.into()))
+            .unwrap_err();
+        assert_eq!(refused.0, Refusal::Failed);
+        assert!(matches!(
+            next.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let _confirmation = questions
+        .send("s", Some(1), "n", &seen, Given::Text("My choice".into()))
+        .unwrap();
+    assert!(next.try_recv().unwrap().value == Value::Text("My choice".into()));
+    questions.forget("s");
+
+    // A renewed poll, even for the same question, must not deliver
+    // text to a screen that asked on the previous connection.
+    let (mut first, ready, _) = offer(&report);
+    ready.open();
+    questions.show("s", Some(1), &mut need);
+    let mut result = read(1, &need.seen).unwrap();
+    report["draft"]["issued_ms"] = json!(first.try_recv().unwrap().issued_ms);
+    let (_old, old, draft) = offer(&report);
+    let (_new, new, _) = offer(&report);
+    questions.opened("s", &old, draft);
+    questions.opened("s", &new, None);
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    for text in ["password: synthetic", "A\u{2028}B", "first\nsecond"] {
+        questions.forget("s");
+        let (mut waiting, ready, _) = offer(&report);
+        ready.open();
+        questions.show("s", Some(1), &mut need);
+        let mut result = read(1, &need.seen).unwrap();
+        let issued = waiting.try_recv().unwrap().issued_ms;
+        report["draft"] = json!({"issued_ms":issued,"text":text});
+        let (_next, ready, draft) = offer(&report);
+        questions.opened("s", &ready, draft);
+        assert!(matches!(
+            result.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
 }
 
 // [queue.unsure] A worker can register the poll while the handler is
