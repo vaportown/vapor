@@ -1062,12 +1062,15 @@ pub trait Part {
         self.reply(reply, home, cx)
     }
 
-    /// Concurrent workers can return identical requests out of order.
-    /// The screen knows when it sent each one. Serial callers need no time.
-    fn reply_to_at(
+    /// The link assigned a number to the request returned by this part.
+    fn request_sent(&mut self, _to: &HomeRequest, _number: u64) {}
+
+    /// Two workers can return identical requests out of order, even
+    /// when both went out in the same frame.
+    fn reply_to_number(
         &mut self,
         to: &HomeRequest,
-        _at: Option<Secs>,
+        _number: Option<u64>,
         reply: HomeReply,
         home: &Home,
         cx: &Cx,

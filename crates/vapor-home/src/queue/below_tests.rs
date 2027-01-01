@@ -1948,6 +1948,28 @@ fn a_refusal_leaves_somebody_where_they_write() {
     assert!(pane.text().contains("use Redis?!"), "{}", pane.text());
 }
 
+// [queue.person-answers] [queue.answer-once] A refusal from an earlier
+// field must not change what Left and Enter do in the new one.
+#[test]
+fn a_parked_answer_cannot_take_the_cursor_from_the_new_field() {
+    for (typed, expected) in [("new words", "new word!s"), ("x\x7f", "!")] {
+        let (mut pane, asked) = back("use Redis");
+        pane.set(Vec::new());
+        pane.set(vec![store()]);
+        pane.wait();
+        pane.types(CTRL_Q);
+        pane.types(typed);
+        assert!(pane.writes());
+        pane.hears(&asked[0], refused(Refusal::Failed, "First failed."));
+        pane.wait();
+        assert!(pane.writes(), "{}", pane.text());
+        assert_eq!(
+            pane.types(&format!("{LEFT}!\r")),
+            [answer("store", Given::Text(expected.into()))]
+        );
+    }
+}
+
 // [queue.answer-once]
 #[test]
 fn each_reply_is_about_its_own_answer() {
@@ -2082,20 +2104,59 @@ fn words_wait_for_every_answer_that_is_on_its_way() {
 // [queue.answer-once] [queue.person-answers]
 #[test]
 fn words_sent_after_a_chosen_answer_stay_when_they_are_refused() {
-    let mut pane = Pane::new(104, 39, vec![store()]);
-    pane.types(CTRL_Q);
-    pane.types("ask Ann");
-    pane.types(ESC);
-    let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
-    assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
-    comes_back(&mut pane, "Which store");
-    pane.types(CTRL_Q);
-    let words = pane.types(&format!("{RIGHT}{RIGHT}\r\r"));
-    assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
-    pane.hears(&chosen[0], HomeReply::Done);
-    pane.hears(&words[0], refused(Refusal::Gone, "Already answered."));
-    pane.set(Vec::new());
-    assert!(pane.text().contains("ask Ann"), "{}", pane.text());
+    for gone in 0..=2 {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        pane.types("ask Ann");
+        pane.types(ESC);
+        let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
+        assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
+        comes_back(&mut pane, "Which store");
+        pane.types(CTRL_Q);
+        let words = pane.types(&format!("{RIGHT}{RIGHT}\r\r"));
+        assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
+        let late = refused(Refusal::Gone, "Already answered.");
+        for (at, (to, reply)) in [(&chosen[0], HomeReply::Done), (&words[0], late)]
+            .into_iter()
+            .enumerate()
+        {
+            if at == gone {
+                pane.set(Vec::new());
+            }
+            pane.hears(to, reply);
+        }
+        pane.set(Vec::new());
+        assert_eq!(
+            pane.text().matches("ask Ann").count(),
+            1,
+            "{gone}: {}",
+            pane.text()
+        );
+    }
+}
+
+// [queue.answer-once] The opposite order also matters. An accepted
+// button the person chose after the write-in supersedes those words.
+#[test]
+fn a_later_accepted_choice_settles_the_draft_at_any_withdrawal() {
+    for gone in 0..=2 {
+        let (mut pane, words) = back("ask Ann");
+        pane.types(CTRL_Q);
+        let chosen = pane.types("\r");
+        assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
+        let lost = refused(Refusal::Failed, "First failed.");
+        for (at, (to, reply)) in [(&words[0], lost), (&chosen[0], HomeReply::Done)]
+            .into_iter()
+            .enumerate()
+        {
+            if at == gone {
+                pane.set(Vec::new());
+            }
+            pane.hears(to, reply);
+        }
+        pane.set(Vec::new());
+        assert!(!pane.text().contains("ask Ann"), "{gone}: {}", pane.text());
+    }
 }
 
 // [queue.person-answers] [queue.answer-once]
@@ -2774,6 +2835,64 @@ fn an_older_refusal_below_a_session_keeps_the_next_field_focused() {
             let next = answer_to(&part(2), Given::One("1".into()));
             assert_eq!(pane.types(&format!("{RIGHT}\r")), [next]);
         }
+    }
+}
+
+// [queue.changed] A gap can remove all the rows for an answer before
+// its reply arrives. An identical retry still owns the next field.
+#[test]
+fn a_retry_after_a_gap_keeps_its_own_reply_below_the_session() {
+    for accepted in [false, true] {
+        let mut pane = answers_the_first(vec![part(1)]);
+        pane.set(Vec::new());
+        pane.set(vec![part(1)]);
+        pane.wait();
+        let request = answer_to(&part(1), Given::One("0".into()));
+        assert_eq!(pane.types("\r"), std::slice::from_ref(&request));
+        let failed = || refused(Refusal::Failed, "Could not send.");
+        pane.hears(&request, if accepted { HomeReply::Done } else { failed() });
+        assert!(pane.below.next.is_some());
+        pane.wait();
+        assert_eq!(pane.types("\r"), []);
+        pane.hears(&request, failed());
+        assert!(pane.below.next.is_none());
+        assert!(pane.below.here());
+        pane.wait();
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer_to(&part(1), Given::One("1".into()))]
+        );
+    }
+}
+
+// [queue.changed] Two requests to put off a question look identical on
+// the wire even if the person saw different versions.
+#[test]
+fn a_retry_of_later_stays_folded_after_an_older_refusal() {
+    let off = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    for new_version in [false, true] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        assert_eq!(pane.types(&off), [later("store")]);
+        let mut again = store();
+        if new_version {
+            again.seen = "2".into();
+        } else {
+            pane.set(Vec::new());
+        }
+        pane.set(vec![again]);
+        pane.wait();
+        pane.types(CTRL_Q);
+        assert_eq!(pane.types(&off), [later("store")]);
+        let folded = (false, 1);
+        assert_eq!(pane.stands(), folded);
+        pane.hears(
+            &later("store"),
+            refused(Refusal::Failed, "Could not defer."),
+        );
+        assert_eq!(pane.stands(), folded);
+        pane.hears(&later("store"), HomeReply::Done);
+        assert_eq!(pane.stands(), folded);
     }
 }
 
@@ -3732,7 +3851,7 @@ fn walk(cases: u32) {
             // One key or click is about one text. An answer that has arrived takes its own along.
             let mut takes = 0;
             let done = pane.below.queue.sent.iter().filter(|sent| sent.taken);
-            let mut done: Vec<_> = done.map(|sent| sent.words.clone()).collect();
+            let mut done: Vec<_> = done.filter_map(|sent| sent.words.clone()).collect();
             if let Step::Types(_) | Step::Tap(..) | Step::Lift(..) = step {
                 takes = 1;
             }
@@ -3796,7 +3915,7 @@ fn walk(cases: u32) {
                     let request: HomeRequest = requests.remove(0);
                     let reply = if takes {
                         let sent = pane.below.queue.sent.iter();
-                        done.extend(sent.map(|sent| sent.words.clone()));
+                        done.extend(sent.filter_map(|sent| sent.words.clone()));
                         HomeReply::Done
                     } else {
                         refused(Refusal::Failed, "Vapor didn't reply.")

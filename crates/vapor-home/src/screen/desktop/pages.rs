@@ -222,8 +222,7 @@ impl Screen {
                 for (index, item) in inbox.items.iter().enumerate() {
                     let selected = inbox.selected == index;
                     if selectable {
-                        let first = item
-                            .text
+                        let first = crate::queue::compact_text(item)
                             .lines()
                             .find(|line| !line.trim().is_empty())
                             .unwrap_or("");

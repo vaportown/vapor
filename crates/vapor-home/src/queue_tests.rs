@@ -2654,6 +2654,99 @@ fn a_redraw_can_replace_the_notification_before_or_after_a_gap() {
     }
 }
 
+// [queue.changed] While a client opens the editor, the first remaining
+// request can get the highlight without anyone having picked it.
+fn during_redraw() -> (Queue, Home) {
+    let start = home([hidden_question(), store(), keys()]);
+    let mut queue = entered(&start);
+    assert!(matches!(
+        press(&mut queue, &start, &[Code::Enter]),
+        Did::And(Then::Ask(_))
+    ));
+    (queue, start)
+}
+
+#[test]
+fn tapping_the_highlighted_request_during_a_redraw_keeps_it_selected() {
+    let (mut queue, _) = during_redraw();
+    let gap = home([store(), keys()]);
+    let cx = cx(WIDE);
+    queue.changed(&gap, &cx);
+    assert!(queue.is_at(&store()));
+    assert_eq!(queue.tap(&item(&store()), &gap, &cx), Did::Done);
+    queue.changed(&home([store(), keys(), client_question()]), &cx);
+    assert!(queue.is_at(&store()));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn picking_the_highlighted_request_during_a_redraw_keeps_it_selected() {
+    let cx = cx(WIDE);
+    let gap = home([store(), keys()]);
+    let next = home([store(), keys(), client_question()]);
+    for pick in [None, Some(0), Some(1)] {
+        let (mut queue, start) = during_redraw();
+        // Selecting the client again still follows its editor.
+        assert!(queue.desktop_request(&start, &cx, 0));
+        queue.changed(&gap, &cx);
+        assert!(queue.is_at(&store()));
+        if let Some(index) = pick {
+            assert!(queue.desktop_request(&gap, &cx, index));
+        }
+        queue.changed(&next, &cx);
+        assert!(queue.is_at(&next.needs[pick.unwrap_or(2)]), "{pick:?}");
+    }
+}
+
+// [queue.changed] The original menu can reappear before the new editor
+// replaces it. Returning to that menu resumes the same wait.
+#[test]
+fn reselecting_a_returning_menu_still_follows_its_editor() {
+    let cx = cx(WIDE);
+    let editor = Need {
+        id: "editor".into(),
+        seen: "question-2-2".into(),
+        ..client_question()
+    };
+    let next = home([keys(), store(), editor.clone()]);
+    let check = |pick: fn(&mut Queue, &Home, &Cx)| {
+        let (mut queue, start) = during_redraw();
+        queue.changed(&home([store(), keys()]), &cx);
+        queue.changed(&start, &cx);
+        assert!(queue.is_at(&store()));
+        pick(&mut queue, &start, &cx);
+        assert!(queue.is_at(&hidden_question()));
+        queue.changed(&next, &cx);
+        assert!(queue.is_at(&editor));
+    };
+    check(|q, h, cx| assert_eq!(q.tap(&item(&hidden_question()), h, cx), Did::Done));
+    check(|q, h, cx| assert_eq!(press_in(q, h, &[Code::Up], cx), Did::Done));
+    #[cfg(feature = "desktop")]
+    check(|q, h, cx| assert!(q.desktop_request(h, cx, 0)));
+}
+
+// [queue.changed] The automatic highlight can still move when the client
+// redraws. An explicit selection makes the request available for review.
+#[cfg(feature = "desktop")]
+#[test]
+fn reviewing_the_highlighted_request_during_a_redraw_needs_a_choice() {
+    let question = Need {
+        reply: Reply::One {
+            answers: answers(&[("0", "Redis"), ("1", "Postgres")]),
+        },
+        ..store()
+    };
+    let start = home([hidden_question(), question.clone(), keys()]);
+    let mut queue = entered(&start);
+    press(&mut queue, &start, &[Code::Enter]);
+    let gap = home([question.clone(), keys()]);
+    let cx = cx(WIDE);
+    queue.changed(&gap, &cx);
+    assert_eq!(queue.desktop_question(&gap, &cx), None);
+    assert!(queue.desktop_request(&gap, &cx, 0));
+    assert_eq!(queue.desktop_question(&gap, &cx), Some(&question));
+}
+
 #[test]
 fn a_redraw_only_follows_an_unambiguous_question_until_the_person_moves_on() {
     let first = home([hidden_question(), store()]);
@@ -2970,23 +3063,91 @@ fn a_refused_retry_restores_its_question_even_if_the_first_answer_is_still_pendi
         now: NOW + HIDE,
         ..cx(WIDE)
     };
-    for (first, second) in [(NOW, retry.now), (retry.now, NOW)] {
+    for (first, second) in [(10, 20), (20, 10)] {
         let mut queue = entered(&home);
         let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Enter]) else {
             panic!("expected a named answer");
         };
+        queue.request_sent(&to, 10);
         queue.changed(&home, &retry);
         queue.enter(From::Above, &home, &retry);
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &retry),
             ask(to.clone())
         );
+        queue.request_sent(&to, 20);
         assert!(queue.items(&home, &retry).is_empty());
-        queue.reply_to_at(&to, Some(first), action_refused(), &home, &retry);
-        assert_eq!(queue.items(&home, &retry).is_empty(), first == NOW);
-        queue.reply_to_at(&to, Some(second), action_refused(), &home, &retry);
+        queue.reply_to_number(&to, Some(first), action_refused(), &home, &retry);
+        assert_eq!(queue.items(&home, &retry).is_empty(), first == 10);
+        queue.reply_to_number(&to, Some(second), action_refused(), &home, &retry);
         assert_eq!(queue.items(&home, &retry).len(), 1);
     }
+}
+
+// [queue.changed] [queue.next] The same question and answer can
+// disappear and return within a second. Neither a success nor a
+// refusal from the first attempt belongs to the second tap.
+#[test]
+fn a_retry_after_a_gap_in_the_same_second_keeps_its_own_reply() {
+    for width in [40, 60, 61, 80] {
+        for first in [HomeReply::Done, action_refused()] {
+            let mut screen = at_the_queue((width, 30), feed([menu_with_notes()]));
+            let pick = |screen: &mut Screen, ms| {
+                let (col, row) = place(screen.frame(), "Desktop").unwrap();
+                screen.input(Input::Tap { col, row }, ms);
+                screen.frame();
+                screen
+                    .effects()
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        Effect::Ask(
+                            n,
+                            HomeRequest::Answer {
+                                given: Given::One(id),
+                                ..
+                            },
+                        ) if id == "pick-1" => Some(n),
+                        _ => None,
+                    })
+                    .expect("expected a named answer")
+            };
+            let sent = pick(&mut screen, 3_000);
+            screen.daemon(feed([]), 3_410);
+            screen.frame();
+            screen.daemon(feed([menu_with_notes()]), 3_450);
+            screen.frame();
+            let retry = pick(&mut screen, 3_860);
+            screen.daemon(FromDaemon::Reply(sent, first), 3_890);
+            assert!(place(screen.frame(), "Desktop").is_none());
+            assert!(place(screen.frame(), "All clear").is_some());
+            screen.daemon(FromDaemon::Reply(retry, action_refused()), 3_930);
+            assert!(place(screen.frame(), "Desktop").is_some());
+        }
+    }
+}
+
+// [queue.next] An old answer to Later doesn't change the order of
+// requests the person has since put off again.
+#[test]
+fn a_retry_of_later_stays_last_when_the_old_request_fails() {
+    let needs = home([store(), keys()]);
+    let cx = cx(WIDE);
+    let mut queue = entered(&needs);
+    let to = HomeRequest::Later {
+        need: "store".into(),
+    };
+    let keys = [Code::Right, Code::Right, Code::Right, Code::Enter];
+    assert_eq!(press(&mut queue, &needs, &keys), ask(to.clone()));
+    queue.request_sent(&to, 10);
+    queue.changed(&home([]), &cx);
+    queue.changed(&needs, &cx);
+    queue.enter(From::Above, &needs, &cx);
+    assert_eq!(press(&mut queue, &needs, &keys), ask(to.clone()));
+    queue.request_sent(&to, 20);
+    queue.reply_to_number(&to, Some(10), action_refused(), &needs, &cx);
+    assert_eq!(queue.items(&needs, &cx)[1].id, "store");
+    queue.reply_to_number(&to, Some(20), action_refused(), &needs, &cx);
+    assert_eq!(queue.items(&needs, &cx)[0].id, "store");
 }
 
 // [queue.answer-once] Both key pairs can arrive before Home sends
@@ -3478,41 +3639,132 @@ fn a_late_refusal_never_replaces_another_finished_answer() {
 // [queue.answer-once] [queue.person-answers]
 #[test]
 fn words_that_went_out_twice_wait_for_both_replies() {
-    for taken in [false, true] {
-        let mut now = home([name()]);
-        let mut queue = entered(&now);
-        queue.paste("Pages", &now, &cx(WIDE));
-        let mut later = cx(WIDE);
-        let mut sent = Vec::new();
-        for again in [false, true] {
-            if again {
-                // The daemon has said nothing for so long that the question is back.
-                later.now += HIDE;
-                queue.enter(From::Above, &now, &later);
+    for order in [[0, 1], [1, 0]] {
+        for taken in [None, Some(0), Some(1)] {
+            for gone in 0..=2 {
+                for why in [Refusal::Failed, Refusal::Gone, Refusal::Changed] {
+                    let mut now = home([name()]);
+                    let mut queue = entered(&now);
+                    let mut cx = cx(WIDE);
+                    queue.paste("Pages", &now, &cx);
+                    let sent = [1, 2].map(|number| {
+                        if number == 2 {
+                            cx.now += HIDE;
+                            queue.enter(From::Above, &now, &cx);
+                        }
+                        let Did::And(Then::Ask(to)) =
+                            press_in(&mut queue, &now, &[Code::Enter], &cx)
+                        else {
+                            panic!("no answer went out");
+                        };
+                        queue.request_sent(&to, number);
+                        (to, number)
+                    });
+                    for (at, i) in order.into_iter().enumerate() {
+                        if at == gone {
+                            now.needs.clear();
+                            queue.changed(&now, &cx);
+                        }
+                        let reply = if Some(i) == taken {
+                            HomeReply::Done
+                        } else {
+                            HomeReply::Refused {
+                                why,
+                                say: "Vapor didn't answer.".into(),
+                            }
+                        };
+                        let (to, number) = &sent[i];
+                        queue.reply_to_number(to, Some(*number), reply, &now, &cx);
+                        if at == 0 {
+                            // A refused retry may reopen a live question.
+                            // A withdrawn field waits for both replies.
+                            assert!(
+                                queue.finished.is_empty(),
+                                "early: {order:?} {taken:?} {gone} {why:?}"
+                            );
+                            if now.needs.is_empty() {
+                                assert!(!drawn(queue.lines(&now, &cx)).contains("Pages"));
+                            }
+                        }
+                    }
+                    now.needs.clear();
+                    queue.changed(&now, &cx);
+                    let shown = drawn(queue.lines(&now, &cx));
+                    assert_eq!(
+                        shown.matches("Pages").count(),
+                        usize::from(taken.is_none()),
+                        "{order:?} {taken:?} {gone} {why:?}: {shown}"
+                    );
+                }
             }
-            let did = press_in(&mut queue, &now, &[Code::Enter], &later);
-            let Did::And(Then::Ask(to)) = did else {
-                panic!("no answer went out");
-            };
-            sent.push(to);
         }
-        now.needs.clear();
-        queue.changed(&now, &later);
-        let lost = HomeReply::Refused {
-            why: Refusal::Failed,
-            say: "Vapor didn't reply.".into(),
-        };
-        let second = if taken { HomeReply::Done } else { lost.clone() };
-        for (to, reply) in sent.iter().zip([lost, second]) {
-            assert!(!drawn(queue.lines(&now, &later)).contains("Pages"));
-            queue.reply_to(to, reply, &now, &later);
+    }
+}
+
+// [queue.answer-once] A named choice followed by a write-in is different
+// from choosing the button after trying those words. Reply timing cannot
+// change what the person asked to keep.
+#[test]
+fn a_choice_settles_the_words_beside_it_only_if_it_came_last() {
+    for text_first in [true, false] {
+        for order in [[0, 1], [1, 0]] {
+            for gone in 0..=2 {
+                let mut live = home([store()]);
+                let mut queue = entered(&live);
+                let mut cx = cx(WIDE);
+                let write = [Code::Right, Code::Right, Code::Enter];
+                press_in(&mut queue, &live, &write, &cx);
+                queue.paste("ask Ann", &live, &cx);
+                let requests = [text_first, !text_first];
+                let sent = [0, 1].map(|i| {
+                    if i == 1 {
+                        cx.now += HIDE;
+                        queue.enter(From::Above, &live, &cx);
+                    }
+                    if !text_first {
+                        if i == 0 {
+                            press_in(&mut queue, &live, &[Code::Esc, Code::Left, Code::Left], &cx);
+                        } else {
+                            press_in(&mut queue, &live, &write, &cx);
+                        }
+                    }
+                    let Did::And(Then::Ask(to)) = press_in(&mut queue, &live, &[Code::Enter], &cx)
+                    else {
+                        panic!("no answer went out");
+                    };
+                    let given = if requests[i] {
+                        Given::Text("ask Ann".into())
+                    } else {
+                        Given::One("0".into())
+                    };
+                    assert_eq!(ask(to.clone()), answer("store", given));
+                    let number = 1 + i as u64;
+                    queue.request_sent(&to, number);
+                    (to, number)
+                });
+                for (at, i) in order.into_iter().enumerate() {
+                    if at == gone {
+                        live.needs.clear();
+                        queue.changed(&live, &cx);
+                    }
+                    let reply = if requests[i] {
+                        action_refused()
+                    } else {
+                        HomeReply::Done
+                    };
+                    let (to, number) = &sent[i];
+                    queue.reply_to_number(to, Some(*number), reply, &live, &cx);
+                }
+                live.needs.clear();
+                queue.changed(&live, &cx);
+                let shown = drawn(queue.lines(&live, &cx));
+                assert_eq!(
+                    shown.matches("ask Ann").count(),
+                    usize::from(!text_first),
+                    "{text_first} {order:?} {gone}: {shown}"
+                );
+            }
         }
-        let shown = drawn(queue.lines(&now, &later));
-        assert_eq!(
-            shown.matches("Pages").count(),
-            usize::from(!taken),
-            "{shown}"
-        );
     }
 }
 
@@ -3553,6 +3805,61 @@ fn words_that_somebody_wrote_on_stay_when_the_daemon_has_only_the_first_ones() {
         }
         let shown = drawn(queue.lines(&now, &later));
         assert_eq!(shown.matches("Pages and tabs").count(), 1, "{shown}");
+    }
+}
+
+// [queue.person-answers] [queue.changed] A refusal can arrive after the
+// same question and version return with a new text field.
+#[test]
+fn a_parked_answer_keeps_its_refusal_out_of_the_new_field() {
+    for need in [name(), client_question()] {
+        for attempts in [1, 2] {
+            for why in [Refusal::Failed, Refusal::Gone] {
+                let live = home([need.clone()]);
+                let mut queue = entered(&live);
+                let mut cx = cx(WIDE);
+                queue.paste("Pages", &live, &cx);
+                let mut sent = Vec::new();
+                for number in 1..=attempts {
+                    if number > 1 {
+                        queue.enter(From::Above, &live, &cx);
+                    }
+                    let Did::And(Then::Ask(to)) = press_in(&mut queue, &live, &[Code::Enter], &cx)
+                    else {
+                        panic!("no answer went out");
+                    };
+                    queue.request_sent(&to, number);
+                    sent.push((number, to));
+                    cx.now += HIDE;
+                }
+                queue.changed(&home([]), &cx);
+                queue.changed(&live, &cx);
+                queue.enter(From::Above, &live, &cx);
+                assert_eq!(queue.paste("Tabs", &live, &cx), Did::Done);
+                assert!(queue.writing);
+                for (number, to) in sent.into_iter().rev() {
+                    let reply = HomeReply::Refused {
+                        why,
+                        say: "First failed.".into(),
+                    };
+                    queue.reply_to_number(&to, Some(number), reply, &live, &cx);
+                    assert!(queue.writing, "attempt {number} of {attempts}, {why:?}");
+                }
+                assert_eq!(
+                    press_in(
+                        &mut queue,
+                        &live,
+                        &[Code::Left, Code::Char('!'), Code::Enter],
+                        &cx
+                    ),
+                    ask(HomeRequest::Answer {
+                        need: need.id.clone(),
+                        seen: need.seen.clone(),
+                        given: Given::Text("Tab!s".into()),
+                    })
+                );
+            }
+        }
     }
 }
 

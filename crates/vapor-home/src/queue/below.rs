@@ -17,7 +17,8 @@
 mod details;
 
 use super::{
-    CLOSE_FINISHED, Choice, Left, Queue, called, is, pills, sign, ticks, under, version, wait,
+    CLOSE_FINISHED, Choice, Deferred, Left, Queue, called, is, pills, sign, ticks, under, version,
+    wait,
 };
 use crate::controls::PageFocus;
 use crate::cursor::Field;
@@ -73,7 +74,7 @@ pub struct Below {
     /// What somebody types comes here.
     here: bool,
     /// The versions that were put off here. By themselves, they have one row.
-    later: Vec<(String, String)>,
+    later: Vec<Deferred>,
     folded: bool,
     frame: Frame,
     targets: Targets,
@@ -90,11 +91,12 @@ pub struct Below {
     /// Why nothing happened, and until when that stands here. Without a time, it stays until
     /// somebody turns to the question.
     said: Option<(String, Option<Secs>)>,
-    /// Somebody answered one question of a form. Until then, the next one is on its way.
-    next: Option<Secs>,
-    /// The link replies in order. While waiting for the next field,
-    /// the last request in flight is the one that started the wait.
-    in_flight: usize,
+    /// The deadline for the next field and the request that started the wait.
+    next: Option<(Secs, u64)>,
+    /// The link returns one reply per request, in order. Number both
+    /// ends even when the intervening feed dropped the question entirely.
+    asked: u64,
+    replied: u64,
     /// The question went away under somebody's hands. Until then, what they write on isn't for
     /// the client, and not for another question.
     gone: u64,
@@ -144,7 +146,8 @@ impl Below {
             waiting: None,
             said: None,
             next: None,
-            in_flight: 0,
+            asked: 0,
+            replied: 0,
             gone: 0,
             by_hand: false,
             selection: Selection::default(),
@@ -218,7 +221,7 @@ impl Below {
             self.now = now;
             self.said
                 .take_if(|(_, until)| until.is_some_and(|until| until <= now));
-            if self.next.take_if(|until| *until <= now).is_some() {
+            if self.next.take_if(|(until, _)| *until <= now).is_some() {
                 self.goes_away(ms);
             }
             // A sent answer hides its question while the daemon takes
@@ -249,7 +252,8 @@ impl Below {
             until.get_or_insert(self.now + READ);
         }
         let needs = &self.home.needs;
-        self.later.retain(|v| needs.iter().any(|need| is(need, v)));
+        self.later
+            .retain(|item| needs.iter().any(|need| is(need, &item.version)));
         let cx = self.cx();
         self.queue.come_back(&self.home, &cx);
         self.queue.changed(&self.home, &cx);
@@ -568,20 +572,33 @@ impl Below {
     /// it would be wrong before long.
     pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply, ms: u64) {
         let height = self.height;
-        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.replied == self.asked {
+            return;
+        }
+        self.replied += 1;
+        let number = Some(self.replied);
         let mut back = None;
         if matches!(reply, HomeReply::Refused { .. }) {
             back = match to {
-                HomeRequest::Answer { need, seen, .. } => Some((need.clone(), seen.clone())),
-                HomeRequest::Later { need } => {
-                    self.home.needs.iter().find(|n| n.id == *need).map(version)
+                HomeRequest::Answer { need, seen, .. }
+                    if self.queue.sent.iter().any(|sent| sent.awaits(to, number)) =>
+                {
+                    Some((need.clone(), seen.clone()))
                 }
+                HomeRequest::Later { need } => self
+                    .later
+                    .iter()
+                    .find(|item| item.number == number && item.version.0 == *need)
+                    .map(|item| item.version.clone()),
                 _ => None,
             };
-            self.later.retain(|v| Some(v) != back.as_ref());
+            self.later
+                .retain(|item| item.number > number || Some(&item.version) != back.as_ref());
         }
         let cx = self.cx();
-        let did = self.queue.reply_to(to, reply, &self.home, &cx);
+        let did = self
+            .queue
+            .reply_to_number(to, number, reply, &self.home, &cx);
         self.queue.come_back(&self.home, &cx);
         self.sort();
         if let Did::And(Then::Say(words)) = did {
@@ -589,7 +606,9 @@ impl Below {
             self.said = Some((words, (!stays).then_some(self.now + READ)));
             // [queue.changed] An older refusal can arrive between fields.
             // End the wait only for its own reply or a request that came back.
-            if self.next.is_some() && (self.in_flight == 0 || !self.is_done()) {
+            if let Some((_, request)) = self.next
+                && (self.replied == request || !self.is_done())
+            {
                 self.next = None;
                 self.goes_away(ms);
             }
@@ -692,7 +711,7 @@ impl Below {
     fn is_asked(&self) -> bool {
         let cx = self.cx();
         let items = self.queue.items(&self.home, &cx);
-        let off = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let off = |need: &&Need| self.later.iter().any(|item| is(need, &item.version));
         !items.iter().all(off)
     }
 
@@ -1257,7 +1276,8 @@ impl Below {
         let request = match did {
             Did::And(then) | Did::Letter(Some(then)) => match then {
                 Then::Ask(request) => {
-                    self.in_flight += 1;
+                    self.asked += 1;
+                    self.queue.request_sent(&request, self.asked);
                     Some(request)
                 }
                 Then::Say(words) => {
@@ -1271,12 +1291,16 @@ impl Below {
         let of = |id: &str| self.home.needs.iter().find(|need| need.id == id);
         let mut more = false;
         match &request {
-            Some(HomeRequest::Later { need }) => self.later.extend(of(need).map(version)),
+            Some(HomeRequest::Later { need }) => {
+                if let Some(item) = of(need) {
+                    Deferred::put(&mut self.later, item, Some(self.asked));
+                }
+            }
             Some(HomeRequest::Answer { need, .. }) => more = of(need).is_some_and(is_part_of_form),
             _ => {}
         }
         if more && self.is_done() {
-            self.next = Some(self.now + NEXT);
+            self.next = Some((self.now + NEXT, self.asked));
             self.place(false);
         } else if request.is_some() && self.is_done() {
             self.leave();
@@ -1362,6 +1386,8 @@ impl Queue {
             };
             let need = home.needs.iter().find(|need| {
                 left.of.as_ref().is_some_and(|of| is(need, of))
+                    // Erasing a draft leaves an empty field with a live cursor.
+                    && !(self.writing && self.is_at(need))
                     && self.written.get(&version(need)).is_none_or(Field::is_empty)
                     // While an answer to it is on its way, the question is hidden.
                     && !self.sent.iter().any(|sent| is(need, &sent.version))

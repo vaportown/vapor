@@ -2248,6 +2248,49 @@ mod tests {
         no_writes(&mut screen);
     }
 
+    // [queue.first] Two fields can have identical titles and page numbers.
+    #[test]
+    fn the_request_picker_names_the_question_for_every_client() {
+        use vapor_proto::home::Client;
+        for client in Client::ALL {
+            let (mut screen, mut state) = open();
+            let heading = match client {
+                Client::Codex => "1 of 2",
+                Client::Claude | Client::Antigravity => "Question 1 of 2",
+                Client::OpenCode => "Target · 1 of 2",
+            };
+            let questions = ["Which build?", "Which branch?"];
+            let mut item = screen.home.needs[1].clone();
+            item.client = Some(client);
+            item.from = "Build".into();
+            item.seen = "question-1".into();
+            screen.home.needs = questions
+                .map(|ask| {
+                    let mut field = item.clone();
+                    field.id = ask.into();
+                    field.text = format!("{heading}\n{ask}");
+                    field
+                })
+                .into();
+            state.page = 3;
+            state.update(&mut screen);
+            let view = state.view.as_ref().unwrap();
+            assert!(view.layout.reading.picker);
+            assert_eq!(view.requests.len(), questions.len());
+            for (i, ask) in questions.iter().enumerate() {
+                let choice = &view.requests[i];
+                let original = &screen.home.needs[i];
+                assert_eq!(
+                    choice.label,
+                    format!("{}. Build  ·  {ask}", i + 1),
+                    "{client:?}"
+                );
+                assert_eq!(choice.version, crate::queue::version(original));
+                assert!(view.reader.iter().any(|p| p.text.contains(&original.text)));
+            }
+        }
+    }
+
     // [queue.changed] [screen.guard] Picking a request changes only the terminal's highlight.
     #[test]
     fn a_replaced_question_cannot_inherit_a_request_selection() {
