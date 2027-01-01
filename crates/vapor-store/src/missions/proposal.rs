@@ -165,6 +165,21 @@ fn preview(conn: &SqliteConn, m: &MissionRecord, edit: &Edit) -> Result<String, 
     if let Some(brief) = brief
         && *brief != m.brief
     {
+        let (_, plan) = saved_plan(conn, &m.id)?;
+        lines.push("Changing the brief clears tracked objectives and resets watch rules and waits. Vapor keeps the mission log.".into());
+        if let Some(rules) = plan.watches
+            && (!rules.watch.is_empty() || !rules.wait.is_empty())
+        {
+            lines.push(if rules.wait.is_empty() {
+                "Vapor restarts the watch rules in the saved plan.".into()
+            } else {
+                "Vapor restarts the rules in the saved plan, including waits that already fired."
+                    .into()
+            });
+        }
+        if m.done {
+            lines.push("Vapor marks the mission unfinished.".into());
+        }
         brief_delta(&m.brief, brief, &mut lines);
     }
     if lines.len() == 1 {

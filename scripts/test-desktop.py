@@ -893,8 +893,17 @@ def native(binary, reviewing=False):
         assert home.find.get_text() == "flaky"
         picker.field.emit("activate")
 
+    def check_missions(home):
+        # Check the GTK text itself both before and after visiting a worker.
+        text = host["text_of"](home.reader.get_buffer())
+        assert text.index("w1 result #4") < text.index("w1 problem #3")
+        assert text.count("Six answered today, none left.") == 1
+        assert "Status without these reports · Six issues need a reply" in text
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+
     def open_worker(app):
         home = app.home
+        check_missions(home)
         # A v1 Home without the newer fields still offers its workers.
         current = home.packet
         legacy = {k: v for k, v in home.view.items() if k not in ("requests", "composer")}
@@ -924,6 +933,11 @@ def native(binary, reviewing=False):
         assert not home.respond.get_visible() and home.missions.get_visible()
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         home.missions.emit("clicked")
+
+    def return_to_session(app):
+        home = app.home
+        check_missions(home)
+        home.browse(None, home.packet["frame"], 1)
 
     def copy_title(app):
         buf = app.home.reader.get_buffer()
@@ -1171,7 +1185,7 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view.get("workers"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
-             lambda app: app.home.browse(None, app.home.packet["frame"], 1)),
+             return_to_session),
             (lambda app, _: app.home.showing_session(), copy_title),
             (copied("Fix"), copy_paragraph),
             (copied("Fix the flaky upload test"), find_in_reader),

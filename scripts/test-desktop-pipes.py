@@ -172,6 +172,26 @@ class Window:
             time.sleep(0.01)
         assert self.effects.read_text().splitlines() == [kind]
 
+    def check_mission_reports(self, view):
+        # [missions.list] The native overview shares the terminal's latest update.
+        overview = "\n".join(p["text"] for p in view["reader"])
+        assert "Six answered today, none left." in overview and "problem" in overview
+        assert "Six issues need a reply" not in overview and "Write the upgrade guide" not in overview
+        page = self.ask("browse", frame=self.packet["frame"], page=4)
+        details = "\n".join(p["text"] for p in page["reader"])
+        assert page["controls"]["page"] == 4
+        assert details.index("w1 result #4") < details.index("w1 problem #3")
+        assert details.index("w1 problem #3") < details.index("Status without these reports")
+        assert details.index("Status without these reports") < details.index("Six issues need a reply")
+        assert details.count("Six answered today, none left.") == 1
+        assert "Status without these reports · Six issues need a reply" in details
+        assert any("w1 result #4" in p["text"] and "Six answered today" in p["text"] for p in page["reader"])
+        assert details.count("One worker is fixing two screen tests.") == 1
+        assert "waits until now" not in details
+        assert "scheduled" in details and "Write the upgrade guide" not in details
+        home = self.ask("browse", frame=self.packet["frame"], page=0)
+        assert home["controls"]["page"] == 0 and home["rows"] == view["rows"]
+
     def exercise(self):
         self.receive(lambda p: p["ack"] == 0)
         self.ask("visible", active=True)
@@ -179,6 +199,7 @@ class Window:
         if not self.packet["overview"]:
             self.receive(lambda p: p["overview"] is not None)
         view = self.packet["overview"]
+        self.check_mission_reports(view)
         assert len(view["rows"]) == 13 and not view["style"][6]
         assert view["controls"]["action"] == 0 and view["composer"][0] < view["composer"][1]
         panes = view["layout"]

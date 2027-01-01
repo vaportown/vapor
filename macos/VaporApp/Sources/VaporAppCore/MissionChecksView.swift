@@ -584,27 +584,46 @@ struct MissionRequirementCard: View {
                 }
             }
 
-            if !mission.status.isEmpty {
-                Text(reportText(mission.status))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if mission.statusFirst { status }
+            let lines = mission.checkInLines
+            if !lines.isEmpty {
+                Text(verbatim: lines.joined(separator: "\n"))
+                    .font(.callout)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if !mission.statusFirst { status }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground)
     }
 
-    private var missionTitleAndState: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(mission.title)
-                .font(.subheadline.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(missionStateLabel(mission.state))
+    @ViewBuilder private var status: some View {
+        if !mission.status.isEmpty {
+            Text(reportText(mission.status))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .fixedSize()
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var missionTitleAndState: some View {
+        let title = Text(mission.title)
+            .font(.subheadline.weight(.semibold))
+            .fixedSize(horizontal: false, vertical: true)
+        let state = Text(mission.stateLabel)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                title
+                state.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                title
+                state
+            }
         }
     }
 
@@ -860,19 +879,6 @@ private var cardBackground: some View {
 
 private func shortDigest(_ value: String) -> String {
     String(value.prefix(12))
-}
-
-private func missionStateLabel(_ state: MissionState) -> String {
-    switch state {
-    case .needsYou: return "Needs you"
-    case .waitingForUsage: return "Waiting for usage"
-    case .working: return "Working"
-    case .done: return "Brief complete"
-    case .resting: return "Resting"
-    case .paused: return "Paused"
-    case .archived: return "Archived"
-    case .unknown: return "Unknown"
-    }
 }
 
 private func fieldCheckStateStyle(_ state: FieldCheckState) -> (label: String, symbol: String, tint: Color) {

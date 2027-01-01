@@ -279,6 +279,8 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
     public let status: String
     public let failed: Bool
     let reportPause: ReportPause?
+    let nextCheck: Date?
+    let checkIn: MissionCheckIn?
     let findings: String
 
     public init(
@@ -296,11 +298,15 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         self.status = status
         self.failed = failed
         reportPause = nil
+        nextCheck = nil
+        checkIn = nil
         findings = ""
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, state, status, failed, checks, findings
+        case nextCheck = "next_check"
+        case checkIn = "summary"
         case reportPause = "report_pause"
         case autoStop = "auto_stop"
     }
@@ -312,6 +318,9 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         state = try container.decode(MissionState.self, forKey: .state)
         checks = try container.decodeIfPresent(Checks.self, forKey: .checks)
         status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        let seconds = try? container.decode(UInt64.self, forKey: .nextCheck)
+        nextCheck = seconds.flatMap(MissionCheckIn.date)
+        checkIn = try? container.decode(MissionCheckIn.self, forKey: .checkIn)
         let lines = try? container.decode([FindingLine].self, forKey: .findings)
         findings = lines?.map(\.text).joined(separator: "\n") ?? ""
         failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false

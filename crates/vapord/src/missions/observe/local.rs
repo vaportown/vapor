@@ -4,7 +4,7 @@
 //! [missions.reads-only] Names come from the saved definition. The shell
 //! receives the bytes that matched the person's digest, never a path to reopen.
 use super::*;
-use crate::child::{Keep, collect_output};
+use crate::child::{Keep, ProcessOutput, Stopped, collect_output};
 use std::{
     io::{ErrorKind, Read},
     process::Stdio,
@@ -13,9 +13,11 @@ use tokio::{io::AsyncWriteExt, process::Command, time::Instant};
 use vapor_os::private_file::{entries_below, open_regular_below, verified_script};
 use vapor_proto::watches::allowed_file_name;
 
-const READ: &str = "Cannot read this project path.";
+pub(super) const READ: &str = "Cannot read this project path.";
 const SCRIPT: &str = "The approved script changed or is unavailable.";
 const FAILED: &str = "The probe failed or exceeded its limits.";
+pub(super) const REF: &str = "Cannot resolve this project ref.";
+const TIMED_OUT: &str = "The probe reached its time limit. The result is unknown.";
 
 pub(super) fn observe(root: &Path, s: &Source) -> Reading {
     if !root.is_absolute() || !root.is_dir() || s.check().is_err() {
@@ -81,7 +83,6 @@ pub(super) fn observe(root: &Path, s: &Source) -> Reading {
 }
 
 fn git(root: &Path, s: &Source) -> Reading {
-    const REF: &str = "Cannot resolve this project ref.";
     let dot = vapor_os::paths::dot_git(root)
         .map_err(|_| REF)?
         .ok_or(REF)?;
@@ -103,8 +104,11 @@ fn git(root: &Path, s: &Source) -> Reading {
             "--end-of-options",
         ])
         .arg(format!("{}^{{commit}}", s.target));
-    let output = run(cmd, None).map_err(|_| REF)?;
-    let sha = output.trim_end();
+    git_reading(s, &run(cmd, None)?)
+}
+
+fn git_reading(s: &Source, output: &str) -> Reading {
+    let sha = output.trim_end_matches(['\r', '\n']);
     if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(REF);
     }
@@ -125,6 +129,22 @@ fn program(path: &str, root: &Path) -> Command {
     cmd
 }
 
+// The manager needs to tell a slow probe from a ref Git could not resolve.
+// Neither failure supplies a negative observation or a child diagnostic.
+fn probe_output(
+    sent: Result<(), &'static str>,
+    output: Result<ProcessOutput, Stopped>,
+) -> Result<ProcessOutput, &'static str> {
+    match (sent, output) {
+        // Reaping a timed-out child can break the pipe while a script is
+        // still being written. Preserve the deadline in either direction.
+        (_, Err(Stopped::TimedOut(_))) => Err(TIMED_OUT),
+        (Err(why), _) => Err(why),
+        (_, Err(Stopped::Failed(_))) => Err(FAILED),
+        (Ok(()), Ok(output)) => Ok(output),
+    }
+}
+
 fn run(mut cmd: Command, script: Option<&[u8]>) -> Result<String, &'static str> {
     const LIMIT: u64 = 4096;
     runtime()?.block_on(async {
@@ -141,7 +161,7 @@ fn run(mut cmd: Command, script: Option<&[u8]>) -> Result<String, &'static str> 
                 let mut input = stdin.ok_or(FAILED)?;
                 tokio::time::timeout_at(deadline, input.write_all(bytes))
                     .await
-                    .map_err(|_| FAILED)?
+                    .map_err(|_| TIMED_OUT)?
                     .map_err(|_| FAILED)?;
             }
             Ok::<_, &'static str>(())
@@ -156,14 +176,71 @@ fn run(mut cmd: Command, script: Option<&[u8]>) -> Result<String, &'static str> 
                 Keep::Truncate(LIMIT + 1)
             )
         );
-        sent?;
-        let output = output.map_err(|_| FAILED)?;
-        if !output.status.success()
-            || output.stdout.len() as u64 > LIMIT
-            || output.stdout.contains('\u{fffd}')
-        {
+        let output = probe_output(sent, output)?;
+        if !output.status.success() {
+            return Err(if script.is_some() { FAILED } else { REF });
+        }
+        if output.stdout.len() as u64 > LIMIT || output.stdout.contains('\u{fffd}') {
             return Err(FAILED);
         }
         Ok(output.stdout)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::source;
+    use super::*;
+
+    // [missions.reads-only] Validate the observation without invoking Git.
+    #[test]
+    fn git_requires_a_project_ref_and_one_complete_commit_id() {
+        for name in ["--help", "HEAD:secret", "HEAD~1", "../other", "a b", ""] {
+            assert!(source(Kind::Git, name).check().is_err());
+        }
+        let mut src = source(Kind::Git, "HEAD");
+        src.test = Test::Eq;
+        for length in [40, 64] {
+            let sha = "a".repeat(length);
+            src.value = sha.clone();
+            assert!(src.check().is_ok());
+            assert_eq!(
+                git_reading(&src, &format!("{sha}\n")).unwrap().matched,
+                Some(true)
+            );
+            assert_eq!(
+                git_reading(&src, &"b".repeat(length)).unwrap().matched,
+                Some(false)
+            );
+            for invalid in [
+                sha[1..].into(),
+                format!("{sha}\n{sha}"),
+                format!(" {sha}"),
+                "g".repeat(length),
+            ] {
+                assert_eq!(git_reading(&src, &invalid).unwrap_err(), REF);
+            }
+        }
+    }
+
+    // [missions.recover] A timeout needs another reading, not a negative result.
+    #[test]
+    fn a_timed_out_probe_preserves_uncertainty_and_keeps_child_errors_private() {
+        for (sent, why, message) in [
+            (Ok(()), Stopped::TimedOut("private".into()), TIMED_OUT),
+            (Ok(()), Stopped::Failed("private".into()), FAILED),
+            (Err(FAILED), Stopped::TimedOut("private".into()), TIMED_OUT),
+            (Err(TIMED_OUT), Stopped::Failed("private".into()), TIMED_OUT),
+        ] {
+            let Err(problem) = probe_output(sent, Err(why)) else {
+                panic!("A failed probe returned output");
+            };
+            let sample = unknown(problem);
+            assert_eq!(sample.summary, message);
+            assert_eq!(sample.matched, None);
+            assert!(sample.stamp.is_empty());
+            assert_ne!(sample.summary, REF);
+            assert!(!sample.summary.contains("private"));
+        }
+    }
 }

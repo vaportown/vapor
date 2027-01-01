@@ -2472,6 +2472,14 @@ fn parse_codex_jsonl_with<T: PartialEq>(
 // Older clients can omit a status. When a result supplies one, a decision
 // inside it cannot override a failed, cancelled, or unfinished attempt.
 fn review_status(frame: &Value) -> Result<(), String> {
+    if !successful_frame(frame) {
+        return Err(reported_failure(frame).into());
+    }
+    Ok(())
+}
+
+/// Check the outer envelope before trusting a result inside it.
+pub(crate) fn successful_frame(frame: &Value) -> bool {
     let success = |value: &Value| {
         value.as_str().is_some_and(|s| {
             ["success", "ok", "done", "completed"]
@@ -2479,14 +2487,10 @@ fn review_status(frame: &Value) -> Result<(), String> {
                 .any(|expected| s.eq_ignore_ascii_case(expected))
         })
     };
-    if frame.get("is_error").is_some_and(|flag| flag != false)
-        || frame.get("error").is_some_and(|value| !value.is_null())
-        || frame.get("status").is_some_and(|value| !success(value))
-        || frame.get("subtype").is_some_and(|value| value != "success")
-    {
-        return Err(reported_failure(frame).into());
-    }
-    Ok(())
+    frame.get("is_error").is_none_or(|flag| flag == false)
+        && frame.get("error").is_none_or(Value::is_null)
+        && frame.get("status").is_none_or(success)
+        && frame.get("subtype").is_none_or(|value| value == "success")
 }
 
 fn reported_failure(frame: &Value) -> &'static str {

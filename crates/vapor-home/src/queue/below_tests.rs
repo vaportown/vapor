@@ -326,6 +326,7 @@ fn details() -> Details {
         chapters: home.chapters,
         earlier: 0,
         mission: None,
+        mission_needs_you: false,
         log: None,
         assignment: None,
         members: vec![],
@@ -792,6 +793,149 @@ fn a_chat_opens_its_mission_and_a_worker_opens_its_assignment() {
         assert!(pane.text().contains("Waiting on the first run"));
         pane.types(F6);
         assert_eq!(pane.stands(), (false, 3));
+    }
+}
+
+// [sessions.live] [missions.list] The chat previews new reports. A worker
+// keeps its own summary, with the same mission available one tab away.
+#[test]
+fn mission_summary_in_session_details_keeps_both_reports_and_the_next_step() {
+    use vapor_proto::home::Role;
+
+    let check = |client, role, cols| {
+        let mut pane = Pane::new(cols, 96, vec![]);
+        let mut data = details();
+        data.session.client = client;
+        data.session.family = None;
+        let mut missions = crate::sample::busy().missions;
+        let mut mission = missions.remove(2);
+        mission.summary.objectives = missions[0].summary.objectives.take();
+        data.session.mission = Some(mission.id.clone());
+        data.session.role = Some(role);
+        data.mission = Some(mission.clone());
+        pane.below.details(Some(data.clone()), pane.ms);
+        let preview = flat(&pane.text());
+        if role == Role::Chat {
+            assert!(preview.contains("w1"), "{preview}");
+            assert!(!preview.contains("Six issues need"), "{preview}");
+        } else {
+            assert!(preview.contains("Prepared"), "{preview}");
+            assert!(!preview.contains("w1"), "{preview}");
+        }
+        assert!(pane.types(F6).is_empty());
+        if role == Role::Worker {
+            assert!(pane.types(RIGHT).is_empty());
+        }
+        let text = flat(&pane.text());
+        let mut remaining = text.as_str();
+        for words in [
+            "scheduled",
+            "w1 result #4",
+            "Six answered today",
+            "w1 problem #3",
+            "See log entry 3.",
+            "Status without these reports",
+            "Six issues need",
+            "Next for screen",
+        ] {
+            remaining = remaining
+                .split_once(words)
+                .unwrap_or_else(|| panic!("{words} in {text}"))
+                .1;
+        }
+
+        mission.status = "Manager capacity warning".into();
+        mission.summary.status_first = true;
+        data.mission = Some(mission.clone());
+        pane.below.details(Some(data.clone()), pane.ms);
+        let warning = flat(&pane.text());
+        let (_, reports) = warning.split_once("Manager capacity warning").unwrap();
+        assert!(reports.contains("w1 result #4") && reports.contains("w1 problem #3"));
+        assert!(!warning.contains("Status without"));
+
+        mission.summary = Default::default();
+        mission.summary.incomplete = true;
+        data.mission = Some(mission);
+        pane.below.details(Some(data), pane.ms);
+        let after = flat(&pane.text());
+        assert!(after.contains("History incomplete"), "{after}");
+        assert!(!after.contains("w1 result") && !after.contains("Next for screen"));
+    };
+    for client in Client::ALL {
+        for role in [Role::Chat, Role::Worker] {
+            for cols in [22, 40, 80, 160] {
+                check(client, role, cols);
+            }
+        }
+    }
+}
+
+// [sessions.live] [missions.list] No new daemon response arrives just because
+// a minute passed. The closed chat can have room for exactly one update.
+#[test]
+fn mission_summary_ages_in_a_two_line_chat_without_new_input() {
+    for client in Client::ALL {
+        for rows in [14, 20, 23, 24] {
+            let mut pane = Pane::new(100, rows, vec![]);
+            let mut data = details();
+            let mut mission = crate::sample::busy().missions.remove(2);
+            mission.summary.latest.as_mut().unwrap().at = NOW;
+            data.session.client = client;
+            data.session.family = None;
+            data.session.mission = Some(mission.id.clone());
+            data.session.role = Some(vapor_proto::home::Role::Chat);
+            data.mission = Some(mission);
+            pane.below.details(Some(data), pane.ms);
+            assert_eq!(pane.stands(), (false, if rows < 24 { 2 } else { 3 }));
+            assert!(pane.text().contains("w1 now"), "{}", pane.text());
+            pane.below.tick(NOW + 120, pane.ms);
+            let after = pane.text();
+            assert!(
+                after.contains("w1 2m") && !after.contains("w1 now"),
+                "{after}"
+            );
+        }
+    }
+}
+
+// [sessions.live] [missions.stop] The pane sees only its own controls.
+// Withdrawing a worker's question does not resume the mission.
+#[test]
+fn mission_summary_tracks_a_question_in_another_pane_during_a_pause() {
+    use vapor_proto::home::{MissionState, Role};
+    for role in [Role::Chat, Role::Worker] {
+        let mut pane = Pane::new(100, 48, vec![]);
+        let mut data = details();
+        let mut mission = crate::sample::busy().missions.remove(2);
+        mission.state = MissionState::Paused;
+        mission.next_check = None;
+        data.session.role = Some(role);
+        data.session.mission = Some(mission.id.clone());
+        data.mission = Some(mission);
+        data.mission_needs_you = true;
+        if role == Role::Chat {
+            let mut small = Pane::new(100, 14, vec![]);
+            small.below.details(Some(data.clone()), small.ms);
+            assert!(
+                small.text().contains("paused, needs you"),
+                "{}",
+                small.text()
+            );
+        }
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(pane.text().contains("paused, needs you"), "{}", pane.text());
+        pane.types(F6);
+        if role == Role::Worker {
+            pane.types(RIGHT);
+        }
+        assert!(pane.text().contains("paused, needs you"), "{}", pane.text());
+        data.mission_needs_you = false;
+        pane.below.details(Some(data), pane.ms);
+        let after = pane.text();
+        assert!(
+            after.contains("paused") && !after.contains("paused, needs you"),
+            "{after}"
+        );
     }
 }
 
