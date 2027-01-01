@@ -209,23 +209,28 @@ jobs:
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
           sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
           echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
-      - name: Replay the pinned Swift agent client
-        if: matrix.part == 'programs'
-        run: bash scripts/test-agent-swift.sh
-      - name: Test and build Vapor.app
+      - name: Test Vapor.app with the Rust terminal
         if: matrix.part == 'rest'
         run: |
           terminal=$(python3 -I scripts/desktop-fixture.py)
           VAPOR_MAC_TEST_TERMINAL="$terminal" swift test --package-path macos/VaporApp
-          bash scripts/build-mac-app.sh --app-only "$RUNNER_TEMP/Vapor.app"
-          python3 scripts/test-mac-app-install.py "$RUNNER_TEMP/Vapor.app"
-          "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
         if: matrix.part == 'core'
       - run: bash scripts/ci.sh tests ${{ matrix.part }}
         if: ${{ !cancelled() }}
       - run: bash scripts/ci.sh long ${{ matrix.part }}
         if: ${{ !cancelled() }}
+      # The client replay and app-only build use their own Swift packages.
+      # Keep the terminal tests beside the voice and guide helpers on rest.
+      - name: Replay the pinned Swift agent client
+        if: ${{ !cancelled() && matrix.part == 'core' }}
+        run: bash scripts/test-agent-swift.sh
+      - name: Build Vapor.app and test its installation
+        if: ${{ !cancelled() && matrix.part == 'core' }}
+        run: |
+          bash scripts/build-mac-app.sh --app-only "$RUNNER_TEMP/Vapor.app"
+          python3 scripts/test-mac-app-install.py "$RUNNER_TEMP/Vapor.app"
+          "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
       - name: Test the app protocol with disposable logins
         if: ${{ !cancelled() && matrix.part == 'programs' }}
         run: python3 scripts/test-agent.py
