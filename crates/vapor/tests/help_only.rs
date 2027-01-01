@@ -619,6 +619,15 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     assert!(help.said().contains(install));
     assert!(help.said().contains("vapor grid check [NAME]"));
     let output = help.said();
+    for name in [
+        "plan", "batch", "history", "matrix", "shard", "verify", "actions",
+    ] {
+        assert!(grid.subcommands.contains(&name), "grid {name}");
+        assert!(
+            output.contains(&format!("vapor grid {name} ")),
+            "grid {name}"
+        );
+    }
     let (_, server) = output.split_once("vapor grid setup HOST").unwrap();
     let (approval, client) = server.split_once("Back on this computer").unwrap();
     assert!(approval.contains("On the server"));
@@ -640,6 +649,10 @@ async fn grid_forwards_the_command_without_opening_vapor() {
     assert_eq!(remote.said(), "<check><--remote><web>");
     assert_eq!(remote.exit(), Some(75));
     assert!(remote.touched_nothing());
+    let shard = run(dir.path(), "grid shard 3 2 -- test-driver --help".into()).await;
+    assert_eq!(shard.said(), "<shard><3><2><--><test-driver><--help>");
+    assert_eq!(shard.exit(), Some(75));
+    assert!(shard.touched_nothing());
     let ran = run(dir.path(), "grid run -- echo * --help".into()).await;
     assert_eq!(ran.said(), "<run><--><echo><*><--help>");
     assert_eq!(ran.exit(), Some(75));
