@@ -41,9 +41,23 @@ impl Reader {
         self.place.at
     }
 
+    /// The latest evidence of each helper here. Its own file may have newer evidence.
+    pub fn agents(&self) -> impl Iterator<Item = super::Agent> + '_ {
+        self.place.agents.latest.iter().copied()
+    }
+
+    /// Codex writes a rollout in `sessions/<year>/<month>/<day>` for each login.
+    pub fn codex_sessions<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if self.writer == Writer::Codex {
+            path.ancestors().nth(4)
+        } else {
+            None
+        }
+    }
+
     /// Reads on, for about `limit` bytes. Says what models answered, and whether more is left.
     pub fn read(&mut self, path: &Path, limit: u64) -> io::Result<(Vec<Answer>, bool)> {
-        let mut file = File::open(path)?;
+        let mut file = open_record(path)?;
         let (mut answers, more) = self.place.read(&mut file, self.writer, &self.own, limit)?;
         // Only an older Claude Code leaves out the calls that shorten a conversation.
         let shortened = |a: &Answer| a.tokens.is_none() && a.model.is_empty();
@@ -56,6 +70,23 @@ impl Reader {
         }
         Ok((answers, more))
     }
+}
+
+/// A pipe can replace a transcript after discovery. Open without waiting for
+/// a writer, then check the file we actually opened.
+fn open_record(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// The file with the calls that shorten a conversation of Claude Code.
@@ -71,14 +102,17 @@ struct Folder {
     folders: Vec<PathBuf>,
 }
 
+/// The new files for each conversation in one Codex login.
+type Rollouts = HashMap<String, Vec<(PathBuf, String)>>;
+
 /// Finds the files of the agents that conversations started. It remembers every folder, so one
 /// in which nothing changed costs one look.
 #[derive(Debug, Default)]
 pub struct Helpers {
     folders: HashMap<PathBuf, Folder>,
     known: HashSet<PathBuf>,
-    /// What Codex wrote, by the conversation that it is for, until somebody asks for that one.
-    rollouts: HashMap<String, Vec<(PathBuf, String)>>,
+    /// A login switch can leave the same conversation ID in two sessions folders.
+    rollouts: HashMap<PathBuf, Rollouts>,
 }
 
 impl Helpers {
@@ -120,7 +154,8 @@ impl Helpers {
                     continue;
                 }
                 if let Some((of, own)) = head(&path) {
-                    let its = self.rollouts.entry(of).or_default();
+                    let login = self.rollouts.entry(sessions.to_owned()).or_default();
+                    let its = login.entry(of).or_default();
                     its.push((path.clone(), own));
                     self.known.insert(path);
                 } else {
@@ -147,7 +182,11 @@ impl Helpers {
                 its.collect()
             }
             Writer::Codex => {
-                let its = self.rollouts.remove(&reader.own).unwrap_or_default();
+                let its = reader
+                    .codex_sessions(path)
+                    .and_then(|sessions| self.rollouts.get_mut(sessions))
+                    .and_then(|login| login.remove(&reader.own))
+                    .unwrap_or_default();
                 let its = its.into_iter();
                 its.map(|(path, own)| (path, Reader::new(Writer::Codex, &own)))
                     .collect()
@@ -176,12 +215,17 @@ struct Meta<'a> {
     thread_source: Option<serde_json::Value>,
 }
 
+pub(super) fn first_line(file: impl Read) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut file = BufReader::with_capacity(1 << 16, file.take(HEAD));
+    file.read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
 /// The conversation that a rollout is for, and its own ID. They are the same unless it is a
 /// helper, or a side chat, which only says where it was opened.
 fn head(path: &Path) -> Option<(String, String)> {
-    let (mut line, file) = (Vec::new(), File::open(path).ok()?);
-    let mut file = BufReader::with_capacity(1 << 16, file.take(HEAD));
-    file.read_until(b'\n', &mut line).ok()?;
+    let line = first_line(open_record(path).ok()?).ok()?;
     let Head { payload: meta } = serde_json::from_slice(&line).ok()?;
     let side = meta
         .thread_source

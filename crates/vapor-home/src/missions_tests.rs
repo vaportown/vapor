@@ -241,30 +241,103 @@ fn asks(did: Did) -> (String, MissionAct) {
     }
 }
 
+// [missions.list] [missions.fuel] [screen.tap] [screen.widths]
+#[test]
+fn mission_cards_use_two_title_and_two_summary_lines_before_clipping() {
+    let mut home = home();
+    let m = &mut home.missions[3];
+    m.title = "Review the release notes for the new upload worker".into();
+    m.status = "Two new cases pass. The nightly test needs one more run.".into();
+    m.next_check = None;
+    let m = &home.missions[3];
+    for width in [40, 60, 80] {
+        let pane = Cx {
+            rows: 4,
+            tiles: true,
+            ..cx(width)
+        };
+        let rows = Missions::default().tile("ship", &home, &pane);
+        let shown = text(&rows);
+        let words = rows
+            .iter()
+            .map(|line| Line::new("", line.left.clone()).text())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            words.contains(&m.title) && words.contains(&m.status),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("vapor") && shown.contains("working"),
+            "{shown}"
+        );
+        assert!(!shown.contains("118") && !shown.contains('%'), "{shown}");
+        if width == 40 {
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[1].join, Join::Space);
+            assert_eq!(rows[3].join, Join::Space);
+            assert!(rows[1].text().contains("vapor"));
+        }
+        for row in rows {
+            assert_eq!(row.tap.as_ref().unwrap().0, "mission ship");
+            let cells = row
+                .left
+                .iter()
+                .chain(&row.right)
+                .map(Piece::width)
+                .sum::<usize>();
+            let gap = 2 * usize::from(!row.left.is_empty() && !row.right.is_empty());
+            assert!(
+                usize::from(row.indent) + cells + gap <= width.into(),
+                "{shown}"
+            );
+        }
+    }
+}
+
 // [missions.list]
 #[test]
-fn a_row_says_where_it_works_what_it_used_and_what_it_does() {
+fn the_client_mark_describes_all_open_workers_or_the_chat_when_alone() {
+    let mut home = home();
+    let pane = Cx {
+        tiles: true,
+        pictures: true,
+        rows: 4,
+        ..cx(60)
+    };
+    let show = |home: &Home| text(&Missions::default().tile("ship", home, &pane));
+    assert!(show(&home).contains("(Codex)"));
+    home.missions[3].workers.push("other".into());
+    let mut other = session("other", "Check spelling", 2, Role::Worker);
+    other.client = Client::Claude;
+    home.sessions.push(other);
+    let words = show(&home);
+    assert!(
+        !words.contains("(Codex)") && !words.contains("(Claude)"),
+        "{words}"
+    );
+    home.sessions.last_mut().unwrap().state = SessionState::Closed;
+    assert!(show(&home).contains("(Codex)"));
+    home.missions[3].workers.clear();
+    home.sessions[1].client = Client::Claude;
+    assert!(show(&home).contains("(Claude)"));
+    home.missions[3].chat = None;
+    assert!(!show(&home).contains("(Claude)"));
+}
+
+// [missions.list]
+#[test]
+fn a_row_says_where_it_works_and_what_it_does() {
     let home = home();
     let one = |width| text(&Missions::default().lines(&home, &tall(width, 3)));
-    assert_eq!(
-        one(76),
-        " ● Ship 0.8  vap  [100%] 118 fuel    working
- ○ Docs      hlp  [38%]  46 fuel    Thu 10a
+    for width in [76, 48, 27] {
+        assert_eq!(
+            one(width),
+            " ● Ship 0.8  vap    working
+ ○ Docs      hlp    Thu 10a
  ○ Another   vap     paused"
-    );
-    assert_eq!(
-        one(48),
-        " ● Ship 0.8  vap  [100%] 118f    working
- ○ Docs      hlp  [38%]  46f    Thu 10a
- ○ Another   vap     paused"
-    );
-    // A phone keeps the number, and then only the title and the state.
-    assert_eq!(
-        one(27),
-        " ● Ship 0.8  118f    working
- ○ Docs       46f    Thu 10a
- ○ Another     paused"
-    );
+        );
+    }
     assert_eq!(
         one(22),
         " ● Ship 0.8    working
@@ -279,43 +352,29 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     let mut home = home();
     let shown = |home: &Home, cx: &Cx| text(&Missions::default().lines(home, cx));
     // Until the manager has said something, the brief begins there.
-    let two = " ● Ship 0.8  working
-   vap [100%] 118f · The parser is merged. One…
- ○ Docs  Thu 10a
-   hlp [38%]  46f · Ship the new version.
- ○ Another  paused
-   vap · Ship the new version.";
-    assert_eq!(shown(&home, &tall(48, 6)), two);
-    assert_eq!(shown(&home, &tall(48, 30)), two);
-    // One row is missing, and so all of them have one.
-    assert_eq!(shown(&home, &tall(48, 5)).lines().count(), 3);
-    assert_eq!(
-        shown(&home, &tall(76, 6)),
-        " ● Ship 0.8  working
-   vap [100%] 118 fuel · The parser is merged. One worker is fixing tw…
- ○ Docs  Thu 10a
-   hlp [38%]  46 fuel · Ship the new version.
- ○ Another  paused
-   vap · Ship the new version."
+    let two = shown(&home, &tall(48, 6));
+    assert_eq!(two.lines().count(), 6);
+    assert!(
+        two.starts_with(" ● Ship 0.8  working\n   vap · The parser is merged. One worker is"),
+        "{two}"
     );
-    // On a phone the words have the cells of the bar.
+    assert!(
+        two.contains(" ○ Docs  Thu 10a\n   hlp · Ship the new version."),
+        "{two}"
+    );
+    assert_eq!(shown(&home, &tall(48, 30)), two);
+    assert_eq!(shown(&home, &tall(48, 5)).lines().count(), 3);
+    let wide = shown(&home, &tall(76, 6));
+    assert!(wide.contains(&home.missions[3].status), "{wide}");
+    // On a phone the details control remains available beside the summary.
     let phone = shown(&home, &tall(33, 6));
     assert!(
-        phone.contains("\n   vap 118f · The parser…  More ▾\n"),
+        phone.contains("vap · The parser") && phone.matches("More ▾").count() == 3,
         "{phone}"
     );
-    assert!(
-        phone.contains("\n   hlp  46f · Ship the ne…  More ▾\n"),
-        "{phone}"
-    );
-
-    // The number of a paused one stays below the others. Alone, a number has no bar.
+    // A reading on a paused mission does not move its text.
     home.missions[1].fuel = fuel(9, 9);
-    let paused = shown(&home, &tall(48, 6));
-    assert!(paused.contains("\n   vap            9f · Ship"), "{paused}");
-    home.missions[2].state = MissionState::Paused;
-    let alone = shown(&home, &tall(48, 6));
-    assert!(alone.contains("\n   vap 118f · The parser"), "{alone}");
+    assert_eq!(shown(&home, &tall(48, 6)), two);
     // An earlier daemon knows no code and no number.
     for mission in &mut home.missions {
         (mission.code, mission.fuel) = (String::new(), None);
@@ -384,7 +443,7 @@ fn the_details_leave_the_other_rows_as_they_are() {
 }
 
 #[test]
-fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
+fn the_details_expand_the_summary_under_the_project() {
     let mut home = home();
     let cx = tall(48, 6);
     let mut part = entered(&home, &cx);
@@ -392,7 +451,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     press_in(&mut part, &home, &cx, &[Code::Right]);
     let shown = text(&part.lines(&home, &cx));
     let start = ">● Ship 0.8  working
-   vap [100%] 118f
+   vap
    The parser is merged. One worker is fixing two
    screen tests.
    Ship the new version.
@@ -498,61 +557,80 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
 
 // [missions.list] [missions.fuel]
 #[test]
-fn the_bars_compare_the_active_missions() {
+fn fuel_amounts_stay_in_details_for_every_list_size() {
     let mut home = home();
-    let bars = |home: &Home| {
-        let lines = Missions::default().lines(home, &tall(76, 3));
-        let bar = |line: &Line| {
-            line.left.iter().find_map(|piece| match piece {
-                Piece::Bar { left, .. } => Some(*left),
-                _ => None,
-            })
-        };
-        lines.iter().map(bar).collect::<Vec<_>>()
-    };
-    assert_eq!(bars(&home), [Some(100), Some(38), None]);
-    // A little is never nothing, and what is less than the most is never full.
-    home.missions[2].fuel = fuel(1, 1);
-    home.missions[3].fuel = fuel(400_000, 400_000);
-    assert_eq!(bars(&home), [Some(100), Some(1), None]);
-    home.missions[2].fuel = fuel(399_999, 399_999);
-    assert_eq!(bars(&home), [Some(100), Some(99), None]);
-    // Nothing used is a number, too.
-    home.missions[2].fuel = fuel(0, 9);
-    assert_eq!(bars(&home), [Some(100), Some(0), None]);
-    assert!(draw(&Missions::default(), &home, 48).contains(" 0f "));
-    // Nobody knows what this one used, so it has no word and no bar. One bar alone would say
-    // nothing.
-    home.missions[2].fuel = Some(MissionFuel {
+    let part = Missions::default();
+    let partial = Some(MissionFuel {
         gap: Some(Gap::Week),
         ..MissionFuel::default()
     });
-    assert_eq!(bars(&home), [None, None, None]);
-    let shown = draw(&Missions::default(), &home, 76);
-    assert!(shown.contains("vap 400k fuel"), "{shown}");
-    assert_eq!(shown.matches("fuel").count(), 1, "{shown}");
-    // A paused one says what it used, and it is compared with nothing.
-    home.missions[2].fuel = fuel(200_000, 200_000);
-    home.missions[1].fuel = fuel(900_000, 900_000);
-    assert_eq!(bars(&home), [Some(100), Some(50), None]);
-    assert!(draw(&Missions::default(), &home, 76).contains("900k fuel"));
+    for reading in [None, partial, fuel(0, 9), fuel(400_000, 700_000)] {
+        home.missions[1].fuel = reading;
+        for width in [34, 40, 60, 80, 108] {
+            for rows in [3, 6, 12] {
+                let pane = tall(width, rows);
+                let lines = part.lines(&home, &pane);
+                let words = text(&lines);
+                assert!(
+                    words.contains("working") && words.contains("paused"),
+                    "{words}"
+                );
+                assert!(
+                    !words.contains("fuel") && !words.contains("118") && !words.contains("400k"),
+                    "{words}"
+                );
+                assert!(
+                    lines
+                        .iter()
+                        .flat_map(|l| l.left.iter().chain(&l.right))
+                        .all(|piece| !matches!(piece, Piece::Bar { .. }))
+                );
+            }
+        }
+    }
+    let shown = text(&facts(&home.missions[3], &home.fuel, 80, &cx(80)));
+    assert!(
+        shown.contains("118 fuel") && shown.contains("12,690 in all"),
+        "{shown}"
+    );
+}
+
+// [missions.fuel] [screen.widths]
+#[test]
+fn mission_details_show_the_last_seven_days_and_their_events() {
+    use vapor_proto::home::{FuelEvent, FuelHistory};
+    use vapor_proto::work::Subject;
+    let mut home = home();
+    let part = Missions::default();
+    let mission = &home.missions[3];
+    let start = NOW - 6 * 86_400 - 18 * 3600;
+    home.fuel.push(FuelHistory {
+        subject: Subject::Mission(mission.id.clone()),
+        start,
+        step: 86_400,
+        microfuel: vec![0, 2_000_000, 0, 50_000_000, 60_000_000, 0, 6_000_000],
+        partial: false,
+        events: vec![(start + 1, FuelEvent::Switched), (NOW, FuelEvent::NeedsYou)],
+    });
+    for width in [34, 40, 60, 80, 108] {
+        let shown = text(&part.details(mission, &home, &cx(width)));
+        for word in ["118 fuel", "Wed", "Tue", "Switched", "Needs you", "█"] {
+            assert!(shown.contains(word), "{width}: {word}\n{shown}");
+        }
+    }
 }
 
 #[test]
-fn a_number_takes_four_cells_in_a_row_and_all_of_them_below() {
-    let few_and_exact = [
-        (0, "0", "0"),
-        (999, "999", "999"),
-        (1_000, "1.0k", "1,000"),
-        (1_299, "1.2k", "1,299"),
-        (12_690, "12k", "12,690"),
-        (999_999, "999k", "999,999"),
-        (1_250_000, "1.2M", "1,250,000"),
-        (999_999_999, "999M", "999,999,999"),
-    ];
-    for (n, short, whole) in few_and_exact {
-        assert_eq!((few(n).as_str(), exact(n).as_str()), (short, whole));
-        assert!(few(n).len() <= 4);
+fn fuel_in_details_has_all_its_digits() {
+    for (n, whole) in [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1,000"),
+        (12_690, "12,690"),
+        (1_250_000, "1,250,000"),
+        (999_999_999, "999,999,999"),
+    ] {
+        assert_eq!(exact(n), whole);
     }
 }
 
@@ -574,11 +652,11 @@ fn a_limit_shows_from_eighty_percent_on() {
         assert!(words.ends_with(" working") && warm == 0, "{words}");
     }
     let (words, warm) = row(800, 76);
-    assert!(words.ends_with(" 80% of its limit") && warm == 2, "{words}");
+    assert!(words.ends_with(" 80% of its limit") && warm == 1, "{words}");
     assert!(row(1_000, 76).0.ends_with(" 100% of its limit"));
-    assert!(row(925, 48).0.ends_with(" 92% limit"));
-    assert!(row(925, 34).0.ends_with(" 92% limit"));
-    assert!(row(123_456, 34).0.ends_with(" 999% limit"));
+    assert!(row(925, 48).0.ends_with(" 92% of its limit"));
+    assert!(row(925, 30).0.ends_with(" 92% limit"));
+    assert!(row(123_456, 30).0.ends_with(" 999% limit"));
     // What waits, needs the person, or is paused says that first.
     let until = Some(NOW + 40 * 3_600);
     for (state, says) in [
@@ -725,7 +803,7 @@ fn a_manual_pause_keeps_a_request_and_offers_resume() {
             assert_eq!(sign(&home.missions[0], &home), queue::sign(&home.needs[0]));
         }
         assert!(Action::of(&home.missions[0]).contains(&Action::Set(action)));
-        assert_eq!(any_active(&home), next.is_some());
+        assert_eq!(active(&home.missions[0]), next.is_some());
     }
     home.missions[0].state = MissionState::Paused;
     home.missions[0].next_check = None;
@@ -767,11 +845,11 @@ fn a_mission_that_waits_for_usage_says_until_when() {
     };
     let at = Some(NOW + 44 * 60);
     assert_eq!(shown(at, 76), "waits until 6:44p");
-    assert_eq!(shown(at, 54), "until 6:44p");
-    assert_eq!(shown(at, 48), "6:44p");
+    assert_eq!(shown(at, 30), "until 6:44p");
+    assert_eq!(shown(at, 25), "6:44p");
     // The time has come, and the daemon hasn't said yet what happened.
     assert_eq!(shown(Some(NOW), 76), "waits for usage");
-    assert_eq!(shown(None, 48), "waits");
+    assert_eq!(shown(None, 28), "waits");
 }
 
 /// What the sign and the words of the row say never changes its height or the others.
@@ -1019,7 +1097,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     press(&mut part, &home, &[Code::Right]);
     assert_eq!(
         text(&part.lines(&home, &cx)),
-        ">● Ship 0.8  vap  [100%] 118 fuel    working
+        ">● Ship 0.8  vap    working
    The parser is merged. One worker is fixing two screen tests.
    Ship the new version.
    More.
@@ -1030,7 +1108,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
    4m   Manager   Started w1 for the screen tests.
    2h   Worker 0  The build failed.
     Open chat    Pause    Check now    Archive
- ○ Docs      hlp  [38%]  46 fuel    Thu 10a
+ ○ Docs      hlp    Thu 10a
  ○ Another   vap     paused"
     );
     // Left goes back to exactly what was there.
@@ -1091,11 +1169,11 @@ fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     let foot = |part: &Missions, width| foot(part, &home, width);
     assert_eq!(
         foot(&part, 120),
-        "Ship 0.8 · /src/vapor · next check in 20m · any model · 118 fuel in 7 days, 12,690 in all  ↵ details"
+        "Ship 0.8 · /src/vapor · next check in 20m  ↵ details"
     );
     assert_eq!(
         foot(&part, 80),
-        "Ship 0.8 · /src/vapor · next check in 20m · 118 fuel in 7 days  ↵ details"
+        "Ship 0.8 · /src/vapor · next check in 20m  ↵ details"
     );
     assert_eq!(
         foot(&part, 60),
@@ -1105,7 +1183,7 @@ fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     press(&mut part, &home, &[Code::Down]);
     assert_eq!(
         foot(&part, 120),
-        "Docs · /src/help · every 3 days · Opus, Sol · 46 fuel in 7 days, 46 in all  ↵ details"
+        "Docs · /src/help · every 3 days  ↵ details"
     );
     // It says what Enter does to the highlighted action.
     press(&mut part, &home, &[Code::Right, Code::Right, Code::Right]);
@@ -1876,11 +1954,7 @@ fn a_report_shows_ownership_and_verification_while_open() {
         home.missions.push(report);
         let cx = tall(width, 30);
         let mut part = entered(&home, &cx);
-        assert!(
-            update(&home.missions[0], &home, &cx)
-                .text()
-                .contains("1 unassigned")
-        );
+        assert!(text(&part.tile("audit", &home, &cx)).contains("1 unassigned"));
         press_in(&mut part, &home, &cx, &[Code::Right]);
         assert!(
             draw(&part, &home, width).contains("1 unassigned"),
@@ -1899,7 +1973,7 @@ fn a_report_shows_ownership_and_verification_while_open() {
         home.missions
             .push(mission("m-fix", "Fix the upload", MissionState::Archived));
         part.changed(&home, &cx);
-        let latest = update(&home.missions[0], &home, &cx).text();
+        let latest = text(&part.tile("audit", &home, &cx));
         assert!(latest.contains("1 verified") && !latest.contains("unassigned"));
         let shown = draw(&part, &home, width);
         assert!(
@@ -2077,10 +2151,10 @@ fn mission_tiles_keep_their_names_and_metadata_when_the_grid_scrolls() {
                     .right
                     .contains(&Piece::new(tiles::project_color("vapor"), "vapor"))
             );
-            assert!(details.contains("[100%]"), "{details}");
+            assert!(!details.contains("[100%]"), "{details}");
         }
         assert!(
-            details.contains("The parser") && details.contains("118f"),
+            details.contains("The parser") && !details.contains("118f"),
             "{details}"
         );
         for row in rows {
@@ -2157,10 +2231,12 @@ fn only_the_open_mission_has_actions_and_a_keyboard_target_in_the_preview() {
     let mut part = entered(&home, &pane);
     let preview = |part: &Missions| part.preview("ship", &home, &pane);
     assert!(!text(&preview(&part)).contains("Open chat"));
-    let tap = part.tile("ship", &home, &pane)[1].tap.clone().unwrap();
+    let card = part.tile("ship", &home, &pane);
+    assert_eq!(card.len(), 3);
+    let tap = card[1].tap.clone().unwrap();
     assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
     assert_eq!(part.inspected(), Some("ship"));
-    assert_eq!(part.tile("ship", &home, &pane).len(), 2);
+    assert_eq!(part.tile("ship", &home, &pane), card);
     let phone = Cx { width: 24, ..pane };
     let log = text(&part.preview("ship", &home, &phone));
     assert!(log.contains("Manager\n   Started w1 for the"), "{log}");

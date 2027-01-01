@@ -43,7 +43,7 @@ async fn new_mission(state: &DaemonState, key: &str) -> String {
 async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     use crate::home::pane::project;
     use vapor_proto::{
-        home::{Chapter, WorkStatus},
+        home::{Chapter, FuelHistory, WorkStatus},
         work::{self, Subject},
     };
 
@@ -67,6 +67,14 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     .into_iter()
     .enumerate()
     {
+        home.fuel.push(FuelHistory {
+            subject: subject.clone(),
+            start: 1,
+            step: 60,
+            microfuel: vec![n as u64],
+            partial: false,
+            events: vec![],
+        });
         home.work.push(work::Card {
             id: n as u64,
             owner: subject,
@@ -85,10 +93,14 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
         });
     }
     let compact = project(&home, &worker, false).unwrap();
+    assert!(compact.fuel.is_empty());
     assert_eq!(compact.chapters.len(), 1);
     assert_eq!(compact.chapters[0].number, 3);
     assert_eq!(compact.earlier, 1);
     let full = project(&home, &worker, true).unwrap();
+    assert_eq!(full.fuel.len(), 2);
+    assert_eq!(full.fuel[0].subject, Subject::Session(worker.clone()));
+    assert_eq!(full.fuel[1].subject, Subject::Mission(id.clone()));
     assert_eq!(full.chapters.len(), 2);
     assert_eq!(full.earlier, 0);
     assert_eq!(full.mission.unwrap().id, id);
@@ -105,6 +117,8 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     let detached = project(&home, &worker, true).unwrap();
     assert!(detached.mission.is_none() && detached.members.is_empty());
     assert_eq!(detached.work.len(), 1);
+    assert_eq!(detached.fuel.len(), 1);
+    assert_eq!(detached.fuel[0].subject, Subject::Session(worker));
     assert_eq!(detached.chapters.len(), 2);
 }
 

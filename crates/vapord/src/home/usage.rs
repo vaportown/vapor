@@ -4,12 +4,14 @@
 //! What is left on each login, the forecast, and login maintenance.
 
 mod acts;
+pub(super) mod agents;
 mod files;
 pub(crate) mod items;
 pub(crate) mod plans;
 mod rows;
 
 pub(crate) use acts::{act, add};
+pub(crate) use agents::manager_agent;
 
 use super::{No, Reply};
 use crate::state::DaemonState;
@@ -24,7 +26,7 @@ use vapor_core::ranking::{
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
     Change, Changed, Choices, Curve, Family, HomeReply, ModelRow, Outlook, Refusal, Room, Secs,
-    Usage, Uses,
+    Session, Usage, Uses,
 };
 use vapor_proto::missions::Status;
 use vapor_proto::settings::Setting;
@@ -65,6 +67,7 @@ pub(crate) struct Notes {
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
+    agents: Mutex<agents::Activity>,
 }
 
 /// The free resets that a login can use.
@@ -214,8 +217,9 @@ pub(super) fn screen(
     state: &DaemonState,
     now: Secs,
     logins: Option<Vec<AccountRecord>>,
+    sessions: &[Session],
 ) -> (Usage, Vec<ModelRow>, Choices) {
-    let (usage, rows) = display(state, now, logins);
+    let (mut usage, rows) = display(state, now, logins);
     let (models, mut choices) = super::models::board(state, now, &rows);
     if choices.connections_invalid || choices.connection_policy.connections_only {
         choices.instead = None;
@@ -224,6 +228,7 @@ pub(super) fn screen(
         hidden.rates = usage.rates;
         return (hidden, Vec::new(), choices);
     }
+    agents::show(state, now, sessions, &mut usage.logins);
     (usage, models, choices)
 }
 
@@ -264,6 +269,7 @@ fn display(
         let switches = crate::settings::is_on(state, Setting::SwitchLogins);
         Facts {
             plans: notes.plans.snapshot(now),
+            agents: lock(&notes.agents).history(now),
             trouble: state.login_trouble(&rows),
             rows,
             cooldowns,
@@ -1277,7 +1283,7 @@ mod tests {
         let mut row = login("codex:a", 5_000, 3_600);
         state.upsert_account(row.clone()).await.unwrap();
         // A busy first read has no previous rows to show, even with a saved login.
-        let (unread, ..) = screen(&state, now, None);
+        let (unread, ..) = screen(&state, now, None, &[]);
         assert_eq!(unread.outlook, Outlook::NotRead);
         assert!(unread.logins.is_empty());
 
@@ -1285,18 +1291,18 @@ mod tests {
         // A sign-out arrives between reading the logins and drawing the screen.
         row.readiness = AccountReadiness::SignedOut;
         state.upsert_account(row).await.unwrap();
-        let first = screen(&state, now, ready);
+        let first = screen(&state, now, ready, &[]);
         assert_eq!(first.1[0].models[0].room, Room::Ready);
         // A busy store has no new reading. A start must use fresh data anyway.
-        assert_eq!(screen(&state, now, None), first);
+        assert_eq!(screen(&state, now, None, &[]), first);
         assert!(crate::home::models::launch(&state, Family::Astra, None).is_err());
-        let next = screen(&state, now, state.logins_now(now));
+        let next = screen(&state, now, state.logins_now(now), &[]);
         assert_eq!(
             next.0.logins[0].state,
             vapor_proto::home::LoginState::SignedOut
         );
         assert_eq!(next.1[0].models[0].room, Room::NoLogin);
-        let empty = screen(&state, now, Some(Vec::new()));
+        let empty = screen(&state, now, Some(Vec::new()), &[]);
         assert!(empty.0.logins.is_empty() && empty.1.is_empty());
     }
 

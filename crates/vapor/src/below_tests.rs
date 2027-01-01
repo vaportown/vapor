@@ -694,6 +694,8 @@ pub(crate) fn details() -> Details {
     Details {
         session: vapor_home::sample::busy().sessions.remove(0),
         login_code: String::new(),
+        agents: None,
+        fuel: vec![],
         limits: vec![],
         live: vec![],
         chapters: vec![],

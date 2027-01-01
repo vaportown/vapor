@@ -251,6 +251,49 @@ async fn the_reader_follows_its_rex_pane_and_setting_without_touching_questions(
     assert!(one.read(None, None).await.needs.is_empty());
 }
 
+// [sessions.live] A chart follows the open reader without creating a
+// Home screen, holding the editor or keeping a cursor after cancellation.
+#[tokio::test(start_paused = true)]
+async fn a_pane_only_requests_a_chart_while_reading_its_details() {
+    let dir = crate::TempDir::new("pane-fuel");
+    let state = state().with_home_dir(dir.to_path_buf());
+    let one = Session::on(&state, "s1", "codex:work", Some("pane")).await;
+    let read = async |expanded, have| {
+        let request = vapor_proto::below::PaneRead {
+            format: wire::FORMAT,
+            session_id: one.name.into(),
+            instance: INSTANCE.into(),
+            expanded,
+            have,
+            log_through: None,
+        };
+        let body = one.send(DETAILS, &request).await.unwrap();
+        serde_json::from_slice::<Pane>(&body).unwrap()
+    };
+    let charts = || {
+        let mut ids = Vec::new();
+        state.used().add_panes(&mut ids);
+        ids
+    };
+    for expanded in [false, true, false] {
+        let pane = read(expanded, None).await;
+        assert!(pane.details.is_some());
+        let mut held = Box::pin(read(expanded, Some(pane.version)));
+        assert!(waits(&mut held).await);
+        assert_eq!(
+            charts(),
+            if expanded {
+                vec![one.id.clone()]
+            } else {
+                vec![]
+            }
+        );
+        assert!(!state.home_signal().looks.working_in(&one.id));
+        drop(held);
+        assert!(charts().is_empty());
+    }
+}
+
 // [queue.person-answers] An agent could answer itself.
 #[cfg(unix)]
 #[tokio::test]

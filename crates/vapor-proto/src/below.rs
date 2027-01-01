@@ -11,7 +11,9 @@
 //! answers 426, and the question stays on the screen alone until the wrapper is replaced. An
 //! earlier daemon answers 404.
 
-use crate::home::{Chapter, Client, HomeRequest, Live, Mission, Need, Secs, Session, SessionState};
+use crate::home::{
+    Chapter, Client, FuelHistory, HomeRequest, Live, Mission, Need, Secs, Session, SessionState,
+};
 use crate::work;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +56,12 @@ pub struct Details {
     pub session: Session,
     /// The short label from Usage. The login's address and ID stay on Home.
     pub login_code: String,
+    /// Activity on this login, when the daemon can count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
+    /// The open session and its current mission, only while expanded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fuel: Vec<FuelHistory>,
     pub limits: Vec<Limit>,
     pub live: Vec<Live>,
     /// Newest first. The expanded reader gets all the chapters.

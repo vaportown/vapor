@@ -109,6 +109,12 @@ pub(crate) fn agy_news(step: &Value) -> Option<&str> {
         .map(|beside| beside.id)
 }
 
+/// Only a finished creation step starts an agent. A running tool is a command.
+pub(crate) fn agy_agent(step: &Value) -> Option<(&str, bool)> {
+    let work = Beside::of(step)?;
+    (!work.starts || step["status"] == "DONE").then_some((work.id, work.starts))
+}
+
 /// The step as the full file has it, if this one is a shortened copy.
 fn agy_whole(step: &Value, full: &str) -> Option<Value> {
     let short = agy_written(step)?;

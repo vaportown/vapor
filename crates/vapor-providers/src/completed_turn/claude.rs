@@ -591,6 +591,7 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::completed_turn::tests::read_when_ready;
     use crate::completed_turn::{poll_completed_turn, read_completed_turn, read_turn_tail};
     use crate::interrupted::FailureKind;
     use proptest::prelude::*;
@@ -742,14 +743,14 @@ pub(super) mod tests {
         ] {
             end(last);
             assert!(read_completed_turn(ProviderKind::Claude, &path).is_none());
-            let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+            let tail = read_when_ready(|| read_turn_tail(ProviderKind::Claude, &path));
             let failure = claude_turn_failure(tail.for_automation().unwrap()).unwrap();
             assert_eq!(failure.kind, kind);
         }
         end(answer("The parser is ready."));
         for turn in [
             read_completed_turn(ProviderKind::Claude, &path),
-            poll_completed_turn(ProviderKind::Claude, &path).unwrap(),
+            read_when_ready(|| poll_completed_turn(ProviderKind::Claude, &path)),
         ] {
             let turn = turn.unwrap();
             assert_eq!(turn.user_prompt.as_deref(), Some("Build the parser."));
@@ -758,7 +759,7 @@ pub(super) mod tests {
             assert_eq!(prior, ["Old question.", "Old answer."]);
         }
         // None of the 8 MB stays in memory.
-        let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+        let tail = read_when_ready(|| read_turn_tail(ProviderKind::Claude, &path));
         assert!(tail.records().len() < 4096, "{}", tail.records());
     }
 
@@ -771,9 +772,8 @@ pub(super) mod tests {
         rows.insert(9, queue("enqueue", NOTICE));
         let end = |last: &[Value]| {
             std::fs::write(&path, text(&[&rows[..], last].concat())).unwrap();
-            // This look waits for the long read, and the next one has its result.
-            let _ = read_completed_turn(ProviderKind::Claude, &path);
-            let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+            // Start cold so a long file takes the background path even in isolation.
+            let tail = read_when_ready(|| read_turn_tail(ProviderKind::Claude, &path));
             let waiting = tail.waiting().into_iter().map(|m| (m.text, m.typed));
             (tail.records().to_owned(), waiting.collect::<Vec<_>>())
         };

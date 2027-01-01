@@ -13,6 +13,7 @@ pub(super) struct Finished {
     request: Option<u64>,
     note: String,
     stamp: Option<(u64, u16)>,
+    fuel: Option<vapor_proto::home::FuelHistory>,
     rows: Vec<Line>,
 }
 
@@ -124,6 +125,7 @@ impl Screen {
     }
 
     pub(super) fn draw_finished(&mut self) {
+        let cx = self.reply_cx();
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
             Region::Side
@@ -136,8 +138,10 @@ impl Screen {
         let session = self.home.session(&reader.id).filter(|s| done.current(s));
         let recent = session.and_then(|s| self.home.recent(&s.id));
         let stamp = recent.map(|r| (r.seq, width));
-        if stamp != done.stamp {
+        let fuel = session.and_then(|s| crate::fuel::session(&self.home.fuel, &s.id));
+        if stamp != done.stamp || fuel != done.fuel.as_ref() {
             done.stamp = stamp;
+            done.fuel = fuel.cloned();
             done.rows.clear();
             if let Some(recent) = recent
                 && !recent.more
@@ -148,6 +152,14 @@ impl Screen {
             {
                 done.rows =
                     crate::markdown::lines(&answer.text, usize::from(width.saturating_sub(1)));
+                if let Some(h) = fuel {
+                    done.rows.push(Line::blank());
+                    done.rows.extend(crate::fuel::lines(
+                        h,
+                        usize::from(width.saturating_sub(1)),
+                        &cx,
+                    ));
+                }
             }
         }
         let mut head = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
@@ -189,7 +201,20 @@ impl Screen {
             );
         }
         let end = self.rows.saturating_sub(bottom.len() as u16);
-        reader.height = usize::from(end.saturating_sub(2));
+        let mut headings =
+            vec![Line::new("session", head).right(vec![Piece::new(Tone::Good, "Done")])];
+        // [sessions.live] Keep one row for the answer even on a very short screen.
+        if end > 3
+            && let Some(s) = session
+        {
+            let model = fit::line(tiles::identity(s, &self.home, &cx), Vec::new(), width);
+            headings.push(Line {
+                key: "model".into(),
+                ..model
+            });
+        }
+        let start = headings.len() as u16 + 1;
+        reader.height = usize::from(end.saturating_sub(start));
         reader.lines = done.rows.len();
         reader.scroll(0);
         let mut nav = Vec::new();
@@ -210,26 +235,23 @@ impl Screen {
         let rows = &reader.finished.as_ref().unwrap().rows;
         let rows = draw::content(rows, reader.offset, reader.height);
         draw::link_hint(&rows, width, std::slice::from_ref(&label), &mut nav);
-        let headings = [
-            Line::new("session", head).right(vec![Piece::new(Tone::Good, "Done")]),
-            Line::new("pages", vec![label]).right(nav),
-        ];
+        headings.push(Line::new("pages", vec![label]).right(nav));
         let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
         for (y, line) in (0..end).zip(headings) {
             add(y, line);
         }
-        if rows.is_empty() && session.is_some() && end > 2 {
+        if rows.is_empty() && session.is_some() && end > start {
             let label = if recent.is_some() {
                 "Final answer unavailable. Try reopening this session in Rex with Ctrl+R."
             } else {
                 "Looking for the final answer. If it doesn't appear, try Ctrl+R to reopen in Rex."
             };
             let rows = Line::flow("content", Tone::Dim, label, width.into());
-            for (y, line) in (2..end).zip(rows) {
+            for (y, line) in (start..end).zip(rows) {
                 add(y, line);
             }
         }
-        for (y, line) in (2..end).zip(rows) {
+        for (y, line) in (start..end).zip(rows) {
             add(y, line);
         }
         for (y, line) in (end..self.rows).zip(bottom) {

@@ -608,73 +608,51 @@ fn the_last_row_says_what_a_chapter_is_about() {
 
 // [screen.widths]
 #[test]
-fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
+fn session_rows_leave_login_and_model_for_the_selected_session() {
     let mut home = busy();
-    // Codex has it among its levels.
     home.sessions[10].effort = Some(vapor_proto::home::Effort::Ultra);
     let part = Sessions {
         at: Item::Session("s7".into()),
         ..Sessions::default()
     };
-    let beside = std::cell::Cell::new(None);
-    let ends = |id: &str, width, end: &str| {
-        let cx = Cx {
-            room: Some(40),
-            beside: beside.get(),
-            ..cx(width)
-        };
-        let rows = part.lines(&home, &cx);
-        let row = rows.iter().find(|line| line.key == id).unwrap().text();
-        assert!(row.ends_with(end), "{width}: {row}");
-    };
-    ends("s7", 68, "Cld·clb Fable ultra   1m");
-    ends("s10", 68, "Cdx·coa Sol ultra     6m");
-    ends("s7", 55, "Cld·clb Fable ultra   1m");
-    ends("s7", 47, "Cld·clb ultra    1m");
-    ends("s0", 47, "Cld·clb Opus     2m");
-    ends("s7", 42, "  clb ultra   1m");
-    ends("s7", 41, "  clb   1m");
-    // The preview beside the list has the model, so a tight row names only Ultra. No other
-    // title is shorter because of that.
-    beside.set(Some((44, 37)));
-    ends("s7", 50, "● Split billing into  ultra  api   Cld·clb   1m");
-    ends(
-        "s7",
-        56,
-        "● Split billing into its own  ultra  api   Cld·clb   1m",
-    );
-    ends(
-        "s2",
-        56,
-        "? Add rate limits to the public API  Vapor Cld·clb   3m",
-    );
-    // In a pane of 156 columns there is room for both.
-    ends("s7", 65, "service  Cld·clb Fable ultra   1m");
-    ends("s0", 65, "Cld·clb Opus high     2m");
+    for width in [40, 50, 60, 80] {
+        for beside in [None, Some((44, 37))] {
+            let cx = Cx {
+                room: Some(40),
+                beside,
+                ..cx(width)
+            };
+            let rows = part.lines(&home, &cx);
+            for (id, client, age) in [("s7", "Cld", "1m"), ("s10", "Cdx", "6m")] {
+                let row = rows.iter().find(|line| line.key == id).unwrap().text();
+                assert!(row.contains(client) && row.ends_with(age), "{width}: {row}");
+                for label in ["clb", "coa", "Fable", "Sol", "ultra"] {
+                    assert!(!row.contains(label), "{width}: {row}");
+                }
+            }
+        }
+    }
     let Foot { left, right } = part.foot(&home, &cx(90));
     let foot = fit::line(left, right, 90).text();
-    assert!(foot.contains(" · Fable max with Ultra · "), "{foot}");
+    assert!(foot.contains("clb · Fable max with Ultra · "), "{foot}");
 }
 
 // [screen.widths]
 #[test]
 fn the_mark_of_a_client_takes_the_place_of_its_letters() {
     let home = busy();
-    let ends = |pictures, width, end: &str| {
-        let cx = Cx {
-            room: Some(40),
-            pictures,
-            ..cx(width)
-        };
-        let rows = Sessions::default().lines(&home, &cx);
-        let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
-        assert!(row.ends_with(end), "{width}: {row}");
-    };
-    ends(true, 68, "  (Claude) clb Fable ultra   1m");
-    // The mark takes two cells, so it stays in a row that has no room for the letters.
-    ends(true, 46, "  (Claude) clb ultra    1m");
-    ends(false, 46, "  clb ultra    1m");
-    ends(true, 42, "  clb ultra   1m");
+    for (pictures, mark) in [(true, "(Claude)"), (false, "Cld")] {
+        for width in [40, 46, 68] {
+            let cx = Cx {
+                room: Some(40),
+                pictures,
+                ..cx(width)
+            };
+            let rows = Sessions::default().lines(&home, &cx);
+            let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
+            assert!(row.ends_with(&format!("{mark}   1m")), "{width}: {row}");
+        }
+    }
 }
 
 // [sessions.reopen]
@@ -803,11 +781,11 @@ fn a_search_reads_titles_and_every_chapter() {
     assert_eq!(
         draw(&part, &home, 75),
         "❯lock
->● Fix the flaky upload test  Vapor Cld·clb Opus high      2m
+>● Fix the flaky upload test  Vapor Cld Opus high      2m
    Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
- ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
+ ○ Draft the 2.4 release notes  Vapor Cld Sonnet high   14m
    Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
- ↺ Make uploads resumable  ops   Cld·clb Opus high   3 Dec
+ ↺ Make uploads resumable  ops   Cld Opus high   3 Dec
    Chapter 5 of 5, Locking. One writer for each file."
     );
     // Esc empties the search, keeps the highlight, and then closes the list.

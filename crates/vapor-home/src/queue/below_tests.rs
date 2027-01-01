@@ -318,6 +318,8 @@ fn details() -> Details {
     Details {
         session,
         login_code: "ABC".into(),
+        agents: None,
+        fuel: vec![],
         limits: vec![],
         live: vec![],
         chapters: home.chapters,
@@ -436,6 +438,76 @@ fn the_rows_show_the_usage_wait_and_its_reset_time() {
     pane.types(F6);
     for words in ["Prepared the checklist", "Weekly", "Resets in 8m"] {
         assert!(pane.text().contains(words), "{words} {}", pane.text());
+    }
+}
+
+// [sessions.live] [missions.fuel] [usage.login] A worker and its
+// mission have different meters. A chart belongs on just one page.
+#[test]
+fn session_and_mission_fuel_stay_on_their_own_pages() {
+    use vapor_proto::home::{FuelEvent, FuelHistory, MissionFuel, Role};
+    use vapor_proto::work::Subject;
+
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.fuel = Some(MissionFuel {
+        week: 118,
+        all: 250,
+        ..MissionFuel::default()
+    });
+    data.agents = Some(2);
+    data.session.mission = Some(mission.id.clone());
+    data.session.role = Some(Role::Worker);
+    data.fuel = vec![
+        FuelHistory {
+            subject: Subject::Session(data.session.id.clone()),
+            start: NOW - 60,
+            step: 60,
+            microfuel: vec![1_000_000, 2_000_000],
+            partial: true,
+            events: vec![(NOW, FuelEvent::Switched)],
+        },
+        FuelHistory {
+            subject: Subject::Mission(mission.id.clone()),
+            start: NOW - 6 * 86_400,
+            step: 86_400,
+            microfuel: vec![0, 2_000_000, 0, 50_000_000, 60_000_000, 0, 6_000_000],
+            partial: false,
+            events: vec![(NOW, FuelEvent::NeedsYou)],
+        },
+    ];
+    data.mission = Some(mission);
+    for cols in [22, 40, 80] {
+        let mut pane = Pane::new(cols, 72, vec![]);
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(!pane.text().contains("per bar"));
+        assert!(pane.types(F6).is_empty());
+        let session = flat(&pane.text());
+        for words in [
+            "2 agents working on this login",
+            "At least 3 fuel",
+            "Switched",
+            if cols == 22 { "per row" } else { "█" },
+        ] {
+            assert!(session.contains(words), "{words}\n{session}");
+        }
+        assert!(!session.contains("118 fuel"));
+        assert!(pane.types(RIGHT).is_empty());
+        let mission = flat(&pane.text());
+        for words in [
+            "118 fuel",
+            "Needs you",
+            if cols == 22 { "Tue" } else { "█" },
+        ] {
+            assert!(mission.contains(words), "{words}\n{mission}");
+        }
+        assert!(!mission.contains("Switched"));
+        let mut empty = data.clone();
+        empty.fuel.clear();
+        pane.below.details(Some(empty), pane.ms);
+        assert!(!pane.text().contains('█'));
+        pane.types(LEFT);
+        assert!(!pane.text().contains("per bar") && !pane.text().contains("per row"));
     }
 }
 

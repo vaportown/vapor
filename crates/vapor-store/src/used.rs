@@ -16,6 +16,25 @@ use vapor_proto::home::Secs;
 /// an hour, and output. No token is in two of them.
 pub type Tokens = [u64; 5];
 
+/// The daemon's event log names the task. The longer-lived limit history
+/// can also supply switches by wrapper. Never include a notification's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuelMark {
+    TaskSwitch {
+        task: String,
+        at: Secs,
+    },
+    Switch {
+        wrapper: String,
+        at: Secs,
+    },
+    Request {
+        task: Option<String>,
+        mission: Option<String>,
+        at: Secs,
+    },
+}
+
 /// A file in which a client writes down what a mission's session used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedFile {
@@ -72,6 +91,79 @@ fn tokens(row: &SqlRow, from: usize) -> Tokens {
 }
 
 impl VaporStore {
+    /// [sessions.live] [missions.fuel] Include resolved requests at the time
+    /// they opened. Page by time and owner or id so unrelated records, even
+    /// at the same instant, can never crowd a marker out. Release the store
+    /// lock before the caller looks up the owners of the events.
+    pub fn fuel_events(
+        &self,
+        since: Secs,
+        now: Secs,
+        mut visit: impl FnMut(Vec<FuelMark>),
+    ) -> Result<(), String> {
+        const PAGE: u64 = 1024;
+        let mut page = |sql: &str, first: u64, last: u64, mark: fn(&SqlRow) -> FuelMark| {
+            let mut time = first;
+            let mut id = String::new();
+            loop {
+                let rows = self.read(|conn| {
+                    conn.query_cached(
+                        sql,
+                        &[time.into(), id.as_str().into(), last.into(), PAGE.into()],
+                    )
+                })?;
+                let Some(end) = rows.last() else { break };
+                visit(rows.iter().map(mark).collect());
+                if rows.len() < PAGE as usize {
+                    break;
+                }
+                time = end.get_u64(0);
+                id = end.get_string(1);
+            }
+            Ok::<_, String>(())
+        };
+        // A task can reopen with a new wrapper. Use the durable owner from
+        // daemon commitments even after the old wrapper mapping is gone.
+        page(
+            "SELECT DISTINCT time,session FROM events
+             WHERE type='session.switch.committed' AND source='daemon' AND trust='internal'
+               AND session IS NOT NULL AND (time,session) > (?1,?2) AND time <= ?3
+             ORDER BY time,session LIMIT ?4",
+            since.saturating_mul(1000),
+            now.saturating_mul(1000).saturating_add(999),
+            |r| FuelMark::TaskSwitch {
+                task: r.get_string(1),
+                at: r.get_u64(0) / 1000,
+            },
+        )?;
+        page(
+            "SELECT DISTINCT moved_at_secs,session_id FROM session_limit_history
+             WHERE action IN ('moved','changed_client')
+               AND (moved_at_secs,session_id) > (?1,?2) AND moved_at_secs <= ?3
+             ORDER BY moved_at_secs,session_id LIMIT ?4",
+            since,
+            now,
+            |r| FuelMark::Switch {
+                wrapper: r.get_string(1),
+                at: r.get_u64(0),
+            },
+        )?;
+        page(
+            "SELECT opened,id,session,mission FROM notifications
+             WHERE kind='needs_you' AND urgency<>'passive'
+               AND (session IS NOT NULL OR mission IS NOT NULL)
+               AND (opened,id) > (?1,?2) AND opened <= ?3
+             ORDER BY opened,id LIMIT ?4",
+            since.saturating_mul(1000),
+            now.saturating_mul(1000).saturating_add(999),
+            |r| FuelMark::Request {
+                task: r.get_opt_string(2),
+                mission: r.get_opt_string(3),
+                at: r.get_u64(0) / 1000,
+            },
+        )
+    }
+
     /// Every mission, the oldest first, and since when this computer counts what they use.
     pub fn counted_missions(&self, now: Secs) -> Result<(Vec<Counted>, Secs), String> {
         const SINCE_SQL: &str =

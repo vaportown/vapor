@@ -8,8 +8,8 @@
 //! is none while the history is too short for a forecast, because it would be one dot.
 
 use super::{
-    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, points,
-    pool, rises, speed,
+    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, hourly,
+    points, pool, rises,
 };
 use vapor_proto::home::{Curve, Refill, Secs};
 
@@ -36,7 +36,7 @@ pub fn week(meter: &Meter, now: u64) -> Option<Curve> {
         return None;
     }
     let last = *points.last()?;
-    let speed = |look| speed(meter, last.at, look);
+    let speed = |look| hourly(meter, last.at, look, true);
     let (recent, usual) = (speed(RECENT)?, speed(USUAL)?);
     let since = now.saturating_sub(WEEK_BACK);
     Some(Curve {
@@ -60,7 +60,7 @@ pub fn day(meter: &Meter, now: u64) -> Option<Curve> {
         return None;
     }
     let last = *points.last()?;
-    let speed = speed(meter, last.at, RECENT)? * five_per_week(&meter.readings);
+    let speed = hourly(meter, last.at, RECENT, true)? * five_per_week(&meter.readings);
     let since = now.saturating_sub(DAY_BACK);
     Some(Curve {
         refills: Vec::new(),

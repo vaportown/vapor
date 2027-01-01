@@ -41,6 +41,7 @@ pub(crate) async fn read(
     let mut closing = state.event_log().closing();
     let until = Instant::now() + Duration::from_secs(HOLD_SECS);
     let mut activity = live::Pane::default();
+    let mut chart = None;
     // Hold the shared snapshot through the next lookup. Otherwise the
     // last quiet pane drops the weakly cached Home on every timer tick.
     let mut reading = Reading::shared(&state, &mut wake, None)
@@ -100,6 +101,9 @@ pub(crate) async fn read(
         activity = next;
         if request.have != Some(pane.version) || Instant::now() >= until {
             return Ok(Json(pane));
+        }
+        if expanded && let Some(data) = &pane.details {
+            chart.get_or_insert_with(|| state.used().pane_reader(&data.session.id));
         }
         // Sights and completed checks can change without waking Home.
         let refresh = if enabled {
@@ -225,6 +229,12 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         Subject::Session(key) => key == id,
         Subject::Mission(key) => mission.is_some_and(|m| &m.id == key),
     };
+    let fuel = home
+        .fuel
+        .iter()
+        .filter(|h| expanded && own(&h.subject))
+        .cloned()
+        .collect();
     let work_unavailable = !matches!(home.work_status, WorkStatus::Current);
     let work = home
         .work
@@ -235,6 +245,8 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
     Some(Details {
         session,
         login_code,
+        agents: login.and_then(|login| login.agents),
+        fuel,
         limits,
         live: Vec::new(),
         chapters,

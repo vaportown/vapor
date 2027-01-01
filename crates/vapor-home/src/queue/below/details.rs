@@ -594,6 +594,14 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &format!("Started {} · Updated {}", time(s.started), time(s.updated)),
                 );
             }
+            if let Some(count) = data.agents {
+                let noun = if count == 1 { "agent" } else { "agents" };
+                add(
+                    &mut lines,
+                    Tone::Dim,
+                    &format!("{count} {noun} working on this login"),
+                );
+            }
             for limit in &data.limits {
                 let reset = limit
                     .resets
@@ -604,6 +612,9 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     Tone::Dim,
                     &format!("{} · {}% left{reset}", limit.name, limit.left),
                 );
+            }
+            if let Some(chart) = crate::fuel::session(&data.fuel, &s.id) {
+                lines.extend(crate::fuel::lines(chart, width, cx));
             }
             if !s.id.is_empty() {
                 add(&mut lines, Tone::Dim, &format!("Session · {}", s.id));
@@ -647,7 +658,7 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                 lines.push(Line::heading("brief", "Brief"));
                 add(&mut lines, Tone::Text, &m.brief);
                 lines.push(Line::blank());
-                lines.extend(missions::facts(m, width.saturating_sub(2), cx));
+                lines.extend(missions::facts(m, &data.fuel, width.saturating_sub(2), cx));
             }
         }
         Page::Team => {

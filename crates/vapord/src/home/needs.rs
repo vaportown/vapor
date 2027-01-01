@@ -26,6 +26,7 @@ use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -273,6 +274,23 @@ fn current_session(state: &DaemonState, row: &NotificationRow) -> Result<Option<
         return Err(changed());
     }
     Ok(task)
+}
+
+/// The minute sample for Usage only needs the session IDs. A client's
+/// own questions can be waiting on a hook without a row in the store.
+pub(super) fn waiting_sessions(state: &DaemonState) -> Option<HashSet<String>> {
+    let db = state.vapor_store().ok()?;
+    let open = db
+        .home_queue(state.notifications().recovering_results())
+        .ok()?;
+    let waiting = open.into_iter().filter(|row| {
+        row.content.refs.session.is_some()
+            && kind(row.content.need).waits_for_person()
+            && current_session(state, row).is_ok()
+    });
+    let mut sessions: HashSet<_> = waiting.filter_map(|row| row.content.refs.session).collect();
+    sessions.extend(state.notifications().menus.native_sessions(state)?);
+    Some(sessions)
 }
 
 /// Mission questions and questions with a deadline can outlive their session.
@@ -807,6 +825,27 @@ fn ended(state: &DaemonState, resolution: &Resolution, row: &NotificationRow) ->
         Reason::Superseded => "The question was replaced.",
     };
     No::new(Refusal::Gone, words)
+}
+
+// [usage.login] [usage.forecast] A session that ran vapor ask looks busy
+// in its own record. Reviews and requests for other sessions leave it working.
+#[cfg(test)]
+#[test]
+fn working_agents_wait_for_their_own_questions_only() {
+    let state = tests::state();
+    for id in ["asking", "working"] {
+        state.hold_tasks().upsert(sessions::tests::task(id));
+    }
+    tests::ask(&state, "Should we go on?", Some("asking"), 100, tests::TEXT);
+    tests::ask(&state, "Which branch?", None, 110, tests::TEXT);
+    let mut review = tests::content("Ready for review", Some("working"), tests::TEXT);
+    review.need = Asks::Review;
+    review.request = None;
+    tests::open(&state, review, 120);
+    assert_eq!(
+        waiting_sessions(&state),
+        Some(HashSet::from(["asking".to_owned()]))
+    );
 }
 
 // [queue.first] [queue.changed]

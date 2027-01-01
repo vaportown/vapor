@@ -487,6 +487,8 @@ fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below
             branch: None,
         },
         login_code: String::new(),
+        agents: None,
+        fuel: vec![],
         limits: vec![],
         live: vec![],
         chapters: vec![],

@@ -87,6 +87,82 @@ fn control(screen: &mut Screen, letter: char, ms: u64) -> Vec<Effect> {
     screen.effects()
 }
 
+// [sessions.live] [sessions.open] A finished card no longer shows who ran it.
+#[test]
+fn a_finished_answer_names_the_login_model_and_effort() {
+    for cols in [40, 60, 80, 120, 240] {
+        let mut screen = finished_with(cols, "The upload passed.");
+        let shown = text(&mut screen);
+        for word in [
+            "clb",
+            "Opus high",
+            "FINAL ANSWER",
+            "The upload passed.",
+            "Archive",
+            "Rex",
+        ] {
+            assert!(shown.contains(word), "{cols}: {word}\n{shown}");
+        }
+    }
+}
+
+// [sessions.live] [screen.widths] New readings must reach both cached
+// readers without a new answer. The same id on a mission is unrelated.
+#[test]
+fn session_fuel_follows_the_open_answer_and_activity() {
+    use vapor_proto::home::{FuelEvent, FuelHistory};
+    use vapor_proto::work::Subject;
+    let publish = |s: &mut Screen, fuel| {
+        s.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: s.home.version + 1,
+                fuel: Some(fuel),
+                ..HomeChange::default()
+            }))),
+            s.ms + 10,
+        );
+    };
+    for cols in [40, 60, 80, 120, 240] {
+        let mut live = pinned(true, cols);
+        live.resize(cols, 48);
+        let mut done = finished_with(cols, "All checks passed.");
+        for s in [&mut live, &mut done] {
+            let start = sample::NOW - 600;
+            let mut chart = FuelHistory {
+                subject: Subject::Mission("s0".into()),
+                start,
+                step: 60,
+                microfuel: vec![1_000_000, 0, 3_000_000, 2_000_000],
+                partial: false,
+                events: vec![
+                    (start + 60, FuelEvent::Switched),
+                    (start + 121, FuelEvent::NeedsYou),
+                ],
+            };
+            publish(s, vec![chart.clone()]);
+            assert!(!text(s).contains("6 fuel"));
+            chart.subject = Subject::Session("s0".into());
+            publish(s, vec![chart.clone()]);
+            let shown = text(s);
+            for word in ["6 fuel", "Switched", "Needs you", "█"] {
+                assert!(shown.contains(word), "{cols}: {word}\n{shown}");
+            }
+            assert!(s.save(None).home.unwrap().fuel.is_empty());
+            assert_eq!(s.home.fuel.as_slice(), std::slice::from_ref(&chart));
+            chart.partial = true;
+            publish(s, vec![chart]);
+            assert!(text(s).to_lowercase().contains("at least 6 fuel"));
+        }
+        assert!(text(&mut done).contains("All checks passed."));
+        press(&mut live, Code::Tab, 1300);
+        assert!(!text(&mut live).contains("6 fuel"));
+        press(&mut live, Code::Tab, 2300);
+        assert!(text(&mut live).contains("6 fuel"));
+        publish(&mut live, Vec::new());
+        assert!(!text(&mut live).contains("6 fuel"));
+    }
+}
+
 // [sessions.chapters] [screen.widths] The reader and Done use different caches.
 #[test]
 fn markdown_answers_keep_the_same_words_and_weight_in_both_readers() {
