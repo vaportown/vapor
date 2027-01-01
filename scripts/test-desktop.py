@@ -70,6 +70,12 @@ def journey(command, steps):
         result.append("No response from the window")
         left = f"{len(steps)} steps left, next {steps[0][0]}" if steps else "no steps left"
         print(f"{result[-1]}, {left}:\n{last[0][-220:]}", file=sys.stderr, flush=True)
+        home = app.home
+        if home.view and home.root:
+            print("active", app.window.is_active(), "visible", home.visible, "frame", home.packet["frame"],
+                  "review", bool(home.review_key), "mapped", home.reader.get_mapped(),
+                  "menu", [p.get_visible() for p in home.popovers], "area", home.review_area(),
+                  "pending", [i["op"] for i in [home.waiting, *home.queue] if i], file=sys.stderr, flush=True)
         app.quit()
         return False
 
@@ -736,17 +742,24 @@ def native(binary, reviewing=False):
             picker.field.emit("stop-search")
 
         def expire_answers(app):
-            # Deliver a disappearing question in one dispatch, before the next
-            # visible-area receipt. A further keystroke still goes to the filter.
+            # Simulate a withdrawn question after the real prompt review has
+            # ended. Never replace a live review with a synthetic question.
             home = app.home
             current = home.packet
-            panel = {**home.view["review"], "options": ["Alpha", "Beta"], "picked": None}
-            home.receive({**current, "overview": {**home.view, "review": panel}})
+            assert not home.review_key and home.editor.get_editable()
+            home.editor.grab_focus()
+            buf = home.editor.get_buffer()
+            buf.select_range(buf.get_start_iter(), buf.get_iter_at_offset(4))
+            panel = {"key": "test", "confirm": "Send", "complete": False, "ready": False,
+                     "through": 0, "options": ["Alpha", "Beta"], "picked": None}
+            layout = {key: {**mode, "list": False, "reader": True, "editor": False}
+                      for key, mode in home.view["layout"].items()}
+            home.receive({**current, "overview": {**home.view, "review": panel, "layout": layout}})
             home.answers.popup()
             picker = home.answers.get_popover().get_child()
             picker.field.grab_focus()
             picker.field.set_text("a")
-            home.receive({**current, "overview": {**home.view, "review": None}})
+            home.receive(current)
             assert home.editor.get_editable() and picker.get_mapped() and picker.expired
             target = app.window.get_focus()
             assert target == picker.field or target.is_ancestor(picker.field)
@@ -756,8 +769,7 @@ def native(binary, reviewing=False):
             assert host["text_of"](home.editor.get_buffer()) == draft
             assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
             picker.field.emit("stop-search")
-            home.receive(current)
-            assert not home.picker and not home.editor.get_editable() and not effects.exists()
+            assert not home.picker and home.editor.get_editable() and not effects.exists()
 
         def jump(app):
             scroll = app.home.transcript.get_vadjustment()
@@ -804,12 +816,12 @@ def native(binary, reviewing=False):
                 (ready_to_type, paste_long),
                 (has_text(draft), open_review),
                 (lambda app, _: app.home.review_key and app.home.exposure, uncover_review, 150),
-                (lambda app, _: app.home.review_key and app.home.review_area(), expire_answers, 140),
                 (lambda app, _: app.home.review_key and app.home.review_area(), jump, 140),
                 (lambda app, _: app.home.unread.get_sensitive(), missing, 550),
                 (presented, moved),
                 (lambda app, text: app.home.view["style"][1] > 15 and presented(app, text), cancel),
-                (lambda app, text: not app.home.review_key and has_text(draft)(app, text), restored),
+                (lambda app, text: not app.home.review_key and has_text(draft)(app, text), expire_answers),
+                (lambda app, text: not app.home.review_key and has_text(draft)(app, text), restored, 140),
             ],
         )
         return
