@@ -21,6 +21,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Keep your session list width on Linux.** Drag the divider to give the reader more room. When you narrow the window and widen it again, Vapor restores your choice.
 - **Read the latest result first.** Open a session or mission in Home to see a waiting decision, current work, or the most recent outcome at the top of the reader.
 - **Run Grok 5 Beta in Grok Build.** Sign in with a supported subscription using `vapor harness login grok`. Choose **Grok 5 Beta** in Home or run `vapor grok --effort high`.
+- **Keep the first session in view.** Scrolling over an empty column in the terminal leaves the list at the top when sessions arrive.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
 - **Recover a switch between logins.** Vapor gives Codex time to redraw its editor before sending a handoff. If you start typing, you control when to send. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
