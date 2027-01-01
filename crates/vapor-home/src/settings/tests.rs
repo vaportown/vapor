@@ -380,19 +380,19 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 53, 15, false),
-        (53, 53, 15, false),
-        (52, 39, 1, false),
-        (39, 39, 1, false),
-        (38, 29, 1, true),
-        (4, 29, 1, true),
+        (60, 56, 16, false),
+        (56, 56, 16, false),
+        (55, 41, 1, false),
+        (41, 41, 1, false),
+        (40, 30, 1, true),
+        (4, 30, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
     // When `may` is false, every first-run sentence stays visible.
-    for (room, used) in [(30, 30), (29, 23), (23, 23), (4, 23)] {
+    for (room, used) in [(33, 33), (32, 25), (25, 25), (4, 25)] {
         let rows = setup.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
     }
@@ -416,7 +416,7 @@ Vapor does these without asking.
 [✓] Session details in Rex
 [✓] Run Vapor Shepherd
     Removes merged worktrees after 7 days.
-[✓] Scale missions
+[✓] Scale missions  Use spare weekly quota.
 [ ] Local question hints
     Send question lines to local Ollama.
 [ ] Close finished sessions

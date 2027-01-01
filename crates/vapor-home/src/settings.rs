@@ -43,6 +43,7 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
 
 /// What the summaries are for. The list itself says who reads the text, and the price.
 const PURPOSE: &str = "Titles and chapters, covered by your plans.";
+const LOCAL_HINTS: &str = "Send question lines to local Ollama.";
 /// What approvals say while they are off, because their own sentence is about what goes through.
 const WAITS: &str = "While it's off, each request waits for you.";
 /// What a switch says while the one that it belongs to is off.
@@ -386,10 +387,9 @@ impl List {
                     };
                     (says, more)
                 }
-                Setting::QuestionHints => (
-                    "Send question lines to local Ollama.",
-                    "Uses Muse Glimmer 1.5 or your local model.",
-                ),
+                Setting::QuestionHints => {
+                    (LOCAL_HINTS, "Uses Muse Glimmer 1.5 or your local model.")
+                }
                 Setting::SummarizeSessions => {
                     (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
                 }
@@ -509,6 +509,27 @@ impl List {
                 beside
             };
             let mut rows = item.lines(column, width, look);
+            // On the 54-column setup screen keep both destinations and the
+            // quota cost in sight without displacing the cache preview. Only
+            // compact the standard hint. Never shorten a service notice.
+            if look == Look::Short
+                && let Some(row) = rows.first_mut()
+            {
+                match item.what {
+                    What::Switch(Setting::MissionScaling) if !item.must => {
+                        row.left
+                            .push(Piece::new(Tone::Dim, "  Use spare weekly quota."));
+                    }
+                    What::Switch(Setting::QuestionHints)
+                        if self.setup && !item.fixed && item.says == LOCAL_HINTS =>
+                    {
+                        row.left
+                            .push(Piece::new(Tone::Dim, "  Lines to local Ollama."));
+                        rows.truncate(1);
+                    }
+                    _ => {}
+                }
+            }
             // Short rows have at least 48 cells. Put GitHub access beside
             // the switch before setup confirmation or a tap can enable it.
             // Keep the space above the list for the disk cleanup preview.

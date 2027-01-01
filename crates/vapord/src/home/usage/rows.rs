@@ -739,7 +739,7 @@ mod tests {
             )
             .is_none()
         );
-        let rate = |spent| {
+        let rate = |spent: u16| {
             let history = History::from([(
                 login.id.clone(),
                 vec![UsageReading {
