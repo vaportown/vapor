@@ -74,45 +74,33 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
 // header fragments and only above the selected answer.
-pub(super) fn question_counter(rows: &[impl AsRef<str>]) -> Option<String> {
+pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
     let mut header = String::new();
     for line in rows.iter().take(3) {
         let row = strip_box_frame(line.as_ref());
         if row.is_empty() || header.len() + row.len() > 80 {
-            return None;
+            return false;
         }
         header.extend(row.chars().filter(|c| !c.is_whitespace()));
         if header.ends_with(')') {
             break;
         }
     }
-    header.ends_with("unanswered)").then_some(header)
+    question_numbers(&header).is_some()
 }
 
-pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
-    let Some(header) = question_counter(rows) else {
-        return false;
-    };
-    let Some((index, rest)) = header
-        .strip_prefix("Question")
-        .and_then(|s| s.split_once('/'))
-    else {
-        return false;
-    };
-    let Some((total, remaining)) = rest
-        .strip_suffix("unanswered)")
-        .and_then(|s| s.split_once('('))
-    else {
-        return false;
-    };
+/// Page, total, and unanswered count after removing terminal spacing.
+pub(super) fn question_numbers(header: &str) -> Option<(u32, u32, u32)> {
+    let (index, rest) = header.strip_prefix("Question")?.split_once('/')?;
+    let (total, left) = rest.strip_suffix("unanswered)")?.split_once('(')?;
     let number = |s: &str| {
         s.bytes()
             .all(|b| b.is_ascii_digit())
             .then(|| s.parse::<u32>().ok())
             .flatten()
     };
-    matches!((number(index), number(total), number(remaining)),
-        (Some(i), Some(n), Some(k)) if (1..=n).contains(&i) && (1..=n).contains(&k))
+    let (i, n, k) = (number(index)?, number(total)?, number(left)?);
+    ((1..=n).contains(&i) && (1..=n).contains(&k)).then_some((i, n, k))
 }
 
 #[derive(Copy, Clone, PartialEq)]

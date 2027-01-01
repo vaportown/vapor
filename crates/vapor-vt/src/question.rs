@@ -209,10 +209,23 @@ fn remaining(time: &str) -> Option<u32> {
     Some(minutes.parse::<u32>().ok()? * 60 + sec)
 }
 
-fn async_total(line: &str) -> Option<u32> {
+fn async_position(line: &str) -> Option<(u32, u32)> {
     let (i, n) = line.split_once(" of ")?;
     let (i, n) = (i.parse::<u32>().ok()?, n.parse::<u32>().ok()?);
-    (i > 0 && i <= n).then_some(n)
+    (i > 0 && i <= n).then_some((i, n))
+}
+
+// A partial "2 of 3" is also a boundary, never permission to search
+// past the active page. Only async_position can establish the count.
+fn async_boundary(row: &str) -> bool {
+    let row = row.trim_end_matches('…').trim_end();
+    let (number, rest) = row.split_once(' ').unwrap_or((row, ""));
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && (matches!(rest, "" | "o" | "of")
+            || rest
+                .strip_prefix("of ")
+                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit() || c == '…')))
 }
 
 fn async_hints(binding: &str) -> bool {
@@ -223,6 +236,76 @@ fn async_hints(binding: &str) -> bool {
             | "enter submit ⌃] skip ⇧→ prev question"
             | "enter submit ⌃] skip ⇧→ prev question ⇧← next question"
     )
+}
+
+const REQUEST_ENDINGS: [&str; 6] = [
+    "answer esc to interrupt",
+    "answer f12 to interrupt",
+    "answer ←/→ to navigate questions esc to interrupt",
+    "all ⌃p / ⌃n change question esc to interrupt",
+    "all esc to interrupt",
+    "all ←/→ to navigate questions esc to interrupt",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum RequestFocus {
+    Choices,
+    Text,
+    Notes,
+}
+
+fn key_letters<'a>(rows: &'a [&str]) -> impl Iterator<Item = char> + Clone + 'a {
+    rows.iter()
+        .flat_map(|s| s.chars())
+        .filter(|c| !c.is_whitespace() && !matches!(c, '|' | '·'))
+}
+
+// Don't match just the last shortcut on a wrapped row. The preceding
+// words may limit answers to the visible option or identify an editor.
+fn preceding_hint(rows: &[&str]) -> bool {
+    (0..rows.len()).rev().any(|i| {
+        let mut keys = key_letters(&rows[i..]);
+        match rows[i].as_bytes().first() {
+            Some(b'o') => {
+                keys.by_ref().take(6).eq("option".chars())
+                    && keys.all(|c| c.is_ascii_digit() || c == '/')
+            }
+            Some(b't') => {
+                keys.clone().eq("tabtoaddnotes".chars()) || keys.eq("taboresctoclearnotes".chars())
+            }
+            _ => false,
+        }
+    })
+}
+
+// [queue.unsure] A terminal can break a word at the right edge. Match
+// the entire shortcut row, longest first, so the editor hint cannot be
+// mistaken for part of the question. Only the ordinary parser grants keys.
+fn wrapped_request(rows: &[&str]) -> Option<(usize, RequestFocus)> {
+    for start in 0..rows.len().saturating_sub(1) {
+        if !rows[start].starts_with(['t', 'e']) || rows[start..].contains(&"") {
+            continue;
+        }
+        let hints = key_letters(&rows[start..]);
+        let matches = |prefix: &str, suffix: &str| {
+            hints.clone().eq(prefix
+                .chars()
+                .chain(suffix.chars())
+                .filter(|c| !c.is_whitespace()))
+        };
+        if matches("tab or esc to clear notes", "enter to submit answer") {
+            return Some((start, RequestFocus::Notes));
+        }
+        for suffix in REQUEST_ENDINGS {
+            if matches("tab to add notes enter to submit", suffix) {
+                return Some((start, RequestFocus::Choices));
+            }
+            if matches("enter to submit", suffix) {
+                return Some((start, RequestFocus::Text));
+            }
+        }
+    }
+    None
 }
 
 // Match the final control cluster. A later editor, search, or status line ends it.
@@ -244,51 +327,24 @@ fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
                     || parts.ends_with("prev question")
                     || parts.ends_with("skip")) =>
             {
-                let (key, rest) = parts.split_once(" submit ")?;
+                let (key, _) = parts.split_once(" submit ")?;
                 if key.split_whitespace().count() == 1 {
-                    return Some((
-                        Kind::Async,
-                        start,
-                        key == "enter" && !rest.contains("option "),
-                    ));
+                    let known = async_hints(&parts) || parts == "enter submit ⌃] skip";
+                    return Some((Kind::Async, start, known));
                 }
             }
             _ if (parts.contains(" to submit answer") || parts.contains(" to submit all"))
                 && (parts.ends_with(" to interrupt") || parts.ends_with("to submit answer")) =>
             {
-                // An editor hint on the preceding line changes what can
-                // receive a key. Do not match a suffix of a wrapped footer.
-                if start > 0
-                    && matches!(
-                        rows[start - 1].trim_end_matches([' ', '|']),
-                        "tab or esc to clear notes" | "tab to add notes"
-                    )
-                {
+                if preceding_hint(&rows[..start]) {
                     continue;
                 }
                 let (before, after) = parts.split_once(" to submit ")?;
-                if !matches!(
-                    after,
-                    "answer"
-                        | "answer esc to interrupt"
-                        | "answer ←/→ to navigate questions esc to interrupt"
-                        | "all ⌃p / ⌃n change question esc to interrupt"
-                        | "all esc to interrupt"
-                        | "all ←/→ to navigate questions esc to interrupt"
-                ) && !after.ends_with(" to interrupt")
-                {
+                if after != "answer" && !after.ends_with(" to interrupt") {
                     continue;
                 }
                 let known = matches!(before, "enter" | "tab to add notes enter")
-                    && matches!(
-                        after,
-                        "answer esc to interrupt"
-                            | "answer f12 to interrupt"
-                            | "answer ←/→ to navigate questions esc to interrupt"
-                            | "all ⌃p / ⌃n change question esc to interrupt"
-                            | "all esc to interrupt"
-                            | "all ←/→ to navigate questions esc to interrupt"
-                    );
+                    && REQUEST_ENDINGS.contains(&after);
                 if !after.contains("interrupt")
                     && rows
                         .get(start + 1)
@@ -331,19 +387,107 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
 
 const QUEUE: &str = "• Queued follow-up inputs";
 
-// Both the question and a wrapped note can say "Question 1/2 next" or
-// name a path. Codex follows the fraction with an unanswered count.
-// Keep even a broken count as a boundary. Validate it before offering
-// the form so an older heading can't lend it a page number.
-fn request_header(rows: &[String]) -> bool {
+// [queue.changed] Stop even at a clipped counter. Falling through it
+// would pair a question in history with the controls on the screen.
+// Paths and fractions followed by words can belong to the prompt.
+fn request_boundary(rows: &[String]) -> bool {
     let first = strip_box_frame(&rows[0]);
-    if !first.starts_with("Question ") || !first.contains('/') {
+    let title = "Question";
+    let numbers = if let Some(rest) = first.strip_prefix("Question ") {
+        rest
+    } else if !first.is_empty()
+        && let Some(ending) = title.strip_prefix(first)
+        && let Some(next) = rows.get(1)
+        && let Some(rest) = strip_box_frame(next).strip_prefix(ending)
+    {
+        rest
+    } else {
+        return false;
+    };
+    let numbers = numbers.trim_start().trim_end_matches('…').trim_end();
+    let Some((page, rest)) = numbers.split_once('/') else {
+        return !numbers.is_empty() && numbers.bytes().all(|b| b.is_ascii_digit());
+    };
+    if rest
+        .split_once('(')
+        .is_some_and(|(_, count)| count.contains("unanswered"))
+    {
+        return true;
+    }
+    if page.is_empty() || !page.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    match first.split_once(" · auto-resolves in ") {
-        Some((counter, _)) => dialog::question_counter(&[counter]).is_some(),
-        None => dialog::question_counter(rows).is_some(),
+    let digit = |c: char| c.is_ascii_digit();
+    let tail = rest.trim_start_matches(digit).trim_start();
+    tail.is_empty()
+        || tail.strip_prefix('(').is_some_and(|s| {
+            let count = s.trim_start();
+            count.starts_with(digit) || "unanswered)".starts_with(count)
+        })
+}
+
+struct RequestHeader {
+    rows: usize,
+    text: String,
+    active: bool,
+}
+
+// [queue.unsure] The countdown belongs to the counter even when the
+// separator starts the next line. A clock split across rows can name
+// the prompt, but cannot authorize a key. Never use its text as a title.
+fn request_header(rows: &[String]) -> Option<RequestHeader> {
+    let mut header = String::new();
+    for (i, line) in rows.iter().take(3).enumerate() {
+        let row = strip_box_frame(line);
+        if row.is_empty() || header.len() + row.len() > 80 {
+            return None;
+        }
+        header.extend(row.chars().filter(|c| !c.is_whitespace()));
+        let Some(end) = header.find(')') else {
+            continue;
+        };
+        let (counter, suffix) = header.split_at(end + 1);
+        let (page, total, left) = dialog::question_numbers(counter)?;
+        let mut text = format!("Question {page}/{total} ({left} unanswered)");
+        let mut active = true;
+        if suffix.is_empty() {
+            if rows[i + 1..]
+                .iter()
+                .map(|s| strip_box_frame(s))
+                .find(|row| !row.is_empty())
+                .is_some_and(|row| row.starts_with('·'))
+            {
+                continue;
+            }
+        } else {
+            let Some(clock) = suffix.strip_prefix("·auto-resolvesin") else {
+                if "·auto-resolvesin".starts_with(suffix) {
+                    continue;
+                }
+                return None;
+            };
+            if !clock.ends_with('s') {
+                continue;
+            }
+            let seconds = if i == 0 {
+                remaining(row.split_once(" · auto-resolves in ")?.1)?
+            } else {
+                remaining(&clock.replace('m', "m "))?
+            };
+            active = i == 0 && seconds > 6;
+            text.push_str(if seconds <= 6 {
+                " · auto-resolving"
+            } else {
+                " · auto-resolves"
+            });
+        }
+        return Some(RequestHeader {
+            rows: i + 1,
+            text,
+            active,
+        });
     }
+    None
 }
 
 /// [queue.answer-once] Codex prints earlier answers above its active form.
@@ -355,7 +499,7 @@ pub fn echo_rows(kind: Kind, lines: &[String]) -> std::ops::Range<usize> {
     let first = lines.len().saturating_sub(MAX_ROWS);
     let start = (first..lines.len()).rfind(|&i| match kind {
         Kind::Async => lines[i].trim_end() == QUEUE,
-        Kind::Request => request_header(&lines[i..]),
+        Kind::Request => request_boundary(&lines[i..]) && request_header(&lines[i..]).is_some(),
         _ => false,
     });
     start.unwrap_or(first)..lines.len()
@@ -477,7 +621,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 "go back",
             ]
             .iter()
-            .any(|s| row.ends_with(s))
+            .any(|s| row.ends_with(s) || !row.is_empty() && s.ends_with(row))
         })
     {
         return None;
@@ -495,7 +639,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         return None;
     }
     let end: Vec<_> = tail.iter().map(|s| strip_box_frame(s)).collect();
-    let (kind, index, known) = footer(&end)?;
+    let normal = footer(&end);
+    let wrapped = match normal {
+        None | Some((Kind::Request, _, false)) => wrapped_request(&end),
+        _ => None,
+    };
+    let (kind, index, known) = wrapped.map(|(i, _)| (Kind::Request, i, false)).or(normal)?;
     let binding = end[index..]
         .iter()
         .flat_map(|s| s.split_whitespace())
@@ -503,8 +652,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         .collect::<Vec<_>>()
         .join(" ");
     let window = window(kind, &binding);
-    let notes =
+    let notes_key =
         kind == Kind::Request && binding == "tab or esc to clear notes enter to submit answer";
+    let focus = wrapped.map(|(_, focus)| focus);
+    let notes = notes_key || focus == Some(RequestFocus::Notes);
     let submit = match (kind, binding.as_str()) {
         (Kind::Request, "⌃j to submit answer esc to interrupt") => Submit::ControlJ,
         (Kind::Async, b) if window.is_some() && b.starts_with("f9 submit ") => Submit::F9,
@@ -512,13 +663,16 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     };
     let stop = visible.len() - tail.len() + index;
     let navigation = binding.contains("next question") || binding.contains("prev question");
-    let start = (0..stop).rfind(|&i| {
+    // [queue.changed] A new queue cuts off both kinds of Codex counter.
+    let queue = visible[..stop].iter().rposition(|s| s.trim() == QUEUE);
+    let floor = queue.map_or(0, |i| i + 1);
+    let start = (floor..stop).rfind(|&i| {
         let row = strip_box_frame(&visible[i]);
         match kind {
-            Kind::Request => request_header(&visible[i..stop]),
+            Kind::Request => request_boundary(&visible[i..stop]),
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
-            Kind::Async => navigation && async_total(row).is_some(),
+            Kind::Async => navigation && async_boundary(row),
             Kind::Confirm => row == "Submit with unanswered questions?",
             Kind::Claude | Kind::Antigravity | Kind::Queue => false,
         }
@@ -526,7 +680,16 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     // A single remaining question loses its counter. If navigation is
     // visible but the counter is clipped, the total is unknown.
     let pending = match (kind, start) {
-        (Kind::Async, Some(i)) => async_total(strip_box_frame(&visible[i])),
+        (Kind::Async, Some(i)) => {
+            let (page, total) = async_position(strip_box_frame(&visible[i]))?;
+            if (page == 1 && binding.contains("prev question"))
+                || (page > 1 && binding.contains("main prompt"))
+                || (page == total && binding.contains("next question"))
+            {
+                return None;
+            }
+            Some(total)
+        }
         (Kind::Async, None) if !navigation && binding.ends_with("main prompt") => Some(1),
         _ => None,
     };
@@ -536,7 +699,8 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     if kind == Kind::Async
         && known
         && async_hints(&binding)
-        && let Some(head) = visible[..stop].iter().rposition(|s| s.trim() == QUEUE)
+        && pending.is_some()
+        && let Some(head) = queue
         && let [empty, first, rest @ ..] = &visible[head + 1..stop]
         && empty.trim().is_empty()
         && !first.trim().is_empty()
@@ -596,7 +760,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 .rposition(|s| s.trim().is_empty())
                 .map_or(0, |i| i + 1);
             if !navigation
-                && let Some(head) = visible[..paragraph].iter().rposition(|s| s.trim() == QUEUE)
+                && let Some(head) = queue
                 && head + 2 < paragraph
                 && visible[head + 1].trim().is_empty()
                 && !visible[head + 2].trim().is_empty()
@@ -611,6 +775,9 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
         _ => return None,
     };
+    if start < floor {
+        return None;
+    }
     let region = &visible[start..];
     if region.iter().map(String::len).sum::<usize>() > MAX_BYTES || region.iter().any(|s| !safe(s))
     {
@@ -620,7 +787,9 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     // A pointed line can be the person's editor, even when its text
     // looks like a numbered option. In an editor require the client's
     // empty placeholder at the end, with no continuation below it.
-    let editor = kind == Kind::Request && !binding.contains("tab to add notes ");
+    let editor = kind == Kind::Request
+        && !binding.contains("tab to add notes ")
+        && focus != Some(RequestFocus::Choices);
     if editor {
         let last = region[..stop - start]
             .iter()
@@ -635,31 +804,17 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             return None;
         }
     }
-    let mut timer = None;
-    if kind == Kind::Request {
-        if let Some((counter, time)) = header.split_once(" · auto-resolves in ") {
-            if !dialog::numbered_question(&[counter]) {
-                return None;
-            }
-            timer = Some((counter, remaining(time)?));
-        } else if !dialog::numbered_question(&region[..stop - start]) {
-            return None;
-        }
-    }
-    // A ticking clock must neither change the answer buttons every second
-    // nor be taken as a receipt. Withdraw controls before automatic expiry.
-    let timed = timer.map(|(counter, seconds)| {
-        if seconds <= 6 {
-            format!("{counter} · auto-resolving")
-        } else {
-            format!("{counter} · auto-resolves")
-        }
-    });
+    let request = if kind == Kind::Request {
+        Some(request_header(&region[..stop - start])?)
+    } else {
+        None
+    };
     let mut labels: Vec<String> = Vec::new();
     let mut selected = None;
     let mut text = false;
-    let mut valid = (known || notes || window.is_some() || submit != Submit::Enter)
-        && timer.is_none_or(|(_, seconds)| seconds > 6);
+    let mut valid = (known || notes_key || window.is_some() || submit != Submit::Enter)
+        && request.as_ref().is_none_or(|header| header.active)
+        && (kind != Kind::Async || !navigation || pending.is_some());
     let mut first = None;
     let mut notes_visible = false;
     let mut original: Vec<&str> = Vec::new();
@@ -671,12 +826,16 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let mut ambiguous_rows = false;
     let mut sequence_valid = true;
     for (index, line) in region[..stop - start].iter().enumerate() {
+        if let Some(header) = &request
+            && index < header.rows
+        {
+            if index == 0 {
+                original.push(header.text.as_str());
+                body.push(header.text.as_str());
+            }
+            continue;
+        }
         let row = strip_box_frame(line);
-        let row = if index == 0 {
-            timed.as_deref().unwrap_or(row)
-        } else {
-            row
-        };
         // An async editor can wrap a draft after a line whose contents
         // happen to be the placeholder. Never export that continuation.
         if kind == Kind::Async && text && !row.is_empty() {
@@ -762,7 +921,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         } else if !literal.is_empty()
             && labels.is_empty()
             && (index > 0
-                || kind == Kind::Async && async_total(header).is_none()
+                || kind == Kind::Async && async_position(header).is_none()
                 || kind == Kind::Confirm)
         {
             has_prompt = true;
@@ -986,7 +1145,7 @@ pub fn codex_prompt(text: &str) -> &str {
     {
         return prompt;
     }
-    if async_total(first).is_some() {
+    if async_position(first).is_some() {
         return rest;
     }
     if first.starts_with("Question ") {
@@ -1056,7 +1215,7 @@ fn prompt_line(line: &str) -> bool {
         && !row.contains("reverse-i-search:")
         && row != "Type your answer"
         && option(row).is_none()
-        && async_total(row).is_none()
+        && async_position(row).is_none()
 }
 
 // Codex prints each question at the margin, followed by optional

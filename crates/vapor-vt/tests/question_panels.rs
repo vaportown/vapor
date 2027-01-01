@@ -43,6 +43,89 @@ fn only_a_known_queue_length_can_confirm_an_answer() {
     assert_eq!(read(TARGET).unwrap().pending, None);
 }
 
+// [queue.changed] A partial page counter in the asynchronous queue
+// cannot borrow the title or the pending count of a previous request.
+#[test]
+fn only_the_active_queue_can_supply_a_page_number() {
+    for (page, navigation) in [
+        ("1 of 2", "⇧→ main prompt ⇧← next question"),
+        ("2 of 2", "⇧→ prev question"),
+        ("2 of 3", "⇧→ prev question ⇧← next question"),
+    ] {
+        let body = format!("Current?\n\n› 1. Alpha\n  2. Other\nenter submit ⌃] skip {navigation}");
+        for queue in ["", "• Queued follow-up inputs\n\n"] {
+            let history = format!("{page}\nOld?\n\n{queue}");
+            let form = format!("{history}{page}\n{body}");
+            let reader = read(&form).unwrap();
+            assert!(matches!(reader.control, Control::Choices { .. }));
+            assert!(vapor_vt::question::codex_prompt(&reader.original).starts_with("Current?"));
+            for (cut, _) in page.char_indices().skip(1) {
+                for ellipsis in ["", "…"] {
+                    let part = page[..cut].trim_end();
+                    let damaged = format!("{history}{part}{ellipsis}\n{body}");
+                    assert!(read(&damaged).is_none(), "{damaged}");
+                }
+            }
+            for part in [
+                "2 of …",
+                "2 of 2…",
+                "2 of 1",
+                "2\nof 2",
+                "2 o\nf 2",
+                "2 of\n2",
+            ] {
+                let damaged = format!("{history}{part}\n{body}");
+                assert!(read(&damaged).is_none(), "{damaged}");
+            }
+            // The counter and the navigation keys must describe the same page.
+            let wrong = if page == "1 of 2" { "2 of 2" } else { "1 of 2" };
+            assert!(read(&format!("{history}{wrong}\n{body}")).is_none());
+            if !queue.is_empty() {
+                let missing = read(&format!("{history}{body}")).unwrap();
+                assert_eq!(missing.pending, None);
+                assert!(missing.control == Control::Preview);
+                assert!(missing.original.starts_with("Current?"));
+            }
+            for prompt in ["2 of these options?", "1 of 2 versions?"] {
+                let q =
+                    read(&form.replace("Current?", prompt)).expect("a number can start a question");
+                assert!(vapor_vt::question::codex_prompt(&q.original).starts_with(prompt));
+            }
+            for hint in ["opt\nion 1/4", "option 3/", "new binding"] {
+                let changed = form.replace("skip ", &format!("skip {hint} "));
+                assert!(read(&changed).unwrap().control == Control::Preview);
+            }
+        }
+    }
+}
+
+// [queue.unsure] The line above the shortcuts can limit the controls
+// to a single option, even when the first two choices are visible.
+#[test]
+fn a_wrapped_position_cannot_make_a_short_list_look_complete() {
+    for separator in [" | ", " |\n", "\n", "\n| "] {
+        let form = TARGET.replace("tab to", &format!("option 1/4{separator}tab to"));
+        assert!(
+            read(&form).unwrap().control
+                == Control::Window {
+                    selected: 1,
+                    total: 4
+                }
+        );
+        for position in [
+            "option",
+            "option 3/",
+            "option 3/4",
+            "option 0/1",
+            "opt\nion 3/4",
+            "option 3/\n4",
+        ] {
+            let stale = form.replace("option 1/4", position);
+            assert!(read(&stale).unwrap().control == Control::Preview, "{stale}");
+        }
+    }
+}
+
 #[test]
 fn original_is_scoped_and_bindings_are_separate() {
     let panel = read(&format!("private history\n\n{TARGET}")).unwrap();
@@ -218,9 +301,10 @@ fn antigravity_previews_only_the_active_question() {
 fn a_codex_prompt_can_name_a_path_or_a_fraction() {
     for prompt in [
         "Question about input/output?",
+        "Question about input/unanswered?",
         "Question 1/2 next?",
-        "Question 1/2",
         "Question 1/2 (next)",
+        "Question 1/2 (next)?",
     ] {
         let form = TARGET.replace("Which target?", prompt);
         let q = read(&form).expect("question below the counter");
@@ -231,6 +315,68 @@ fn a_codex_prompt_can_name_a_path_or_a_fraction() {
     // A broken counter must not attach new choices to an earlier prompt.
     let damaged = TARGET.replace("1/1", "3/2");
     assert!(read(&format!("Question 1/1 (1 unanswered)\nOld?\n{damaged}")).is_none());
+}
+
+// [queue.changed] [queue.unsure] Never pair a prompt from history with
+// today's choices, even if the terminal wraps or clips the countdown.
+#[test]
+fn a_partial_counter_cannot_attach_new_buttons_to_an_old_prompt() {
+    let previous = "Question 1/1 (1 unanswered)\nOld?\n";
+    let counter = "Question 1/2 (1 unanswered)";
+    let timed = format!("{counter} · auto-resolves in 4s");
+    let body = TARGET.split_once('\n').unwrap().1;
+    for history in ["", previous] {
+        for (end, _) in timed.char_indices().skip("Question 1".len()) {
+            let part = timed[..end].trim_end();
+            // Without a clock marker this is a complete untimed question.
+            if part != counter {
+                assert!(
+                    read(&format!("{history}{part}\n{body}")).is_none(),
+                    "{part:?}"
+                );
+            }
+        }
+        for damaged in [
+            "Question 1/2 (unansw",
+            "Question 1/2 ( 1 unansw",
+            "Question 1/2…",
+            "Question 1/2 (1 unanswered)\n\n · auto-resolves in 4s",
+            "Question 1/2 (1 unanswered) · auto-\nresolves in 90s",
+        ] {
+            assert!(
+                read(&format!("{history}{damaged}\n{body}")).is_none(),
+                "{damaged:?}"
+            );
+        }
+        for heading in [counter, &timed] {
+            for (cut, _) in heading.char_indices().skip(1) {
+                let (left, right) = heading.split_at(cut);
+                let panel = read(&format!("{history}{left}\n{right}\n{body}"))
+                    .unwrap_or_else(|| panic!("lost {heading:?} at {cut}"));
+                assert!(
+                    vapor_vt::question::codex_prompt(&panel.original).starts_with("Which target?")
+                );
+                assert!(!panel.original.contains("Old?"));
+                assert_eq!(
+                    panel.control == Control::Preview,
+                    heading != counter,
+                    "cut {cut}"
+                );
+            }
+        }
+        let frame = format!("{history}{timed}\n{body}").replace('\n', "\r\n");
+        for width in 40..=120 {
+            let mut screen = VtScreen::new(24, width, 0);
+            screen.feed(frame.as_bytes());
+            let rows = screen.visible_lines();
+            let prompt = read_question(ProviderKind::Codex, &rows)
+                .unwrap_or_else(|| panic!("lost the question at {width}"));
+            assert!(prompt.control == Control::Preview, "width {width}");
+            assert!(
+                vapor_vt::question::codex_prompt(&prompt.original).starts_with("Which target?")
+            );
+        }
+    }
 }
 
 // [queue.first] Codex 0.180 prints the questions once above the working
@@ -512,8 +658,26 @@ fn a_timer_tick_keeps_the_question_but_a_new_control_invalidates_it() {
     assert!(read(&text.replace("20s", "19s")).unwrap() == first);
     assert!(read(&text.replace("20s", "19s allow")).is_none());
     assert!(read(&text.replace("enter to", "f9 to")).unwrap() != first);
+    assert!(matches!(first.control, Control::Choices { .. }));
     let wrapped = TARGET.replace("(1 unanswered)", "(1 unans\nwered)");
-    assert!(read(&wrapped).is_some());
+    assert!(read(&wrapped).unwrap() == read(TARGET).unwrap());
+
+    // A split timer is read-only. A tick must not look like a new prompt.
+    for (cut, _) in text.lines().next().unwrap().char_indices().skip(1) {
+        let mut split = text.clone();
+        split.insert(cut, '\n');
+        let mut tick = text.replace("20s", "19s");
+        tick.insert(cut, '\n');
+        let preview = read(&split).unwrap_or_else(|| panic!("split at {cut}"));
+        assert!(preview.control == Control::Preview);
+        assert_eq!(preview.original, first.original);
+        assert!(read(&tick).unwrap() == preview);
+    }
+    assert!(read(&text.replace("1m 20s", "6s")).unwrap().control == Control::Preview);
+    assert!(matches!(
+        read(&text.replace("1m 20s", "7s")).unwrap().control,
+        Control::Choices { .. }
+    ));
 }
 
 #[test]
@@ -571,6 +735,55 @@ fn an_async_preview_keeps_history_and_numbered_continuations_private() {
         assert!(!panel.original.contains("private"));
         assert!(!panel.body.contains("private"));
         assert!(panel.original.contains("Second"));
+    }
+}
+
+// [queue.unsure] A line ending in the middle of a key hint is still
+// evidence of a question. It must not turn a draft into a choice.
+#[test]
+fn hard_wrapped_submit_hints_keep_the_prompt_and_hide_the_draft() {
+    let choice = "› 1. Desktop\n  2. Phone";
+    let text = "› Type your answer (optional)";
+    let notes = "› 1. Desktop\n  2. Phone\n› Add notes";
+    let counter = "Question 1/2 (1 unanswered)";
+    for (body, hint) in [
+        (
+            choice,
+            "tab to add notes | enter to submit answer | esc to interrupt",
+        ),
+        (
+            choice,
+            "tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
+        ),
+        (
+            choice,
+            "tab to add notes | enter to submit all | ←/→ to navigate questions | esc to interrupt",
+        ),
+        (
+            choice,
+            "tab to add notes | enter to submit all | ⌃p / ⌃n change question | esc to interrupt",
+        ),
+        (text, "enter to submit answer | esc to interrupt"),
+        (notes, "tab or esc to clear notes | enter to submit answer"),
+    ] {
+        for (cut, _) in hint.char_indices().skip(1) {
+            let (left, right) = hint.split_at(cut);
+            let form = format!("{counter}\nWhich target?\n{body}\n{left}\n{right}");
+            let q = read(&form).unwrap_or_else(|| panic!("lost {hint:?} at {cut}"));
+            assert!(vapor_vt::question::codex_prompt(&q.original).starts_with("Which target?"));
+            if left.ends_with(char::is_alphabetic) && right.starts_with(char::is_alphabetic) {
+                assert!(q.control == Control::Preview, "split {hint:?} at {cut}");
+            }
+            if body != choice {
+                let draft = form
+                    .replace("Type your answer (optional)", "1. Private draft")
+                    .replace("Add notes", "3. Private draft");
+                assert!(
+                    read(&draft).is_none(),
+                    "published editor for {hint:?} at {cut}"
+                );
+            }
+        }
     }
 }
 
