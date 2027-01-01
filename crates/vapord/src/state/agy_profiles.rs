@@ -9,9 +9,8 @@ use super::*;
 use vapor_proto::{
     AGY_DEFAULT, AGY_PROFILE, AgyProfile, AgySignIn, ExclusiveSlotMeta, ExclusiveSlotState,
 };
-use vapor_providers::{agy_profile, antigravity, import};
+use vapor_providers::{LOGIN_STATUS_TIMEOUT, agy_profile, antigravity, import};
 
-const WAIT: Duration = Duration::from_secs(5);
 const CHANGED: &str = "The Antigravity login changed. Check Usage and try again.";
 const DUPLICATE: &str = "That address already has an Antigravity login. Choose its ID in Usage.";
 const BUSY: &str = "A session is using this login. Sign in again when it finishes.";
@@ -40,11 +39,11 @@ impl Verified {
         let matches = |email: &str| ask.email.eq_ignore_ascii_case(email);
         if let Some(name) = &ask.folder {
             let dir = agy_profile::resolve(home, name)?;
-            let profile = agy_profile::identity(home, &dir, bin, WAIT)?;
+            let profile = agy_profile::identity(home, &dir, bin, LOGIN_STATUS_TIMEOUT)?;
             if !matches(&profile.email) {
                 return Err(refuse(CHANGED));
             }
-            let shared = import::antigravity_email_at(bin, home, WAIT)?;
+            let shared = import::antigravity_email_at(bin, home, LOGIN_STATUS_TIMEOUT)?;
             if shared.as_deref().is_some_and(matches) {
                 return Err(refuse(DUPLICATE));
             }
@@ -56,7 +55,7 @@ impl Verified {
         }
         let row = saved.ok_or_else(|| refuse(CHANGED))?;
         if row.has_agy_profile() {
-            agy_profile::verified_command_in(home, &row, bin, WAIT)?;
+            agy_profile::verified_command_in(home, &row, bin, LOGIN_STATUS_TIMEOUT)?;
             let profile = row
                 .agy_profile()
                 .filter(|p| matches(&p.email))
@@ -67,7 +66,7 @@ impl Verified {
                 private: Some((path, profile)),
             })
         } else {
-            if !import::antigravity_email_at(bin, home, WAIT)?
+            if !import::antigravity_email_at(bin, home, LOGIN_STATUS_TIMEOUT)?
                 .as_deref()
                 .is_some_and(matches)
             {
@@ -229,7 +228,13 @@ impl DaemonState {
         };
         let verified = crate::blocking::run(move || Verified::check(&home, &bin, ask, saved))
             .await
-            .map_err(io::Error::other)??;
+            .map_err(io::Error::other)?
+            // No write has started. A direct refusal lets the caller discard
+            // its new folder. A timeout during the commit stays unconfirmed.
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::WouldBlock, e),
+                _ => e,
+            })?;
         self.commit_agy(verified).await
     }
 
@@ -337,6 +342,7 @@ set -eu
 root=${0%/*}
 case "$HOME" in
   "$root") test "$*" = "login --status"
+           test ! -f "$root/slow" || sleep 6
            echo "Signed in as personal@example.org" ;;
   "$root"/.config/vapor/profiles/agy/*)
     test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
@@ -368,6 +374,8 @@ esac
         duplicate.email = "personal@example.org".into();
         assert!(Verified::check(&home, bin, duplicate, None).is_err());
         std::fs::write(&who, "work@example.org").unwrap();
+        // The shared client also needs time to answer before we can rule out a duplicate.
+        std::fs::write(home.join("slow"), "").unwrap();
         let verified = Verified::check(&home, bin, ask.clone(), None).unwrap();
         let saved = state.commit_agy(verified).await.unwrap();
         assert_eq!(saved.id, standby.id);

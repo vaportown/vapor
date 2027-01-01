@@ -155,7 +155,8 @@ fn supported(home: &Path, config: &Path, bin: &str, timeout: Duration) -> io::Re
     let dir = validate(home, config)?;
     let mut version = command(bin, &dir);
     version.arg("--version");
-    let (exit, output) = crate::native_output::read(version, timeout, 256)?;
+    let (exit, output) = crate::native_output::read(version, timeout, 256)
+        .map_err(|e| check_error(e, "`agy --version`"))?;
     if !exit.success() || output.trim_ascii() != VERSION.as_bytes() {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -172,6 +173,17 @@ fn supported(home: &Path, config: &Path, bin: &str, timeout: Duration) -> io::Re
 pub enum SignIn {
     SignedIn(String),
     Prompt(Command),
+}
+
+pub(crate) fn check_error(error: Error, step: &str) -> Error {
+    if error.kind() == ErrorKind::TimedOut {
+        Error::new(
+            error.kind(),
+            format!("Antigravity timed out during {step}. Try again."),
+        )
+    } else {
+        error
+    }
 }
 
 /// A new folder must start signed out. Never call logout on a credential whose origin is unknown.
@@ -229,7 +241,8 @@ pub fn retry_after_confirmation(
         return Err(Error::other(CHANGED));
     }
     logout.args(["--no-server", "logout"]);
-    if !crate::native_output::read(logout, timeout, 4096)?
+    if !crate::native_output::read(logout, timeout, 4096)
+        .map_err(|e| check_error(e, "sign-out from the private folder"))?
         .0
         .success()
     {
@@ -343,6 +356,20 @@ fn conflicts(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [usage.actions] A timeout is neither a signed-out client nor a usable login.
+    #[test]
+    fn private_agy_timeouts_name_the_check_that_failed() {
+        let home = tempfile::tempdir().unwrap();
+        let config = create(home.path()).unwrap();
+        let version = identity(home.path(), &config, "/bin/echo", Duration::ZERO).unwrap_err();
+        let status = crate::import::antigravity_email_at("/bin/echo", home.path(), Duration::ZERO)
+            .unwrap_err();
+        for (error, check) in [(version, "--version"), (status, "login --status")] {
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert!(error.to_string().contains(check), "{error}");
+        }
+    }
 
     #[test]
     fn private_agy_home_refuses_aliases_and_locations_outside_the_profile_tree() {
