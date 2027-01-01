@@ -2740,6 +2740,64 @@ fn a_form_that_goes_no_further_gives_the_keys_back() {
     assert!(pane.text().contains("Which store"), "{}", pane.text());
 }
 
+// [queue.person-answers] The client sends replies in order, but the
+// person may already be waiting for a field of a different form.
+#[test]
+fn an_older_refusal_below_a_session_keeps_the_next_field_focused() {
+    for reuse_id in [false, true] {
+        for gap in [false, true] {
+            let mut old = store();
+            let first = part(1);
+            if reuse_id {
+                old.id.clone_from(&first.id);
+            }
+            let mut pane = Pane::new(61, 30, vec![old.clone()]);
+            pane.types(CTRL_Q);
+            let before = answer_to(&old, Given::One("0".into()));
+            assert_eq!(pane.types("\r"), std::slice::from_ref(&before));
+            pane.set(vec![first.clone()]);
+            pane.wait();
+            pane.types(CTRL_Q);
+            let sent = answer_to(&first, Given::One("0".into()));
+            assert_eq!(pane.types("\r"), std::slice::from_ref(&sent));
+            if gap {
+                pane.set(Vec::new());
+            }
+            let waiting = pane.stands();
+            assert!(waiting.0);
+            pane.hears(&before, refused(Refusal::Gone, "Already answered."));
+            assert_eq!(pane.stands(), waiting, "gap {gap}, reused {reuse_id}");
+            pane.hears(&sent, HomeReply::Done);
+            pane.set(vec![part(2)]);
+            assert!(pane.below.here());
+            pane.wait();
+            let next = answer_to(&part(2), Given::One("1".into()));
+            assert_eq!(pane.types(&format!("{RIGHT}\r")), [next]);
+        }
+    }
+}
+
+// [queue.changed] A new question with the same ID can already be folded.
+#[test]
+fn an_older_refusal_does_not_reopen_a_later_version_below_the_session() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    let before = answer("store", Given::One("0".into()));
+    assert_eq!(pane.types("\r"), std::slice::from_ref(&before));
+    let newer = Need {
+        seen: "2".into(),
+        ..store()
+    };
+    pane.set(vec![newer]);
+    pane.wait();
+    pane.types(CTRL_Q);
+    let off = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    assert_eq!(pane.types(&off), [later("store")]);
+    assert_eq!(pane.stands(), (false, 1));
+    pane.hears(&before, refused(Refusal::Changed, "Already answered."));
+    assert_eq!(pane.stands(), (false, 1));
+}
+
 #[test]
 fn a_form_whose_answer_was_refused_asks_again() {
     let mut pane = answers_the_first(vec![part(1)]);

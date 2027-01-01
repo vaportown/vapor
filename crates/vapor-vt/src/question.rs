@@ -1384,15 +1384,15 @@ fn queued_titles(rows: &[String], first: usize, count: u32) -> Option<String> {
             row.strip_prefix("    ")?;
         } else {
             row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
+            // A redraw can leave a field here even without a blank line.
+            if !prompt_line(row) {
+                return None;
+            }
             // Codex can print another paragraph before the choices.
             // Only the opening paragraph has the question marker. Leave
             // the rest for the editor with its own verified boundary.
             extra_paragraph |= blank;
-            if extra_paragraph {
-                if !prompt_line(row) {
-                    return None;
-                }
-            } else {
+            if !extra_paragraph {
                 let title = titles.last_mut()?;
                 title.push('\n');
                 title.push_str(row);

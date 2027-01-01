@@ -482,6 +482,34 @@ fn a_free_text_queue_keeps_the_marked_paragraph_after_a_new_message() {
     }
 }
 
+// [queue.unsure] A redraw can put another field directly below the
+// announcement. Indentation alone can't make it part of the question.
+#[test]
+fn a_wrapped_queue_title_stops_at_another_field() {
+    let wrap = |line: &str| {
+        let text = collapsed(&format!("? Which build?\n  {line}"), "1 question");
+        read(&text).unwrap()
+    };
+    for line in [
+        "› Private words",
+        "↳ Private words",
+        "? Another",
+        "? 1 question",
+        "reverse-i-search:Private words",
+        "Type your answer",
+        "1. Entry",
+        "2 of 2",
+        "• Option",
+    ] {
+        let panel = wrap(line);
+        assert_eq!(panel.original, "1 question waiting in Codex", "{line}");
+        assert_eq!(panel.body, panel.original);
+        assert!(panel.control == Control::Reveal);
+    }
+    let panel = wrap("Try /bin/sh at 1/2 size.");
+    assert_eq!(panel.original, "Which build? Try /bin/sh at 1/2 size.");
+}
+
 // [queue.unsure] Never fish a question out of a draft, ordinary history,
 // an option, or the tail of a group with an inconsistent count.
 #[test]

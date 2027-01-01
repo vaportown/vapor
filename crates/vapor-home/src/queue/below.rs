@@ -92,6 +92,9 @@ pub struct Below {
     said: Option<(String, Option<Secs>)>,
     /// Somebody answered one question of a form. Until then, the next one is on its way.
     next: Option<Secs>,
+    /// The link replies in order. While waiting for the next field,
+    /// the last request in flight is the one that started the wait.
+    in_flight: usize,
     /// The question went away under somebody's hands. Until then, what they write on isn't for
     /// the client, and not for another question.
     gone: u64,
@@ -141,6 +144,7 @@ impl Below {
             waiting: None,
             said: None,
             next: None,
+            in_flight: 0,
             gone: 0,
             by_hand: false,
             selection: Selection::default(),
@@ -564,14 +568,17 @@ impl Below {
     /// it would be wrong before long.
     pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply, ms: u64) {
         let height = self.height;
+        self.in_flight = self.in_flight.saturating_sub(1);
         let mut back = None;
-        if let (
-            HomeRequest::Later { need } | HomeRequest::Answer { need, .. },
-            HomeReply::Refused { .. },
-        ) = (to, &reply)
-        {
-            self.later.retain(|(id, _)| id != need);
-            back = self.home.needs.iter().find(|n| n.id == *need).map(version);
+        if matches!(reply, HomeReply::Refused { .. }) {
+            back = match to {
+                HomeRequest::Answer { need, seen, .. } => Some((need.clone(), seen.clone())),
+                HomeRequest::Later { need } => {
+                    self.home.needs.iter().find(|n| n.id == *need).map(version)
+                }
+                _ => None,
+            };
+            self.later.retain(|v| Some(v) != back.as_ref());
         }
         let cx = self.cx();
         let did = self.queue.reply_to(to, reply, &self.home, &cx);
@@ -580,8 +587,10 @@ impl Below {
         if let Did::And(Then::Say(words)) = did {
             let stays = back.is_some() && self.on() == back;
             self.said = Some((words, (!stays).then_some(self.now + READ)));
-            // Then its form doesn't go on.
-            if self.next.take().is_some() {
+            // [queue.changed] An older refusal can arrive between fields.
+            // End the wait only for its own reply or a request that came back.
+            if self.next.is_some() && (self.in_flight == 0 || !self.is_done()) {
+                self.next = None;
                 self.goes_away(ms);
             }
         }
@@ -1247,7 +1256,10 @@ impl Below {
     fn done(&mut self, did: Did) -> Option<HomeRequest> {
         let request = match did {
             Did::And(then) | Did::Letter(Some(then)) => match then {
-                Then::Ask(request) => Some(request),
+                Then::Ask(request) => {
+                    self.in_flight += 1;
+                    Some(request)
+                }
                 Then::Say(words) => {
                     self.say(words);
                     None

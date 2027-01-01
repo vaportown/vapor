@@ -2920,7 +2920,7 @@ impl Part for Queue {
                 (&sent.version.0, &sent.version.1) == (need, seen)
                     && !sent.taken
                     && sent.given == *given
-                    && (sent.action != Action::Control || at.is_none_or(|t| sent.until == t + HIDE))
+                    && at.is_none_or(|t| sent.until == t + HIDE)
             }),
             _ => None,
         };

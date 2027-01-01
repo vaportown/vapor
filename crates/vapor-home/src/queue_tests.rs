@@ -2856,10 +2856,10 @@ fn menu_with_notes() -> Need {
     }
 }
 
-fn editor_refused() -> HomeReply {
+fn action_refused() -> HomeReply {
     HomeReply::Refused {
         why: Refusal::Failed,
-        say: "The editor did not open.".into(),
+        say: "The request failed.".into(),
     }
 }
 
@@ -2875,7 +2875,7 @@ fn a_refused_redraw_stops_waiting_during_a_gap() {
             panic!("expected a reveal");
         };
         queue.changed(&gap, &cx);
-        queue.reply_to(&to, editor_refused(), &gap, &cx);
+        queue.reply_to(&to, action_refused(), &gap, &cx);
         if gap.needs.is_empty() {
             assert!(queue.head(&gap, &cx).is_none());
         } else {
@@ -2913,7 +2913,7 @@ fn a_refused_redraw_cannot_cancel_another_session() {
     ));
     let gap = home([first.clone()]);
     queue.changed(&gap, &cx);
-    queue.reply_to(&to, editor_refused(), &gap, &cx);
+    queue.reply_to(&to, action_refused(), &gap, &cx);
     let editor = Need {
         id: "editor".into(),
         session: second.session,
@@ -2951,13 +2951,41 @@ fn a_refused_redraw_only_ends_the_attempt_that_was_refused() {
         } else {
             [first, retry]
         };
-        let refuse = |number| FromDaemon::Reply(number, editor_refused());
+        let refuse = |number| FromDaemon::Reply(number, action_refused());
         screen.daemon(refuse(order[0]), 15_500);
         screen.daemon(feed([]), 16_000);
         let waiting = place(screen.frame(), WAITING).is_some();
         assert_eq!(waiting, !retry_first, "retry refused first: {retry_first}");
         screen.daemon(refuse(order[1]), 16_500);
         assert!(place(screen.frame(), WAITING).is_none());
+    }
+}
+
+// [queue.changed] A named answer hides its question until Home learns
+// it was refused. A late reply cannot keep a refused retry out of sight.
+#[test]
+fn a_refused_retry_restores_its_question_even_if_the_first_answer_is_still_pending() {
+    let home = home([menu_with_notes()]);
+    let retry = Cx {
+        now: NOW + HIDE,
+        ..cx(WIDE)
+    };
+    for (first, second) in [(NOW, retry.now), (retry.now, NOW)] {
+        let mut queue = entered(&home);
+        let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Enter]) else {
+            panic!("expected a named answer");
+        };
+        queue.changed(&home, &retry);
+        queue.enter(From::Above, &home, &retry);
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &retry),
+            ask(to.clone())
+        );
+        assert!(queue.items(&home, &retry).is_empty());
+        queue.reply_to_at(&to, Some(first), action_refused(), &home, &retry);
+        assert_eq!(queue.items(&home, &retry).is_empty(), first == NOW);
+        queue.reply_to_at(&to, Some(second), action_refused(), &home, &retry);
+        assert_eq!(queue.items(&home, &retry).len(), 1);
     }
 }
 
@@ -3025,7 +3053,7 @@ fn a_pending_editor_blocks_only_its_own_menu_until_it_resolves() {
     queue.changed(&home([]), &cx);
     queue.changed(&start, &cx);
     assert_eq!(tap(&mut queue, &start, "Desktop"), Did::Done);
-    queue.reply_to(&to, editor_refused(), &start, &cx);
+    queue.reply_to(&to, action_refused(), &start, &cx);
     let picked = ask(HomeRequest::Answer {
         need: start.needs[0].id.clone(),
         seen: start.needs[0].seen.clone(),
