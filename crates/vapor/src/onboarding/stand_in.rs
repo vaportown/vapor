@@ -380,7 +380,12 @@ where
     let daemon = home.clone();
     let at = serve(move |asked| daemon.answer(asked));
     let ended = std::process::Command::new(env::current_exe().unwrap())
-        .args(["--exact", test_of(&test), "--nocapture"])
+        .args([
+            "--exact",
+            test_of(&test),
+            "--include-ignored",
+            "--nocapture",
+        ])
         .env_clear()
         .envs(home.furnish(at))
         .env(HOME, &home.0)

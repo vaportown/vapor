@@ -10737,7 +10737,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if folder != *typed_in {
             whole_paths(&mut extra, typed_in, &folder);
         }
-        let mut spec = adapter.build_spawn_spec(account, &folder, model, &extra)?;
+        let mut spec = if include_initial_prompt && account.has_agy_profile() {
+            antigravity::AntigravityAdapter::spawn_spec_with_login_timeout(
+                account,
+                &folder,
+                model,
+                &extra,
+                vapor_providers::LOGIN_STATUS_TIMEOUT,
+            )
+        } else {
+            adapter.build_spawn_spec(account, &folder, model, &extra)
+        }?;
         if self.config.mission && account.provider == ProviderKind::Claude {
             // After a turn Claude Code asks its model what the person could type next. In a mission
             // that only costs. The person's own setting stays as it is.
@@ -20910,6 +20920,45 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                 assert_eq!(env.contains(&switch), off, "{env:?}");
             }
         }
+    }
+
+    // [usage.actions] The initial client can take longer to report its
+    // identity. A replacement must give control back to the running session.
+    #[test]
+    #[ignore = "waits for a slow private Antigravity client"]
+    fn private_agy_waits_for_a_slow_start_only_before_the_session_opens() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let agy = home.0.join("bin/agy");
+            fs::rename(&agy, agy.with_extension("original")).unwrap();
+            vapor_test_support::write_ready_script(
+                &agy,
+                r#"#!/bin/sh
+case "$*" in
+    --version) sleep 6; echo 1.6.7 ;;
+    "--no-server login --status") echo "Signed in as work@example.org" ;;
+    *) exit 2 ;;
+esac
+"#,
+                0o755,
+            );
+            let host = vapor_providers::host_identity::load_or_create_host_id(&home.0).unwrap();
+            let path = vapor_providers::agy_profile::create(&home.0).unwrap();
+            let mut login = codex_account("agy:work", "Work", &path, false);
+            login.provider = ProviderKind::Antigravity;
+            login.host_id = Some(host.clone());
+            login.pinned_host = Some(host);
+            login.facets.insert(
+                vapor_proto::AGY_PROFILE.into(),
+                serde_json::json!({"email":"work@example.org","version":vapor_providers::agy_profile::VERSION}),
+            );
+            let mut config = RunnerConfig::new(login.provider, home.0.to_str().unwrap());
+            config.primer = false;
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let start = runner.build_spawn_spec(&login, true).unwrap();
+            assert!(start.argv.iter().any(|arg| arg == "--no-server"));
+            let error = runner.build_spawn_spec(&login, false).unwrap_err();
+            assert!(error.contains("--version"), "{error}");
+        });
     }
 
     // [sessions.reopen]

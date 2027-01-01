@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 use vapor_core::typed_input;
 use vapor_core::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{
@@ -811,28 +812,15 @@ fn truncate_tail(s: &str, max_chars: usize) -> &str {
     }
 }
 
-impl ProviderAdapter for AntigravityAdapter {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Antigravity
-    }
-
-    fn supports_images(&self) -> bool {
-        false
-    }
-
-    /// `agy` refuses a bare prompt argument, with or without `--`: an interactive
-    /// session takes its first prompt from `--prompt-interactive`. One `name=value`
-    /// argument keeps a prompt that begins with a dash from reading as an option.
-    fn first_prompt_args(&self, prompt: &str) -> Vec<String> {
-        vec![format!("--prompt-interactive={prompt}")]
-    }
-
-    fn build_spawn_spec(
-        &self,
+impl AntigravityAdapter {
+    /// Check the private login before a launch. The caller can wait longer
+    /// before a session starts than while switching a running session.
+    pub fn spawn_spec_with_login_timeout(
         account: &AccountRecord,
         cwd: &str,
         model: Option<&str>,
         extra_args: &[String],
+        timeout: Duration,
     ) -> Result<SpawnSpec, String> {
         if account.provider != ProviderKind::Antigravity {
             return Err(format!(
@@ -864,9 +852,36 @@ impl ProviderAdapter for AntigravityAdapter {
             initial_prompt_via_queue: true,
         };
         if account.has_agy_profile() {
-            crate::agy_profile::launch(account, &mut spec)?;
+            crate::agy_profile::launch(account, &mut spec, timeout)?;
         }
         Ok(spec)
+    }
+}
+
+impl ProviderAdapter for AntigravityAdapter {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Antigravity
+    }
+
+    fn supports_images(&self) -> bool {
+        false
+    }
+
+    /// `agy` refuses a bare prompt argument, with or without `--`: an interactive
+    /// session takes its first prompt from `--prompt-interactive`. One `name=value`
+    /// argument keeps a prompt that begins with a dash from reading as an option.
+    fn first_prompt_args(&self, prompt: &str) -> Vec<String> {
+        vec![format!("--prompt-interactive={prompt}")]
+    }
+
+    fn build_spawn_spec(
+        &self,
+        account: &AccountRecord,
+        cwd: &str,
+        model: Option<&str>,
+        extra_args: &[String],
+    ) -> Result<SpawnSpec, String> {
+        Self::spawn_spec_with_login_timeout(account, cwd, model, extra_args, Duration::from_secs(5))
     }
 
     fn build_handoff(
