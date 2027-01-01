@@ -1105,24 +1105,17 @@ pub fn build_session_handoff(
     let background_note = unread.or(inherited);
     let (recent_turns, last_final_answer_index) = history.public.finish();
 
-    let extra_note = if let Some(staged) = &staged_transcript_path {
-        Some(format!(
-            "Staged Codex rollout available at {}.",
-            vapor_core::typed_input::quote_path(staged)
-        ))
-    } else if target_account.provider != ProviderKind::Codex && watermark.is_some() {
-        Some(
-            "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    let continuation_prompt = source.action.prompt(
-        cwd,
+    // [limit.safe] A narrow Codex editor can scroll the beginning of the
+    // draft out of sight. Name the file once. It holds both the project
+    // and the staged transcript paths. Keep any warning in the prompt.
+    let cross = target_account.provider != ProviderKind::Codex;
+    let extra_note = (cross && watermark.is_some()).then_some(
+        "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle.",
+    );
+    let continuation_prompt = source.action.prompt_at(
+        cross.then_some(cwd),
         &handoff_path,
-        &[extra_note.as_deref(), background_note.as_deref()],
+        &[extra_note, background_note.as_deref()],
     );
 
     let bundle = HandoffBundle {
@@ -2463,8 +2456,51 @@ mod tests {
             .as_deref()
             .expect("staged rollout path for Codex target");
         assert_eq!(fs::read_to_string(staged).unwrap(), rollout_body);
+        assert!(!same.continuation_prompt.contains(staged));
+        let path = handoff_json_path(&handoff_dir, &same.handoff_id);
+        let saved: HandoffBundle = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, same);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [limit.switch] [limit.safe] At 60 columns and 24 rows, repeating
+    // a long project path can push the first line out of the editor.
+    #[test]
+    fn a_codex_handoff_keeps_the_project_path_in_the_file() {
+        let dir = unique_temp_dir("editor");
+        let source = account_for(ProviderKind::Codex, "codex:a", None);
+        let target = account_for(ProviderKind::Codex, "codex:b", None);
+        let cwd = format!("/work/{}", "long-path/".repeat(12));
+        for action in [HandoffAction::Resume, HandoffAction::Recap] {
+            let bundle = build_session_handoff(
+                &SessionId("narrow".into()),
+                &cwd,
+                &source,
+                &target,
+                "",
+                &dir,
+                HandoffSource {
+                    path: None,
+                    action,
+                    previous: None,
+                },
+            )
+            .unwrap();
+            let path = handoff_json_path(&dir, &bundle.handoff_id);
+            let saved: HandoffBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, bundle);
+            assert_eq!(saved.cwd, cwd);
+            let line = vapor_core::typed_input::join_lines(&saved.continuation_prompt);
+            assert!(line.contains(path.to_str().unwrap()));
+            assert!(!line.contains(&cwd));
+            assert!(vapor_core::followup::is_vapor_automated_prompt(&line));
+            assert_eq!(
+                crate::stage::is_recap_prompt(&line),
+                action == HandoffAction::Recap
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

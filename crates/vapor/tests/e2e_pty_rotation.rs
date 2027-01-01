@@ -11760,6 +11760,18 @@ perl -0777 -e '
         }
     }
 
+    // [limit.switch] [limit.safe] The saved conversation fails to open on
+    // both logins. A recap arrives over the new conversation's handoff.
+    fn real_pty_a_late_codex_recap_gets_escape_before_the_handoff_gets_enter() {
+        check_private_handoff(ProviderKind::Codex, ProviderKind::Codex, Draft::LateRecap);
+    }
+
+    // [limit.switch] [limit.safe] The draft is visible but the last
+    // editor row is unreadable until the terminal asks for a redraw.
+    fn real_pty_codex_redraw_recovers_the_visible_handoff_before_enter() {
+        check_private_handoff(ProviderKind::Codex, ProviderKind::Codex, Draft::StaleStatus);
+    }
+
     // [limit.switch] There is no native conversation to resume here.
     fn real_pty_a_fresh_conversation_on_the_same_client_checks_the_draft() {
         for provider in [ProviderKind::Claude, ProviderKind::Codex] {
@@ -11796,13 +11808,16 @@ perl -0777 -e '
     enum Draft {
         Missing,
         Retry,
+        LateRecap,
+        StaleStatus,
         Shown,
         ChangedFile,
         LostMode,
     }
 
     fn check_private_handoff(source: ProviderKind, target: ProviderKind, draft_case: Draft) {
-        let another_login = draft_case == Draft::Retry;
+        let interrupted = matches!(draft_case, Draft::LateRecap | Draft::StaleStatus);
+        let another_login = draft_case == Draft::Retry || interrupted;
         let dir = unique_temp_dir("handoff-before-switch");
         if draft_case == Draft::Shown {
             fs::write(dir.join("show-immediately"), "").unwrap();
@@ -11843,12 +11858,34 @@ perl -0777 -e '
         let idle = frame_file(&dir, "idle", idle);
         let draft = frame_file(&dir, "draft", &draft);
         let working = frame_file(&dir, "working", working);
+        let recap = frame_file(&dir, "recap", samples::CODEX_RECAP_CARD);
         let original = dir.join("original");
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        // A refusal in a reopened conversation counts after the first request.
+        let start = if interrupted {
+            let sessions = dir.join("codex:a").join("sessions/2026/12/22");
+            fs::create_dir_all(&sessions).unwrap();
+            let file = sessions.join(format!("rollout-2026-12-22T12-00-00-{ID}.jsonl"));
+            let meta = serde_json::json!({"type":"session_meta","payload":{
+                "id": ID, "cwd": &*dir, "source":"cli", "model_provider":"openai"
+            }});
+            fs::write(&file, format!("{meta}\n")).unwrap();
+            format!(
+                r#"exec 3>>'{}'
+cat '{idle}'
+perl -e '$/ = "\r"; die unless <STDIN> eq "Check the guide\r"' || exit 11
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","message":"Check the guide"}}}}\n' "$({STAMP})" >&3
+"#,
+                file.display()
+            )
+        } else {
+            String::new()
+        };
         // Record every key up to and including the first Enter.
         write_executable_script(
             &original,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{limit}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{start}cat '{limit}'\n\
                  perl -e '$/ = \"\\r\"; print scalar <STDIN>' >original-keys\n"
             ),
         );
@@ -11862,7 +11899,7 @@ stty raw -echo min 0 time 40
 exec perl -0777 -e '
     use strict;
     $| = 1;
-    my ($idle, $draft, $working) = <>;
+    my ($idle, $draft, $working, $card) = <>;
     if (-e "changed-file" || -e "lost-mode") {{
         print "\e[?2004h\e[?2004l" if -e "lost-mode";
         print $idle;
@@ -11888,36 +11925,98 @@ exec perl -0777 -e '
         }}
         exit 5;
     }}
-    $line =~ s/(.{{36}})/$1\r\n  /g;
+    $line =~ s/(.{{{wrap}}})/$1\r\n  /g;
     $draft =~ s/DRAFT/$line/;
     print $draft;
+    if ({interrupted}) {{
+        until (-e "committed") {{ select undef, undef, undef, 0.005 }}
+        my $resized = 0;
+        if ({late_recap}) {{
+            $card =~ s/Ask Codex to do anything/$line/;
+            print $card;
+        }} else {{
+            $SIG{{WINCH}} = sub {{ $resized = 1 }};
+            (my $stale = $draft) =~ s/  ← for agents · \? for shortcuts/  partial status/ or die;
+            print $stale;
+        }}
+        open my $f, ">", "interrupted" or die; close $f;
+        if ({late_recap}) {{
+            sysread(STDIN, my $escape, 65536) or exit 8;
+            exit 9 unless $escape eq "\e";
+        }} else {{
+            use IO::Select;
+            my $keys = IO::Select->new(\*STDIN);
+            alarm 10;
+            while (1) {{
+                exit 12 if $keys->can_read(0.1);
+                last if $resized && (split " ", `stty size`)[0] == 48;
+            }}
+        }}
+        print $draft;
+    }}
     sysread(STDIN, my $key, 65536) or exit 6;
     exit 7 unless $key eq "\r" && -e "committed";
     print $working;
-' '{idle}' '{draft}' '{working}'
-"#
+' '{idle}' '{draft}' '{working}' '{recap}'
+"#,
+                interrupted = u8::from(interrupted),
+                late_recap = u8::from(draft_case == Draft::LateRecap),
+                wrap = if interrupted { 159 } else { 36 },
             ),
         );
         let mut config = RunnerConfig::new(source, dir.to_string_lossy().as_ref());
         config.pin_initial_provider = true;
         config.session_id = SessionId("private-draft".into());
+        if interrupted {
+            config.extra_args = vec!["resume".into(), ID.into()];
+        }
         config.handoff_dir = dir.join("handoffs");
         let handoffs = config.handoff_dir.clone();
         config.pace = fast_pace();
         config.pace.enter_delay = ANSWER_STEP;
         let (tx, rx) = mpsc::channel();
         let committed = dir.join("committed");
+        let drawn = dir.join("interrupted");
+        let (resume, attempts) = mpsc::channel();
         let screen = SharedBuf::default();
         let (input, keys) = mpsc::channel();
-        let host = TypeAtNotice {
+        let mut host = TypeAtNotice {
             host: screen.clone(),
             cues: [(vapor_proto::HANDOFF_NOT_SHOWN, b"stay\r".as_slice())].into(),
             tx: input,
             signal: None,
         };
+        if interrupted {
+            host.cues
+                .push_front(("Ask Codex to do anything", b"Check the guide\r"));
+        }
         let outcome = PtySessionRunner::new(config, store)
-            .with_handoff_callback(move |_| fs::write(&committed, "committed").unwrap())
+            .with_size_source(move || {
+                interrupted.then_some(vapor::host_tty::TermSize {
+                    rows: 48,
+                    cols: 164,
+                })
+            })
+            .with_handoff_callback(move |_| {
+                fs::write(&committed, "committed").unwrap();
+                if interrupted {
+                    // Change the screen after the routing decision, before
+                    // the first editor check by the foreground loop.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while !drawn.exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })
             .with_spawn_customizer(move |account, mut spec| {
+                if interrupted
+                    && !account.id.0.ends_with(":a")
+                    && spec.argv.iter().any(|arg| arg == "resume")
+                {
+                    resume.send(account.id.clone()).unwrap();
+                    spec.program = "/usr/bin/false".into();
+                    return spec;
+                }
                 tx.send(account.id.clone()).unwrap();
                 let file = if account.id.0.ends_with(":a") {
                     &original
@@ -11943,11 +12042,16 @@ exec perl -0777 -e '
             .unwrap();
         let tried = rx.try_iter().collect::<Vec<_>>();
         let output = screen.as_string();
+        if interrupted {
+            let failed = attempts.try_iter().collect::<Vec<_>>();
+            assert_eq!(failed.len(), 2, "{tried:?} {failed:?} {output}");
+            assert_ne!(failed[0], failed[1]);
+        }
         let observed = match draft_case {
             Draft::Shown => "committed",
             Draft::ChangedFile => "changed-file",
             Draft::LostMode => "lost-mode",
-            Draft::Missing | Draft::Retry => "first",
+            Draft::Missing | Draft::Retry | Draft::LateRecap | Draft::StaleStatus => "first",
         };
         assert!(
             dir.join(observed).is_file(),
@@ -19905,6 +20009,8 @@ exec perl -e '
         real_pty_without_a_confirmed_codex_draft_keeps_claude_and_its_input,
         real_pty_a_missing_draft_keeps_codex_and_its_input,
         real_pty_a_fresh_conversation_on_the_same_client_checks_the_draft,
+        real_pty_a_late_codex_recap_gets_escape_before_the_handoff_gets_enter,
+        real_pty_codex_redraw_recovers_the_visible_handoff_before_enter,
         real_pty_antigravity_shows_the_handoff_before_it_takes_the_session,
         real_pty_a_plain_editor_cannot_take_over_with_a_changed_handoff_file,
         real_pty_turning_paste_off_cannot_skip_the_draft_check,

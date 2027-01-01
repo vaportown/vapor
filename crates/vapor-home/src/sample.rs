@@ -466,7 +466,7 @@ pub fn rough() -> Home {
         session.state = SessionState::WaitingForUsage { until };
     }
     // Two missions with long titles, and one that nobody counted yet.
-    home.missions[0].title = "整理所有翻译文件 🚀 and keep them together with the pages, the \
+    home.missions[4].title = "整理所有翻译文件 🚀 and keep them together with the pages, the \
                               letters, and the pictures that people see"
         .into();
     home.missions[1].title = "Move billing, invoices, and refunds to a service of their own \

@@ -2372,6 +2372,18 @@ fn mission_summary_shows_both_reports_and_the_managers_next_step() {
 // [missions.list] Copying a sample card must leave its reports with the original mission.
 #[test]
 fn mission_summary_keeps_demo_reports_with_their_mission() {
+    let busy = crate::sample::busy();
+    let rough = crate::sample::rough();
+    assert_eq!(busy.missions.len(), rough.missions.len());
+    for (original, example) in busy.missions.iter().zip(&rough.missions) {
+        assert_eq!(example.id, original.id);
+        if example.title != original.title {
+            assert!(example.summary.is_empty(), "{}", example.title);
+        } else {
+            assert_eq!(example.summary, original.summary);
+        }
+    }
+
     let home = crate::sample::packed();
     assert!(home.missions[0].summary.is_empty());
     assert!(home.missions[2].summary.latest.is_some());
