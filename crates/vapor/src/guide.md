@@ -49,7 +49,9 @@ If the person requests another scheduler, use it and verify that its worker can 
 
 ## Ask the person
 
-Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
+Check the person's request and the destination project's rules first. Skip questions they already answer, including how far to take a pull request. This applies to client prompts and `vapor ask`.
+
+Prefer `vapor ask` for open decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for missing permissions.
 
 The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. F6 expands a focused request. In a Rex session, F6 at the client opens that pane’s summary and mission details. The person can hide the summary with `vapor settings session-details off`. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 
@@ -132,7 +134,9 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 
 Before publishing, identify the destination repository and base branch. Read that project's instructions, even when the session started elsewhere. Check the saved request with `vapor land preference https://github.com/example/api main`. The person can save a stopping point from their own shell. Follow the stricter limits in the current request and destination rules. A folder match, session history, and a review grant no permission to publish or merge.
 
-Check the person’s standing permission before asking. If it covers a push or draft for this task and destination, proceed without asking again. `preference none` leaves that permission in effect. A local-only request stops before a push. An explanation or review alone calls for no publication. Check release and deployment authority separately, including what a merge starts.
+Follow standing permission for the requested change without asking again. For example, a project's implementation rules can call for a topic branch, a draft pull request, and a merge after independent review and passing checks. Follow those steps even in a public repository. Skip the question about keeping work local, opening a draft, or merging when the rules already specify the answer.
+
+`preference none` leaves standing permission in effect. A local-only request stops before a push. An explanation or review alone calls for no publication. Ask only about a missing decision for this task or destination. Check release and deployment authority separately, including what a merge starts.
 
 1. For `local`, keep the work local. For `draft`, stop at a draft. For `review`, get an independent review of the draft. For `checks`, run `vapor land --no-merge --wait <url>` and leave the pull request open. For `merge`, follow the review and approval rules below.
 2. After pushing, use the full GitHub pull request URL with `vapor land preference <url>`. Check the reported destination and head. Run `vapor land --no-merge <url>` to watch checks. If Vapor can't watch, use `gh pr checks <url> --watch`.
