@@ -15,6 +15,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Catch up after a break.** The rows below a session show its latest work or saved answer. Delayed messages from other sessions can share one notice. Messages you send stay separate.
 - **Answer in Needs you.** See the available answers as soon as you select a request. Scroll through long questions with the mouse wheel or Page Up and Page Down. Review a command or file change in full before you decide.
 - **Refine a session search.** Home reuses the text of unchanged rows as you type. Clearing the filter releases the saved text.
+- **Find unread reports.** A mission can have a new report while it waits for its next check. Read the report and see why the mission is waiting. Only a completed manager turn can change the plan.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
 - **Recover a switch between logins.** Vapor can recognize a Codex handoff that stayed in the editor. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
