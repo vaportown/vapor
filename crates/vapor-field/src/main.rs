@@ -6,9 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::{env, path::PathBuf, process::ExitCode};
-use vapor_field::verification;
-use vapor_field::{board_project, check_draft, parse, project, render};
-use vapor_proto::field::{Action, ProjectSource};
+use vapor_field::{check_action, parse, project, stats, verification};
 use vapor_store::{VaporStore, default_vapor_db_path};
 
 const HELP: &str = "\
@@ -16,11 +14,15 @@ Share decisions and reserve files with other agents on this computer.
 
   vapor-field --version
   vapor-field [--file PATH] [--topic TOPIC] [--history]
-  vapor-field ask QUESTION [--file PATH]
+  vapor-field status [--file PATH ...] [--kind KIND] [--notes N] [--next TOKEN | --after TOKEN]
+  vapor-field stats [--days N] [--storage]
+  vapor-field ask QUESTION [--file PATH] [--related]
   vapor-field find [TEXT] [--since DATE] [--until DATE]
   vapor-field --as NAME note TOPIC TEXT [--file PATH] [--source URL]
   vapor-field --as NAME decide TOPIC TEXT [--file PATH] [--source URL] [--replaces NUMBER]
-  vapor-field --as NAME work TOPIC TEXT --file PATH
+  vapor-field --as NAME work TOPIC TEXT --file PATH [--file PATH ...] [--worker NAME] [--key KEY]
+  vapor-field --as NAME renew NUMBER:REV ... [--key KEY]
+  vapor-field --as NAME done NUMBER:REV ... [--key KEY]
   vapor-field --as NAME done NUMBER
   vapor-field checks [ID] [--file PATH] [--history | --review]
   vapor-field --as NAME replay ID [--diagnostic] [--json] -- COMMAND
@@ -32,8 +34,15 @@ Use --diagnostic to run the tests without replacing the shared result.
   vapor-field ask \"When should uploads retry?\"
   vapor-field find --file src/upload.rs
 
-Use a short lowercase name for each writer. Anyone can reuse a local name.
-Use ask to suggest up to three current decisions by matching words.
+Use a different --as name for each independent writer. Omit --as on reads.
+Anyone can reuse a local name. A --worker label grants no separate authority.
+Ask suggests up to three distinct decision texts. When matches cover only some words
+or the list is empty, add --related to follow a phrase in notes on one topic.
+Status shows reservations, decisions, and five notes. Repeat its filters
+with --next for another page or --after for changes since a complete read.
+Stats reports local counts for 1 to 30 days (default 7). Add --storage to
+count records and text bytes across this project's history. VAPOR_FIELD_STATS=0
+or DO_NOT_TRACK=1 skips counting. Counts omit queries, file names, and text.
 With find or no subcommand, use --file, --topic, --source, --session local:NAME,
 --kind decision|note|work, --since, --until, --history, and --page N.
 Add --json to any command.
@@ -42,17 +51,44 @@ Use --history for replaced decisions and past reservations. Use an HTTPS source 
 A replacement needs the number of the current decision on its topic.
 
 Worktrees share one board. Use paths from the project root. Each folder outside
-Git has its own board. The work command reserves one file for an hour or until done.
+Git has its own board. Reserve up to 32 files together. Renew before the hour
+ends with the numbers and revisions you received. Use the latest revisions
+to release them. A bare number works only before renewal and without a key.
+Use the spelling tracked by Git. Only work and status take multiple paths.
+Repeat a key only to retry the same request. A work or renew retry fails if
+any reservation ended. Check ended and expires on every entry before editing.
 Run vapor field in Vapor to search and cite chapters from sessions.";
 
-fn run(args: &[String]) -> Result<(String, bool), String> {
+enum Failure {
+    Message(String),
+    Conflict(String),
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(s: &str) -> Self {
+        Self::Message(s.into())
+    }
+}
+
+fn run(args: &[String]) -> Result<(String, bool), Failure> {
     if args == ["--version"] {
         return Ok((
             concat!("vapor-field ", env!("CARGO_PKG_VERSION")).into(),
             true,
         ));
     }
-    if args == ["--help"] || args == ["-h"] {
+    if args == ["--help"]
+        || args == ["-h"]
+        || matches!(args, [command, flag]
+            if matches!(flag.as_str(), "--help" | "-h")
+            && !command.starts_with('-'))
+    {
         return Ok((HELP.into(), true));
     }
     if env::var_os("VAPOR_SESSION_ID").is_some() {
@@ -106,40 +142,32 @@ fn run(args: &[String]) -> Result<(String, bool), String> {
         };
     }
     let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
-    let (page, suggest) = match &action {
-        Action::Read(q) => (q.page, q.suggest),
-        Action::Write(draft) => {
-            check_draft(draft)?;
-            (0, false)
-        }
-        Action::Done(_) => (0, false),
-    };
+    check_action(&action)?;
     let folder = env::current_dir()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())
         .and_then(|path| project(&path))
         .ok_or("Field could not find the project folder.")?;
-    let mut board = VaporStore::field_local(
-        &default_vapor_db_path(&home),
-        &folder,
-        name,
-        action,
-        vapor_os::time::now_secs,
-    )?;
-    board.project = Some(board_project(&folder, ProjectSource::CurrentFolder));
-    if json {
-        serde_json::to_string(&board)
-            .map(|text| (text, true))
-            .map_err(|e| e.to_string())
-    } else {
-        Ok((render(&board, page, suggest, "vapor-field"), true))
+    let start = std::time::Instant::now();
+    let (db, author) = VaporStore::open_local_field(&default_vapor_db_path(&home), name, &action)?;
+    let result = db.field_action(&folder, author, &action, vapor_os::time::now_secs);
+    let output = stats::Output::Standalone { author, json };
+    let reply = stats::reply(&db, &folder, output, &action, result, start)?;
+    if reply.conflict {
+        return Err(Failure::Conflict(reply.body));
     }
+    Ok((reply.body, true))
 }
 
 fn main() -> ExitCode {
     let args: Result<Vec<String>, _> = env::args_os().skip(1).map(|s| s.into_string()).collect();
+    let json = args.as_ref().is_ok_and(|args| {
+        args.iter()
+            .take_while(|s| *s != "--")
+            .any(|s| s == "--json")
+    });
     let result = args
-        .map_err(|_| "Use UTF-8 for Field arguments.".to_owned())
+        .map_err(|_| Failure::from("Use UTF-8 for Field arguments."))
         .and_then(|args| run(&args));
     let safe = |s: String| -> String {
         s.chars()
@@ -155,7 +183,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Err(message) => {
+        Err(error) => {
+            let message = match error {
+                Failure::Message(message) if json => {
+                    serde_json::json!({"error":message}).to_string()
+                }
+                Failure::Message(message) | Failure::Conflict(message) => message,
+            };
             eprintln!("{}", safe(message));
             ExitCode::FAILURE
         }

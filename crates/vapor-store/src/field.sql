@@ -27,6 +27,9 @@ CREATE INDEX IF NOT EXISTS field_board_order
 -- committed write, replacement, or finish. Expiry is a future deadline.
 CREATE INDEX IF NOT EXISTS field_latest
     ON field_entries(project,coalesce(ended,at) DESC);
+-- [field.project] Seek past elapsed deadlines without visiting finished work.
+CREATE INDEX IF NOT EXISTS field_active ON field_entries(project,expires)
+    WHERE kind='work' AND ended IS NULL;
 
 -- Row numbers and absolute project paths are local. Give each board and
 -- committed change a separate identity. Keep the text only in field_entries.

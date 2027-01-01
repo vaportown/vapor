@@ -29,6 +29,18 @@ fn an_open_request_counts_once_per_topic_and_only_in_its_own_project() {
         )
         .unwrap();
     assert_eq!(first.id, 1);
+    // [field.project] A cursor follows Field entries. Request counts describe
+    // the decision rows returned on this page, at the time of the read.
+    let status = |after| {
+        let action = Action::Status(vapor_proto::field::Status {
+            after,
+            ..Default::default()
+        });
+        db.field_action("app", Author::Person, &action, || 10)
+            .unwrap()
+    };
+    let before = status(None);
+    assert!(before.request_impact.is_empty());
     db.lock().conn.exec_batch(r#"
         INSERT INTO work_records(origin,start_key,initial_next,owner,open,state) VALUES
           ('s','a','','s',1,'{"project":"app","title":"Private title","dependencies":[{"topic":"parser.retries","number":1}],"checks":[{"id":"parser.retries"}]}'),
@@ -53,6 +65,10 @@ fn an_open_request_counts_once_per_topic_and_only_in_its_own_project() {
     for q in [&topic, &file, &ask] {
         assert_eq!(impact(q), from_ref(&expected));
     }
+    let cursor = before.status.unwrap().cursor.unwrap();
+    let delta = status(Some(cursor));
+    assert!(delta.entries.is_empty() && delta.request_impact.is_empty());
+    assert_eq!(status(None).request_impact, from_ref(&expected));
     let mut replacement = draft(Decision, "Wait for the lock.");
     replacement.replaces = Some(first.id);
     let reply = db
@@ -542,7 +558,10 @@ fn field_questions_rank_decisions_across_pages_and_keep_their_source() {
         &draft(Decision, "Discard unfinished downloads immediately."),
     );
     for n in 0..270 {
-        let mut other = draft(Decision, "Resume downloads after a network outage.");
+        let mut other = draft(
+            Decision,
+            &format!("Resume downloads after network outage {n}."),
+        );
         other.topic = format!("download.{n}");
         other.file = Some("src/network.rs".into());
         put("app", &other);
@@ -579,6 +598,41 @@ fn field_questions_rank_decisions_across_pages_and_keep_their_source() {
     );
 }
 
+// [field.project] A repeated example must not fill every suggestion.
+#[test]
+fn questions_show_each_text_once_but_keep_the_topic_and_file_match() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |rule: &Draft| db.field_write("app", Author::Person, rule, || 42).unwrap();
+    let alternative = add(&draft(Decision, "Wait for the lock to retry this upload."));
+    let mut example = draft(Decision, "Measure upload retry delay after a timeout.");
+    example.topic = "metrics.first".into();
+    let first = add(&example);
+    for n in 0..4 {
+        example.topic = format!("metrics.{n}");
+        example.file = Some(format!("src/{n}.rs"));
+        add(&example);
+    }
+    let ask = |text: &str, file| {
+        let q = Query::ask(text.into(), file).unwrap();
+        db.field_read("app", &q, 42).unwrap().entries
+    };
+    let ranked = ask("upload retry delay", None);
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].draft.topic, "metrics.3");
+    assert_eq!(ranked[1], alternative);
+    assert_eq!(ask("metrics.first", None)[0], first);
+    assert_eq!(
+        ask("upload retry delay", first.draft.file.clone())[0],
+        first
+    );
+    assert_eq!(
+        ask("upload retry delay", Some("src/1.rs".into()))[0]
+            .draft
+            .topic,
+        "metrics.1"
+    );
+}
+
 // [field.project]
 #[test]
 fn field_questions_prefer_the_authored_question_and_exact_topic() {
@@ -593,7 +647,11 @@ fn field_questions_prefer_the_authored_question_and_exact_topic() {
         other.topic = format!("stats.{n}");
         add(&other);
     }
-    for text in ["When should uploads retry?", "parser.retries"] {
+    for text in [
+        "When should uploads retry?",
+        "parser.retries",
+        "When do uploads retry?",
+    ] {
         let q = Query {
             suggest: true,
             kind: Some(Decision),
@@ -658,5 +716,200 @@ fn a_wire_question_and_the_cli_agree_before_and_after_a_replacement() {
         assert_eq!(read(&wire), serde_json::to_vec(&[&current]).unwrap());
         draft.replaces = Some(current.id);
         draft.text = "When should uploads retry? Wait two seconds.".into();
+    }
+}
+
+// [field.project] Related hits name a single topic in this project. A quote is
+// evidence to look up a decision, never the decision shown to the reader.
+#[test]
+fn a_note_can_lead_to_one_current_decision_only_by_request() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |p, row: &Draft| db.field_write(p, Author::Person, row, || 20).unwrap();
+    let current = add("app", &draft(Decision, "Wait for the lock."));
+    let note = draft(Note, "Earlier advice to retry immediately was wrong.");
+    add("app", &note);
+    let query = |q: &Query| db.field_read("app", q, 20).unwrap();
+    let mut q = Query::ask("retry immediately".into(), None).unwrap();
+    assert!(query(&q).entries.is_empty());
+    q.related = true;
+    let mut other = note.clone();
+    other.topic = "another".into();
+    add("elsewhere", &other);
+    let found = query(&q);
+    assert_eq!(found.entries, from_ref(&current));
+    assert_eq!(
+        found.matches[0].reason,
+        vapor_proto::field::MatchReason::RelatedNote
+    );
+    other.file = Some("src/other.rs".into());
+    add("app", &other);
+    assert!(query(&q).entries.is_empty());
+    q.file = current.draft.file.clone();
+    assert_eq!(query(&q).entries, from_ref(&current));
+    q.file = other.file;
+    assert!(query(&q).entries.is_empty());
+}
+
+// [field.project]
+#[test]
+fn exact_paths_and_non_ascii_literals_can_find_a_decision() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let rule = draft(Decision, "ÉTÉ 的上传策略已改变。");
+    let saved = db.field_write("app", Author::Person, &rule, || 10).unwrap();
+    for words in ["src/parser.rs", "上传策略", "été"] {
+        let q = Query::ask(words.into(), None).unwrap();
+        let page = db.field_read("app", &q, 10).unwrap();
+        assert_eq!(page.entries, from_ref(&saved), "{words}");
+    }
+    let q = Query::find("été".into(), None);
+    assert_eq!(db.field_read("app", &q, 10).unwrap().entries, [saved]);
+}
+
+// [field.project] A new batch of repeated examples cannot outweigh the
+// equally good rule. An answer needs evidence for the subject of a question.
+#[test]
+fn repeated_examples_and_incidental_topics_do_not_answer_a_question() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |topic: &str, text: &str| {
+        let mut choice = draft(Decision, text);
+        choice.topic = topic.into();
+        db.field_write("app", Author::Person, &choice, || 20)
+            .unwrap()
+    };
+    let rule = add(
+        "expiration",
+        "Discard unfinished runs after thirty minutes.",
+    );
+    let short = add("it", "Display the Italian translation.");
+    for i in 0..6 {
+        add(
+            &format!("graph.{i}"),
+            "Plot requests in the last thirty minutes.",
+        );
+    }
+    let ask = |text: &str| {
+        let q = Query::ask(text.into(), None).unwrap();
+        db.field_read("app", &q, 21).unwrap().entries
+    };
+    assert_eq!(ask("thirty minutes")[0], rule);
+    for question in [
+        "Which database stores unfinished runs?",
+        "Which database stores unfinished runs",
+        "which database stores unfinished runs？",
+        "Can a database recover unfinished runs",
+        "WHO owns unfinished runs",
+    ] {
+        assert!(ask(question).is_empty(), "{question}");
+    }
+    assert_eq!(ask("Discard unfinished runs")[0], rule);
+    assert_eq!(ask("When should I discard unfinished runs")[0], rule);
+    // A keyword search can recover a rule from an earlier description.
+    assert_eq!(ask("Delete unfinished runs immediately")[0], rule);
+    assert_eq!(ask("where.clause unfinished runs")[0], rule);
+    assert!(ask("run").is_empty());
+    assert_eq!(ask("it")[0], short);
+}
+
+// [field.project] Common words count as part of exact paths, decisions,
+// and opening questions. They give no evidence for a partial match.
+#[test]
+fn exact_matches_survive_an_empty_set_of_search_terms() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let mut choice = draft(Decision, "Can I? Ask the owner.");
+    choice.file = Some("how.to".into());
+    let rule = db
+        .field_write("app", Author::Person, &choice, || 10)
+        .unwrap();
+    let mut extra = draft(Decision, "It is.");
+    extra.topic = "other".into();
+    extra.file = Some("a".into());
+    let other = db
+        .field_write("app", Author::Person, &extra, || 10)
+        .unwrap();
+    let ask = |text: &str| {
+        let q = Query::ask(text.into(), None).unwrap();
+        db.field_read("app", &q, 10).unwrap().entries
+    };
+    for text in ["how.to", "Can I?", "can i", "Can I？"] {
+        assert_eq!(ask(text), from_ref(&rule), "{text}");
+    }
+    for text in ["a", "it is."] {
+        assert_eq!(ask(text), from_ref(&other), "{text}");
+    }
+    for text in ["HOW.TO", "can", "the", "is", "it is"] {
+        assert!(ask(text).is_empty(), "{text}");
+    }
+}
+
+// [field.project] Do not promote an incidental substring or let it hide a
+// quote from another topic. A later occurrence can be the complete phrase.
+#[test]
+fn related_notes_require_word_boundaries_before_counting_topics() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |d: &Draft| db.field_write("app", Author::Person, d, || 10).unwrap();
+    let wrong = add(&draft(Decision, "Install the new package."));
+    for text in [
+        "Check the catalog indexes.",
+        "Catalog index.",
+        "Log indexes.",
+        "élog index.",
+    ] {
+        add(&draft(Note, text));
+    }
+    let related = |text: &str| {
+        let mut q = Query::ask(text.into(), None).unwrap();
+        q.related = true;
+        db.field_read("app", &q, 10).unwrap().entries
+    };
+    assert!(related("log index").is_empty());
+    let mut d = draft(Decision, "Keep the journal.");
+    d.topic = "storage".into();
+    let policy = add(&d);
+    let mut note = draft(
+        Note,
+        "Catalog index, then “LOG INDEX”. Check backlog index log index log.",
+    );
+    note.topic = "storage".into();
+    add(&note);
+    assert_eq!(related("log index"), from_ref(&policy));
+    assert_eq!(related("log index log"), from_ref(&policy));
+    add(&draft(Note, "The log index belongs here too."));
+    assert!(related("log index").is_empty());
+    assert_eq!(related("new package"), [wrong]);
+    let mut incidental = draft(Decision, "Check the catalog indexes.");
+    incidental.topic = "log.index".into();
+    add(&incidental);
+    let query = Query::ask("log index".into(), None).unwrap();
+    let page = db.field_read("app", &query, 10).unwrap();
+    assert_eq!(
+        page.matches[0].reason,
+        vapor_proto::field::MatchReason::Words
+    );
+}
+
+// [field.project] An explicit quote on a single topic is more informative
+// than partial word overlap in a later record, including non-ASCII text.
+#[test]
+fn related_queries_prefer_an_unambiguous_quote_over_partial_overlap() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let author = Author::Person;
+    let add = |draft: &Draft| db.field_write("app", author, draft, || 10).unwrap();
+    let policy = add(&draft(Decision, "Wait for a lock."));
+    add(&draft(
+        Note,
+        "Old advice said “ÉVITER LE RÉSEAU” and “discard unfinished files today”.",
+    ));
+    let mut example = draft(Decision, "Chart unfinished files separately.");
+    example.topic = "stats".into();
+    add(&example);
+    for text in ["éviter le réseau", "discard unfinished files today"] {
+        let mut q = Query::ask(text.into(), None).unwrap();
+        q.related = true;
+        let page = db.field_read("app", &q, 10).unwrap();
+        assert_eq!(page.entries[0], policy);
+        assert_eq!(
+            page.matches[0].reason,
+            vapor_proto::field::MatchReason::RelatedNote
+        );
     }
 }

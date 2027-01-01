@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod coordination;
+pub use coordination::{conflict_message, conflict_reply};
+pub mod stats;
+pub use vapor_store::field::stats::enabled as stats_enabled;
 pub mod verification;
 pub use verification::{check_fence, pin_checks, require_checks};
 
@@ -14,7 +18,8 @@ use std::fmt::Write;
 use std::path::Path;
 use vapor_os::time::{parse_rfc3339_to_unix_secs, rfc3339};
 use vapor_proto::field::{
-    Action, Board, BoardProject, Draft, Kind, ProjectSource, Query, chapter_id, valid_id,
+    Action, Board, BoardProject, Change, Draft, Kind, MatchReason, ProjectSource, Query,
+    Reservation, Reserve, Status, chapter_id, valid_id,
 };
 
 /// A Git project spans worktrees. Other folders stay separate.
@@ -50,11 +55,42 @@ pub fn check_draft(draft: &Draft) -> Result<(), String> {
     .into_iter()
     .flatten()
     {
-        if vapor_core::secrets::redact_secrets(value) != *value
-            || vapor_store::scrub_text_secrets(value).1 > 0
-        {
-            return Err("Leave private values out of shared records.".into());
+        check_value(value)?;
+    }
+    Ok(())
+}
+
+fn check_value(value: &str) -> Result<(), String> {
+    if vapor_core::secrets::redact_secrets(value) != value
+        || vapor_store::scrub_text_secrets(value).1 > 0
+    {
+        return Err("Leave private values out of shared records.".into());
+    }
+    Ok(())
+}
+
+pub fn check_action(action: &Action) -> Result<(), String> {
+    action.check()?;
+    match action {
+        Action::Write(draft) => check_draft(draft)?,
+        Action::Reserve(batch) => {
+            check_draft(&batch.draft(&batch.files[0]))?;
+            for extra in batch
+                .files
+                .iter()
+                .skip(1)
+                .chain(&batch.key)
+                .chain(&batch.worker)
+            {
+                check_value(extra)?;
+            }
         }
+        Action::Renew(change) | Action::Finish(change) => {
+            if let Some(key) = &change.key {
+                check_value(key)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -63,11 +99,15 @@ pub const HELP: &str = "\
 Read this project's decisions and reservations in Vapor Field. You can also use vapor board.
 
   vapor field [--file PATH] [--topic TOPIC] [--history]
-  vapor field ask QUESTION [--file PATH]
+  vapor field status [--file PATH ...] [--kind KIND] [--notes N] [--next TOKEN | --after TOKEN]
+  vapor field stats [--days N] [--storage]
+  vapor field ask QUESTION [--file PATH] [--related]
   vapor field find [TEXT] [--since DATE] [--until DATE] [--session ID]
   vapor field note TOPIC TEXT [--file PATH] [--source ID_OR_URL]
   vapor field decide TOPIC TEXT [--file PATH] [--source ID_OR_URL] [--replaces NUMBER]
-  vapor field work TOPIC TEXT --file PATH
+  vapor field work TOPIC TEXT --file PATH [--file PATH ...] [--worker NAME] [--key KEY]
+  vapor field renew NUMBER:REV ... [--key KEY]
+  vapor field done NUMBER:REV ... [--key KEY]
   vapor field done NUMBER
   vapor field checks [ID] [--file PATH] [--history | --review]
   vapor field replay ID [--diagnostic] [--json] -- COMMAND
@@ -85,10 +125,23 @@ Worktrees share a board on this computer. Outside Git, each folder has its own.
 A Vapor session uses its starting project. Paths are relative to the project root.
 Use short lowercase topics such as parser.retries. Write one line per record.
 A replacement needs the current number. Only you can replace a terminal decision.
-Use vapor field work to reserve a path for an hour or until done. The file
-stays writable. Use vapor work for requests, reviews, and handoffs.
+Reserve up to 32 files together. Files stay writable. Renew before the hour
+ends with the numbers and revisions you received. Use the latest revisions
+to release them. A bare number works only before renewal and without a key.
+Use the spelling tracked by Git. Only work and status take multiple paths.
+Repeat a key only to retry the same request. A work or renew retry fails if
+any reservation ended. Check ended and expires on every entry before editing.
+Workers in one session share authority. Pick one to manage reservations.
+Use vapor work for requests and reviews.
 
-Use ask to suggest up to three current decisions by matching words.
+Status shows reservations, decisions, and five notes. Repeat the same filters
+with --next for another page or --after for changes since a complete read.
+Stats reports local counts for 1 to 30 days (default 7). Add --storage to
+count records and text bytes across this project's history. VAPOR_FIELD_STATS=0
+or DO_NOT_TRACK=1 skips counting. No queries, file names, or text go into counts.
+
+Ask suggests up to three distinct decision texts. When matches cover only some words
+or the list is empty, add --related to follow a phrase in notes on one topic.
 With find or no subcommand, use --file, --topic, --source, --session,
 --kind decision|note|work, --since, --until, --history, and --page N.
 Dates are UTC days or RFC 3339 times.
@@ -120,36 +173,61 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     let mut args = args.iter().map(String::as_str);
     let mut options = BTreeMap::new();
     let mut words = Vec::new();
+    let mut files = Vec::new();
     while let Some(arg) = args.next() {
         let value = match arg {
-            "--history" | "--json" => "",
+            "--history" | "--json" | "--related" | "--storage" => "",
             "--topic" | "--file" | "--since" | "--until" | "--source" | "--page" | "--session"
-            | "--replaces" | "--kind" => {
-                args.next().filter(|s| !s.starts_with('-')).ok_or(USAGE)?
-            }
+            | "--replaces" | "--kind" | "--notes" | "--key" | "--worker" | "--days" | "--next"
+            | "--after" => args.next().filter(|s| !s.starts_with('-')).ok_or(USAGE)?,
             _ if arg.starts_with('-') => return Err(USAGE.into()),
             _ => {
                 words.push(arg);
                 continue;
             }
         };
-        if options.insert(arg, value).is_some() {
+        if arg == "--file" {
+            files.push(value.to_string());
+        } else if options.insert(arg, value).is_some() {
             return Err(USAGE.into());
         }
     }
     let json = options.remove("--json").is_some();
-    let file = options.remove("--file").map(str::to_owned);
+    if files.len() > 1 && !matches!(words.first(), Some(&"work" | &"status")) {
+        return Err(USAGE.into());
+    }
+    let file = files.first().cloned();
     let source = options.remove("--source").map(str::to_owned);
+    let kind = |s| match s {
+        Some("note") => Ok(Some(Kind::Note)),
+        Some("decision") => Ok(Some(Kind::Decision)),
+        Some("work") => Ok(Some(Kind::Work)),
+        None => Ok(None),
+        Some(_) => Err(USAGE),
+    };
+    let number = |value: Option<&str>, default| match value {
+        Some(n) => n.parse::<u32>().map_err(|_| USAGE),
+        None => Ok(default),
+    };
     let action = match words.as_slice() {
-        ["ask", words] if source.is_none() => Action::Read(Query::ask((*words).into(), file)?),
+        ["ask", words] if source.is_none() => {
+            let mut q = Query::ask((*words).into(), file)?;
+            q.related = options.remove("--related").is_some();
+            Action::Read(q)
+        }
+        ["status"] if source.is_none() => Action::Status(Status {
+            files,
+            notes: number(options.remove("--notes"), Status::default().notes)?,
+            kind: kind(options.remove("--kind"))?,
+            after: options.remove("--after").map(str::to_owned),
+            next: options.remove("--next").map(str::to_owned),
+        }),
+        ["stats"] if source.is_none() && file.is_none() => Action::Stats {
+            days: number(options.remove("--days"), 7)?,
+            storage: options.remove("--storage").is_some(),
+        },
         [] | ["find"] | ["find", _] => {
-            let kind = match options.remove("--kind") {
-                Some("note") => Some(Kind::Note),
-                Some("decision") => Some(Kind::Decision),
-                Some("work") => Some(Kind::Work),
-                None => None,
-                Some(_) => return Err(USAGE.into()),
-            };
+            let kind = kind(options.remove("--kind"))?;
             let page = match options.remove("--page") {
                 Some(s) => s
                     .parse::<u32>()
@@ -174,10 +252,53 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                 until: options.remove("--until").map(time).transpose()?,
                 ..Query::find(words.get(1).copied().unwrap_or_default().to_owned(), file)
             };
-            q.check()?;
             Action::Read(q)
         }
-        ["done", number] if file.is_none() && source.is_none() => Action::Done(id(number)?),
+        ["done", number]
+            if file.is_none()
+                && source.is_none()
+                && !number.contains(':')
+                && !options.contains_key("--key") =>
+        {
+            Action::Done(id(number)?)
+        }
+        [verb @ ("done" | "renew"), numbers @ ..] if file.is_none() && source.is_none() => {
+            let targets = numbers
+                .iter()
+                .map(|pair| {
+                    let (n, rev) = pair
+                        .split_once(':')
+                        .ok_or("Give each reservation as NUMBER:REV, such as 4:1.")?;
+                    Ok::<_, String>(Reservation {
+                        id: id(n)?,
+                        revision: id(rev)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let change = Change {
+                targets,
+                key: options.remove("--key").map(str::to_owned),
+            };
+            if *verb == "done" {
+                Action::Finish(change)
+            } else {
+                Action::Renew(change)
+            }
+        }
+        ["work", topic, text]
+            if files.len() > 1
+                || options.contains_key("--worker")
+                || options.contains_key("--key") =>
+        {
+            Action::Reserve(Reserve {
+                files,
+                topic: (*topic).into(),
+                text: (*text).into(),
+                source,
+                worker: options.remove("--worker").map(str::to_owned),
+                key: options.remove("--key").map(str::to_owned),
+            })
+        }
         [verb, topic, text] => {
             let kind = match *verb {
                 "note" => Kind::Note,
@@ -193,7 +314,6 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
                 text: (*text).into(),
                 replaces: options.remove("--replaces").map(id).transpose()?,
             };
-            draft.check()?;
             Action::Write(draft)
         }
         _ => return Err(USAGE.into()),
@@ -201,6 +321,7 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
     if !options.is_empty() {
         return Err(USAGE.into());
     }
+    action.check()?;
     Ok((action, json))
 }
 
@@ -213,7 +334,17 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
         };
         let _ = write!(out, " · project {} ({source})", project.id);
     }
-    if suggest {
+    if let Some(report) = &board.stats {
+        return format!("{out}\n{}", stats::render(report));
+    }
+    if board.replayed {
+        out.push_str(
+            "\nRetry of a completed request. Showing the same entries at their current revisions.",
+        );
+    }
+    if let Some(status) = &board.status {
+        coordination::status(board, status, &mut out);
+    } else if suggest {
         if board.entries.is_empty() {
             return format!("{out}\nNo related decision found. Try {command} find with a keyword.");
         }
@@ -229,12 +360,30 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
             "\nNo matches. Run {command} --help for ways to search or add a note."
         );
     }
-    for entry in &board.entries {
+    for entry in board.entries.iter().filter(|_| board.status.is_none()) {
         let d = &entry.draft;
         if d.kind == Kind::Work {
-            let _ = write!(out, "\n\nReservation #{}  {}", entry.id, d.topic);
+            let _ = write!(
+                out,
+                "\n\nReservation #{}:{}  {}",
+                entry.id,
+                entry.revision.unwrap_or(1),
+                d.topic
+            );
         } else {
             let _ = write!(out, "\n\n#{}  {}  {}", entry.id, d.kind.name(), d.topic);
+        }
+        if let Some(hit) = board.matches.iter().find(|hit| hit.id == entry.id) {
+            match hit.reason {
+                MatchReason::Exact => out.push_str("  · exact match"),
+                MatchReason::Title => out.push_str("  · question matches"),
+                MatchReason::Words => {
+                    let _ = write!(out, "  · {} matching words", hit.matched_words);
+                }
+                MatchReason::RelatedNote => {
+                    out.push_str("  · phrase found in a note on this topic")
+                }
+            }
         }
         let _ = write!(
             out,
@@ -243,6 +392,9 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
             rfc3339(entry.at),
             entry.session.as_deref().unwrap_or("local terminal")
         );
+        if let Some(worker) = &entry.worker {
+            let _ = write!(out, " ({worker})");
+        }
         if let Some(id) = d.replaces {
             let _ = write!(out, "  replaces #{id}");
         }
@@ -303,7 +455,7 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
             citation.source
         );
     }
-    if board.more {
+    if board.more && board.status.is_none() {
         let _ = write!(out, "\n\nFor more, use --page {}.", u64::from(page) + 2);
     }
     out
@@ -410,7 +562,7 @@ mod tests {
 
     // [field.project]
     #[test]
-    fn a_question_only_accepts_file_and_json() {
+    fn questions_can_scope_a_file_and_follow_matching_notes() {
         let ask = |args: &[&str]| cli(&[&["ask"][..], args].concat());
         let (Action::Read(q), true) = ask(&["Retry uploads?", "--file", "u.rs", "--json"]).unwrap()
         else {
@@ -420,6 +572,9 @@ mod tests {
         assert_eq!(q.kind, Some(Kind::Decision));
         assert_eq!(q.file.as_deref(), Some("u.rs"));
         assert_eq!(q.words, "Retry uploads?");
+        assert!(
+            matches!(ask(&["retry uploads", "--related"]), Ok((Action::Read(q), false)) if q.related)
+        );
         for bad in [
             &[][..],
             &[""],
@@ -442,6 +597,64 @@ mod tests {
         };
         assert!(q.chapters && !q.suggest);
         assert_eq!(q.words, "ask");
+    }
+
+    // [field.project]
+    #[test]
+    fn new_commands_reject_mixed_actions_and_malformed_revisions() {
+        assert!(matches!(cli(&["done", "1"]), Ok((Action::Done(1), false))));
+        assert!(matches!(
+            cli(&["work", "t", "do", "--file", "a"]),
+            Ok((Action::Write(_), false))
+        ));
+        assert!(matches!(
+            cli(&["work", "t", "do", "--file", "a", "--file", "b"]),
+            Ok((Action::Reserve(_), false))
+        ));
+        assert!(
+            matches!(cli(&["renew","7:3","8:1"]), Ok((Action::Renew(c),false)) if c.targets[0].revision == 3)
+        );
+        assert!(
+            matches!(cli(&["status","--file","a","--notes","0"]), Ok((Action::Status(q),false)) if q.notes==0)
+        );
+        assert!(matches!(
+            cli(&["stats"]),
+            Ok((
+                Action::Stats {
+                    days: 7,
+                    storage: false
+                },
+                false
+            ))
+        ));
+        for bad in [
+            &["status", "--notes", "26"][..],
+            &["status", "--next", "x", "--after", "y"],
+            &["work", "t", "do", "--worker", "abc"],
+            &["work", "t", "do", "--file", "a", "--file", "a"],
+            &[
+                "work",
+                "t",
+                "do",
+                "--file",
+                "a",
+                "--key",
+                "a",
+                "--replaces",
+                "1",
+            ],
+            &["renew", "1"],
+            &["renew", "1:0"],
+            &["renew", "2:1", "2:2"],
+            &["done", "1:1:1"],
+            &["done", "1:1", "--file", "a"],
+            &["note", "t", "do", "--key", "abc"],
+            &["stats", "--days", "0"],
+            &["stats", "--topic", "secret"],
+            &["find", "--related"],
+        ] {
+            assert!(cli(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
