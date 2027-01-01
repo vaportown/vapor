@@ -229,8 +229,8 @@ jobs:
       - name: Test Vapor.app with the Rust terminals
         if: matrix.part == 'rest'
         run: |
-          terminal=$(python3 -I scripts/desktop-fixture.py)
-          native=$(python3 -IB scripts/desktop-fixture.py --desktop)
+          terminal=$(python3 -I scripts/desktop-fixture.py --quick-build)
+          native=$(python3 -IB scripts/desktop-fixture.py --desktop --quick-build)
           python3 -IB scripts/test-desktop-pipes.py "$native"
           VAPOR_MAC_TEST_TERMINAL="$terminal" VAPOR_MAC_TEST_NATIVE_TERMINAL="$native" swift test --package-path macos/VaporApp
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
