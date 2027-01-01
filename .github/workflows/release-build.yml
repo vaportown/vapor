@@ -151,15 +151,6 @@ jobs:
             "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" \
             "$prefix/$helper" "$prefix/LICENSE" "$prefix/LobeHub-LICENSE.txt" "$prefix/Blood-LICENSE.txt" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
 
-      - name: Verify the Mac app with this archive’s runtime
-        if: endsWith(matrix.target, '-apple-darwin')
-        env:
-          TAG: ${{ steps.tag.outputs.value }}
-        run: |
-          VAPOR_MAC_BUILD=1 VAPOR_MAC_RUNTIME="$PWD/dist/vapor-$TAG-$TARGET" bash scripts/build-mac-app.sh
-          python3 -I scripts/test-mac-app-install.py target/Vapor.app --bundled --distribution
-          target/Vapor.app/Contents/MacOS/Vapor --self-test
-
       - name: Time the screen and check SQLite allocation on static Linux
         if: github.event_name != 'pull_request' && endsWith(matrix.target, '-musl')
         run: &check_static bash scripts/check-static-perf.sh "$TARGET"
@@ -310,7 +301,8 @@ jobs:
     strategy: *mac
     steps: &consume
       - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &download_archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist
@@ -339,6 +331,19 @@ jobs:
             args+=(--recovery)
           fi
           python3 scripts/test-release-archive.py "${args[@]}" "$TARGET"
+
+  # The app and the upgrade tests can use the same archive at the same time.
+  mac_app:
+    name: Verify Vapor.app with the Mac archive
+    needs: build_mac
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy: *mac
+    env: *target
+    steps:
+      - *checkout
+      - *download_archive
+      - run: python3 -IB scripts/test-release-archive.py --mac-app "$TARGET"
 
   consumer_linux:
     name: Run the archive on ubuntu-26.04

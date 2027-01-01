@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
     fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
+    fn vapor_mission_v1(flags: u8, now: u64, report: u64, poll: u64) -> u8;
+    fn vapor_forecast_v1(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8;
     fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
     fn vapor_notice_v1(
         op: u8,
@@ -37,6 +39,7 @@ unsafe extern "C" {
     fn vapor_paint_v1(cells: *mut u8, len: usize) -> u32;
     fn vapor_turn_v1(step: u8, flags: u8, now: u64, due: u64) -> u8;
     fn vapor_reach_v1(flags: u8, column: u16, start: u16, width: u16) -> u8;
+    fn vapor_panes_v1(flags: u8) -> u32;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_reader_v1(
@@ -191,6 +194,41 @@ pub fn sections(filter: u8, rows: &mut [u8]) -> Option<[u32; 7]> {
             .get(usize::from(filter))
             .is_some_and(|&n| n as usize == rows.iter().filter(|&&v| v != 0).count()))
     .then_some(counts)
+}
+
+pub(crate) fn mission(flags: u8, now: u64, report: u64, poll: u64) -> Option<u8> {
+    // SAFETY: Only scalar facts cross the boundary. Capture this call's trap
+    // before asking the policy for any other decision.
+    match unsafe {
+        (
+            vapor_mission_v1(flags, now, report, poll),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (mask @ 128..=143, 0) => Some(mask),
+        _ => None,
+    }
+}
+
+pub(crate) fn forecast(previous: u64, latest: u64, now: u64, reset: Option<u64>) -> Option<bool> {
+    // SAFETY: The presence bit distinguishes a reset at zero from no reset.
+    // No references cross the boundary and the runtime keeps no observations.
+    match unsafe {
+        (
+            vapor_forecast_v1(
+                previous,
+                latest,
+                now,
+                u8::from(reset.is_some()),
+                reset.unwrap_or_default(),
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (1, 0) => Some(false),
+        (2, 0) => Some(true),
+        _ => None,
+    }
 }
 
 pub(crate) fn focus(
@@ -397,6 +435,66 @@ pub fn correspond(caps: [bool; 7]) -> Option<[bool; 5]> {
     Some(std::array::from_fn(|i| result & (1 << i) != 0))
 }
 
+/// Each host can switch locally between a list, its open reader, and a
+/// reader with the sidebar hidden. Only Home can change what they contain.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Panes {
+    pub list: bool,
+    pub reader: bool,
+    pub back: bool,
+    pub reply: bool,
+    pub workers: bool,
+    pub density: bool,
+    pub balances: bool,
+    pub editor: bool,
+}
+
+impl Panes {
+    fn decode(bits: u8) -> Option<Self> {
+        if bits & 3 == 0 || (bits & 56).count_ones() > 1 {
+            return None;
+        }
+        Some(Self {
+            list: bits & 1 != 0,
+            reader: bits & 2 != 0,
+            back: bits & 4 != 0,
+            reply: bits & 8 != 0,
+            workers: bits & 16 != 0,
+            density: bits & 32 != 0,
+            balances: bits & 64 != 0,
+            editor: bits & 128 != 0,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Layout {
+    pub sessions: Panes,
+    pub reading: Panes,
+    pub collapsed: Panes,
+}
+
+pub fn layout(caps: [bool; 6]) -> Option<Layout> {
+    let flags = caps
+        .into_iter()
+        .rev()
+        .fold(0u8, |bits, bit| (bits << 1) | u8::from(bit));
+    // SAFETY: Only scalar flags cross the boundary. Refuse a bad tag, an
+    // empty presentation, overlapping controls, or a trapped call.
+    let (plan, trap) = unsafe {
+        let word = vapor_panes_v1(flags);
+        (word.to_le_bytes(), vaporpolicy_rt_last_trap_code())
+    };
+    if trap != 0 || plan[3] != 1 {
+        return None;
+    }
+    Some(Layout {
+        sessions: Panes::decode(plan[0])?,
+        reading: Panes::decode(plan[1])?,
+        collapsed: Panes::decode(plan[2])?,
+    })
+}
+
 /// A single, consistent set of routes for this frame. Display labels and
 /// the private operations they represent stay with Home.
 pub struct Navigation {
@@ -533,6 +631,31 @@ pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 8]> {
 mod tests {
     use super::*;
     use crate::{capacity, presentation};
+
+    // [screen.widths]
+    #[test]
+    fn the_reader_keeps_its_context_when_the_sidebar_moves() {
+        let yes = [true, false, false, false, false, true];
+        let wide = layout(yes).unwrap();
+        assert_eq!(wide.sessions, wide.reading);
+        assert!(wide.sessions.balances && wide.sessions.list && wide.sessions.reader);
+        assert!(!wide.collapsed.list && wide.collapsed.balances && wide.collapsed.back);
+        for caps in 0..64 {
+            let bits = std::array::from_fn(|i| caps & (1 << i) != 0);
+            let layout = layout(bits).unwrap();
+            for mode in [&layout.sessions, &layout.reading, &layout.collapsed] {
+                assert!(mode.reader || mode.list);
+                assert_eq!(mode.editor, !bits[1]);
+                if bits[1] || bits[2] {
+                    assert!(
+                        mode.reader && !mode.list && !mode.back && !mode.workers && !mode.reply
+                    );
+                }
+            }
+        }
+        assert!(Panes::decode(0).is_none());
+        assert!(Panes::decode(26).is_none());
+    }
 
     #[test]
     fn document_and_type_scale_agree_with_the_host() {

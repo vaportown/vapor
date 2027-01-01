@@ -847,6 +847,17 @@ final class DesktopTests: XCTestCase {
             return
         }
         try checkpoint("overview")
+        let balances = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSStackView }.first {
+            !$0.isHidden && $0.arrangedSubviews.count == 3
+        })
+        desktop.toggleSessions(nil)
+        XCTAssertTrue(desktop.search.isHidden)
+        XCTAssertFalse(balances.isHidden)
+        XCTAssertEqual(balances.arrangedSubviews.count, 3)
+        try checkpoint("collapsed")
+        desktop.toggleSessions(nil)
+        XCTAssertFalse(desktop.search.isHidden)
+        XCTAssertFalse(balances.isHidden)
         XCTAssertEqual(desktop.table.numberOfRows, 13)
         XCTAssertTrue(desktop.table.visibleRect.contains(desktop.table.rect(ofRow: 12)))
         for row in 0..<desktop.table.numberOfRows {
@@ -900,6 +911,33 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(index, 0)
         XCTAssertTrue(desktop.control(desktop.search, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
         try wait("read") { model.packet?.overview?.selected == session.id }
+        let original = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: original.frame, page: 4))
+        try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
+        let missions = try XCTUnwrap(model.packet)
+        let worker = try XCTUnwrap(missions.overview?.workers?.firstIndex(where: { $0.label.hasPrefix("Fix the resize test") }))
+        XCTAssertTrue(desktop.subviews.compactMap { $0 as? NSButton }.contains {
+            !$0.isHidden && $0.isEnabled && $0.title == "Workers…"
+        })
+        XCTAssertFalse(model.inspectWorker(epoch: "retired", frame: missions.frame, index: worker))
+        XCTAssertFalse(model.inspectWorker(epoch: missions.epoch, frame: original.frame, index: worker))
+        XCTAssertFalse(model.inspectWorker(epoch: missions.epoch, frame: missions.frame, index: -1))
+        XCTAssertTrue(model.inspectWorker(epoch: missions.epoch, frame: missions.frame, index: worker))
+        try wait("read one worker") { model.packet?.overview?.reading == "m0-w0" }
+        XCTAssertTrue(desktop.reader.string.hasPrefix("Fix the resize test"))
+        XCTAssertEqual(model.packet?.overview?.selected, session.id)
+        XCTAssertEqual(model.packet?.revision, original.revision)
+        XCTAssertEqual(model.packet?.overview?.draft.text, phrase)
+        try checkpoint("worker")
+        let back = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSButton }.first {
+            !$0.isHidden && $0.isEnabled && $0.title == "Missions"
+        })
+        back.performClick(nil)
+        try wait("return to missions") { model.packet?.overview?.worker == nil }
+        let restored = try XCTUnwrap(model.packet)
+        XCTAssertEqual(restored.overview?.controls?.page, 4)
+        XCTAssertTrue(model.browse(frame: restored.frame, page: 1))
+        try wait("same session") { model.packet?.overview?.reading == session.id }
         XCTAssertTrue(desktop.reader.string.hasPrefix(title))
         let selection = NSRange(location: 0, length: title.utf16.count)
         desktop.reader.setSelectedRange(selection)

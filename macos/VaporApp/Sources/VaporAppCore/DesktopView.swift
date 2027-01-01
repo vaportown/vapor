@@ -263,6 +263,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     let model = DesktopModel()
     let editor = DesktopEditor()
     let reader = DesktopReader()
+    private(set) lazy var findBar = ReaderFindBar(reader: reader)
     let table = NSTableView()
     let search = NSSearchField()
     let filterButton = NSButton(title: "", target: nil, action: nil)
@@ -288,6 +289,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let answers = NSPopUpButton(frame: .zero, pullsDown: false)
     private var document: String?
+    private let workers = NSButton(title: "Workers…", target: nil, action: nil)
     private let respond = NSButton(title: "Reply…", target: nil, action: nil)
     private let steer = NSButton(title: "Steer…", target: nil, action: nil)
     private var reviewing: String?
@@ -302,6 +304,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var updating = false
     private var narrowReader = false
     private var editorEpoch: String?
+    private var readerEpoch: String?
     private var previousReader: String?
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
@@ -334,7 +337,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
     }
 
-    var hasComposition: Bool { editor.hasMarkedText() || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+    var hasComposition: Bool { editor.hasMarkedText() || findBar.composing || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
     var preferredResponder: NSResponder {
         if reviewing != nil || (document != nil && !editor.isEditable) { return reader }
         return editor.isEditable ? editor : search
@@ -398,7 +401,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         NotificationCenter.default.addObserver(self, selector: #selector(visibleBoundsChanged(_:)),
             name: NSView.boundsDidChangeNotification, object: transcript.contentView)
         reader.isEditable = false
-        reader.usesFindBar = true
+        reader.usesFindPanel = false
         reader.setAccessibilityLabel("Session reader")
         reader.setAccessibilityHelp("Select any part of a block and press Option Command C to copy the entire block.")
         editor.setAccessibilityLabel("New session prompt")
@@ -430,6 +433,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             (open, #selector(terminal), "Show terminal"),
             (action, #selector(review), "Review the prompt"),
             (destination, #selector(chooseDestination), "Choose a model, effort, login, or folder"),
+            (workers, #selector(chooseWorker), "Read a mission worker"),
             (respond, #selector(beginReply), "Reply to this session"),
             (steer, #selector(reviewSteer), "Review a change to the current turn"),
             (cancel, #selector(cancelReview), "Cancel review"),
@@ -449,6 +453,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             return .init(epoch: packet.epoch, frame: packet.frame, key: packet.overview?.review?.key,
                          label: action.title, bounds: rect, area: reviewing == nil ? nil : reviewArea)
         }
+        workers.isHidden = true
         respond.isHidden = true
         steer.isHidden = true
         cancel.isHidden = true
@@ -473,9 +478,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.spacing = 18
         balances.alignment = .top
         balances.setAccessibilityLabel("Weekly usage remaining")
-        for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, transcript, compose, search, filterButton, section, destination,
+        for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, findBar, transcript, compose, search, filterButton, section, destination,
                             smaller, larger, density,
-                            open, back, action, info, status, cancel, answers, respond, steer, unread] { addSubview(item) }
+                            open, back, action, info, status, cancel, answers, respond, workers, steer, unread] { addSubview(item) }
         model.render = { [weak self] in self?.refresh() }
         model.onConnect = { [weak self] in self?.connected() }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
@@ -499,6 +504,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func disconnect() {
+        resetReader()
         lastActive = nil
         receipt = nil
         lastWidth = 0
@@ -518,6 +524,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         action.isEnabled = true
         open.isEnabled = false
         section.isEnabled = false
+        workers.isEnabled = false
         respond.isEnabled = false
         steer.isEnabled = false
         destination.isEnabled = false
@@ -601,6 +608,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             handOff(panel.options.isEmpty ? "prompt" : "requests")
             return
         }
+        let route = model.packet?.overview?.controls?.terminal ?? "resume"
+        if route == "resume" { defaults.set(true, forKey: "VaporShowTerminal") }
         // A selected reader can sit behind a focused new-session draft.
         // Continue that draft in the terminal with the same selection.
         if window?.firstResponder === editor, editor.isEditable, !editor.string.isEmpty,
@@ -608,8 +617,6 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             handOff("prompt")
             return
         }
-        let route = model.packet?.overview?.controls?.terminal ?? "resume"
-        if route == "resume" { defaults.set(true, forKey: "VaporShowTerminal") }
         handOff(route)
     }
 
@@ -733,16 +740,46 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
     }
 
+    private func addWorkers(to menu: NSMenu, packet: DesktopPacket) {
+        guard let entries = packet.overview?.workers, !entries.isEmpty else { return }
+        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+        for (index, entry) in entries.enumerated() {
+            let item = menu.addItem(withTitle: entry.label, action: #selector(inspectWorker(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: index)
+        }
+    }
+
+    @objc private func chooseWorker() {
+        guard !hasComposition, let packet = model.packet, let view = packet.overview else { return }
+        if view.worker != nil {
+            if model.browse(frame: packet.frame, page: 4) { showReader() }
+            return
+        }
+        let menu = NSMenu()
+        addWorkers(to: menu, packet: packet)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: workers.bounds.height), in: workers)
+    }
+
+    @objc private func inspectWorker(_ sender: NSMenuItem) {
+        guard !hasComposition, let item = sender.representedObject as? MenuChoice,
+              model.inspectWorker(epoch: item.epoch, frame: item.frame, index: item.index) else { return }
+        showReader()
+    }
+
     @objc private func chooseRoute() {
         if document != nil { changeDocument(replying: false); return }
         guard !hasComposition, let packet = model.packet, let controls = packet.overview?.controls else { return }
         let menu = NSMenu()
         for entry in controls.choices {
-            let item = menu.addItem(withTitle: entry.label, action: #selector(visit(_:)), keyEquivalent: "")
+            let returning = entry.page == 4 && packet.overview?.worker != nil
+            let item = menu.addItem(withTitle: returning ? "Back to Missions" : entry.label,
+                                    action: #selector(visit(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = MenuChoice(epoch: packet.epoch, frame: packet.frame, index: entry.page)
-            item.state = controls.page == entry.page ? .on : .off
+            item.state = !returning && controls.page == entry.page ? .on : .off
         }
+        addWorkers(to: menu, packet: packet)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: section.bounds.height), in: section)
     }
 
@@ -828,6 +865,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     @objc func findSessions(_ sender: Any?) { focusSearch() }
+    @objc func findInReader(_ sender: Any?) {
+        guard !isHidden, model.packet?.overview != nil, !hasComposition, !reader.string.isEmpty else { return }
+        showReader()
+        findBar.open()
+    }
+    @objc func findNext(_ sender: Any?) { findBar.move() }
+    @objc func findPrevious(_ sender: Any?) { findBar.move(backwards: true) }
     @objc func focusPrompt(_ sender: Any?) {
         guard !hasComposition, editor.isEditable else { return }
         window?.makeFirstResponder(editor)
@@ -867,6 +911,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(changeDensity(_:)): menuItem.state = compact ? .on : .off
         case #selector(showTerminal(_:)): return !model.refused
         case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
+        case #selector(findInReader(_:)): return !reader.string.isEmpty
+        case #selector(findNext(_:)), #selector(findPrevious(_:)):
+            return !findBar.isHidden && !findBar.field.stringValue.isEmpty
         case #selector(findSessions(_:)): return document == nil && reviewing == nil
         case #selector(filterSessions(_:)): return model.canChooseSession && model.packet?.overview?.filters != nil
         case #selector(toggleSessions(_:)):
@@ -893,6 +940,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !isHidden, !findBar.isHidden, flags.isEmpty, event.keyCode == 53, !hasComposition {
+            findBar.close(returnFocus: true)
+            return true
+        }
         if !isHidden, reviewing != nil, flags.isEmpty, event.keyCode == 53, !hasComposition {
             cancelReview()
             return true
@@ -901,7 +952,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 (flags == [.command, .option] && event.charactersIgnoringModifiers == "0") else {
             return super.performKeyEquivalent(with: event)
         }
-        switch event.charactersIgnoringModifiers {
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "f" where flags.contains(.shift): findInReader(nil)
+        case "g" where !findBar.isHidden: findBar.move(backwards: flags.contains(.shift))
         case "f": focusSearch()
         case "l": focusPrompt(nil)
         case "+", "=": increase()
@@ -919,7 +972,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let panel = model.packet?.overview?.review
         let reviewing = panel != nil
         let replying = document != nil
-        let split = canSplit && !collapsed
+        // Home supplies all three local choices in the same snapshot.
+        // The fallback keeps an earlier v1 host usable during an update.
+        let panes = model.packet?.overview?.layout?.panes(collapsed: collapsed, reading: narrowReader)
+        let split = panes.map { $0.list && $0.reader } ?? (canSplit && !collapsed)
         let side = boundedWidth(preferredWidth ?? min(w * 0.46, style[6]))
         let pad = max(8, style[5])
         let top: CGFloat = 42
@@ -932,26 +988,28 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             ? max(23, ceil(info.intrinsicContentSize.height) + 4) : 0
         let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44) : composeHeight + extraLine
         let origin = split ? side : 0
-        let listOnly = !split && !narrowReader && !reviewing && !replying
-        let showList = split || listOnly
+        let listOnly = panes.map { !$0.reader } ?? (!split && !narrowReader && !reviewing && !replying)
+        let showList = panes?.list ?? (split || listOnly)
         divider.isHidden = !split
         collapse.isHidden = !split
         sidebar.isHidden = !showList
         transcript.isHidden = listOnly
+        if listOnly { findBar.close() }
         search.isHidden = !showList
         filterButton.isHidden = !showList || model.packet?.overview?.filters == nil
-        back.isHidden = showList || reviewing || replying
-        compose.isHidden = reviewing
+        back.isHidden = !(panes?.back ?? (!showList && !reviewing && !replying))
+        compose.isHidden = !(panes?.editor ?? !reviewing)
         section.isHidden = reviewing
         let canPick = !reviewing && model.packet?.overview?.destinations?.isEmpty == false
         destination.isHidden = !canPick
         cancel.isHidden = !reviewing
         unread.isHidden = panel?.complete != false
-        let canReply = !listOnly && !reviewing && model.packet?.overview?.conversation?.enter == true
+        let canReply = panes?.reply ?? (!listOnly && !reviewing && model.packet?.overview?.conversation?.enter == true)
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
         respond.isHidden = !canReply
         steer.isHidden = !canSteer
-        density.isHidden = reviewing || canReply || replying
+        workers.isHidden = panes?.workers != true
+        density.isHidden = !(panes?.density ?? (!reviewing && !canReply && !replying))
         answers.isHidden = !hasChoices
         let lineup = (split ? side : w - 270) - 2 * pad
         let space: CGFloat = split ? 42 : 0
@@ -963,6 +1021,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         open.frame = NSRect(x: w-89, y: 7, width: 82, height: 28)
         density.frame = NSRect(x: w-190, y: 7, width: 98, height: 28)
         respond.frame = density.frame
+        workers.frame = density.frame
         larger.frame = NSRect(x: w-230, y: 7, width: 39, height: 28)
         smaller.frame = NSRect(x: w-270, y: 7, width: 39, height: 28)
         status.isHidden = !split && !reviewing && !replying
@@ -977,10 +1036,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if table.tableColumns.first?.width != sidebar.contentSize.width, sidebar.contentSize.width > 0 {
             table.sizeLastColumnToFit()
         }
-        let bar: CGFloat = readings.isEmpty || reviewing || !split ? 0 : ceil(3.2 * style[3] + 30)
+        let findHeight: CGFloat = findBar.isHidden ? 0 : 36
+        let bar: CGFloat = readings.isEmpty || !(panes?.balances ?? split) || (findHeight > 0 && h < 450) ? 0 : ceil(3.2 * style[3] + 30)
         balances.isHidden = bar == 0
         balances.frame = NSRect(x: origin+18, y: top+9, width: max(1, contentWidth-36), height: max(0, bar-9))
-        transcript.frame = NSRect(x: origin, y: top+bar, width: contentWidth, height: max(1,h-top-bar-footer))
+        findBar.frame = NSRect(x: origin, y: top+bar, width: contentWidth, height: findHeight)
+        transcript.frame = NSRect(x: origin, y: top+bar+findHeight, width: contentWidth, height: max(1,h-top-bar-findHeight-footer))
         compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: max(1,contentWidth-2*pad), height: composeHeight-44)
         section.frame = NSRect(x: origin+pad, y: h-36, width: sectionWidth, height: 30)
         action.frame = NSRect(x: w-165, y: h-36, width: 158, height: 30)
@@ -1064,7 +1125,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if !sidebar.isHidden, range.location != NSNotFound, NSMaxRange(range) <= rows.count {
             ids = rows[range.location..<NSMaxRange(range)].prefix(512).map(\.id)
         }
-        let selected = transcript.isHidden || view.review != nil || !view.showingSession ? nil : view.selected
+        let selected = transcript.isHidden ? nil : view.reading
         if let old = receipt, old.0 == packet.frame, old.1 == ids, old.2 == selected { return }
         receipt = (packet.frame, ids, selected)
         model.presented(frame: packet.frame, rows: ids, reader: selected)
@@ -1131,8 +1192,15 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         model.request(["op": "read", "frame": packet.frame, "session": selected])
     }
 
+    private func resetReader() {
+        findBar.close()
+        previousReader = nil
+        readerEpoch = nil
+    }
+
     private func refresh() {
         guard let packet = model.packet else { return }
+        if packet.overview == nil || readerEpoch != packet.epoch { resetReader() }
         if packet.overview == nil && model.refused { keepDraft(); return }
         let changed = isHidden == (packet.overview != nil)
         if changed {
@@ -1260,6 +1328,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         section.title = replying ? "New prompt" : "Go to…"
         section.setAccessibilityLabel(replying ? "Return to the new prompt" : "Go to")
         section.isEnabled = available && (replying ? buttons?.back == true : view.controls?.choices.isEmpty == false)
+        workers.isEnabled = model.canChooseSession && view.connected && view.workers?.isEmpty == false
+        workers.title = view.worker == nil ? "Workers…" : "Missions"
+        workers.toolTip = view.worker == nil ? "Read a mission worker" : "Back to Missions"
+        workers.setAccessibilityLabel(workers.toolTip)
         respond.isEnabled = available && buttons?.enter == true
         steer.isEnabled = available && buttons?.steer == true
         destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && available && !hasComposition
@@ -1288,6 +1360,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             editor.typingAttributes = [.font: NSFont.systemFont(ofSize: style[1]), .foregroundColor: NSColor.textColor]
         }
         if readings != (view.balances ?? []) || reflow { setBalances(view.balances ?? []) }
+        readerEpoch = packet.epoch
         populateReader(view)
         needsLayout = true
         if changed || changedReview || changedDocument { window?.makeFirstResponder(preferredResponder) }
@@ -1349,7 +1422,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for item in view.reader {
             line(item.text, fonts[item.role], secondary: item.role == 3, gap: CGFloat(item.gap))
         }
-        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.showingSession ? view.selected ?? "" : "")"
+        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.reading ?? "")"
         let changed = previousReader != identity
         previousReader = identity
         if !changed, reader.attributedString().isEqual(to: body) { return }
@@ -1366,6 +1439,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 let match = new.range(of: part, options: .literal)
                 if match.location != NSNotFound { range = match }
             }
+        }
+        if changed {
+            findBar.close()
+        } else if body.string != reader.string {
+            findBar.invalidateMatch()
         }
         reader.display(body, blocks: blocks)
         reader.setSelectedRange(range)

@@ -1257,13 +1257,16 @@ impl<'a> View<'a> {
     /// Time passed, or something happened. A new turn waits for a place.
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
-        if work.active() && self.manager.expired(self.now) {
+        let decision = self
+            .manager
+            .decision(self.now, work.active(), self.mission.chat.is_some());
+        if work.active() && decision.expired {
             work.report_deadline();
             return work.finish();
         }
         work.tidy();
         work.limit();
-        if !self.manager.plan.quiet_start() || self.mission.chat.is_some() {
+        if decision.chat {
             work.chat();
         }
         for i in 0..work.step.manager.workers.len() {
@@ -1272,7 +1275,7 @@ impl<'a> View<'a> {
         work.answer();
         work.watch_tick();
         work.stop();
-        if work.active() && !self.manager.blocks_assignments(self.now) {
+        if work.active() && !decision.blocked {
             work.schedule();
             work.start_workers();
             work.ask();

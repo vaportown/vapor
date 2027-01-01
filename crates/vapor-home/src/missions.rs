@@ -274,11 +274,20 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
 }
 
 /// When Vapor looks at it again. A mission that waits for usage goes on when there is some.
-pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
-    if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
+pub(crate) fn next_check(mission: &Mission) -> Option<Secs> {
+    if !active(mission)
+        || matches!(
+            mission.state,
+            MissionState::WaitingForUsage { until: Some(_) }
+        )
+    {
         return None;
     }
-    let at = mission.next_check?;
+    mission.next_check
+}
+
+pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+    let at = next_check(mission)?;
     // The row has the minute, so this has it, too. `when` rounds to hours from a day on.
     let words = match at.saturating_sub(cx.now) {
         86_400.. => clock(at, cx.now, cx.utc_offset),
@@ -340,7 +349,7 @@ fn models(mission: &Mission) -> String {
 }
 
 // A deadline can pass while the person reads this screen.
-fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
+pub(crate) fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
     let pause = mission.report_pause?;
     Some(if mission.auto_stop.is_some_and(|p| p.expired(now)) {
         ReportPause::Limited
