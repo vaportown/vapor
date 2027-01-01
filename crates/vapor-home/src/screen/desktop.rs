@@ -290,11 +290,12 @@ struct State {
 }
 
 impl Screen {
-    fn can_switch(&self) -> bool {
+    pub(super) fn can_switch(&self) -> bool {
         self.known
             && self.block.is_none()
             && !self.starting()
             && self.help.is_none()
+            && self.links.is_none()
             && self.paste_notice.is_none()
             && !self.more_comes
             && !self.is_busy()
