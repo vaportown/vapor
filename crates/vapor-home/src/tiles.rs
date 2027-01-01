@@ -630,8 +630,8 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     }
 }
 
-/// [sessions.open] For a finished session the daemon sends only the answer
-/// matching the saved result. A preview has no such guarantee.
+/// [sessions.open] Only the answer matching a finished session's receipt
+/// belongs on its card or in its reader.
 pub(crate) fn finished_answer(recent: &Recent) -> Option<&Moment> {
     match recent.moments.as_slice() {
         [answer]
@@ -649,7 +649,7 @@ pub(crate) fn finished_answer(recent: &Recent) -> Option<&Moment> {
 
 /// [sessions.live] Only visible rows that need a local summary request words.
 pub(crate) fn needs_excerpt(session: &Session) -> bool {
-    !session.finished() && can_use_reply(session)
+    session.finished() || can_use_reply(session)
 }
 
 fn can_use_reply(session: &Session) -> bool {
@@ -663,6 +663,11 @@ fn can_use_reply(session: &Session) -> bool {
 /// request times, since a reply may take hours to arrive. When the request
 /// isn't in the preview, prefer a complete newer answer over an uncertain lead.
 pub(crate) fn report<'a>(session: &'a Session, recent: Option<&Recent>) -> &'a str {
+    // The digest can describe an older success even after a failed
+    // result closed the pane. Wait for the matching answer in both views.
+    if session.finished() && recent.and_then(finished_answer).is_none() {
+        return "";
+    }
     let (Some(at), Some(r)) = (session.summary_at, recent) else {
         return &session.summary;
     };

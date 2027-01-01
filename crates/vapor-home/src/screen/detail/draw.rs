@@ -475,7 +475,19 @@ impl Screen {
         let top = bottom.min(head.len() as u16 + 1);
         reader.height = usize::from(bottom - top);
         reader.lines = reader.cache.rows.len();
+        let scrolled = reader.offset > 0;
         reader.scroll(0);
+        // [screen.rows] [queue.changed] More room or a shorter answer can
+        // bring the question back. Moving Review out of the footer can
+        // free another line. Lay it out before painting or registering taps.
+        // The second pass starts at zero and scroll(0) cannot raise it.
+        if scrolled
+            && reader.offset == 0
+            && reader.page == Page::Latest
+            && reader.request(&self.home).is_some()
+        {
+            return self.draw_detail();
+        }
         let pages = [
             (Page::Latest, "Latest", "latest"),
             (Page::History, "History", "history"),

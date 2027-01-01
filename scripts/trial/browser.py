@@ -5,12 +5,13 @@
 
 It answers what `claude_reset.rs` asks, in the words of the pages that the tests of that file have recorded. `free` in the
 login's `trial.json` is the end of a free reset. A press uses it up and empties the week, which ends when it would have."""
-import http.server, json, socket, sys, time
+import http.server, itertools, json, socket, sys, time
 from pathlib import Path
 
 PORT, LOGIN, FILE = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]) / "trial.json"
 LOG = Path.home() / ".trial/logs/calls.jsonl"
 tabs = {}
+ids = itertools.count()
 socket.getfqdn = lambda name: name  # A server asks for the computer's name before it listens, and a Mac can take 35 s to answer.
 
 
@@ -50,18 +51,47 @@ class Browser(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         (what, more), = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).items()
+        if what == "listTabs":
+            return self.answer([{"tabId": key, "profile": tab["profile"], "sessionId": f"page-{key}"} for key, tab in tabs.items()
+                                if tab["profile"] == more["profile"]])
         if what == "openTab":
-            tab = f"tab-{len(tabs)}"
+            tab = f"tab-{next(ids)}"
             tabs[tab] = {"url": more["url"], "profile": more["profile"], "dialogs": []}
             note("page opened", url=more["url"], profile=more["profile"])
-            return self.answer({"tabId": tab})
-        if what == "showWindow" and more["visible"]:
-            tab = tabs[more["tabId"]]
-            note("window shown", url=tab["url"], profile=tab["profile"])
+            return self.answer({"tabId": tab, "profile": more["profile"], "sessionId": f"page-{tab}"})
+        if what not in ("closeTab", "showWindow", "presentWindow", "awaitHandoff", "eval"):
             return self.answer({})
+        key = more["tabId"]
+        if what == "closeTab":
+            tabs.pop(key)
+            note("tab closed", tab=key)
+            return self.answer({})
+        tab = tabs[key]
+        if what == "presentWindow" or what == "showWindow" and more["visible"]:
+            note("window shown", tab=key, url=tab["url"], profile=tab["profile"], focus=more.get("now"))
+            mode = "waitingForTypingPause" if more.get("now") is False else "shown"
+            return self.answer({"tabId": key, "profile": tab["profile"], "waitToken": key, "presentation": {"mode": mode}})
+        if what == "awaitHandoff":
+            return self.answer({"tabId": key, "status": "needsYou", "waitToken": key} if more["token"] == key else None)
         if what == "eval":
+            if tab["url"] == "https://claude.ai/oauth/authorize":
+                login = json.loads(FILE.read_text())
+                if "el.click()" in more["expression"]:
+                    if not login["web_signed_in"]:
+                        return self.answer({"value": False})
+                    note("authorized", tab=key)
+                    FILE.write_text(json.dumps({**login, "expires": "2099-01-01T00:00:00Z"}))
+                    return self.answer({"value": True})
+                if login["web_signed_in"]:
+                    state = {"path": "/oauth/authorize", "loggedInAs": [login["email"]], "buttons": [{"text": "Authorize"}]}
+                elif tab.get("redirect"):
+                    state = {"path": "/verify", "isChallengePage": True}
+                else:
+                    state = {"path": "/login", "isLoginPage": True}
+                    tab["redirect"] = True
+                return self.answer({"value": json.dumps({"origin": "https://claude.ai", **state})})
             words = more["expression"].rsplit(")(", 1)[1][:-1]
-            return self.answer({"value": page(tabs[more["tabId"]], json.loads(words) if words else None)})
+            return self.answer({"value": page(tab, json.loads(words) if words else None)})
         self.answer({})
 
     def answer(self, data):

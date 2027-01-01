@@ -374,26 +374,106 @@ fn the_first_live_frame_already_has_the_final_scrollbar() {
     assert_eq!(screen.frame().thumbs, first);
 }
 
-// [screen.guard] [screen.rows] Dropping an unseen update on the first
-// request used to leave the scrollbar at the old height.
-#[test]
-fn dropping_an_offscreen_update_keeps_the_scrollbar_in_step() {
-    let here = Here {
+fn no_clients(startup: Startup) -> Here {
+    Here {
         rex: Rex::Connected,
-        startup: Startup::Manual,
+        startup,
         login: false,
         clients: vec![
             (Client::Claude, Found::NotInstalled),
             (Client::Codex, Found::NotInstalled),
             (Client::Antigravity, Found::NotInstalled),
         ],
-    };
+    }
+}
+
+// [screen.guard] [screen.rows] Dropping an unseen update on the first
+// request used to leave the scrollbar at the old height.
+#[test]
+fn dropping_an_offscreen_update_keeps_the_scrollbar_in_step() {
+    let here = no_clients(Startup::Manual);
     let day = Day {
         home: 0,
         words: vec![(1, 1), (1, 1), (5, 1), (0, 1), (0, 1)],
         counts: [7, 4, 6, 0],
     };
     walk(1, Just((here, day, vec![Act::Wait(0)], false)));
+}
+
+// [screen.rows] A folded group can be the only card left in a narrow
+// grid before the next update fills it with sessions.
+#[test]
+fn the_first_draw_after_a_resize_measures_the_visible_cards() {
+    let here = no_clients(Startup::Manual);
+    let first = Day {
+        home: 0,
+        words: vec![(0, 1); 3],
+        counts: [0; 4],
+    };
+    let next = Day {
+        home: 0,
+        words: vec![(2, 18), (5, 1)],
+        counts: [12, 2, 4, 7],
+    };
+    let acts = vec![Act::Resize(69, 43), Act::Day(next)];
+    walk(1, Just((here, first, acts, false)));
+}
+
+// [screen.rows] Moving the selection after scrolling must leave the
+// visible cards and their scrollbar in agreement on the first draw.
+#[test]
+fn selecting_after_a_wheel_scroll_keeps_the_scrollbar_in_step() {
+    let first = Day {
+        home: 0,
+        words: vec![(1, 21)],
+        counts: [0; 4],
+    };
+    let next = Day {
+        home: 0,
+        words: vec![],
+        counts: [7, 0, 1, 0],
+    };
+    let acts = vec![
+        Act::Resize(110, 14),
+        Act::Day(next),
+        Act::Wheel(3, 56, 0),
+        Act::Key(Key::plain(Code::Tab)),
+        Act::Key(Key {
+            shift: true,
+            ..Key::plain(Code::Down)
+        }),
+        // Also cross the end of the list, then return to the top.
+        Act::Wheel(9, 56, 0),
+        Act::Wheel(9, 56, 0),
+        Act::Wheel(-9, 56, 0),
+        Act::Wheel(-9, 56, 0),
+    ];
+    walk(
+        1,
+        Just((no_clients(Startup::Automatic), first, acts, false)),
+    );
+}
+
+// [screen.rows] [queue.changed] Expanding a scrolled reader can put
+// the question back in view. Review must move with it on the first frame.
+#[test]
+fn a_taller_session_reader_brings_review_back_to_the_question() {
+    let day = Day {
+        home: 0,
+        words: vec![],
+        counts: [3, 2, 0, 0],
+    };
+    let acts = vec![
+        Act::Resize(120, 3),
+        Act::Wait(400),
+        Act::Tap(56, 1),
+        Act::Key(Key {
+            alt: true,
+            ..Key::plain(Code::Down)
+        }),
+        Act::Resize(25, 27),
+    ];
+    walk(1, Just((no_clients(Startup::Automatic), day, acts, false)));
 }
 
 /// Now and then the few days above miss something, and somebody else finds it.
@@ -1307,6 +1387,9 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
         for words in [
             "vapor shepherd reclaim --dry-run",
             "Default effort",
+            "Scale missions",
+            "Use spare weekly quota",
+            "local Ollama",
             "GitHub PRs every 2h.",
             "Removes merged worktrees after 7 days.",
             "Money,",
@@ -1417,7 +1500,7 @@ fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
 // [settings.first-run]
 #[test]
 fn somebody_who_types_finds_the_list_as_one_row() {
-    for (cols, rows) in [(40, 50), (80, 30), (156, 50)] {
+    for (cols, rows) in [(40, 50), (40, 60), (80, 30), (156, 50)] {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
         screen.resize(cols, rows);
@@ -1439,6 +1522,14 @@ fn somebody_who_types_finds_the_list_as_one_row() {
             });
             assert!(further.count() < 50, "the row is out of reach");
             assert_eq!(press(&mut screen, Code::Enter, ms + 1_000), []);
+            if (cols, rows) == (40, 50) {
+                // The new choice puts the button below the fold here.
+                // The first Enter brings its terms into view without saving.
+                let top = text(&mut screen);
+                assert!(top.contains("Default effort") && !top.contains("Keep these"));
+                assert!(top.lines().last().unwrap().contains("review"));
+                assert_eq!(press(&mut screen, Code::Enter, ms + 1_050), []);
+            }
             assert_eq!(
                 view(&mut screen).1,
                 "Keep these",

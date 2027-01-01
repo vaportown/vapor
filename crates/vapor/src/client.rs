@@ -854,6 +854,8 @@ pub struct VaporClient {
     bearer_token: Option<String>,
     /// The wrapper's lifecycle reports, and the wrapper token they hold in memory.
     reports: Arc<report::Reports>,
+    /// [missions.reserve] Supplied only by the tracked worker record.
+    spare_task: Option<String>,
 }
 
 impl std::fmt::Debug for VaporClient {
@@ -899,6 +901,33 @@ struct ReleaseLeaseBody {
 }
 
 impl VaporClient {
+    pub(crate) fn check_mission_lease(&mut self, task: &vapor_proto::TaskRecord) {
+        if task.facets.contains_key(vapor_proto::missions::SPARE) {
+            self.spare_task = Some(task.id.clone());
+            self.fallback = None;
+        }
+    }
+
+    // Keep the ordinary request unchanged. An older service cannot mistake
+    // this envelope for an ordinary lease and grant it without checking.
+    fn lease_body(&self, request: AcquireLeaseBody<'_>) -> Result<Vec<u8>, String> {
+        match &self.spare_task {
+            Some(worker) => {
+                #[derive(Serialize)]
+                struct ForWorker<'a> {
+                    spare_task: &'a str,
+                    request: AcquireLeaseBody<'a>,
+                }
+                serde_json::to_vec(&ForWorker {
+                    spare_task: worker,
+                    request,
+                })
+            }
+            None => serde_json::to_vec(&request),
+        }
+        .map_err(|e| format!("failed to serialize acquire request: {e}"))
+    }
+
     /// Creates a client using `VAPOR_DAEMON_URL` (default `http://127.0.0.1:7845`) and
     /// `VAPOR_AUTH_TOKEN`, with a fallback to `~/.config/vapor/pool.json`.
     pub fn from_env() -> Result<Self, String> {
@@ -913,6 +942,7 @@ impl VaporClient {
             fallback: fallback.map(Arc::new),
             bearer_token: auth_token_from_env(),
             reports: Arc::new(report::Reports::from_env()),
+            spare_task: None,
         })
     }
 
@@ -925,6 +955,7 @@ impl VaporClient {
             fallback: None,
             bearer_token: auth_token_from_env(),
             reports: Arc::new(report::Reports::from_env()),
+            spare_task: None,
         })
     }
 
@@ -936,6 +967,7 @@ impl VaporClient {
             fallback: fallback.map(Arc::new),
             bearer_token: None,
             reports: Arc::new(report::Reports::from_env()),
+            spare_task: None,
         })
     }
 
@@ -946,6 +978,7 @@ impl VaporClient {
             fallback: Some(Arc::new(local)),
             bearer_token: None,
             reports: Arc::new(report::Reports::from_env()),
+            spare_task: None,
         }
     }
 
@@ -1407,14 +1440,13 @@ impl VaporClient {
     pub async fn acquire_lease(&self, req: &AcquireLeaseRequest) -> Result<Option<Lease>, String> {
         vapor_providers::connections::allow_subscriptions()?;
         if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(&AcquireLeaseBody {
+            let body = self.lease_body(AcquireLeaseBody {
                 lease: req,
                 agy_profiles: true,
                 use_reserve: false,
                 at_limit: false,
                 at_work: None,
-            })
-            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            })?;
             match self
                 .req_async(ep, "POST", "/v1/leases/acquire", Some(&body))
                 .await
@@ -1460,14 +1492,13 @@ impl VaporClient {
     ) -> Result<Option<Lease>, String> {
         vapor_providers::connections::allow_subscriptions()?;
         if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(&AcquireLeaseBody {
+            let body = self.lease_body(AcquireLeaseBody {
                 lease: req,
                 agy_profiles: true,
                 use_reserve,
                 at_limit,
                 at_work,
-            })
-            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            })?;
             match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
                 Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
                 Ok(resp) if (200..300).contains(&resp.status) => {
@@ -4158,6 +4189,7 @@ exit 1
             fallback: Some(local.clone()),
             bearer_token: Some("person".into()),
             reports: Arc::new(report::Reports::from_env()),
+            spare_task: None,
         };
         assert!(client.import_accounts().await.is_err());
         join_bounded(server).await;
@@ -4848,6 +4880,66 @@ exit 1
             .unwrap();
 
         let _ = fs::remove_file(&path);
+    }
+
+    // [missions.reserve] No service or an older service must refuse the
+    // first lease, including when there is a perfectly usable local login.
+    #[tokio::test]
+    async fn an_optional_worker_cannot_fall_back_to_an_ordinary_lease() {
+        let local = LocalPoolStore::in_memory();
+        local
+            .upsert_account(sample_account("claude:local-1"))
+            .unwrap();
+        let mut client = VaporClient::standalone(local);
+        let mut task: TaskRecord = serde_json::from_value(serde_json::json!({
+            "id":"one", "prompt":"Review one example", "title":"", "provider":"claude",
+            "cwd":"/", "project":"/", "rex_session":"", "state":"launching",
+            "headline":"", "created_at_secs":1, "updated_at_secs":1
+        }))
+        .unwrap();
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("s-local".into()),
+            host_id: HostId("h-local".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let payload = |client: &VaporClient| {
+            client
+                .lease_body(AcquireLeaseBody {
+                    lease: &request,
+                    agy_profiles: true,
+                    use_reserve: false,
+                    at_limit: false,
+                    at_work: None,
+                })
+                .unwrap()
+        };
+        client.check_mission_lease(&task);
+        let ordinary = payload(&client);
+        assert_eq!(
+            serde_json::from_slice::<AcquireLeaseRequest>(&ordinary).unwrap(),
+            request
+        );
+        assert!(client.fallback.is_some());
+        task.facets
+            .insert(vapor_proto::missions::SPARE.into(), serde_json::Value::Null);
+        client.check_mission_lease(&task);
+        let pinned = payload(&client);
+        assert!(serde_json::from_slice::<AcquireLeaseRequest>(&pinned).is_err());
+        let body: serde_json::Value = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(body["spare_task"], "one");
+        assert_eq!(
+            body["request"],
+            serde_json::from_slice::<serde_json::Value>(&ordinary).unwrap()
+        );
+        assert!(client.fallback.is_none());
+        assert!(client.acquire(&request, false, false, None).is_err());
+        assert!(client.acquire_lease(&request).await.is_err());
     }
 
     #[tokio::test]

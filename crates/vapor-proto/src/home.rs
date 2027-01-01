@@ -1803,7 +1803,7 @@ pub struct Home {
     #[serde(default)]
     pub recently_closed: u32,
     /// What Vapor does by itself.
-    #[serde(default)]
+    #[serde(default, with = "crate::settings::feed")]
     pub settings: Settings,
     #[serde(default)]
     pub wake: Wake,
@@ -1855,7 +1855,11 @@ pub struct HomeChange {
     pub closed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recently_closed: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::settings::feed::change",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake: Option<Wake>,

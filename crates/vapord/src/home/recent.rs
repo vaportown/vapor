@@ -807,12 +807,12 @@ impl Seen {
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
         let record = self.place.as_ref()?.find(state)?;
-        Some(if self.detail.is_none() {
-            record
-        } else if self.finished.is_some() {
+        Some(if self.finished.is_some() {
             record.for_receipt()
-        } else {
+        } else if self.detail.is_some() {
             record.for_detail()
+        } else {
+            record
         })
     }
 
@@ -840,6 +840,12 @@ impl Seen {
             self.again = self.last;
             self.place = Place::at(state, session);
         }
+        // [sessions.open] A saved result cannot change under the same
+        // receipt. Read only the latest window when its card comes into
+        // view. Opening the reader starts a separate, full read.
+        if self.finished.is_some() && self.detail.is_none() && !opened {
+            return None;
+        }
         if let Some(place) = self.place.as_ref().filter(|p| p.opencode.is_some()) {
             if !tile {
                 self.open_words.clear();
@@ -863,7 +869,7 @@ impl Seen {
             self.again = self.last + MISSING;
             self.record = self.find(state);
         }
-        if self.finished.is_some() && self.detail.is_some() && self.record.is_none() && opened {
+        if self.finished.is_some() && self.record.is_none() && opened {
             return Some(Recent {
                 session: session.to_owned(),
                 seq: 0,
@@ -889,7 +895,6 @@ impl Seen {
         };
         let turn = self.record.as_ref().map(Record::recent_turn);
         if let Some((_, digest)) = self.finished {
-            self.detail?;
             // Never substitute a summary or a newer turn for this result.
             let last = moments
                 .into_iter()
@@ -901,13 +906,20 @@ impl Seen {
                 asked_at: turn.filter(|t| t.start <= *i).and_then(|t| t.asked_at),
                 answered: true,
             });
-            return Some(Recent {
+            let mut recent = Recent {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
                 turn: pinned,
                 moments: last.into_iter().map(|(_, m)| m).collect(),
-            });
+            };
+            if self.detail.is_none() {
+                // Compare the whole answer before shortening it. Keep
+                // neither the full reply nor the request for a card.
+                self.record = None;
+                recent.keep_preview();
+            }
+            return Some(recent);
         }
         Some(Recent {
             session: session.to_owned(),

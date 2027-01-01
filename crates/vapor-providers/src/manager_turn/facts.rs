@@ -335,16 +335,39 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
         ]);
         let mut acts = Vec::new();
         if !families.is_empty() {
-            acts.push(object(&[
-                ("do", it("start")),
-                ("client", one_of(clients.iter().map(word).collect())),
-                ("model", one_of(families.iter().map(word).collect())),
-                (
-                    "effort",
-                    json!({"type": ["string", "null"], "enum": efforts}).to_string(),
-                ),
-                ("brief", text.clone()),
-            ]));
+            for (name, models) in [("start", families.clone()), ("scale", self.included())] {
+                if models.is_empty() {
+                    continue;
+                }
+                let mut fields = vec![("do", it(name))];
+                if name == "scale" {
+                    let modes = if self.parallel() {
+                        vec!["parallel".into(), "earlier".into()]
+                    } else {
+                        vec!["earlier".into()]
+                    };
+                    fields.push(("by", one_of(modes)));
+                }
+                fields.extend([
+                    (
+                        "client",
+                        one_of(
+                            clients
+                                .iter()
+                                .filter(|c| models.iter().any(|m| m.client() == **c))
+                                .map(word)
+                                .collect(),
+                        ),
+                    ),
+                    ("model", one_of(models.iter().map(word).collect())),
+                    (
+                        "effort",
+                        json!({"type": ["string", "null"], "enum": efforts}).to_string(),
+                    ),
+                    ("brief", text.clone()),
+                ]);
+                acts.push(object(&fields));
+            }
         }
         acts.extend([
             object(&[
@@ -440,6 +463,17 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
             families.extend(Family::ALL.into_iter().filter(fits));
         }
         families
+    }
+
+    fn parallel(&self) -> bool {
+        self.mission.max_workers > 1 && self.seen.folder == Folder::Own
+    }
+
+    fn included(&self) -> Vec<Family> {
+        self.families()
+            .into_iter()
+            .filter(|&f| vapor_core::missions::scaling::supports(f))
+            .collect()
     }
 
     fn question(&self, dir: &Path) -> String {
@@ -545,13 +579,26 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                 "The folder isn't under git, so Vapor lets one worker at a time work in it."
             }
         };
-        let start = match self.families().first() {
+        let mut start = match self.families().first() {
             Some(worker) => format!(
                 r#"{{"do": "start", "client": "{}", "model": "{}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null."#,
                 word(&worker.client()), word(worker),
             ),
             None => "No model on this mission's list can start a worker. Ask the person to change the model list.".into(),
         };
+        if let Some(worker) = self.included().first() {
+            let when = if self.parallel() {
+                "Choose `parallel` for independent work in another slot, or `earlier` for one useful pass before your next review."
+            } else {
+                "Use `earlier` for one useful pass in a free slot before your next review."
+            };
+            start.push_str(&format!(
+                r#"
+{{"do": "scale", "by": "earlier", "client": "{}", "model": "{}", "effort": null, "brief": "…"}} offers one optional assignment for spare weekly usage. {when} Keep the normal plan and next check. The offer can expire without running. Never rely on it for required work.
+For an ongoing improvement, research, or evaluation, look for one distinct test, comparison, or review that the brief already allows. State the scope, baseline, check, and stopping point. Use only materials already available. Never repeat a scheduled read, publish, spend money, launch more agents, or disturb a wait. Omit the offer when work overlaps or a constraint is uncertain. Give the worker these same limits."#,
+                word(&worker.client()), word(worker),
+            ));
+        }
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
@@ -682,6 +729,9 @@ Your answer is one JSON object and nothing else:
             effort.unwrap_or_default(),
             self.doing(worker)
         );
+        if worker.optional {
+            text.push_str("One optional pass. Give any follow-up to another worker.\n");
+        }
         if worker.failed > 0 {
             // [missions.recover] The counter resets at the next result. A retry can be
             // working long before then. A request to open a pane is insufficient.

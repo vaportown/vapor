@@ -256,7 +256,7 @@ impl Screen {
         } else {
             missions::report(m)
         };
-        for update in missions::updates(m, beside(status), self.now) {
+        for update in missions::updates(m, beside(status), Some(&self.home), self.now) {
             use missions::Update;
             match update {
                 Update::Report(report) => {

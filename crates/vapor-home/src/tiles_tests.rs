@@ -138,6 +138,42 @@ fn a_completed_turn_outranks_an_earlier_digest() {
     assert_eq!(summary(&row, &home), row.summary);
 }
 
+// [sessions.open] The list and reader agree when the saved result
+// arrives before its digest, including after a trip back to the grid.
+#[test]
+fn finished_cards_wait_for_a_matching_answer_before_showing_the_digest() {
+    let mut home = busy();
+    let mut row = session(SessionState::Done);
+    row.place = vapor_proto::home::Place::Nowhere;
+    row.summary = "Tests passed.".into();
+    row.summary_at = Some(100);
+    home.needs.clear();
+    home.live.clear();
+    home.recent.clear();
+    let card = |row: &Session, home: &Home| {
+        text(&tile(row, home.recent(&row.id), home, &cx(40, 3))).join(" ")
+    };
+    assert!(!card(&row, &home).contains("Tests passed."));
+    assert!(needs_excerpt(&row));
+    home.recent.push(
+        serde_json::from_value(serde_json::json!({
+            "session":row.id,"seq":1, "turn":{"start":0,"asked_at":120,"answered":true},
+            "moments":[{"at":130,"kind":"said","text":"Tests failed.\n\nSee CI."}]
+        }))
+        .unwrap(),
+    );
+    let pinned = card(&row, &home);
+    assert!(
+        pinned.contains("Tests failed.") && !pinned.contains("Tests passed."),
+        "{pinned}"
+    );
+    row.summary_at = Some(120);
+    row.summary = "Linux failed.".into();
+    assert!(card(&row, &home).contains("Linux failed."));
+    home.recent[0].moments.clear();
+    assert!(!card(&row, &home).contains("Linux failed."));
+}
+
 // [sessions.live] An unanswered question is more urgent than the last outcome.
 #[test]
 fn compact_cards_put_the_request_before_distinct_context() {

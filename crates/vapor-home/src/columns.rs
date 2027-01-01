@@ -196,6 +196,13 @@ pub struct Wall {
 /// Tiles beside each other, some of them with the name of their group above.
 type Shelf = Vec<(Option<Line>, String)>;
 
+/// A highlight follows its session. An unselected grid keeps the same
+/// place in the list, even if a card has disappeared since the last frame.
+pub(crate) enum Anchor<'a> {
+    Selected(&'a str),
+    Position(usize),
+}
+
 fn is_named(shelf: &[(Option<Line>, String)]) -> bool {
     shelf.iter().any(|(name, _)| name.is_some())
 }
@@ -279,7 +286,7 @@ impl Wall {
         across: u16,
         room: usize,
         height: Height,
-        anchor: Option<&str>,
+        anchor: Option<Anchor<'_>>,
         mut used: impl FnMut(&str, usize) -> usize,
     ) -> Self {
         let across = usize::from(across.max(1));
@@ -299,11 +306,22 @@ impl Wall {
         let center = if shelves.len() <= room {
             shelves.len() / 2
         } else {
-            anchor.map_or(0, |key| {
+            anchor.map_or(0, |anchor| {
+                let mut end = 0;
                 shelves
                     .iter()
-                    .position(|s| s.iter().any(|(_, id)| id == key))
+                    .position(|s| match anchor {
+                        Anchor::Selected(key) => s.iter().any(|(_, id)| id == key),
+                        Anchor::Position(index) => {
+                            end += s.len();
+                            index < end
+                        }
+                    })
                     .unwrap_or(shelves.len())
+                    // [screen.rows] A wheel event can overshoot the end.
+                    // Measure the same last viewport before and after
+                    // the offset is clamped to the bottom of the list.
+                    .min(shelves.len().saturating_sub(radius))
             })
         };
         let mut wall = Self::default();
@@ -694,7 +712,7 @@ mod tests {
                 2,
                 20,
                 height,
-                Some("s1001"),
+                Some(Anchor::Selected("s1001")),
                 |_, _| {
                     count += 1;
                     2

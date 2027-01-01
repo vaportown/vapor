@@ -714,6 +714,59 @@ mod tests {
         assert_eq!(used, ["g", "e", "b", "f", "claude"]);
     }
 
+    // [missions.reserve] [usage.forecast] Feed real weekly readings
+    // through the screen forecast and the optional worker policy.
+    #[test]
+    fn a_new_burst_of_ordinary_work_removes_spare_capacity() {
+        use vapor_core::missions::scaling::{Windows, capacity};
+        let mut login = row("a", ProviderKind::Claude, 6_000, DAY);
+        login.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(7_500, 4 * HOUR)
+        });
+        let facts = Facts {
+            rows: vec![login.clone()],
+            reserve: true,
+            ..Default::default()
+        };
+        assert!(
+            capacity(
+                &facts.read(&History::new(), NOW),
+                &login,
+                vapor_proto::home::Family::Opus,
+                Windows::SessionAndWeek,
+                NOW
+            )
+            .is_none()
+        );
+        let rate = |spent: u16| {
+            let history = History::from([(
+                login.id.clone(),
+                vec![UsageReading {
+                    from_secs: NOW - 3 * HOUR,
+                    to_secs: NOW - 3 * HOUR,
+                    weekly: window(6_000 + spent, DAY),
+                    five_hour: None,
+                }],
+            )]);
+            let shown = facts.read(&history, NOW);
+            let space = capacity(
+                &shown,
+                &login,
+                vapor_proto::home::Family::Opus,
+                Windows::SessionAndWeek,
+                NOW,
+            );
+            (shown, space.map(|c| c.simultaneous))
+        };
+        let (quiet, plenty) = rate(150);
+        assert!(matches!(quiet.outlook, Outlook::Spare { .. }), "{quiet:?}");
+        assert_eq!(plenty, Some(3));
+        let (busy, extra) = rate(900);
+        assert!(busy.logins[0].speed > quiet.logins[0].speed);
+        assert_eq!(extra, None);
+    }
+
     // [usage.order] [usage.forecast]
     #[test]
     fn the_forecast_uses_the_same_login_first_as_the_rows() {

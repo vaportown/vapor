@@ -200,6 +200,8 @@ struct Grid {
     body: Range<u16>,
     wall: Wall,
     scroll: Scroll,
+    /// Index and top of the first visible card, even while the grid is hidden.
+    first: Option<(usize, usize)>,
     /// The tile with the highlight, with its column and its row. If it goes away, the highlight
     /// goes to what stands there then.
     at: Option<(String, u16, usize)>,
@@ -244,6 +246,8 @@ impl InView {
 struct Said {
     key: &'static str,
     words: String,
+    /// An instruction to continue in another window belongs to this request.
+    window: Option<(String, String)>,
     /// A reply needs time to read. Other words go with the next key.
     reply: Option<Since>,
 }
@@ -1244,7 +1248,19 @@ impl Screen {
             };
             say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
-            say(said.key, Tone::Text, &said.words);
+            // An instruction that wraps can push Open browser off a short screen.
+            // Choose the wording here so resizing also updates a visible hint.
+            let text =
+                if said.window.is_some() && rows < REQUEST + ASKED && said.words.len() > width {
+                    if said.reply.is_some() {
+                        "Finish signing in."
+                    } else {
+                        "Use the sign-in page."
+                    }
+                } else {
+                    &said.words
+                };
+            say(said.key, Tone::Text, text);
         } else if self.update_until.is_some()
             && self.connected()
             && !self.is_busy()
@@ -2597,6 +2613,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
+                window: None,
                 reply: None,
             });
         }
@@ -3172,6 +3189,7 @@ impl Screen {
     }
 
     fn lost_feed(&mut self) {
+        self.said.take_if(|said| said.window.is_some());
         self.activity = activity::Activity::default();
         self.live_needs = LiveNeeds::Waiting;
         // [work.request] Only a live feed can say what to do next.
@@ -3327,6 +3345,7 @@ impl Screen {
                 }
             }
         }
+        self.dismiss_old_window_hint();
         self.pin_finished();
         if self.home.update != previous {
             self.update_until =
@@ -3442,6 +3461,20 @@ impl Screen {
                     self.done(which, did);
                 }
                 Then::Say(words) => self.say(words, None),
+                Then::SignIn { request, opened } => {
+                    let words = if opened {
+                        "Follow the steps in the sign-in window."
+                    } else {
+                        "Enter codes on the sign-in page. Esc returns to the prompt."
+                    };
+                    self.said = Some(Said {
+                        key: CHOICE,
+                        words: words.into(),
+                        window: Some(request),
+                        reply: opened.then_some(Since::Pending),
+                    });
+                    self.dismiss_old_window_hint();
+                }
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Keys => self.help = Some(help::Help::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
@@ -3507,7 +3540,17 @@ impl Screen {
         self.said = Some(Said {
             key: CHOICE,
             words,
+            window: None,
             reply,
+        });
+    }
+
+    fn dismiss_old_window_hint(&mut self) {
+        self.said.take_if(|said| {
+            said.window.as_ref().is_some_and(|version| {
+                self.live_needs == LiveNeeds::Waiting
+                    || !self.home.needs.iter().any(|need| queue::is(need, version))
+            })
         });
     }
 

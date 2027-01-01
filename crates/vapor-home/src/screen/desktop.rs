@@ -1547,6 +1547,41 @@ mod tests {
     // [sessions.open] A finished result has exactly one answer. A stale
     // preview or an unreadable record cannot supply its summary.
     #[test]
+    fn native_finished_list_waits_for_the_same_result_as_the_reader() {
+        let (mut screen, _) = open();
+        let mut s = screen.home.sessions[0].clone();
+        s.state = SessionState::Done;
+        s.place = vapor_proto::home::Place::Nowhere;
+        s.summary = "Tests passed.".into();
+        s.summary_at = Some(100);
+        screen.home.needs.clear();
+        screen.home.recent.clear();
+        let item = |screen: &Screen| {
+            let home = &screen.home;
+            let list = screen.parts[Which::Sessions as usize]
+                .desktop_sessions(home)
+                .unwrap();
+            row(&s, &list, home, &screen.cx(Which::Sessions))
+        };
+        let pending = item(&screen);
+        assert!(pending.excerpt.is_none() && pending.summary.is_empty());
+        screen.home.recent.push(
+            serde_json::from_value(serde_json::json!({
+                "session": s.id, "seq":1,
+                "turn":{"start":0, "asked_at":120, "answered":true},
+                "moments":[{"at":130,"kind":"said","text":"Tests failed.\n\nSee CI."}]
+            }))
+            .unwrap(),
+        );
+        let pinned = item(&screen);
+        assert!(pinned.summary.is_empty());
+        assert_eq!(pinned.excerpt.unwrap().text, "Tests failed.");
+        screen.home.recent.clear();
+        assert_eq!(item(&screen), pending);
+    }
+
+    // [sessions.open] A finished result has exactly one answer.
+    #[test]
     fn native_finished_results_wait_for_the_pinned_answer() {
         let (mut screen, _) = open();
         let mut s = screen.home.sessions[0].clone();
@@ -2136,6 +2171,31 @@ mod tests {
                 .join("\n")
         };
         (screen, text)
+    }
+
+    // [missions.reserve] Extra capacity belongs below the latest report.
+    #[test]
+    fn a_mission_shows_the_forecast_after_the_report_while_the_offer_lasts() {
+        use vapor_proto::missions::{ScaleBy, Scaling};
+        let (mut screen, text) = open_mission_detail(0);
+        let mission = &mut screen.home.missions[0];
+        mission.status = "The failing test passes on Linux.".into();
+        mission.summary.scalable = Some(Scaling::Offered {
+            by: ScaleBy::Earlier,
+            until: sample::NOW + 300,
+        });
+        screen.home.settings.rows.clear();
+        let shown = text(&screen);
+        let report = shown.find("passes on Linux").unwrap();
+        let offer = shown.find("an earlier pass").unwrap();
+        assert!(
+            report < offer && offer < shown.find("no setting").unwrap(),
+            "{shown}"
+        );
+        screen.clock(sample::NOW + 300, 0);
+        let expired = text(&screen);
+        assert!(expired.contains("passes on Linux"));
+        assert!(!expired.contains("an earlier pass") && !expired.contains("no setting"));
     }
 
     // [missions.list] Browsing the native Missions page must preserve the

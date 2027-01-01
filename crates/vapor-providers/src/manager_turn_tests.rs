@@ -1247,6 +1247,78 @@ fn said(provider: ProviderKind, message: &str) -> Vec<String> {
     frames.iter().map(Value::to_string).collect()
 }
 
+// [missions.reserve] [missions.turn] [missions.any-client]
+#[test]
+fn every_manager_can_offer_one_bounded_pass() {
+    let mut value: Value = serde_json::from_str(ANSWER).unwrap();
+    for by in ["parallel", "earlier", "hourly"] {
+        value["actions"][0]["do"] = json!("scale");
+        value["actions"][0]["by"] = json!(by);
+        for provider in CLIENTS {
+            let body = value.to_string();
+            for message in [body.clone(), format!("```json\n{body}\n```")] {
+                let result = hear(provider, said(provider, &message));
+                if by == "hourly" {
+                    assert!(!matches!(result, Outcome::Answer(..)));
+                    continue;
+                }
+                let Outcome::Answer(reply, _) = result else {
+                    panic!("{provider:?} {result:?}");
+                };
+                assert_eq!(serde_json::to_value(&reply.actions[0]).unwrap()["by"], by);
+                assert!(matches!(
+                    &reply.actions[..],
+                    [Act::Scale {
+                        model: Family::Sol,
+                        ..
+                    }]
+                ));
+            }
+        }
+    }
+}
+
+// [missions.reserve] [missions.turn]
+#[test]
+fn the_offer_respects_worker_slots_and_omits_unmetered_models() {
+    let mut bench = Bench::new();
+    let choice = |bench: &Bench| {
+        let schema: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+        let acts = schema["properties"]["actions"]["items"]["anyOf"]
+            .as_array()
+            .unwrap();
+        acts.iter()
+            .find(|a| a["properties"]["do"]["enum"][0] == "scale")
+            .map(|a| a["properties"].clone())
+    };
+    bench.mission.max_workers = 4;
+    bench.seen.folder = vapor_core::missions::Folder::Own;
+    assert_eq!(
+        choice(&bench).unwrap()["by"]["enum"],
+        json!(["parallel", "earlier"])
+    );
+    let prompt = bench.prompt();
+    assert!(
+        prompt.contains("Never repeat a scheduled read")
+            && prompt.contains("can expire without running")
+    );
+    bench.mission.max_workers = 1;
+    assert_eq!(choice(&bench).unwrap()["by"]["enum"], json!(["earlier"]));
+    bench.mission.max_workers = 4;
+    bench.seen.folder = vapor_core::missions::Folder::Shared { taken: false };
+    assert_eq!(choice(&bench).unwrap()["by"]["enum"], json!(["earlier"]));
+    for family in [
+        Family::Local,
+        Family::OpenRouter,
+        Family::Kimi,
+        Family::AntigravitySonnet,
+    ] {
+        bench.mission.models = vec![family];
+        assert!(choice(&bench).is_none());
+        assert!(!bench.prompt().contains(r#""do": "scale""#));
+    }
+}
+
 // [missions.any-client]
 #[test]
 fn every_client_can_answer() {

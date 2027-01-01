@@ -5,18 +5,32 @@
 //! own viewport, including when both lists share the prompt's column.
 
 use super::*;
+use crate::columns::Anchor;
 
 impl Grid {
-    fn hide(&mut self) -> Wall {
+    fn hide(&mut self) {
+        // A tab or a reader may hide the grid for several frames. Keep
+        // its position without retaining the cards or their hit targets.
+        let offset = self.scroll.offset;
+        if offset == 0 {
+            self.first = None;
+        } else if !self.wall.places.is_empty() {
+            let places = &self.wall.places;
+            let index = places
+                .iter()
+                .position(|p| p.top + p.rows > offset)
+                .unwrap_or(places.len());
+            self.first = Some((index, places.get(index).map_or(self.wall.rows, |p| p.top)));
+        }
         self.area = 0..0;
         self.body = 0..0;
-        std::mem::take(&mut self.wall)
+        self.wall = Wall::default();
     }
 
     // [screen.rows] A card above the selection can shrink while the reader
     // is open. Keep the highlight on the same line on return. A wheel
     // scroll follows the first visible card instead.
-    fn keep_line(&mut self, previous: &Wall, wall: &Wall, selected: Option<&str>) {
+    fn keep_line(&mut self, wall: &Wall, selected: Option<&str>) {
         let offset = self.scroll.offset;
         if !self.scroll.free
             && let Some((key, column, top)) = &self.at
@@ -27,20 +41,17 @@ impl Grid {
         {
             self.scroll.offset = after.top.saturating_sub(top - offset);
         }
-        if self.scroll.free
-            && offset > 0
-            && let Some((before, after)) = previous
-                .places
-                .iter()
-                .zip(&wall.places)
-                .find(|(p, _)| p.top + p.rows > offset)
-            && before.key == after.key
-            && before.column == after.column
+        if (self.scroll.free || selected.is_none())
+            && let Some((index, top)) = self.first
         {
-            self.scroll.offset = if offset < before.top {
-                after.top.saturating_sub(before.top - offset)
+            let Some(after) = wall.places.get(index) else {
+                self.scroll.offset = wall.rows;
+                return;
+            };
+            self.scroll.offset = if offset < top {
+                after.top.saturating_sub(top - offset)
             } else {
-                after.top + (offset - before.top).min(after.rows.saturating_sub(1))
+                after.top + (offset - top).min(after.rows.saturating_sub(1))
             };
         }
     }
@@ -107,8 +118,8 @@ impl Screen {
     }
 
     pub(super) fn draw_grids(&mut self) {
-        let last_sessions = self.tiles.hide();
-        let last_missions = self.missions.hide();
+        self.tiles.hide();
+        self.missions.hide();
         if !self.known {
             return;
         }
@@ -189,14 +200,7 @@ impl Screen {
         let missions = section(Which::Missions);
         let split = sessions.split(&missions, space.len(), self.focus);
         let mut mid = space.start.saturating_add(split as u16);
-        self.draw_section(
-            Which::Sessions,
-            first,
-            across,
-            space.start..mid,
-            sessions,
-            &last_sessions,
-        );
+        self.draw_section(Which::Sessions, first, across, space.start..mid, sessions);
         // Let missions follow the last session even when both lists fit.
         let used = self.tiles.wall.rows;
         if !missions.above.is_empty() && used < self.tiles.body.len() {
@@ -204,14 +208,7 @@ impl Screen {
             self.tiles.area.end = mid;
             self.tiles.body.end = mid;
         }
-        self.draw_section(
-            Which::Missions,
-            first,
-            across,
-            mid..space.end,
-            missions,
-            &last_missions,
-        );
+        self.draw_section(Which::Missions, first, across, mid..space.end, missions);
     }
 
     fn draw_section(
@@ -221,7 +218,6 @@ impl Screen {
         across: u16,
         area: Range<u16>,
         section: Section,
-        previous: &Wall,
     ) {
         if area.is_empty() || section.above.is_empty() {
             return;
@@ -250,14 +246,14 @@ impl Screen {
             .at
             .as_deref()
             .filter(|_| focused && !scroll.free)
+            .map(Anchor::Selected)
             .or_else(|| {
-                previous
-                    .places
-                    .iter()
-                    .find(|p| p.top + p.rows > scroll.offset)
-                    .map(|p| p.key.as_str())
+                // [screen.rows] Measure the visible positions in the new
+                // list. The first key in the old one could be a folded
+                // group which has moved to the end of the new one.
+                self.grid(which).first.map(|(i, _)| Anchor::Position(i))
             });
-        let place = |groups, part: &dyn Part, anchor: Option<&str>| {
+        let place = |groups, part: &dyn Part, anchor: Option<Anchor<'_>>| {
             // Reuse the measured lines for the paint pass.
             let mut cards = HashMap::new();
             let wall = Wall::measured(groups, across, rows.len(), height, anchor, |key, rows| {
@@ -297,12 +293,16 @@ impl Screen {
             if let Some(key) = wall.near(column, top).map(|near| near.key.clone()) {
                 part.go_to(&key, &self.home, &cx);
                 // A folded group with the highlight stands among the others, so the tiles can move.
-                (wall, cards) = place(part.tiles(&self.home, &cx).groups, part, Some(&key));
+                (wall, cards) = place(
+                    part.tiles(&self.home, &cx).groups,
+                    part,
+                    Some(Anchor::Selected(&key)),
+                );
                 at = Some(key);
             }
         }
         let at = at.filter(|_| focused);
-        grid.keep_line(previous, &wall, at.as_deref());
+        grid.keep_line(&wall, at.as_deref());
         grid.at = at
             .as_ref()
             .and_then(|key| wall.find(key))

@@ -178,6 +178,16 @@ fn short_cards_meet_even_in_a_long_scrolling_grid() {
             assert_eq!(p.rows, 2, "{p:?}");
         }
     }
+    // Removing the first card in view must not make the next frame
+    // measure the end of the list instead of the rows on screen.
+    let mut next = screen.home.clone();
+    let first = screen.tiles.wall.places[22].key.clone();
+    next.sessions.retain(|s| s.id != first);
+    next.version += 1;
+    screen.daemon(all(next), 1200);
+    let shown = screen.frame().clone();
+    screen.stale = true;
+    assert!(screen.frame() == &shown);
 }
 
 // [screen.rows] A full-width tile paints under the scroll indicator.

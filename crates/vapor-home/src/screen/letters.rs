@@ -85,6 +85,16 @@ impl Screen {
             let cx = self.cx(part);
             self.parts[part as usize].take_back(asks.as_ref(), &self.home, &cx);
         }
+        // A code can start with the Later shortcut. Leave the highlight
+        // on the sign-in so the next key or paste gets the same guidance.
+        if typed.iter().any(|letter| {
+            matches!(&letter.asks,
+                Some(HomeRequest::Later { need }) if self.home.needs.iter()
+                    .any(|item| item.id == *need && crate::queue::sign_in(item))
+            )
+        }) {
+            return;
+        }
         self.move_to(Which::Prompt);
         for letter in typed {
             let did = self.offer(Which::Prompt, letter.key, arrived);

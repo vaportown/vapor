@@ -177,7 +177,6 @@ pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) 
 
 /// Brings the pane of a sign-in forward, in the app that shows Vapor's screen.
 pub(crate) async fn focus_sign_in(state: &DaemonState, block: &str) -> Result<(), No> {
-    appears(state, block).await;
     if layout(state).is_none_or(|seen| seen.pane(block).is_none()) {
         return Err(uncertain_sign_in());
     }
@@ -249,9 +248,30 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     open_if(state, pane, |send| send()).await
 }
 
+/// Check the pane on the Rex that ran the command, including after a daemon restart.
+/// The caller holds the same turn as the code that opens a new pane.
+pub(crate) async fn waiting_sign_in(
+    state: &DaemonState,
+    login: &str,
+) -> Result<Option<String>, No> {
+    let earlier = state.rex_link().now().marks.sign_ins.get(login).cloned();
+    let Some((rex, block)) = earlier else {
+        return Ok(None);
+    };
+    if matches!(status(state), Rex::NotRunning | Rex::NotInstalled) {
+        return Ok(None);
+    }
+    ready(state).await?;
+    if rex == started(state) && shell::runs_vapor(state, &block).await? {
+        return Ok(Some(block));
+    }
+    Ok(None)
+}
+
 /// Opens the sign-in of `login`, or finds the pane in which an earlier one still waits. One that
 /// failed makes room for it.
 ///
+/// The caller holds the opening turn and has checked that Rex is ready.
 /// A sign-in has no session wrapper to report its pane. Rex returns the original
 /// answer when we promptly repeat the same opening key on the same server.
 pub(crate) async fn open_sign_in(
@@ -259,18 +279,18 @@ pub(crate) async fn open_sign_in(
     login: String,
     mut pane: NewPane,
 ) -> Result<String, No> {
-    ready(state).await?;
     let link = state.rex_link();
     let server = started(state);
-    let earlier = link.now().marks.sign_ins.get(&login).cloned();
     // A sign-in ends with its Rex. What runs in that pane later is the person's.
-    if let Some((rex, block)) = &earlier
-        && *rex == server
-        && shell::runs_vapor(state, block).await?
-    {
-        return Ok(block.clone());
+    if let Some(block) = waiting_sign_in(state, &login).await? {
+        return Ok(block);
     }
-    pane.instead = earlier.map(|(_, block)| block);
+    pane.instead = link
+        .now()
+        .marks
+        .sign_ins
+        .get(&login)
+        .map(|(_, block)| block.clone());
     let block = match open(state, pane.clone()).await? {
         Opened::Pane { block, .. } => Some(block),
         Opened::Unsure => {
@@ -296,6 +316,8 @@ pub(crate) async fn open_sign_in(
     link.mark(&file, |marks| {
         marks.sign_ins.insert(login, (server, block.clone()));
     });
+    // Keep the opening turn until other sign-in paths can see this pane.
+    appears(state, &block).await;
     Ok(block)
 }
 

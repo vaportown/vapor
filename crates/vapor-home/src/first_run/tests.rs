@@ -219,8 +219,12 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
             FirstRun::without_key as fn(Here) -> FirstRun,
             3,
         ),
-        // Two qualities, seven switches, and the button.
-        (sample::defaults(), FirstRun::without_key, 10),
+        // Two qualities, the switches, and the button.
+        (
+            sample::defaults(),
+            FirstRun::without_key,
+            Setting::FIRST_RUN.len() + 3,
+        ),
         (sample::quiet(), FirstRun::without_key, 2),
         (sample::quiet(), FirstRun::without_remote_control, 2),
         (
@@ -1008,7 +1012,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let row = |setting: Setting| {
         let says = match setting {
             Setting::ClaimResets => "Free ones only, never paid ones.",
-            Setting::ApprovePermissions => setting.says(),
+            Setting::ApprovePermissions | Setting::MissionScaling => setting.says(),
             Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
             Setting::Shepherd => {
@@ -1075,6 +1079,48 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     assert!(!part.open() && rows(&part, &home).is_empty());
 }
 
+// [missions.reserve] [settings.first-run] [screen.widths]
+#[test]
+fn spare_quota_is_visible_and_can_be_refused_before_setup_saves() {
+    let home = sample::defaults();
+    let tap = Tap(Setting::MissionScaling.name().into());
+    for width in 24..=100 {
+        let mut part = asked(&home);
+        let cx = Cx {
+            width,
+            rows: 19,
+            ..WIDE
+        };
+        let lines = part.lines(&home, &cx);
+        let names = |tap: &Tap| {
+            lines
+                .iter()
+                .filter(|line| line.tap.as_ref() == Some(tap))
+                .map(|line| {
+                    assert!(
+                        usize::from(line.indent) + line.text().width() <= usize::from(width),
+                        "{line:?}"
+                    );
+                    line.text()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(names(&tap).contains("Use spare weekly quota"), "{width}");
+        let local = Tap(Setting::QuestionHints.name().into());
+        assert!(names(&local).contains("local Ollama"), "{width}");
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        assert!(part.open());
+        assert_eq!(
+            part.tap(&Tap("Keep".into()), &home, &cx),
+            keeps(None, &[Setting::MissionScaling])
+        );
+    }
+}
+
 // [settings.first-run]
 #[test]
 fn the_list_comes_after_the_login_and_before_the_key() {
@@ -1114,11 +1160,12 @@ fn a_choice_waits_for_the_button() {
     // Space, Enter, and a tap turn a switch. The arrows leave it alone.
     let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    assert_eq!(listed(&part, &home)[8], "> [ ] Summarize sessions");
+    assert_eq!(listed(&part, &home)[9], "> [ ] Summarize sessions");
     // Enter is for that switch, and the last row of the screen says what it does there.
     let says = "Titles and chapters, covered by your plans.  Enter turn on";
     assert_eq!(foot(&part, &home, 76), says);
     let codes = [
+        Code::Up,
         Code::Up,
         Code::Up,
         Code::Up,
@@ -1138,6 +1185,7 @@ fn a_choice_waits_for_the_button() {
         "[✓] Continue incomplete turns",
         "[ ] Switch logins at usage limits",
         "[✓] Run Vapor Shepherd",
+        "[✓] Scale missions",
         "[ ] Local question hints",
         "[ ] Summarize sessions",
     ];
@@ -1196,7 +1244,7 @@ fn a_list_that_nobody_could_save_stays_as_it_is() {
         assert_eq!(did, Did::And(Then::Say(say.clone())));
         assert!(part.open());
         assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-        assert_eq!(listed(&part, &home)[8], "[ ] Summarize sessions");
+        assert_eq!(listed(&part, &home)[9], "[ ] Summarize sessions");
     }
 }
 
@@ -1270,6 +1318,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         "[ ] Continue incomplete turns",
         "[✓] Switch logins at usage limits",
         "[✓] Run Vapor Shepherd",
+        "[✓] Scale missions",
         "[ ] Local question hints",
         "[ ] Summarize sessions",
     ];
@@ -1289,6 +1338,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         (Setting::ApprovePermissions, false),
         (Setting::SwitchLogins, true),
         (Setting::SummarizeSessions, false),
+        (Setting::MissionScaling, true),
         (Setting::QuestionHints, false),
         (Setting::Shepherd, true),
     ];
@@ -1334,9 +1384,9 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
     assert_eq!(shown(50, 19), 19);
     assert_eq!(shown(76, 19), 19);
     // With more rows, all switch sentences show, and at last space between the switches.
-    assert_eq!(shown(50, 28), 28);
-    assert_eq!(shown(50, 34), 28);
-    assert_eq!(shown(50, 35), 35);
+    assert_eq!(shown(50, 30), 30);
+    assert_eq!(shown(50, 37), 30);
+    assert_eq!(shown(50, 38), 38);
     assert_eq!(shown(50, 5), 22);
 }
 

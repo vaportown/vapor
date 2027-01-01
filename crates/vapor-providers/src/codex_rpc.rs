@@ -72,6 +72,10 @@ pub struct CodexRateLimitsReading {
     /// Confirmed native login at both ends of this read. Never serialized.
     #[serde(skip)]
     pub verified_chatgpt: bool,
+    /// [missions.reserve] A complete native meter with no paid credit balance.
+    /// It is usable only together with verified_chatgpt on this same probe.
+    #[serde(skip)]
+    pub included_only: bool,
     #[serde(default)]
     pub plan: Option<String>,
     pub ordinary_usage_allowed: bool,
@@ -168,6 +172,7 @@ pub fn parse_rate_limits_response(
 
     Ok(CodexRateLimitsReading {
         verified_chatgpt: false,
+        included_only: complete_summary_meter(val, observed_at_secs).is_ok(),
         account_id,
         email,
         plan: bucket
@@ -3293,6 +3298,37 @@ for line in sys.stdin:
                 };
                 prop_assert!(ordered);
             }
+        }
+    }
+}
+
+// [missions.reserve] An ordinary CLI probe and the summary reader must
+// agree about paid credits. Reloading the response cannot grant permission.
+#[test]
+fn optional_work_needs_a_native_subscription_without_paid_credits() {
+    let report = json!({"rateLimits":{
+        "primary":{"usedPercent":24,"windowDurationMins":300,"resetsAt":15000},
+        "secondary":{"usedPercent":32,"windowDurationMins":10080,"resetsAt":600000}
+    }});
+    let parse = |r: &Value| parse_rate_limits_response(r, 1000).unwrap();
+    let admitted = parse(&report);
+    assert!(admitted.included_only && !admitted.verified_chatgpt);
+    let saved = serde_json::to_value(&admitted).unwrap();
+    assert!(saved.get("included_only").is_none());
+    let old: CodexRateLimitsReading = serde_json::from_value(saved).unwrap();
+    assert!(!old.included_only);
+    for balance in [
+        json!({"hasCredits":true,"unlimited":false,"balance":"2"}),
+        json!({"hasCredits":false,"unlimited":true}),
+        json!({"hasCredits":false,"unlimited":false,"balance":"0.01"}),
+        json!({"hasCredits":false}),
+        json!(true),
+    ] {
+        for at in ["", "/rateLimits", "/rateLimitsByLimitId/codex"] {
+            let mut raw = report.clone();
+            raw["rateLimitsByLimitId"] = json!({"codex":raw["rateLimits"]});
+            raw.pointer_mut(at).unwrap()["credits"] = balance.clone();
+            assert!(!parse(&raw).included_only, "{at} {balance}");
         }
     }
 }

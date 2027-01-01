@@ -2202,6 +2202,11 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     assert!(row().finished());
     assert_eq!(row().updated, 23);
     let mut screen = Screen::open(&bed, None).await;
+    // A visible card can show only the opening of the verified answer.
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let short = format!("{}…", &reply[..Recent::PREVIEW]);
+    assert_eq!(screen.words("a"), [short.as_str()]);
     let mut detail = view(&["a"], &[]);
     detail.detail = true;
     bed.state
@@ -2213,6 +2218,9 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     bed.state.home_signal().looks.update(None, detail, None);
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), [reply.as_str()]);
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [short.as_str()]);
     assert!(finish::archive(&bed.state, "a", 22).await.is_err());
     assert!(row().finished());
     assert!(matches!(
@@ -2223,6 +2231,43 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     assert_eq!(actions::ended(&archived), Some(actions::Ended::Closed));
     assert_eq!(sessions::state_of(&archived), SessionState::Closed);
     assert!(sessions::read(&bed.state, &[]).1.is_empty());
+}
+
+// [sessions.open] A finished card never borrows another answer from the same file.
+#[tokio::test(start_paused = true)]
+async fn a_finished_card_refuses_an_unrelated_answer_and_rechecks_a_new_receipt() {
+    use crate::home::finish;
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let path = format!(".claude/projects/-work-api/{TALK}.jsonl");
+    bed.append(
+        &path,
+        &json!({"type":"user","timestamp":vapor_update::rfc3339(120),
+        "message":{"role":"user","content":"Test in CI."}}),
+    );
+    let answer = "Tests failed.";
+    bed.append(
+        &path,
+        &json!({"type":"assistant","timestamp":vapor_update::rfc3339(130),
+        "message":{"role":"assistant","content":[{"type":"text","text":answer}]}}),
+    );
+    let mut done = bed.state.get_task("a").unwrap();
+    done.state = vapor_proto::TaskState::Idle;
+    finish::mark(&mut done, 150, [0; 32]);
+    bed.put(done.clone());
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(screen.words("a").is_empty());
+    finish::mark(&mut done, 151, Sha256::digest(answer.as_bytes()).into());
+    bed.put(done);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [answer]);
+    assert_eq!(
+        screen.home.recent("a").unwrap().turn.unwrap().asked_at,
+        Some(120)
+    );
+    assert!(!screen.next().await);
 }
 
 // [sessions.open] A busy client or a newer request cannot be closed on an older reply.

@@ -19,7 +19,7 @@
 //!   Browser window forward with an instructional banner; an automatic switch closes
 //!   the tab and reports `sign_in = true` so `vapord` opens a `needs_you` record.
 
-use crate::browser::{BrowserTransport, TabGuard};
+use crate::browser::{BrowserTransport, SignInTab, verification_fields};
 use crate::login_url::{self, WaitError};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -83,15 +83,13 @@ pub struct SlotSwitchTarget<'a> {
     /// `true` when triggered directly by a person (`vapor harness switch`).
     /// Only interactive switches bring a sign-in page forward for the person.
     pub interactive: bool,
+    /// One request to return to this switch's page.
+    pub again: &'a (dyn Fn() -> bool + Sync),
     /// Returns `true` if the daemon is shutting down.
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
-/// Progress emitted while an interactive switch waits on the person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchProgress {
-    NeedsSignIn,
-}
+pub use crate::browser::SignInProgress as SwitchProgress;
 
 /// Failure returned when a slot switch cannot complete automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +125,7 @@ pub const STOPPED: &str = "Vapor stopped the harness switch because the daemon i
 
 #[must_use]
 pub fn sign_in_message(email: &str) -> String {
-    format!("Sign in to Google as {email} and approve Antigravity.")
+    format!("Use Vapor Browser. Enter codes on Google’s page. Sign in as {email} for Antigravity.")
 }
 
 /// One visible button observed on the OAuth page.
@@ -170,6 +168,12 @@ fn is_exact_loopback_origin(origin: &str) -> bool {
         || origin.starts_with("http://localhost:")
 }
 
+// Check the same paths again at click time. Other Google pages can have
+// the expected address and a Continue button, including a verification step.
+const CHOOSERS: [&str; 2] = ["/accountchooser", "/oauthchooseaccount"];
+const AUTH: &str = "/o/oauth2/v2/auth";
+const CONSENT: [&str; 4] = ["/oauth/consent", "/signin/oauth/id", AUTH, "/o/oauth2/auth"];
+
 /// Pure classifier for one Google OAuth page snapshot.
 #[must_use]
 pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -> GooglePageState {
@@ -203,13 +207,9 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
     normalized_emails.dedup();
     let matches_expected = normalized_emails.iter().filter(|e| **e == expected).count();
 
-    let lower_path = obs.path.to_ascii_lowercase();
-    let is_chooser =
-        lower_path.contains("accountchooser") || lower_path.contains("oauthchooseaccount");
-    let is_consent = !is_chooser
-        && (lower_path.contains("/oauth/consent")
-            || lower_path.contains("/signin/oauth/id")
-            || lower_path.contains("/o/oauth2/"));
+    let lower_path = obs.path.trim_end_matches('/').to_ascii_lowercase();
+    let is_chooser = CHOOSERS.iter().any(|path| lower_path.ends_with(path));
+    let is_consent = CONSENT.iter().any(|path| lower_path.ends_with(path));
 
     if is_chooser {
         if matches_expected == 1 {
@@ -240,21 +240,18 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
                 GooglePageState::ConsentReady
             };
         }
-        if matches_expected == 1 && lower_path.contains("/o/oauth2/v2/auth") {
+        if matches_expected == 1 && lower_path.ends_with(AUTH) {
             return GooglePageState::ChooseAccount;
         }
         return GooglePageState::Loading;
     }
 
-    if normalized_emails.len() == 1 && matches_expected == 1 {
-        let matching_buttons: Vec<&PageButton> = obs
-            .buttons
-            .iter()
-            .filter(|b| is_allow_or_continue_label(&b.text))
-            .collect();
-        if matching_buttons.len() == 1 && !matching_buttons[0].disabled {
-            return GooglePageState::ConsentReady;
-        }
+    if obs
+        .buttons
+        .iter()
+        .any(|b| is_allow_or_continue_label(&b.text))
+    {
+        return GooglePageState::SignInRequired;
     }
 
     GooglePageState::Loading
@@ -268,8 +265,29 @@ fn is_allow_or_continue_label(raw: &str) -> bool {
     matches!(lower.as_str(), "continue" | "allow")
 }
 
+// Check the same controls at the moment of the click. A redirect can
+// replace a chooser or consent page after the observation.
+macro_rules! google_inputs {
+    () => {
+        r#"Array.from(document.querySelectorAll('input[type="password"], input[type="email"], input[name="identifier"]')).some(isVisible)"#
+    };
+}
+
+macro_rules! google_challenge {
+    () => {
+        concat!(
+            r#"Array.from(document.querySelectorAll('"#,
+            verification_fields!(),
+            r#"')).some(isVisible) ||
+    (location.pathname || '').toLowerCase().includes('/challenge/') ||
+    /2-step\s+verification|verify\s+it[’']s\s+you|use\s+your\s+passkey/i.test(document.body ? document.body.innerText : '')"#
+        )
+    };
+}
+
 /// Read-only JavaScript snippet inspecting the Google OAuth tab.
-pub const GOOGLE_PAGE_INSPECTION_JS: &str = r#"(() => {
+pub const GOOGLE_PAGE_INSPECTION_JS: &str = concat!(
+    r#"(() => {
   const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {
     const style = window.getComputedStyle(el);
@@ -287,23 +305,19 @@ pub const GOOGLE_PAGE_INSPECTION_JS: &str = r#"(() => {
   const re = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
   let m;
   while ((m = re.exec(body)) !== null) emails.add(m[1].toLowerCase());
-  const hasPasswordOrEmailInput = Array.from(
-    document.querySelectorAll('input[type="password"], input[type="email"], input[name="identifier"]')
-  ).some(isVisible);
   const path = location.pathname || '';
-  const lowerPath = path.toLowerCase();
-  const isChallengePage =
-    lowerPath.includes('/challenge/') ||
-    lowerBody.includes('2-step verification') ||
-    lowerBody.includes('verify it’s you') ||
-    lowerBody.includes("verify it's you") ||
-    lowerBody.includes('use your passkey');
+  const hasPasswordOrEmailInput = "#,
+    google_inputs!(),
+    r#";
+  const isChallengePage = "#,
+    google_challenge!(),
+    r#";
   const isSuccessPage =
     (location.hostname === '127.0.0.1' || location.hostname === 'localhost') ||
     lowerBody.includes('authentication successful') ||
     lowerBody.includes('you can close this tab') ||
     lowerBody.includes('signed in successfully');
-  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+  const buttons = isChallengePage || hasPasswordOrEmailInput ? [] : Array.from(document.querySelectorAll('button, [role="button"]'))
     .filter(isVisible)
     .map((el) => ({
       text: normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || ''),
@@ -318,15 +332,20 @@ pub const GOOGLE_PAGE_INSPECTION_JS: &str = r#"(() => {
     isSuccessPage,
     buttons
   });
-})();"#;
+})();"#
+);
 
 /// Clicks the single visible Google account tile matching `expected_email`.
 #[must_use]
 pub fn select_google_account_js(expected_email: &str) -> String {
+    let verification = concat!(google_inputs!(), " || ", google_challenge!());
+    let paths = serde_json::to_string(&[CHOOSERS[0], CHOOSERS[1], AUTH]).expect("paths");
     let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
     format!(
         r#"(() => {{
   if (location.origin !== '{GOOGLE_ACCOUNTS_ORIGIN}') return false;
+  const path = (location.pathname || '').toLowerCase().replace(/\/+$/, '');
+  if (!{paths}.some(p => path.endsWith(p))) return false;
   const expected = {email};
   const isVisible = (el) => {{
     const style = window.getComputedStyle(el);
@@ -334,6 +353,7 @@ pub fn select_google_account_js(expected_email: &str) -> String {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }};
+  if ({verification}) return false;
   const tiles = Array.from(document.querySelectorAll('[data-identifier], [data-email]'))
     .filter((el) => isVisible(el) && ((el.getAttribute('data-identifier') || el.getAttribute('data-email') || '').trim().toLowerCase() === expected));
   if (tiles.length !== 1) return false;
@@ -347,11 +367,15 @@ pub fn select_google_account_js(expected_email: &str) -> String {
 /// displays `expected_email`.
 #[must_use]
 pub fn allow_google_consent_js(expected_email: &str) -> String {
+    let verification = concat!(google_inputs!(), " || ", google_challenge!());
+    let paths = serde_json::to_string(&CONSENT).expect("paths");
     let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
     let never = serde_json::to_string(&NEVER_CLICK).expect("strings");
     format!(
         r#"(() => {{
   if (location.origin !== '{GOOGLE_ACCOUNTS_ORIGIN}') return false;
+  const path = (location.pathname || '').toLowerCase().replace(/\/+$/, '');
+  if (!{paths}.some(p => path.endsWith(p))) return false;
   const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const expected = {email};
   const body = normalize(document.body ? document.body.innerText : '');
@@ -370,6 +394,7 @@ pub fn allow_google_consent_js(expected_email: &str) -> String {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }};
+  if ({verification}) return false;
   const label = (el) => normalize(el.innerText || el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
   const matches = Array.from(document.querySelectorAll('button, [role="button"]'))
     .filter((el) => isVisible(el) && ['continue', 'allow'].includes(label(el)));
@@ -405,21 +430,6 @@ pub fn preflight<T: BrowserTransport + ?Sized>(
     Ok(())
 }
 
-struct ShownWindow<'a, T: BrowserTransport + ?Sized> {
-    client: &'a T,
-    tab: &'a str,
-    visible: bool,
-}
-
-impl<T: BrowserTransport + ?Sized> Drop for ShownWindow<'_, T> {
-    fn drop(&mut self) {
-        if self.visible {
-            let deadline = self.client.now() + Duration::from_secs(2);
-            let _ = self.client.show_window(self.tab, false, None, deadline);
-        }
-    }
-}
-
 /// Drives a Google OAuth URL in `target.browser_profile` until `process` completes.
 pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Sized>(
     client: &T,
@@ -431,18 +441,12 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
     let start = client.now();
     let deadline = start + SWITCH_TIMEOUT;
     let tab = client
-        .open_tab(url, target.browser_profile, start + PAGE_TIMEOUT)
+        .open_sign_in_tab(url, target.browser_profile, start + PAGE_TIMEOUT)
         .map_err(|_| SwitchFailure::new(NOT_OPENED))?;
-    let _tab = TabGuard::new(client, tab.clone());
-    let mut shown = ShownWindow {
-        client,
-        tab: &tab,
-        visible: false,
-    };
+    let mut window = SignInTab::new(client, &tab);
 
     let mut chose_account = false;
     let mut consented_at: Option<Instant> = None;
-    let mut sign_in_shown = false;
     let mut loading_since: Option<Instant> = None;
 
     loop {
@@ -461,21 +465,24 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
         let now = client.now();
         if now >= deadline {
             return Err(SwitchFailure::new(
-                "Antigravity sign-in did not finish within 10 minutes.",
+                "The Google sign-in page closed after 10 minutes. Start again and request a new code.",
             ));
         }
-        if let Some(at) = consented_at {
-            if now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT {
-                return Err(SwitchFailure::new(
-                    "Antigravity did not finish signing in after Google consent.",
-                ));
-            }
-            client.sleep(PAGE_POLL);
-            continue;
+        window
+            .poll(target.interactive && (target.again)(), deadline)
+            .map_err(SwitchFailure::new)?;
+        if consented_at.is_some_and(|at| now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT) {
+            return Err(SwitchFailure::new(
+                "Antigravity did not finish signing in after Google consent.",
+            ));
         }
 
         let obs = client
-            .eval_js(&tab, GOOGLE_PAGE_INSPECTION_JS, deadline)
+            .eval_js(
+                &tab.id,
+                GOOGLE_PAGE_INSPECTION_JS,
+                window.inspect_by(deadline),
+            )
             .ok()
             .and_then(|v| serde_json::from_str::<GooglePageObservation>(v.as_str()?).ok());
         let state = obs.as_ref().map_or(GooglePageState::Loading, |p| {
@@ -483,6 +490,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
         });
 
         match state {
+            _ if consented_at.is_some() && state != GooglePageState::SignInRequired => {}
             GooglePageState::Success => {
                 loading_since = None;
             }
@@ -494,45 +502,48 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
             }
             GooglePageState::SignInRequired => {
                 loading_since = None;
+                if let Some(at) = &mut consented_at {
+                    *at = now;
+                }
                 if !target.interactive {
                     return Err(SwitchFailure::sign_in(SIGNED_OUT_PROFILE));
                 }
-                if !sign_in_shown {
-                    client
-                        .show_window(&tab, true, Some(&sign_in_message(target.email)), deadline)
-                        .map_err(|_| SwitchFailure::new(NOT_SHOWN))?;
-                    shown.visible = true;
-                    sign_in_shown = true;
-                    progress(SwitchProgress::NeedsSignIn);
+                if !window.waiting() {
+                    progress(
+                        window
+                            .show(sign_in_message(target.email), deadline)
+                            .map_err(|_| SwitchFailure::new(NOT_SHOWN))?,
+                    );
                 }
             }
             GooglePageState::ChooseAccount => {
                 loading_since = None;
                 if !chose_account {
-                    let clicked = client
-                        .eval_js(&tab, &select_google_account_js(target.email), deadline)
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if clicked {
-                        chose_account = true;
-                    }
+                    chose_account = window
+                        .click(
+                            &select_google_account_js(target.email),
+                            deadline,
+                            target.cancelled,
+                        )
+                        .map_err(SwitchFailure::new)?;
                 }
             }
             GooglePageState::ConsentReady => {
                 loading_since = None;
-                let clicked = client
-                    .eval_js(&tab, &allow_google_consent_js(target.email), deadline)
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if clicked {
+                if window
+                    .click(
+                        &allow_google_consent_js(target.email),
+                        deadline,
+                        target.cancelled,
+                    )
+                    .map_err(SwitchFailure::new)?
+                {
                     consented_at = Some(now);
                 }
             }
             GooglePageState::ConsentDisabled | GooglePageState::Loading => {
                 let since = *loading_since.get_or_insert(now);
-                if !sign_in_shown && now.saturating_duration_since(since) >= PAGE_TIMEOUT {
+                if !window.waiting() && now.saturating_duration_since(since) >= PAGE_TIMEOUT {
                     return Err(SwitchFailure::new(
                         "The Google sign-in page did not become ready within 30 seconds.",
                     ));
@@ -836,7 +847,43 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::RefCell;
 
+    #[test]
+    fn a_sign_in_that_replaces_a_google_chooser_or_consent_blocks_the_click() {
+        for expression in [
+            GOOGLE_PAGE_INSPECTION_JS,
+            &select_google_account_js("ana@example.com"),
+            &allow_google_consent_js("ana@example.com"),
+        ] {
+            for guard in [google_inputs!(), google_challenge!()] {
+                let before_click = expression.split(".click()").next().unwrap();
+                assert!(before_click.contains(guard));
+            }
+            // Google can wrap a verification heading across lines or use a nonbreaking space.
+            assert!(expression.contains(r"verify\s+it[’']s\s+you"));
+            assert!(expression.contains(r"2-step\s+verification"));
+            assert!(expression.contains(r"use\s+your\s+passkey"));
+            assert!(!expression.contains(".value"));
+            assert!(!expression.contains("location.search"));
+        }
+    }
+
+    #[test]
+    fn a_sign_in_with_an_unrecognized_continue_button_needs_the_person() {
+        let page: GooglePageObservation = serde_json::from_value(json!({
+            "origin": "https://accounts.google.com", "path": "/v3/signin/another-step",
+            "emails": ["ana@example.com"], "hasPasswordOrEmailInput": false,
+            "isChallengePage": false, "isSuccessPage": false,
+            "buttons": [{"text": "Continue", "disabled": false}]
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_google_page(&page, "ana@example.com"),
+            GooglePageState::SignInRequired
+        );
+    }
+
     struct MockBrowser {
+        lose_click_reply: bool,
         profiles: Vec<String>,
         steps: RefCell<Vec<Value>>,
         clicks: RefCell<Vec<String>>,
@@ -874,6 +921,9 @@ mod tests {
                 }
             } else {
                 self.clicks.borrow_mut().push(expression.to_owned());
+                if self.lose_click_reply {
+                    return Err("Disconnected after sending the click".into());
+                }
                 Ok(Value::Bool(true))
             }
         }
@@ -934,6 +984,7 @@ mod tests {
             ]
         });
         let browser = MockBrowser {
+            lose_click_reply: false,
             profiles: vec!["antigravity:two".into()],
             steps: RefCell::new(vec![
                 Value::String(chooser.to_string()),
@@ -951,6 +1002,7 @@ mod tests {
             label: "Antigravity Two",
             email: "two@example.com",
             interactive: false,
+            again: &|| false,
             cancelled: &|| false,
         };
         preflight(&browser, &target).expect("preflight");
@@ -978,6 +1030,7 @@ mod tests {
             "buttons": []
         });
         let browser = MockBrowser {
+            lose_click_reply: false,
             profiles: vec!["antigravity:two".into()],
             steps: RefCell::new(vec![Value::String(chooser.to_string())]),
             clicks: RefCell::new(Vec::new()),
@@ -992,6 +1045,7 @@ mod tests {
             label: "Antigravity Two",
             email: "two@example.com",
             interactive: false,
+            again: &|| false,
             cancelled: &|| false,
         };
         let err = drive_google_oauth(
@@ -1019,20 +1073,23 @@ mod tests {
             "buttons": []
         });
         let browser = MockBrowser {
+            lose_click_reply: false,
             profiles: vec![],
-            steps: RefCell::new(vec![Value::String(signin.to_string())]),
+            steps: RefCell::new(vec![Value::String(signin.to_string()), Value::Null]),
             clicks: RefCell::new(Vec::new()),
             shown: RefCell::new(Vec::new()),
         };
         let mut proc = MockProcess {
-            remaining_polls: 1,
+            remaining_polls: 3,
             success: true,
         };
+        let again = std::sync::atomic::AtomicBool::new(false);
         let target = SlotSwitchTarget {
             browser_profile: "antigravity:two",
             label: "Antigravity Two",
             email: "two@example.com",
             interactive: true,
+            again: &|| again.swap(false, Ordering::Relaxed),
             cancelled: &|| false,
         };
         let mut saw_progress = false;
@@ -1042,17 +1099,71 @@ mod tests {
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
             &target,
             &mut |p| {
-                if p == SwitchProgress::NeedsSignIn {
-                    saw_progress = true;
-                }
+                assert_eq!(p.message, sign_in_message(target.email));
+                saw_progress = true;
+                again.store(true, Ordering::Relaxed);
             },
         )
         .expect("interactive sign-in completes");
         assert!(saw_progress);
         let shown = browser.shown.borrow();
-        assert_eq!(shown.len(), 2);
+        assert_eq!(shown.len(), 3);
         assert!(shown[0].0);
-        assert!(!shown[1].0);
+        assert_eq!(shown[0], shown[1]);
+        assert!(!shown[2].0);
+    }
+
+    // [queue.next]
+    #[test]
+    fn a_sign_in_after_google_consent_is_left_to_the_person() {
+        let page = |challenge| {
+            Value::String(
+                json!({
+                    "origin": "https://accounts.google.com", "path": "/signin/oauth/consent",
+                    "emails": ["two@example.com"], "hasPasswordOrEmailInput": false,
+                    "isChallengePage": challenge, "isSuccessPage": false,
+                    "buttons": [{"text":"Continue","disabled":false}]
+                })
+                .to_string(),
+            )
+        };
+        for (interactive, lose_click_reply) in [(true, false), (true, true), (false, false)] {
+            let browser = MockBrowser {
+                lose_click_reply,
+                profiles: vec![],
+                steps: RefCell::new(vec![page(false), page(true), page(false)]),
+                clicks: RefCell::new(Vec::new()),
+                shown: RefCell::new(Vec::new()),
+            };
+            let mut proc = MockProcess {
+                remaining_polls: 4,
+                success: true,
+            };
+            let target = SlotSwitchTarget {
+                browser_profile: "antigravity:two",
+                label: "Antigravity Two",
+                email: "two@example.com",
+                interactive,
+                again: &|| false,
+                cancelled: &|| false,
+            };
+            let mut steps = 0;
+            let result = drive_google_oauth(
+                &browser,
+                &mut proc,
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                &target,
+                &mut |_| steps += 1,
+            );
+            if interactive {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(SwitchFailure::sign_in(SIGNED_OUT_PROFILE)));
+                assert!(browser.shown.borrow().is_empty());
+            }
+            assert_eq!(steps, usize::from(interactive));
+            assert_eq!(browser.clicks.borrow().len(), 1);
+        }
     }
 
     #[test]

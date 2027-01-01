@@ -68,6 +68,8 @@ pub(crate) const YES: &str = "approve";
 /// [`crate::home::usage::Notes`].
 #[derive(Default)]
 pub(crate) struct Notes {
+    /// One browser page per pending sign-in warning.
+    sign_ins: StdMutex<BTreeMap<AccountId, Arc<sign_in::Page>>>,
     /// One login at a time, because two claims at once could use two resets.
     turn: tokio::sync::Mutex<()>,
     /// One pass over the logins at a time.
@@ -1028,6 +1030,7 @@ impl DaemonState {
 
     pub(crate) fn forget_resets(&self, id: &AccountId) {
         self.forget_offers(id);
+        lock(&self.resets().sign_ins).remove(id);
         settle(self, &key(codex::ASK, id));
         settle(self, &key(codex::RESULT, id));
         settle(self, &key(ASK, id));

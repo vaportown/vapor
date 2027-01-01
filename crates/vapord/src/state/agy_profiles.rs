@@ -432,7 +432,14 @@ esac
             .unwrap();
         assert_eq!(fresh.account_id, standby.id);
         let legacy = state
-            .acquire_by(request("legacy"), true, false, false, None, false)
+            .acquire_by(
+                request("legacy"),
+                crate::state::LeaseSource::Ordinary { local: true },
+                false,
+                false,
+                None,
+                false,
+            )
             .await
             .unwrap()
             .unwrap();

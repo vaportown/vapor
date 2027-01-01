@@ -580,6 +580,79 @@ fn a_tall_pane_keeps_the_summary_beside_live_work() {
     assert!(pane.types("\r").is_empty());
 }
 
+// [sessions.live] A long list of activity must not hide the completed
+// reply when the person opens F6. The question controls stay independent.
+#[test]
+fn the_pane_reader_puts_the_latest_reply_before_activity() {
+    use vapor_proto::home::{Live, Place, SessionState};
+    for width in [40, 60, 80, 120] {
+        let mut pane = Pane::new(width, 20, vec![]);
+        let mut data = details();
+        data.session.state = SessionState::Done;
+        data.session.place = Place::Elsewhere;
+        data.session.turn_end = None;
+        data.answered = true;
+        data.session.summary = "One Linux test failed.".into();
+        data.live = vec![Live::Beside(3)];
+        data.live.extend((1..13).map(|n| Live::Steps {
+            name: format!("Run {n}"),
+            done: 3,
+            of: 3,
+        }));
+        pane.below.details(Some(data), pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(pane.types(F6).is_empty());
+        let shown = pane.text();
+        assert!(
+            shown.contains("Turn done") && shown.contains("One Linux test failed."),
+            "{width} {shown}"
+        );
+        assert!(
+            shown.find("failed.").unwrap() < shown.find("running alongside").unwrap(),
+            "{shown}"
+        );
+        assert!(pane.types("\r").is_empty());
+    }
+}
+
+// [missions.stop] A newer finding takes priority over an earlier manager
+// report in the pane as well as in Home.
+#[test]
+fn the_pane_reader_leads_with_updated_findings() {
+    use vapor_proto::home::{FindingLine, MissionState, Role};
+    for width in [40, 60, 80, 120] {
+        let mut pane = Pane::new(width, 32, vec![]);
+        let mut data = details();
+        let mut m = crate::sample::busy().missions.remove(0);
+        m.id = "mission-id-".repeat(10);
+        m.state = MissionState::Done;
+        m.next_check = None;
+        m.summary = Default::default();
+        m.status = "One repair pending.".into();
+        m.findings = vec![FindingLine {
+            text: "Current findings · 1 verified".into(),
+            mission: None,
+        }];
+        data.session.role = Some(Role::Chat);
+        data.session.mission = Some(m.id.clone());
+        data.mission = Some(m);
+        pane.below.details(Some(data), pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(pane.types(F6).is_empty());
+        let shown = pane.text();
+        let result = shown.find("1 verified").unwrap();
+        assert_eq!(shown.matches("1 verified").count(), 1, "{shown}");
+        assert!(
+            result < shown.find("One repair pending.").unwrap(),
+            "{shown}"
+        );
+        assert!(
+            shown.find("mission-id").is_none_or(|id| result < id),
+            "{shown}"
+        );
+    }
+}
+
 // [sessions.live]
 #[test]
 fn every_client_can_show_its_model_summary_and_folder_in_its_own_rows() {
