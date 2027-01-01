@@ -83,7 +83,7 @@ vapor mission track docs --mission ID --state working --evidence "Found two chan
 
 Here `--after 30m` wakes the manager on timeout if the result has yet to arrive. To cancel the wait early and leave the file watch in place, run `vapor mission cancel build --mission ID`. A timer needs only `--after`. Use `watch` in place of `wait` to keep a rule after a match. To change the inputs, use `edit ID --replace-plan` from your terminal and supply the complete plan. Changing the set of sources or moving the mission to a different folder requires a fresh look at the inputs.
 
-Track each objective as `open`, `working`, `blocked`, `uncertain`, `done`, or `dropped`. Provide evidence each time and a next action for unfinished work. If a publish command loses its reply, record it as uncertain and check the destination before retrying. A pending wait or unfinished objective keeps the mission open. Add `--maintain` at creation to keep watching after a repair. Choose `--until-done` for a finite outcome. Both modes respect a report deadline and any fuel limit.
+Track each objective as `open`, `working`, `blocked`, `uncertain`, `done`, or `dropped`. Provide evidence each time and a next action for unfinished work. Mark only the affected objective as `blocked`. The manager investigates it and keeps independent work moving. When an objective is blocked, uncertain, or has gone two reviews without new evidence, Vapor limits the manager’s next requested interval to one day. If the mission is already waiting for an external observation before its first turn, a match or timeout can start that review sooner. Polls and later edits cannot postpone it. Choose **Check now** to request an immediate review. Worker schedules stay in place. Limits and pauses still apply. If a publish command loses its reply, record it as uncertain and check the destination before retrying. A pending wait or unfinished objective keeps the mission open. Add `--maintain` at creation to keep watching after a repair. Choose `--until-done` for a finite outcome. Both modes respect a report deadline and any fuel limit.
 
 ### Combine evidence and set time bounds
 
@@ -136,7 +136,7 @@ JSON sources default to `"test": "ready"`. Set `"test": "changed"` to compare ve
 
 Set up `http`, `command`, `event`, `session`, `idle`, and `mission` from your own terminal. Keep secrets out of targets, comparisons, evidence, and signals. Review every command and its dependencies first. A creation preview checks the script’s bytes against its digest without running it. Vapor runs the verified script bytes under `/bin/sh` with your user permissions in the project directory. A digest pins the script alone. Use a read-only probe that is safe to repeat, including after a crash.
 
-For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
+For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. A Git or command timeout leaves the result unknown. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
 
 ### Get a report after five days
 
@@ -166,7 +166,7 @@ vapor shepherd sweep --dir .
 
 Look for `closed_in_rex_with_work`. The report names the session, folder, and signs of unfinished work. If another live session shares that checkout, Shepherd leaves those changes out of the closed session’s report. To inspect a known checkout directly, run `git status --short` there.
 
-Shepherd disables Git file monitors and clean filters during inspection. It reports when it reaches the worktree limit.
+Shepherd disables Git file monitors and clean filters during inspection. In a partial sweep, check `summary.worktrees_skipped` for folders left out at the time or count limit. `summary.worktrees_unreadable` counts failed inspections. Older daemons omit `worktrees_skipped` and include skipped checks in `worktrees_unreadable`. A missing inspection cannot tell you whether a worktree is safe to remove.
 
 By default, a sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
 
@@ -223,9 +223,45 @@ The Vapor screen lists your missions. First comes what needs you, then what work
     Eleven updates merged.
 ```
 
-Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line.
+Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
 
-The project name sits beside the client icon. In a text terminal, you’ll see `Cld`, `Cdx`, or `Agy` for Claude Code, Codex, or Antigravity. Vapor shows the client the open workers share, or the chat’s client when no workers are open. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
+The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
+
+A mission can meet its brief and keep checking. Look for the next check before deciding to archive it. A completed mission with no next check has stopped. A pause at report time can leave work unfinished.
+
+While a mission waits, **landing** means an idle session has a live pull request watch. **Manager follow-up** means the remaining objectives need investigation or verification and no worker is handling them. A scheduled time tells you when Vapor checks again. A question or work in progress takes priority.
+
+When a check fails and someone reruns it, the mission log shows the latest result. For example, the retry can pass while another check waits for approval. The original watch still cannot request a merge for that commit and base. The manager verifies the pull request and its next step.
+
+A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Details keep the latest unread result and problem in log order. One worker’s result can leave another worker’s problem unresolved. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
+
+In the desktop overview on macOS or Linux, choose **Go to**, then **Missions**. You can compare both reports with the manager’s earlier status, see which objectives still need work and check when the manager last reviewed them. Open **Needs you** to read a request.
+
+On a Mac, open **Mission checks** from the menu bar to see that evidence alongside the required checks you pinned. Choose **Open in Rex** for the full mission. The window lists only missions with pinned checks.
+
+If a warning needs the space, the row keeps the warning and you can read the new report in the details. In JSON, `summary.status_first` tells you when a warning takes priority. A completed brief can still show fresh results while checks continue.
+
+Check **Manager review** for the last answer Vapor accepted on the current brief. A later report or a schedule change can update the mission without another review. If the log has a gap, Vapor warns you and withholds unread reports until it can check the missing history.
+
+The manager has 240 characters for a routine headline. The log keeps up to 2,000 characters of a longer update, even when the headline stays the same. Use `vapor mission show ID --log 20` to read past a cut-off headline.
+
+Use `--summary` to read across missions. In JSON it includes a short `headline` and leaves out briefs, worker assignments, and the full findings. Omit `--summary` for the full records. Add `--all` to include archives.
+
+```sh
+vapor mission list --summary
+vapor mission list --all --summary --json
+vapor mission show ID --log 20 --json
+```
+
+Replace `ID` with the mission ID. Check `status` for scheduling and `state` for what is happening. The optional `summary.activity` explains a wait. When `summary.latest` is present, its `seq`, `at`, `by`, and `kind` identify the log entry. Its `text` gives a short excerpt or a reference. A newer report can replace it. It disappears when the manager reads it. Requesting fewer log lines leaves the summary unchanged.
+
+- `summary.earlier` gives the most recent unread report of the other kind in the same scope. Use `read_through` for the manager’s continuous reading position. The manager can also read individual entries beyond it.
+- `summary.review` gives the time (`at`), `brief_revision`, `headline`, and `read_through` at the last accepted review of this brief. Its optional `seq` points to the manager’s note. A repeated headline can have a new review time without a new note. An older service can lack this record.
+- When `summary.incomplete` is true, the absence of a report tells you nothing about progress. Check the log before acting.
+- `summary.objectives` counts the objectives the manager still tracks. `waiting` and `uncertain` count parts of `remaining`. The recorded `step` gives priority to checking uncertain effects. Compare its `evidence` and `changed_at` with `next`. Two manager checks with unchanged evidence prompt a follow-up. The counts can change as the manager retires completed objectives. They measure neither lifetime output nor percentage complete.
+- `pause` records a known reason such as `report` or `complete`. A missing reason gives no evidence about who paused the mission. Check `open_request` separately. Answering a question leaves the schedule paused.
+
+Before changing a brief, save the evidence and put unfinished work in the new brief. Vapor clears the previous review, headline, and objectives. It discards changes to watch rules and waits made since the plan was saved. Rules in the saved plan start again, including one-time waits that already fired. The mission log keeps the history. Changing only the title preserves the review, objectives, and current rules.
 
 Tap a mission or select it with the arrow keys and press Enter to read its brief, workers, and latest log entries. The details fill the pane below 92 columns, replace the grids at 92 through 218 columns, and open in the middle from 219 columns. Choose **Open chat** to talk to the manager. You can also choose **Pause**, **Check now**, or **Archive**. Press Esc to return to the list.
 

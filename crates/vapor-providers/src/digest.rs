@@ -171,12 +171,23 @@ pub fn parse_answer(answer: &str, input: &Input<'_>) -> (Option<Digest>, Option<
     (answer.valid(input).then_some(answer), None)
 }
 
+/// Decode the complete response before inspecting model, usage, and
+/// completion. Repeated fields at any depth make the response ambiguous.
+pub fn decode_response(raw: &[u8]) -> Option<Value> {
+    crate::judge::strict_frame(raw).ok()
+}
+
 fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
-    let envelope: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    let envelope = decode_response(stdout).unwrap_or(Value::Null);
     let (observed, usage) = verified_usage(&envelope, model);
     let (digest, turn_only) = envelope["result"]
         .as_str()
-        .filter(|_| observed && envelope["is_error"] == false && envelope["subtype"] == "success")
+        .filter(|_| {
+            observed
+                && envelope["is_error"] == false
+                && envelope["subtype"] == "success"
+                && crate::judge::successful_frame(&envelope)
+        })
         .map(|text| parse_answer(text, input))
         .unwrap_or_default();
     Attempt {
@@ -556,6 +567,21 @@ mod tests {
             "usage":{"input_tokens":120,"output_tokens":27,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"result":answer.to_string()});
         let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), model, &source);
         assert_eq!(read(&envelope).digest.unwrap().outcome, Outcome::Asked);
+        for (field, value) in [("status", json!("failed")), ("error", json!("stopped"))] {
+            let mut failed = envelope.clone();
+            failed[field] = value;
+            let result = read(&failed);
+            assert!(
+                result.digest.is_none() && result.turn_only.is_none(),
+                "{field}"
+            );
+            assert_eq!(result.usage.unwrap().output_tokens, 27);
+        }
+        let duplicate = envelope
+            .to_string()
+            .replacen('{', r#"{"is_error":true,"#, 1);
+        let result = parse(duplicate.as_bytes(), model, &source);
+        assert!(result.digest.is_none() && result.turn_only.is_none());
         envelope["num_turns"] = json!(2);
         let extra_turn = read(&envelope);
         assert!(extra_turn.digest.is_none());

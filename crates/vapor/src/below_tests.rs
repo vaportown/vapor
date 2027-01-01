@@ -702,6 +702,7 @@ pub(crate) fn details() -> Details {
         chapters: vec![],
         earlier: 0,
         mission: None,
+        mission_needs_you: false,
         log: None,
         assignment: None,
         members: vec![],

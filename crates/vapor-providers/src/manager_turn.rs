@@ -21,6 +21,7 @@ use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use crate::claude::slug_for_cwd;
 use crate::claude_usage::civil_from_days;
 use crate::digest::agy;
+use crate::judge::{strict_frame, successful_frame};
 use crate::mission_routing::executable;
 use crate::used::{self, Tokens};
 use serde_json::{Value, json};
@@ -267,11 +268,17 @@ pub struct Ran {
 struct Running {
     child: Child,
     ended: bool,
+    success: bool,
 }
 
 impl Running {
     fn ended(&mut self) -> bool {
-        if !self.ended && !matches!(self.child.try_wait(), Ok(None)) {
+        if !self.ended {
+            match self.child.try_wait() {
+                Ok(None) => return false,
+                Ok(Some(status)) => self.success = status.success(),
+                Err(_) => return true,
+            }
             self.ended = true;
             let _ = kill_group(self.child.id());
         }
@@ -281,7 +288,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.ended() {
+        if !self.ended {
             if kill_group(self.child.id()).is_err() {
                 let _ = self.child.kill();
             }
@@ -292,6 +299,8 @@ impl Drop for Running {
 
 enum Heard {
     Line(Vec<u8>, bool),
+    ReadFailed,
+    TooLong(Skipped),
     Noise(Vec<u8>),
 }
 
@@ -350,6 +359,7 @@ impl Call {
         let mut running = Running {
             child,
             ended: false,
+            success: false,
         };
         said.used = None;
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
@@ -360,7 +370,9 @@ impl Call {
             return None;
         }
         // These threads end with the client.
-        let (send, heard) = mpsc::channel();
+        // The stdout reader can stay at most four bounded lines ahead.
+        // Drop the receiver on cancellation to release a blocked sender.
+        let (send, heard) = mpsc::sync_channel(4);
         let noise = send.clone();
         let input = std::mem::take(&mut self.input);
         std::thread::spawn(move || stdin.write_all(input.as_bytes()));
@@ -389,17 +401,40 @@ impl Call {
                     }
                     said.line(self.provider, &line);
                 }
+                Ok(Heard::TooLong(skipped)) => {
+                    if !matches!(skipped, Skipped::Noise) || !said.part.is_empty() {
+                        // The missing event may have replaced the answer.
+                        // Only the line-oriented clients can resynchronize.
+                        said.discard_answer();
+                        said.too_long |= self.provider == ProviderKind::Claude
+                            || matches!(skipped, Skipped::Unframed);
+                    }
+                }
                 Ok(Heard::Noise(more)) => {
                     noise.extend(more);
                     noise.drain(..noise.len().saturating_sub(NOISE));
                 }
-                Err(RecvTimeoutError::Disconnected) => break Some(said.outcome(&noise)),
-                // Something that it started still holds its output open.
-                Err(RecvTimeoutError::Timeout) if ended => break Some(said.outcome(&noise)),
+                Ok(Heard::ReadFailed) => break failed("Could not read the client's output"),
+                // A final frame can arrive before the process fails. Keep
+                // the usage receipt and limit diagnosis in either case.
+                // A timeout after exit does not prove both pipes drained.
+                Err(RecvTimeoutError::Disconnected) if ended => {
+                    let result = said.outcome(&noise);
+                    if !running.success && matches!(result, Outcome::Answer(..)) {
+                        break failed("The client exited with an error");
+                    }
+                    break Some(result);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         };
+        drop(heard);
         drop(running);
+        // Even a cancelled call may have already reported usage.
+        said.finish_claude();
         if let (Some((command, brain)), Some(id), Some(started)) =
             (self.forget, conversation, started)
         {
@@ -409,24 +444,110 @@ impl Call {
     }
 }
 
-fn lines(out: impl Read, send: &mpsc::Sender<Heard>) {
+fn lines(out: impl Read, send: &mpsc::SyncSender<Heard>) {
     let mut out = BufReader::new(out);
-    let mut starts = true;
     let mut first = true;
     loop {
         let mut line = Vec::new();
-        match out.by_ref().take(LINE as u64).read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+        // One extra byte distinguishes a full final line from a longer one.
+        match out
+            .by_ref()
+            .take(LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => return,
+            Err(_) => {
+                let _ = send.send(Heard::ReadFailed);
+                return;
+            }
             Ok(_) => {}
         }
-        let ends = line.ends_with(b"\n");
-        let whole = starts && (ends || line.len() < LINE);
-        starts = ends;
-        if whole && send.send(Heard::Line(line, first)).is_err() {
+        let event = if line.len() <= LINE {
+            Heard::Line(line, first)
+        } else {
+            match skip_long_line(&mut out, line) {
+                Ok(skipped) => Heard::TooLong(skipped),
+                Err(_) => Heard::ReadFailed,
+            }
+        };
+        let failed = matches!(event, Heard::ReadFailed);
+        if send.send(event).is_err() || failed {
             return;
         }
         first = false;
     }
+}
+
+enum Skipped {
+    Noise,
+    Object,
+    Unframed,
+}
+
+/// [missions.turn] Only recover at a line boundary outside the discarded
+/// object. Track delimiters across chunks without saving the event. This
+/// never decodes an answer. A new complete answer is still required.
+fn skip_long_line(out: &mut impl BufRead, mut chunk: Vec<u8>) -> std::io::Result<Skipped> {
+    let mut closing = Vec::new();
+    let (mut started, mut quoted, mut escape) = (false, false, false);
+    loop {
+        let ends = chunk.ends_with(b"\n");
+        for &byte in &chunk {
+            if quoted {
+                if escape {
+                    escape = false;
+                } else if byte == b'\\' {
+                    escape = true;
+                } else if byte == b'"' {
+                    quoted = false;
+                }
+                continue;
+            }
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if closing.is_empty() && (started || byte != b'{') || closing.len() >= 128 {
+                if !ends {
+                    out.skip_until(b'\n')?;
+                }
+                return Ok(if started || byte == b'[' {
+                    Skipped::Unframed
+                } else {
+                    Skipped::Noise
+                });
+            }
+            started = true;
+            match byte {
+                b'"' => quoted = true,
+                b'{' => closing.push(b'}'),
+                b'[' => closing.push(b']'),
+                b'}' | b']' if closing.pop() != Some(byte) => {
+                    if !ends {
+                        out.skip_until(b'\n')?;
+                    }
+                    return Ok(Skipped::Unframed);
+                }
+                _ => {}
+            }
+        }
+        chunk.clear();
+        if ends
+            || out
+                .by_ref()
+                .take(LINE as u64)
+                .read_until(b'\n', &mut chunk)?
+                == 0
+        {
+            break;
+        }
+    }
+    Ok(if !started {
+        Skipped::Noise
+    } else if closing.is_empty() {
+        Skipped::Object
+    } else {
+        Skipped::Unframed
+    })
 }
 
 /// What a client said so far.
@@ -436,9 +557,18 @@ struct Said {
     message: String,
     /// It ended its turn in good order.
     done: bool,
+    /// Only a new start can follow a Codex failure or completed message.
+    /// Keep this boundary even when a late event invalidates the answer.
+    codex_closed: bool,
     trouble: String,
-    /// The start of an object that spans several lines.
+    /// Claude Code prints one JSON document that may span several lines.
     part: Vec<u8>,
+    /// Once a container is lost, later lines may be nested results.
+    too_long: bool,
+    /// A corrupt stream cannot authorize actions. Still collect usage.
+    ambiguous: bool,
+    /// Antigravity sends a single result, including on failure.
+    result_seen: bool,
     /// The model that was asked for.
     model: String,
     /// What each model used, once the client says so.
@@ -446,18 +576,102 @@ struct Said {
 }
 
 impl Said {
+    fn discard_answer(&mut self) {
+        self.done = false;
+        self.message.clear();
+    }
+
     fn line(&mut self, provider: ProviderKind, line: &[u8]) {
-        self.part.extend(line);
-        // Claude Code prints one object, which may span lines.
-        let more = provider == ProviderKind::Claude
-            && self.part.trim_ascii_start().starts_with(b"{")
-            && self.part.len() < LINE;
-        match serde_json::from_slice(&self.part) {
-            Ok(frame) => self.frame(provider, &frame),
-            Err(_) if more => return,
-            Err(_) => {}
+        if provider != ProviderKind::Claude {
+            let line = line.trim_ascii_start();
+            if line.starts_with(b"{") || array_prefix(line) {
+                match strict_frame(line) {
+                    Ok(frame @ Value::Object(_)) => self.frame(provider, &frame),
+                    _ => {
+                        // A damaged line can hide a turn boundary, or open
+                        // a container around seemingly complete events.
+                        self.ambiguous = true;
+                        self.discard_answer();
+                    }
+                }
+            }
+            return;
         }
-        self.part.clear();
+        if self.too_long
+            || (self.part.is_empty()
+                && !matches!(line.trim_ascii_start().first(), Some(b'{' | b'[')))
+        {
+            return;
+        }
+        if self.part.len() + line.len() > LINE {
+            // The bounded prefix can already contain a usage receipt.
+            self.too_long = true;
+            return;
+        }
+        self.part.extend_from_slice(line);
+    }
+
+    /// Find complete frames once, without reparsing a growing document
+    /// on each line. IgnoredAny skips containers even if a number or the
+    /// nesting depth would keep Value from representing them.
+    fn finish_claude(&mut self) {
+        let buffered = std::mem::take(&mut self.part);
+        let mut rest = buffered.as_slice();
+        while !rest.is_empty() {
+            let mut values =
+                serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+            match values.next() {
+                Some(Ok(_)) => {
+                    // Include any trailing material on the same line.
+                    let end = values.byte_offset();
+                    let tail = rest[end..]
+                        .split_inclusive(|&b| b == b'\n')
+                        .next()
+                        .unwrap_or_default();
+                    let (line, next) = rest.split_at(end + tail.len());
+                    if let Ok(frame) = strict_frame(line) {
+                        self.frame(ProviderKind::Claude, &frame);
+                        if frame["type"] == "result" {
+                            // JSON mode has one final result. Even a second
+                            // object too damaged to decode casts doubt on
+                            // its actions. Keep the first usage receipt.
+                            if next
+                                .split(|&b| b == b'\n')
+                                .map(<[u8]>::trim_ascii_start)
+                                .any(|s| s.starts_with(b"{") || array_prefix(s))
+                            {
+                                self.discard_answer();
+                                self.trouble = "Expected one result.".into();
+                            }
+                            return;
+                        }
+                    } else if line.trim_ascii_start().starts_with(b"{") {
+                        self.ambiguous = true;
+                    }
+                    rest = next;
+                }
+                Some(Err(e)) if !e.is_eof() => {
+                    // A damaged JSON record may contain a nested result.
+                    // Keep reading for usage, but allow recovery only from
+                    // plain diagnostics such as "{bad diagnostic}".
+                    let start = rest.trim_ascii_start();
+                    self.ambiguous |= array_prefix(start)
+                        || start
+                            .strip_prefix(b"{")
+                            .is_some_and(|body| body.trim_ascii_start().starts_with(b"\""));
+                    // A malformed diagnostic might end just before the
+                    // line that cannot continue it. Always skip one line.
+                    let skip = e.line().saturating_sub(1).max(1);
+                    for _ in 0..skip {
+                        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+                            return;
+                        };
+                        rest = &rest[end + 1..];
+                    }
+                }
+                _ => return,
+            }
+        }
     }
 
     fn frame(&mut self, provider: ProviderKind, frame: &Value) {
@@ -465,24 +679,81 @@ impl Said {
         match (provider, frame["type"].as_str(), frame["event"].as_str()) {
             (ProviderKind::Claude, Some("result"), _) => {
                 self.used = used::of_run(provider, &self.model, frame);
-                self.done = frame["subtype"] == "success" && frame["is_error"] != true;
+                self.done = frame["subtype"] == "success" && successful_frame(frame);
                 self.message = match &frame["structured_output"] {
-                    shaped @ Value::Object(_) => shaped.to_string(),
-                    _ => text(&frame["result"]),
+                    shaped @ Value::Object(_) => {
+                        // Some versions add a prose acknowledgement. Do
+                        // not choose between two different decisions.
+                        if let Some(other) = frame["result"].as_str()
+                            && let Ok(other) = answer(other)
+                            && answer(&shaped.to_string()).as_ref() != Ok(&other)
+                        {
+                            self.ambiguous = true;
+                        }
+                        shaped.to_string()
+                    }
+                    Value::Null => text(&frame["result"]),
+                    _ => String::new(),
                 };
+            }
+            // [missions.turn] Completion belongs to one answer. A new or
+            // interrupted turn cannot authorize the previous turn's actions.
+            (
+                ProviderKind::Codex,
+                Some(event @ ("thread.started" | "turn.started" | "turn.failed" | "error")),
+                _,
+            ) => {
+                self.discard_answer();
+                // A limit may arrive as a separate error before turn.failed.
+                if matches!(event, "thread.started" | "turn.started") {
+                    self.codex_closed = false;
+                    self.trouble.clear();
+                } else if event == "turn.failed" {
+                    if let Some(usage) = used::of_run(provider, &self.model, frame)
+                        && (!self.codex_closed || self.used.is_none())
+                    {
+                        self.used = Some(usage);
+                    }
+                    self.codex_closed = true;
+                }
             }
             (ProviderKind::Codex, Some("item.completed"), _)
                 if frame["item"]["type"] == "agent_message" =>
             {
-                self.message = text(&frame["item"]["text"]);
+                self.discard_answer();
+                if !self.codex_closed && successful_frame(frame) && successful_frame(&frame["item"])
+                {
+                    self.message = text(&frame["item"]["text"]);
+                }
             }
             (ProviderKind::Codex, Some("turn.completed"), _) => {
-                self.used = used::of_run(provider, &self.model, frame);
-                self.done = true;
+                if self.done {
+                    self.ambiguous = true;
+                } else if !self.codex_closed || self.used.is_none() {
+                    self.used = used::of_run(provider, &self.model, frame);
+                }
+                self.done = !self.codex_closed && successful_frame(frame);
+                self.codex_closed = !self.done || !self.message.is_empty();
+                if !self.done {
+                    self.discard_answer();
+                }
+            }
+            (ProviderKind::Antigravity, _, Some("error")) => {
+                self.discard_answer();
+                self.ambiguous = true;
+            }
+            (ProviderKind::Antigravity, _, Some("init" | "result" | "step_update"))
+                if self.result_seen =>
+            {
+                self.ambiguous = true;
+                self.discard_answer();
             }
             (ProviderKind::Antigravity, _, Some("result")) => {
+                self.result_seen = true;
                 self.used = used::of_run(provider, &self.model, frame);
-                self.done = frame["result"]["status"] == "SUCCESS";
+                self.done = frame["result"]["status"] == "SUCCESS"
+                    && successful_frame(frame)
+                    && successful_frame(&frame["result"]);
                 self.message = text(&frame["result"]["response"]);
             }
             _ => {}
@@ -500,11 +771,16 @@ impl Said {
         }
     }
 
-    fn outcome(&self, noise: &[u8]) -> Outcome {
+    fn outcome(&mut self, noise: &[u8]) -> Outcome {
+        self.finish_claude();
+        if self.too_long {
+            return Outcome::Failed("The client’s reply exceeded 1 MiB.".into());
+        }
         let why = match answer(&self.message) {
-            Ok((answer, next_check)) if self.done => {
+            Ok((answer, next_check)) if self.done && !self.ambiguous => {
                 return Outcome::Answer(answer, next_check);
             }
+            _ if self.ambiguous => "Expected one complete answer".into(),
             Ok(_) => "It stopped before its turn was over".into(),
             Err(why) => why,
         };
@@ -536,13 +812,36 @@ impl Said {
     }
 }
 
+/// Bracketed notices such as "[warning]" are plain text. A JSON array
+/// can begin on a line by itself, even on a line-oriented client.
+fn array_prefix(bytes: &[u8]) -> bool {
+    let Some(items) = bytes.strip_prefix(b"[") else {
+        return false;
+    };
+    let items = items.trim_ascii_start();
+    matches!(
+        items.first(),
+        None | Some(b'{' | b'[' | b']' | b'"' | b'-' | b'0'..=b'9')
+    ) || [b"true".as_slice(), b"false", b"null"]
+        .iter()
+        .any(|s| items.starts_with(s))
+}
+
 /// Reads an answer and the time of its next check. Some models put words or a fence around it.
 fn answer(message: &str) -> Result<(ManagerAnswer, Secs), String> {
     let (Some(from), Some(to)) = (message.find('{'), message.rfind('}')) else {
         return Err("It gave no answer".into());
     };
+    // Wrapped prose and code fences are fine, but never pull one action
+    // object out of a list or the middle of a truncated second answer.
+    let prefix = &message[..from];
+    let suffix = &message[to + 1..];
+    if prefix.contains(['}', '[', ']']) || suffix.contains(['{', '[', ']']) {
+        return Err("Give one JSON object as the answer.".into());
+    }
     let object = message.get(from..=to).unwrap_or_default();
-    let answer: ManagerAnswer = serde_json::from_str(object)
+    let answer: ManagerAnswer = strict_frame(object.as_bytes())
+        .and_then(serde_json::from_value)
         .map_err(|e| format!("The answer doesn't have the right shape: {e}"))?;
     if answer
         .actions

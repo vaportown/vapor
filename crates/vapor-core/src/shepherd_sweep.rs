@@ -214,6 +214,7 @@ pub struct SweepInput {
     pub upgrades: Vec<UpgradeFact>,
     pub unknowns: Vec<SweepUnknown>,
     pub worktrees_unreadable: usize,
+    pub worktrees_skipped: usize,
     pub truncated: bool,
     /// False when mission worker log reports could not be read from `vapor.db`.
     pub worker_reports_known: bool,
@@ -1431,6 +1432,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             low,
             worktrees_scanned: worktrees.len(),
             worktrees_unreadable: input.worktrees_unreadable,
+            worktrees_skipped: Some(input.worktrees_skipped),
             prs_scanned: input.prs.len(),
             landings_scanned: input.landings.len(),
             work_scanned: input.work.len(),
@@ -1513,6 +1515,7 @@ mod tests {
             upgrades: Vec::new(),
             unknowns: Vec::new(),
             worktrees_unreadable: 0,
+            worktrees_skipped: 0,
             truncated: false,
             worker_reports_known: true,
         }

@@ -531,6 +531,25 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
             label(id)
         ));
     }
+    if let Some(skipped) = s.worktrees_skipped {
+        if skipped > 0 {
+            out.push(format!(
+                "Shepherd skipped Git checks for {} after reaching the sweep limit.",
+                plural(skipped, "folder", "folders")
+            ));
+        }
+        if s.worktrees_unreadable > 0 {
+            out.push(format!(
+                "Shepherd could not inspect {}.",
+                plural(s.worktrees_unreadable, "folder", "folders")
+            ));
+        }
+    } else if s.worktrees_unreadable > 0 {
+        out.push(format!(
+            "Git evidence is missing for {}. This count can include skipped checks.",
+            plural(s.worktrees_unreadable, "folder", "folders")
+        ));
+    }
     if s.truncated {
         out.push("Partial sweep. Run vapor shepherd sweep --dir . to check this project.".into());
     }
@@ -713,6 +732,19 @@ mod tests {
         assert!(describe_sweep(&report).contains("2 work requests,"));
         report.summary.truncated = true;
         assert!(describe_sweep(&report).contains("vapor shepherd sweep --dir ."));
+        report.summary.worktrees_unreadable = 3;
+        let old = serde_json::to_value(&report).unwrap();
+        assert!(old["summary"].get("worktrees_skipped").is_none());
+        let restored = serde_json::from_value(old).unwrap();
+        let legacy = describe_sweep(&restored);
+        assert!(legacy.contains("3 folders") && legacy.contains("can include skipped checks"));
+        assert!(!legacy.contains("could not inspect"));
+        report.summary.worktrees_skipped = Some(2);
+        report.summary.worktrees_unreadable = 1;
+        let latest = describe_sweep(&report);
+        assert!(latest.contains("skipped Git checks for 2 folders"));
+        assert!(latest.contains("could not inspect 1 folder."));
+        assert!(latest.contains("vapor shepherd sweep --dir ."));
     }
 
     // [shepherd.disk]
