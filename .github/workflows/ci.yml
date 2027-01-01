@@ -165,6 +165,20 @@ jobs:
       - *pack
       - *save
 
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *rust
+      - *sqlite
+      - run: bash scripts/setup-blood.sh
+      - run: python3 -IB scripts/check-blood.py
+      - run: cargo clippy --locked -p vapor-core --features blood --all-targets -- -D warnings
+      - run: cargo test --locked -p vapor-core --features blood --lib
+      - run: cargo test --locked -p vapor-home --features vapor-core/blood --lib
+      - run: cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::
+
   # A Mac needs ten minutes to compile everything, so three of them share the packages.
   mac:
     name: mac ${{ matrix.part }}
@@ -256,7 +270,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [lint, test, mac, proofs, kani, release]
+    needs: [lint, test, mac, proofs, kani, blood, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", trail, "LICENSE", "LobeHub-LICENSE.txt", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", trail, "LICENSE", "LobeHub-LICENSE.txt", "Blood-LICENSE.txt", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -62,6 +62,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
     assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
     assert (extracted / "LICENSE").read_bytes() == Path("LICENSE").read_bytes()
+    assert (extracted / "Blood-LICENSE.txt").read_bytes() == Path("blood/Blood-LICENSE.txt").read_bytes()
     marks = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
     assert (extracted / marks.name).read_bytes() == marks.read_bytes()
     if os.environ.get("VAPOR_SIZE_MODE"):

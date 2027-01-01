@@ -1,0 +1,13 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Pure decisions shared across Vapor hosts. The test suite supplies a simulated filesystem.
+Package {
+    name: "vaporpolicy"
+    toolchain: "0.0.29"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["vapor_held_v1", "vapor_observe_v1"] }
+}

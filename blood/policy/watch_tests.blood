@@ -1,0 +1,89 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Specification and implementation intentionally use different representations.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Phase { Normal, Alert, OneClear }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Sample { Below, Reserve, Clear, Gap, Restart }
+
+@derive(Copy)
+pub struct Watch {}
+
+impl verify.Named<Sample> for Watch {
+    fn action_name(_m: Self, a: Sample) -> str {
+        match a { .Below => "below", .Reserve => "reserve", .Clear => "clear", .Gap => "gap", .Restart => "restart" }
+    }
+}
+
+impl verify.Model<Phase, Sample> for Watch {
+    fn init(_m: Self, mut out: Vec<Phase>) { out.push(.Normal) }
+    fn actions(_m: Self, _s: Phase, mut out: Vec<Sample>) {
+        out.push(.Below)
+        out.push(.Reserve)
+        out.push(.Clear)
+        out.push(.Gap)
+        out.push(.Restart)
+    }
+    fn step(_m: Self, s: Phase, a: Sample) -> Option<Phase> {
+        match s {
+            .Normal => if a is Sample.Below { .Some(.Alert) } else { .Some(.Normal) },
+            .Alert => if a is Sample.Clear { .Some(.OneClear) } else { .Some(.Alert) },
+            .OneClear => if a is Sample.Clear { .Some(.Normal) } else { .Some(.Alert) },
+        }
+    }
+    fn check(_m: Self, _s: Phase, mut _broken: Vec<verify.FailureId>) {}
+}
+
+/// The real Blood rule with a small in-memory adapter representing a single watch.
+/// Deliberately holds on to the previous reading on Gap when testing the broken version.
+@derive(Copy)
+pub struct Runner { pub low: bool, pub prior: Option<u64>, pub sticky: bool }
+
+impl verify.Sut<Phase, Sample> for Runner {
+    fn reset(mut r: Self) { r.low = false; r.prior = .None }
+    fn apply(mut r: Self, a: Sample) fails { verify.Refused } {
+        if a is Sample.Restart { r.prior = .None; return }
+        let now: Option<u64> = match a {
+            .Below => .Some(9), .Reserve => .Some(10), .Clear => .Some(12), _ => .None,
+        }
+        let change = observe(r.low, 10, 12, r.prior, now)
+        if change is Change.Open { r.low = true }
+        if change is Change.Recover { r.low = false }
+        if !r.sticky || !(a is Sample.Gap) { r.prior = now }
+    }
+    fn observe(r: Self) -> Phase {
+        if !r.low { .Normal } else if r.prior == .Some(12u64) { .OneClear } else { .Alert }
+    }
+}
+
+test "[shepherd.disk] watch port conforms on every model edge, and loses its streak on gaps" {
+    let sp = verify.spec<Watch, Phase, Sample>(Watch {})
+    let found = sp.try_explore(.{ name: "watch" })
+    found.verdict.assert_proved()
+    let r = Runner { low: false, prior: .None, sticky: false }
+    let good = sp.try_conform(found.space, mut r, .{ name: "watch" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = good
+    assert states == 3
+    assert edges == 15
+    let broken = Runner { low: false, prior: .None, sticky: true }
+    let drift = sp.try_conform(found.space, mut broken, .{ name: "watch" })
+    verify.breaks("sticky-history", drift.clone(), op: .Some("gap"), kind: .Some(.ConformDrift)).assert_caught()
+    let assert .Violated { witness: .Edge { steps, .. }, .. } = drift
+    assert steps.len() == 3
+    assert steps[0] is Sample.Below
+    assert steps[1] is Sample.Clear
+    assert steps[2] is Sample.Gap
+}
+
+test "a bounded exploration cannot pass for full conformance" {
+    let sp = verify.spec<Watch, Phase, Sample>(Watch {})
+    let short = sp.try_explore(.{ name: "stopped", max_depth: .Some(1) })
+    assert short.verdict is verify.Proof.Bounded { .. }
+    let r = Runner { low: false, prior: .None, sticky: false }
+    let incomplete = sp.try_conform(short.space, mut r, .{ name: "stopped" })
+    assert incomplete is verify.Proof.Unknown { .. }
+}

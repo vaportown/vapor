@@ -14,7 +14,7 @@ use crate::view::{Code, Cx, Part, Tap, Tone, Which};
 use std::collections::HashMap;
 
 /// How long, in milliseconds, a row must have stood still.
-pub const HOLD: u64 = 400;
+pub use vapor_core::presentation::HOLD_MS as HOLD;
 
 /// What a tap hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub(crate) enum Since {
 
 impl Since {
     pub(crate) fn held(self, at: u64) -> bool {
-        matches!(self, Self::Shown(ms) if at.saturating_sub(ms) >= HOLD)
+        matches!(self, Self::Shown(ms) if vapor_core::presentation::held(ms, at))
     }
 
     pub(crate) fn show(&mut self, ms: u64) {

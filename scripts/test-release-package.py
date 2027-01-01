@@ -21,6 +21,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
+BLOOD_LICENSE = Path("blood/Blood-LICENSE.txt")
 MARK_LICENSE = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
 
 
@@ -74,7 +75,7 @@ def check_archive_jobs():
                steps="&measure" if arch == "x86" else "*measure")
         assert "    if: github.event_name == 'pull_request'\n" in jobs[job]
     assert re.findall(r"(?m)^      - (.+)$", jobs["static_x86"]) == [
-        "*checkout", "*revision", "*static_tools", "*rust", "*remap", "run: *check_static"]
+        "*checkout", "*revision", "*static_tools", "*rust", "*blood", "*remap", "run: *check_static"]
     assert ("        if: github.event_name != 'pull_request' && endsWith(matrix.target, '-musl')\n"
             '        run: &check_static bash scripts/check-static-perf.sh "$TARGET"\n') in jobs["build_gnu"]
 
@@ -305,6 +306,8 @@ def exercise(version, change="", digest=None):
         for binary in ("vapor-runtime", "vapor-plugin-host"):
             (build / binary).write_bytes(binary.encode())
         shutil.copy(ROOT / "LICENSE", root)
+        (root / BLOOD_LICENSE).parent.mkdir(parents=True)
+        shutil.copy(ROOT / BLOOD_LICENSE, root / BLOOD_LICENSE)
         (root / MARK_LICENSE).parent.mkdir(parents=True)
         shutil.copy(ROOT / MARK_LICENSE, root / MARK_LICENSE)
         (root / "README.md").write_text("README.md")
@@ -324,11 +327,12 @@ def exercise(version, change="", digest=None):
         assert result.returncode == 0, result.stderr
         with tarfile.open(archive) as package:
             helper = f"vapor-trail-{version}"
-            expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", MARK_LICENSE.name, "README.md", "SOURCE_COMMIT"]
+            expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", MARK_LICENSE.name, BLOOD_LICENSE.name, "README.md", "SOURCE_COMMIT"]
             assert package.getnames() == [f"{PREFIX}/{name}" for name in expected]
             notice = package.extractfile(f"{PREFIX}/LICENSE").read()
             assert notice == (ROOT / "LICENSE").read_bytes()
             assert notice.startswith(b"MIT License\n")
+            assert package.extractfile(f"{PREFIX}/{BLOOD_LICENSE.name}").read() == (ROOT / BLOOD_LICENSE).read_bytes()
             assert package.extractfile(f"{PREFIX}/{MARK_LICENSE.name}").read() == (ROOT / MARK_LICENSE).read_bytes()
             daemon = package.getmember(f"{PREFIX}/vapord")
             assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"

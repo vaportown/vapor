@@ -56,6 +56,13 @@ def named_by_tests(names):
                         proved.add(name)
                     else:
                         unknown.append(f"{path.relative_to(ROOT)}:{number} names {name}, which SPEC.md doesn't have.")
+    for path in ROOT.glob("blood/**/*_tests.blood"):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if found := re.match(r'^\s*test\s+"\[([a-z]+\.[a-z-]+)\]', line):
+                if found[1] in names:
+                    proved.add(found[1])
+                else:
+                    unknown.append(f"{path.relative_to(ROOT)}:{number} names {found[1]}, which SPEC.md doesn't have.")
     return proved, unknown
 
 
