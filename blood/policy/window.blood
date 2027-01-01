@@ -19,6 +19,10 @@ priv fn target(action: u32, version: u64) -> ui.authority.Target {
 @budget(max_heap_allocs: 0)
 @export("vapor_admit_v1")
 pub fn admit(action: u32, picked: u64, current: u64, caps: u8) -> u8 {
+    check_control(action, picked, current, caps)
+}
+
+pub fn check_control(action: u32, picked: u64, current: u64, caps: u8) -> u8 {
     if action < 1 || action > 4 || caps > 15 { return 0 }
     let active = (caps & 1u8) != 0
     let connected = (caps & 2u8) != 0

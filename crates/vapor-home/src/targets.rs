@@ -49,23 +49,17 @@ pub fn hit(frame: &Frame, col: u16, y: u16) -> Option<Hit> {
     let above = y.checked_sub(1).filter(|_| narrow);
     let at = there(y).or_else(|| there(above?))?;
     let row = &frame.rows[at];
-    let reach = if narrow { 2 } else { 0 };
     let button = row
         .spots
         .iter()
         .filter_map(|spot| {
             let tap = spot.tap.as_ref()?;
-            let end = spot.x + spot.width.max(1) - 1;
-            let away = spot.x.saturating_sub(col).max(col.saturating_sub(end));
             // A link and its controls own only their printed cells, even on a phone.
             let exact =
                 WebLink::is_tap(tap) || tap.0.starts_with("link.") || tap.0 == "reader.links";
-            if exact && (away != 0 || y != row.y || spot.width == 0) {
-                return None;
-            }
+            let away = vapor_core::turn::reach(narrow, exact, y == row.y, col, spot.x, spot.width)?;
             Some((away, tap))
         })
-        .filter(|(away, _)| *away <= reach)
         .min_by_key(|(away, _)| *away)
         .map(|(_, tap)| tap);
     Some(Hit {

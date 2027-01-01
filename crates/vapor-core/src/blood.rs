@@ -22,6 +22,10 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_join_v1(flags: u8, start: u64, added: u64, next: u64, removed: u64) -> u8;
+    fn vapor_paint_v1(cells: *mut u8, len: usize) -> u32;
+    fn vapor_turn_v1(step: u8, flags: u8, now: u64, due: u64) -> u8;
+    fn vapor_reach_v1(flags: u8, column: u16, start: u16, width: u16) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_reader_v1(
@@ -96,6 +100,83 @@ pub(crate) fn marks(query: &[u64], line: &[u32], flags: u8) -> Option<Vec<u8>> {
         (ok, vaporpolicy_rt_last_trap_code())
     };
     (result == (1, 0) && marks.iter().all(|m| *m <= 1)).then_some(marks)
+}
+
+pub(crate) fn group(
+    changes: [bool; 5],
+    start: usize,
+    added: usize,
+    next: usize,
+    removed: usize,
+) -> crate::presentation::Group {
+    use crate::presentation::Group;
+    let flags = changes
+        .iter()
+        .enumerate()
+        .fold(0u8, |n, (i, &yes)| n | ((yes as u8) << i));
+    // SAFETY: Counts and tags only. A failed call starts a separate undo step.
+    match unsafe {
+        (
+            vapor_join_v1(
+                flags,
+                start as u64,
+                added as u64,
+                next as u64,
+                removed as u64,
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (2, 0) => Group::Insert,
+        (3, 0) => Group::Delete,
+        _ => Group::Separate,
+    }
+}
+
+/// Cells use four bits for changed, occupied, previously occupied, and
+/// multi-scalar. Return one byte per cell plus a possible erase to end.
+pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
+    // SAFETY: Exactly one disjoint byte slice. No pointer can outlive the export.
+    let (result, trap) = unsafe {
+        (
+            vapor_paint_v1(cells.as_mut_ptr(), cells.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap != 0 || result >> 18 != 0 {
+        return None;
+    }
+    let erase = result & (1 << 17) != 0;
+    let end = (result & 0x1ffff).checked_sub(1)? as usize;
+    if erase && end >= cells.len() {
+        return None;
+    }
+    let ink = cells.get(..end)?;
+    ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+pub(crate) fn turn(step: u8, flags: u8, now: u64, due: u64) -> u8 {
+    // SAFETY: Scalar inputs only. The per-thread trap belongs to this exact transition.
+    let (next, trap) = unsafe {
+        (
+            vapor_turn_v1(step, flags, now, due),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap == 0 { next } else { 0 }
+}
+
+pub(crate) fn reach(flags: u8, column: u16, start: u16, width: u16) -> Option<u16> {
+    // SAFETY: The export accepts every scalar. A bad distance or trap is a miss.
+    match unsafe {
+        (
+            vapor_reach_v1(flags, column, start, width),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (n @ 1..=3, 0) => Some(u16::from(n - 1)),
+        _ => None,
+    }
 }
 
 pub(crate) fn held(first: u64, at: u64) -> Option<bool> {

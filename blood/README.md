@@ -23,8 +23,10 @@ The terminal and both desktop windows share one Home. Blood chooses the availabl
 
 The search adapter supplies normalized Unicode scalars and the original byte positions. Blood ranks the results and finds the text to highlight. The terminal, the desktop, and the daemon use the same query implementation. The Rust reference covers builds without Blood and checks the results in tests.
 
+Blood advances the Home loop after each operation. Rust reads input, supplies clock samples, performs requests, saves drafts, and writes terminal output. Blood orders those operations, defers restarts during paste, and decides which changed cells need repainting. A terminal draw while the window is switching views earns no exposure.
+
 ## What the tests establish
 
-[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It changes the timing boundary in a temporary copy, finds a failure, and replays it against both versions. A second copy removes the test filesystem capability and must refuse the crash test before execution.
+[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds for each of four cases. In separate temporary copies it changes the timing boundary, permits a restart during paste, counts a hidden frame as visible, and accepts a skipped part of a review. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
 
-The watch model checks the production decision on each transition. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.
+The watch model checks the production decision on each transition. A three-page reader model compares the production disclosure and control checks on 81 transitions. A host that accepts an old control must fail conformance. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.

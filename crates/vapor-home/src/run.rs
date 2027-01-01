@@ -574,170 +574,196 @@ fn drive_loop<'a>(
     let mut arrived = 0;
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
+    // One driver on the original Home thread. Only the current operation
+    // can consume an event or perform an effect. Blood has no callback into
+    // this host, no competing queue, and no borrowed data across steps.
+    use vapor_core::turn::Step;
+    let mut step = Step::Schedule;
+    let (mut due, mut drawn_by, mut ms) = (0, 0, 0);
+    let mut event = None;
+    let mut inputs = Vec::new();
+    let mut effects = Vec::<Effect>::new().into_iter();
+    let (mut started, mut flash, mut copied) = (false, None, None::<String>);
     let mut ended = 'ended: loop {
-        let changes = clock.begins(screen.changes_at());
-        let due = [
-            screen.wake_at(),
-            #[cfg(feature = "desktop")]
-            desktop.wake_at(clock.ms()),
-            screen.reply_due(),
-            parser_due,
-            keep_due,
-            restart_due,
-        ]
-        .into_iter();
-        let due = due.flatten().fold(changes, u64::min);
-        // Until then, only the signs of what works go on.
-        let mut event = loop {
-            let wake = painter.wake_at().map_or(due, |step| step.min(due));
-            #[cfg(feature = "desktop")]
-            let wake = if desktop.shown() { wake } else { due };
-            let Ok(event) = clock.wait(&events, wake) else {
-                break 'ended Ended::HungUp;
-            };
-            let ms = clock.ms();
-            if event.is_some() || ms >= due {
-                break event;
-            }
-            if let Err(e) = host.write(painter.step(ms).as_bytes()) {
-                break 'ended gone(e)?;
-            }
-        };
-        tell_time(&mut screen);
-        let drawn_by = clock.ms() + TOGETHER;
-        let mut inputs = Vec::new();
-        while let Some(heard) = event {
-            let ms = clock.ms();
-            let mut first = None;
-            match heard {
-                #[cfg(feature = "desktop")]
-                Event::Desktop(message) => {
-                    let before = keeper.as_ref().map(|_| screen.saved_parts());
-                    let at = desktop.handle(&mut screen, *message, ms);
-                    if let Some(before) = before
-                        && edits.note(before, &screen, at)
-                    {
-                        keep_due = keep_due.or(Some(ms + KEEP));
-                    }
-                }
-                Event::Bytes(at, bytes) => {
-                    read_at = at;
-                    arrived = clock.arrived(at);
-                    first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
-                    waiting_for_paste = parser.wait_for_paste(&bytes);
-                    parser_due = parser
-                        .waiting()
-                        .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
-                    screen.more_comes(parser.waiting());
-                }
-                Event::ReduceMotion(reduced) => {
-                    motion = options.motion && !reduced;
-                    screen.set_motion(motion);
-                }
-                Event::Resized => {
-                    rows = resize(host, &mut screen, &mut painter)?;
-                    // In Rex this may be another device that took over, with other colors.
-                    host.write(ASK_COLORS.as_bytes())?;
-                }
-                Event::Daemon(opened, _) if !feed.accept(opened) => {}
-                Event::Daemon(_, from) => {
-                    if matches!(&from, FromDaemon::Reply(number, _) if starting == Some(*number)) {
-                        starting = None;
-                        keep_due = Some(ms);
-                    }
-                    let transient =
-                        matches!(&from, FromDaemon::Reply(n, _) if screen.ephemeral(*n));
-                    screen.daemon(from, ms);
-                    if !transient {
-                        keep_due = keep_due.or(Some(ms + KEEP));
-                    }
-                }
-                Event::BugFailed => screen.bug_failed(),
-                Event::LinkOpened(id, ok) => screen.link_opened(id, ok),
-                Event::Learned => {
-                    if edits.learned(&mut screen, ms) {
-                        keep_due = keep_due.or(Some(ms + KEEP));
-                    }
-                }
-                Event::End(signal) => {
-                    break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
-                }
-            }
-            let mut before = None;
-            let mut batch = inputs.drain(..).peekable();
-            while let Some(input) = batch.next() {
-                let arrived = first.take().unwrap_or(arrived);
-                match input {
-                    Input::Ink(color) => own.ink = Some(color),
-                    Input::Paper(color) => own.paper = Some(color),
-                    Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
-                    Input::Pictures => own.pictures = options.pictures,
+        step = match step {
+            Step::Schedule => {
+                let changes = clock.begins(screen.changes_at());
+                let timers = [
+                    screen.wake_at(),
                     #[cfg(feature = "desktop")]
-                    _ if !desktop.shown() => {}
-                    input => {
-                        // Where the pointer or the person is doesn't matter for the next start.
-                        if !matches!(
-                            input,
-                            Input::Point { .. } | Input::Drag { .. } | Input::Focus(_)
-                        ) {
+                    desktop.wake_at(clock.ms()),
+                    screen.reply_due(),
+                    parser_due,
+                    keep_due,
+                    restart_due,
+                ]
+                .into_iter();
+                due = timers.flatten().fold(changes, u64::min);
+                step.done()
+            }
+            Step::Wait => {
+                let wake = painter.wake_at().map_or(due, |step| step.min(due));
+                #[cfg(feature = "desktop")]
+                let wake = if desktop.shown() { wake } else { due };
+                let Ok(heard) = clock.wait(&events, wake) else {
+                    break Ended::HungUp;
+                };
+                event = heard;
+                ms = clock.ms();
+                step.timed(event.is_some(), ms, due)
+            }
+            Step::Animate => {
+                if let Err(e) = host.write(painter.step(ms).as_bytes()) {
+                    break gone(e)?;
+                }
+                step.done()
+            }
+            Step::Begin => {
+                tell_time(&mut screen);
+                drawn_by = clock.ms().saturating_add(TOGETHER);
+                step.observed(event.is_some())
+            }
+            Step::Gather => {
+                event = events.try_recv().ok();
+                step.observed(event.is_some())
+            }
+            Step::Dispatch => {
+                let Some(heard) = event.take() else {
+                    break Ended::HungUp;
+                };
+                let ms = clock.ms();
+                let mut first = None;
+                match heard {
+                    #[cfg(feature = "desktop")]
+                    Event::Desktop(message) => {
+                        let before = keeper.as_ref().map(|_| screen.saved_parts());
+                        let at = desktop.handle(&mut screen, *message, ms);
+                        if let Some(before) = before
+                            && edits.note(before, &screen, at)
+                        {
                             keep_due = keep_due.or(Some(ms + KEEP));
-                            if keeper.is_some() && !matches!(input, Input::Wheel { .. }) {
-                                before.get_or_insert_with(|| screen.saved_parts());
-                            }
                         }
-                        screen.input_with(input, ms, arrived, &mut batch);
+                    }
+                    Event::Bytes(at, bytes) => {
+                        read_at = at;
+                        arrived = clock.arrived(at);
+                        first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
+                        waiting_for_paste = parser.wait_for_paste(&bytes);
+                        parser_due = parser
+                            .waiting()
+                            .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
+                        screen.more_comes(parser.waiting());
+                    }
+                    Event::ReduceMotion(reduced) => {
+                        motion = options.motion && !reduced;
+                        screen.set_motion(motion);
+                    }
+                    Event::Resized => {
+                        rows = resize(host, &mut screen, &mut painter)?;
+                        // In Rex this may be another device that took over, with other colors.
+                        host.write(ASK_COLORS.as_bytes())?;
+                    }
+                    Event::Daemon(opened, _) if !feed.accept(opened) => {}
+                    Event::Daemon(_, from) => {
+                        if matches!(&from, FromDaemon::Reply(number, _) if starting == Some(*number))
+                        {
+                            starting = None;
+                            keep_due = Some(ms);
+                        }
+                        let transient =
+                            matches!(&from, FromDaemon::Reply(n, _) if screen.ephemeral(*n));
+                        screen.daemon(from, ms);
+                        if !transient {
+                            keep_due = keep_due.or(Some(ms + KEEP));
+                        }
+                    }
+                    Event::BugFailed => screen.bug_failed(),
+                    Event::LinkOpened(id, ok) => screen.link_opened(id, ok),
+                    Event::Learned => {
+                        if edits.learned(&mut screen, ms) {
+                            keep_due = keep_due.or(Some(ms + KEEP));
+                        }
+                    }
+                    Event::End(signal) => {
+                        break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
                     }
                 }
-            }
-            if let Some(before) = before {
-                edits.note(before, &screen, read_at);
-            }
-            painter.theme = own.theme(options);
-            screen.show_pictures(painter.theme.draws());
-            event = if ms < drawn_by {
-                events.try_recv().ok()
-            } else {
-                None
-            };
-        }
-
-        let ms = clock.ms();
-        if parser_due.is_some_and(|due| ms >= due) {
-            parser_due = None;
-            parser.settle_after_pause(&mut inputs, screen.paste_stopped());
-            screen.more_comes(parser.waiting());
-            let before = keeper.as_ref().map(|_| screen.saved_parts());
-            for input in inputs {
-                #[cfg(feature = "desktop")]
-                if !desktop.shown() {
-                    continue;
+                let mut before = None;
+                let mut batch = inputs.drain(..).peekable();
+                while let Some(input) = batch.next() {
+                    let arrived = first.take().unwrap_or(arrived);
+                    match input {
+                        Input::Ink(color) => own.ink = Some(color),
+                        Input::Paper(color) => own.paper = Some(color),
+                        Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
+                        Input::Pictures => own.pictures = options.pictures,
+                        #[cfg(feature = "desktop")]
+                        _ if !desktop.shown() => {}
+                        input => {
+                            // Where the pointer or the person is doesn't matter for the next start.
+                            if !matches!(
+                                input,
+                                Input::Point { .. } | Input::Drag { .. } | Input::Focus(_)
+                            ) {
+                                keep_due = keep_due.or(Some(ms + KEEP));
+                                if keeper.is_some() && !matches!(input, Input::Wheel { .. }) {
+                                    before.get_or_insert_with(|| screen.saved_parts());
+                                }
+                            }
+                            screen.input_with(input, ms, arrived, &mut batch);
+                        }
+                    }
                 }
-                keep_due = keep_due.or(Some(ms + KEEP));
-                // A separate Escape has already cancelled the paste. After silence
-                // alone, its next line could still arrive as a key.
-                let input = match input {
-                    Input::Paste(text) if waiting_for_paste => Input::PasteStopped(text),
-                    other => other,
+                if let Some(before) = before {
+                    edits.note(before, &screen, read_at);
+                }
+                painter.theme = own.theme(options);
+                screen.show_pictures(painter.theme.draws());
+                step.timed(false, ms, drawn_by)
+            }
+            Step::Settle => {
+                ms = clock.ms();
+                if parser_due.is_some_and(|due| ms >= due) {
+                    parser_due = None;
+                    parser.settle_after_pause(&mut inputs, screen.paste_stopped());
+                    screen.more_comes(parser.waiting());
+                    let before = keeper.as_ref().map(|_| screen.saved_parts());
+                    for input in inputs.drain(..) {
+                        #[cfg(feature = "desktop")]
+                        if !desktop.shown() {
+                            continue;
+                        }
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                        // A separate Escape has already cancelled the paste. After silence
+                        // alone, its next line could still arrive as a key.
+                        let input = match input {
+                            Input::Paste(text) if waiting_for_paste => Input::PasteStopped(text),
+                            other => other,
+                        };
+                        screen.input_at(input, ms, arrived);
+                    }
+                    if let Some(before) = before {
+                        edits.note(before, &screen, read_at);
+                    }
+                }
+                screen.settle(ms);
+                started = false;
+                flash = None;
+                step.done()
+            }
+            Step::Prepare => {
+                // Only the active presentation can choose what to watch.
+                #[cfg(feature = "desktop")]
+                desktop.prepare(&mut screen);
+                #[cfg(not(feature = "desktop"))]
+                screen.prepare();
+                effects = screen.effects().into_iter();
+                step.observed(effects.len() > 0)
+            }
+            Step::Effect => {
+                let Some(effect) = effects.next() else {
+                    break Ended::HungUp;
                 };
-                screen.input_at(input, ms, arrived);
-            }
-            if let Some(before) = before {
-                edits.note(before, &screen, read_at);
-            }
-        }
-        screen.settle(ms);
-        let (mut started, mut flash, mut copied) = (false, None, None);
-        loop {
-            // Only the active presentation can choose what to watch.
-            #[cfg(feature = "desktop")]
-            desktop.prepare(&mut screen);
-            #[cfg(not(feature = "desktop"))]
-            screen.prepare();
-            let effects = screen.effects();
-            if effects.is_empty() {
-                break;
-            }
-            for effect in effects {
                 match effect {
                     Effect::Ask(number, request) => {
                         if let Some(into) = &keeper
@@ -802,68 +828,90 @@ fn drive_loop<'a>(
                         break 'ended Ended::Exit(exit);
                     }
                 }
+                step.observed(effects.len() > 0)
             }
-        }
-        // The parser holds the first part of a paste. After ten seconds
-        // the field holds it instead, and the closing marker can still come.
-        restart_due = None;
-        if restart && !parser.waiting() && !screen.paste_stopped() {
-            let due = screen.restart_at();
-            if ms >= due {
-                // The next screen doesn't know what somebody copied right before.
+            Step::Reconcile => {
+                // The parser owns the start of a paste. The field can hold
+                // a stopped paste while its closing marker is still coming.
+                restart_due = None;
+                Step::restart(
+                    restart,
+                    parser.waiting(),
+                    screen.paste_stopped(),
+                    ms,
+                    if restart { screen.restart_at() } else { 0 },
+                )
+            }
+            Step::Defer => {
+                restart_due = Some(screen.restart_at());
+                step.done()
+            }
+            Step::Restart => {
                 if let Some(text) = &copied {
                     let _ = copy(host, text);
                 }
                 break Ended::Exit(Exit::Restart);
             }
-            restart_due = Some(due);
-        }
-        if keep_due.is_some_and(|due| ms >= due) {
-            keep_due = None;
-            if let Some(into) = &keeper {
-                let _ = into.send(edits.save(screen.save(own.look(options)), None));
+            Step::Checkpoint => step.timed(keep_due.is_some(), ms, keep_due.unwrap_or(0)),
+            Step::Save => {
+                keep_due = None;
+                if let Some(into) = &keeper {
+                    let _ = into.send(edits.save(screen.save(own.look(options)), None));
+                }
+                step.done()
             }
-        }
-        #[cfg(feature = "desktop")]
-        desktop.update(&mut screen);
-        #[cfg(feature = "desktop")]
-        let paint = desktop.terminal();
-        #[cfg(not(feature = "desktop"))]
-        let paint = true;
-        if paint {
-            painter.elsewhere = screen.elsewhere();
-            painter.theme.motion = motion && screen.connected();
-            let mut bytes = screen.paint(&mut painter, rows, ms);
-            if started {
-                bytes += &painter.ripple(ms);
-            } else if let Some((from, cells)) = flash {
-                bytes += &painter.flash(from, cells, ms);
+            Step::Project => {
+                #[cfg(feature = "desktop")]
+                desktop.update(&mut screen);
+                #[cfg(feature = "desktop")]
+                let paint = desktop.terminal();
+                #[cfg(not(feature = "desktop"))]
+                let paint = true;
+                step.observed(paint)
             }
-            if !bytes.is_empty()
-                && let Err(e) = host.write(bytes.as_bytes())
-            {
-                break gone(e)?;
+            Step::Paint => {
+                painter.elsewhere = screen.elsewhere();
+                painter.theme.motion = motion && screen.connected();
+                let mut bytes = screen.paint(&mut painter, rows, ms);
+                if started {
+                    bytes += &painter.ripple(ms);
+                } else if let Some((from, cells)) = flash {
+                    bytes += &painter.flash(from, cells, ms);
+                }
+                if !bytes.is_empty()
+                    && let Err(e) = host.write(bytes.as_bytes())
+                {
+                    break gone(e)?;
+                }
+                #[cfg(feature = "desktop")]
+                let shown = desktop.shown();
+                step.observed(shown)
             }
-            #[cfg(feature = "desktop")]
-            let shown = desktop.shown();
-            if shown {
+            Step::Receipt => {
                 screen.shown(clock.ms());
+                step.done()
             }
-        }
-        feed.drawn(link, &mut screen);
-        // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
-        if let Some(text) = copied
-            && let Err(e) = copy(host, &text)
-        {
-            break gone(e)?;
-        }
-        // A request can change even when no cells did.
-        if let Some(queue) = screen.take_rex_needs()
-            && let Some(report) = rex_needs.update(queue)
-            && let Err(e) = host.write(report.as_bytes())
-        {
-            break gone(e)?;
-        }
+            Step::Publish => {
+                feed.drawn(link, &mut screen);
+                // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
+                if let Some(text) = copied.take()
+                    && let Err(e) = copy(host, &text)
+                {
+                    break gone(e)?;
+                }
+                // A request can change even when no cells did.
+                if let Some(queue) = screen.take_rex_needs()
+                    && let Some(report) = rex_needs.update(queue)
+                    && let Err(e) = host.write(report.as_bytes())
+                {
+                    break gone(e)?;
+                }
+                step.done()
+            }
+            // An invalid transition may never dispatch a request. Follow
+            // the same cleanup and last-draft path as a closed host.
+            Step::Stop => break Ended::HungUp,
+        };
     };
     let mut last = painter.close();
     if let Some(clear) = rex_needs.update(&[]) {
