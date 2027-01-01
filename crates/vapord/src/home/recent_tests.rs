@@ -1842,6 +1842,14 @@ async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_
     bed.look(None, &["open"]);
     assert!(screen.next().await);
     assert_eq!(screen.words("open"), ["Run the test", "Two tests passed."]);
+    // [sessions.live] Neither the request, tool output nor hidden parts
+    // of the assistant's message appear in the pane summary.
+    for expanded in [false, true] {
+        assert_eq!(
+            opencode_answer(&bed.state, "open", expanded).as_deref(),
+            Some("Two tests passed.")
+        );
+    }
     let words = &screen.home.recent("open").unwrap().moments;
     assert_eq!(
         (words[0].kind, words[1].kind, words[1].at),
@@ -1849,6 +1857,9 @@ async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_
     );
     assert!(!screen.next().await);
     open_line(&db, 5, "user", json!({"text":"Run again"}));
+    for expanded in [false, true] {
+        assert_eq!(opencode_answer(&bed.state, "open", expanded), None);
+    }
     open_line(&db, 6, "assistant", json!({"finish":"error"}));
     open_part(&db, 6, 0, "text", "partial");
     open_line(&db, 7, "idle", json!({"outcome":"interrupted"}));

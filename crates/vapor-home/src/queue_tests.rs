@@ -5252,6 +5252,36 @@ fn up_from_the_first_page_reaches_the_choices_above_it() {
     }
 }
 
+// [queue.show-all] [screen.widths] [screen.guard]
+#[test]
+fn down_on_the_last_visible_page_reaches_the_choices_in_one_press() {
+    for size in [(40, 20), (60, 22), (80, 24), (120, 32)] {
+        let long = Need {
+            text: (0..49).map(|i| format!("step-{i}\n")).collect(),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        for n in 1..=49 {
+            if in_queue(screen.frame(), "step-48").is_some() {
+                break;
+            }
+            assert_eq!(
+                answered(&mut screen, pressed(Code::PageDown), 3_000 + n * 500),
+                NONE
+            );
+        }
+        assert!(in_queue(screen.frame(), "step-48").is_some(), "{size:?}");
+        assert_eq!(lit(screen.frame()), None, "{size:?}");
+        assert_eq!(answered(&mut screen, pressed(Code::Down), 28_000), NONE);
+        assert_eq!(
+            lit(screen.frame()).as_deref(),
+            Some("Allow once"),
+            "{size:?}"
+        );
+    }
+}
+
 // [queue.show-all] [screen.tap] [screen.guard]
 #[test]
 fn up_from_the_first_page_after_scrolling_reaches_the_same_choices() {

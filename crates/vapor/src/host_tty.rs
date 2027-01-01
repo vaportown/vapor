@@ -545,7 +545,7 @@ pub(crate) fn hold_handed(carry: &HostCarry) -> HandedTerminal {
 /// Puts the terminal on stdin into raw mode and restores it when dropped.
 pub struct RawModeGuard(());
 
-pub(crate) use imp::output;
+pub(crate) use imp::{Output, output};
 
 impl RawModeGuard {
     /// Enters raw mode on stdin. Returns `Ok(None)` when stdin is not a terminal (piped
@@ -566,7 +566,7 @@ impl Drop for RawModeGuard {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -648,7 +648,7 @@ mod tests {
         }
     }
 
-    fn lflag(fd: i32) -> libc::tcflag_t {
+    pub(crate) fn lflag(fd: i32) -> libc::tcflag_t {
         let mut attrs = std::mem::MaybeUninit::<libc::termios>::zeroed();
         // SAFETY: `fd` is a live terminal descriptor owned by the test.
         assert_eq!(unsafe { libc::tcgetattr(fd, attrs.as_mut_ptr()) }, 0);

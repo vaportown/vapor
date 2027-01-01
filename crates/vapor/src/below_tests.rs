@@ -690,6 +690,53 @@ fn a_button_that_went_down_before_the_question_came_goes_up_for_the_client() {
     assert_eq!(rows.read(b"\x1b[<0;5;23m"), up);
 }
 
+pub(crate) fn details() -> Details {
+    Details {
+        session: vapor_home::sample::busy().sessions.remove(0),
+        login_code: String::new(),
+        agents: None,
+        fuel: vec![],
+        limits: vec![],
+        live: vec![],
+        chapters: vec![],
+        earlier: 0,
+        mission: None,
+        log: None,
+        assignment: None,
+        members: vec![],
+        work: vec![],
+        work_unavailable: false,
+    }
+}
+
+// [sessions.live]
+#[test]
+fn only_a_visible_summary_takes_f6_and_never_a_clients_paste_or_ctrl_q() {
+    let rows = Rows::default();
+    rows.tick(NOW);
+    rows.resize(COLS, ROWS);
+    let f6 = "\x1b[17~";
+    assert_eq!(rows.read(f6.as_bytes()), f6);
+    rows.details(Some(details()));
+    rows.draw();
+    let version = rows.latest().version;
+    rows.tick(NOW + 1);
+    rows.details(Some(details()));
+    assert!(rows.card(version).is_none());
+    assert_eq!(rows.read(b"\x11"), "\x11");
+    let paste = format!("\x1b[200~{f6}\x11\r\x1b[201~");
+    assert_eq!(rows.read(paste.as_bytes()), paste);
+    assert!(!rows.here());
+    assert_eq!(rows.read(f6.as_bytes()), "");
+    assert!(rows.here());
+    assert_eq!(rows.read(b"\x1b[6~\r"), "");
+    assert_eq!(rows.read(b"\x1b[27u"), "");
+    assert!(!rows.here());
+    assert_eq!(rows.read(b"x"), "x");
+    rows.details(None);
+    assert_eq!(rows.read(f6.as_bytes()), f6);
+}
+
 // [queue.first]
 #[test]
 fn home_hears_of_a_question_only_once_the_terminal_shows_it() {
@@ -747,6 +794,8 @@ pub(crate) const PARTS: &[&[u8]] = &[
     b"\x1b[A",
     b"\x1b[1;5C",
     b"\x1bOP",
+    b"\x1b[17~",
+    b"\x1b[57369u",
     b"\x1b[97;5u",
     b"\x1b[97;1:3u",
     b"\x1b[I",

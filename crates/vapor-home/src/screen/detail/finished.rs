@@ -138,7 +138,7 @@ impl Screen {
         let session = self.home.session(&reader.id).filter(|s| done.current(s));
         let recent = session.and_then(|s| self.home.recent(&s.id));
         let stamp = recent.map(|r| (r.seq, width));
-        let fuel = session.and_then(|s| crate::fuel::session(&self.home, &s.id));
+        let fuel = session.and_then(|s| crate::fuel::session(&self.home.fuel, &s.id));
         if stamp != done.stamp || fuel != done.fuel.as_ref() {
             done.stamp = stamp;
             done.fuel = fuel.cloned();
