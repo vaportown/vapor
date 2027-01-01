@@ -666,7 +666,8 @@ impl Screen {
             review.is_some(),
             draft.reply.is_some(),
             conversation.enter,
-            !workers.is_empty() || !requests.is_empty(),
+            !workers.is_empty(),
+            !requests.is_empty(),
             !balances.is_empty(),
         ])?;
         Some(Overview {
@@ -1103,7 +1104,20 @@ impl State {
                             screen.parts[Which::Sessions as usize].go_to(&id, &screen.home, &cx);
                         }
                     }
-                    Route::Requests => screen.move_to(Which::Queue),
+                    Route::Requests => {
+                        // check_frame matched the entire ordered (id, seen) list.
+                        // Entering Queue from another part starts at an edge.
+                        // Jump back to the checked request without arming an answer.
+                        screen.move_to(Which::Queue);
+                        if let Some(item) = view.requests.iter().find(|item| item.selected) {
+                            let cx = screen.cx(Which::Queue);
+                            screen.parts[Which::Queue as usize].go_to(
+                                &item.version.0,
+                                &screen.home,
+                                &cx,
+                            );
+                        }
+                    }
                     Route::Missions => screen.move_to(Which::Missions),
                     Route::Usage => screen.move_to(Which::Usage),
                     Route::Setup => screen.done(
@@ -2296,6 +2310,72 @@ mod tests {
         assert!(panel.review.as_ref().unwrap().picked.is_none());
         assert!(!panel.layout.reading.picker);
         assert!(state.handle(&mut screen, select(state.frame, 0)).is_err());
+        assert!(
+            screen
+                .effects()
+                .into_iter()
+                .all(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { .. })))
+        );
+    }
+
+    // [queue.answer-once] [screen.guard] [screen.select]
+    #[test]
+    fn opening_the_terminal_keeps_the_selected_approval_and_its_version() {
+        let (mut screen, mut state) = open();
+        screen.move_to(Which::Prompt);
+        replace(&mut screen, &mut state, 0, 0, "Keep this draft");
+        screen.home.needs.truncate(3);
+        screen.home.needs.swap(0, 1);
+        let approval = &screen.home.needs[1];
+        assert_eq!(approval.kind, vapor_proto::home::NeedKind::Permission);
+        let version = crate::queue::version(approval);
+        state.update(&mut screen);
+        state
+            .handle(
+                &mut screen,
+                Intent::Browse {
+                    frame: state.frame,
+                    page: 3,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        state
+            .handle(
+                &mut screen,
+                Intent::Request {
+                    frame: state.frame,
+                    index: 1,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.requests[1].selected);
+        assert!(!view.question);
+        let terminal = || Intent::Terminal {
+            frame: state.frame,
+            revision: state.revision,
+            anchor: 0,
+            caret: 4,
+            route: Route::Requests,
+        };
+        let stale = terminal();
+        let current = terminal();
+        screen.effects();
+        screen.home.needs[1].seen.push('x');
+        assert_eq!(state.handle(&mut screen, stale), Err("stale"));
+        assert_eq!(screen.focus, Which::Prompt);
+        screen.home.needs[1].seen.pop();
+        state.handle(&mut screen, current).unwrap();
+        state.update(&mut screen);
+        assert!(state.view.is_none());
+        screen.frame();
+        assert_eq!(screen.focus, Which::Queue);
+        let queue = &screen.parts[Which::Queue as usize];
+        let inbox = queue.desktop_inbox(&screen.home, &screen.cx(Which::Queue));
+        assert_eq!(inbox.selected, 1);
+        assert!(crate::queue::is(inbox.items[inbox.selected], &version));
         assert!(
             screen
                 .effects()

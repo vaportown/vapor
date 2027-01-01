@@ -592,6 +592,14 @@ def native(binary, reviewing=False):
 
     def open_worker(app):
         home = app.home
+        # A v1 Home without the newer fields still offers its workers.
+        current = home.packet
+        legacy = {k: v for k, v in home.view.items() if k not in ("requests", "composer")}
+        legacy["layout"] = {name: {k: v for k, v in panes.items() if k != "picker"}
+                            for name, panes in home.view["layout"].items()}
+        home.receive({**current, "overview": legacy})
+        assert home.item_picker.get_visible() and not home.missions.get_visible()
+        home.receive(current)
         assert home.item_picker.get_visible() and not home.missions.get_visible()
         assert home.view["selected"] == home.rows[0]["id"]
         home.inspect_worker(None, "retired", home.packet["frame"], 0)
@@ -701,6 +709,30 @@ def native(binary, reviewing=False):
             app.home.navigate("prompt")
             assert sum(i["op"] == "review" for i in [app.home.waiting, *app.home.queue] if i) == 1
 
+        def expire_answers(app):
+            # Deliver a disappearing question in one dispatch, before the next
+            # visible-area receipt. A further keystroke still goes to the filter.
+            home = app.home
+            current = home.packet
+            panel = {**home.view["review"], "options": ["Alpha", "Beta"], "picked": None}
+            home.receive({**current, "overview": {**home.view, "review": panel}})
+            home.answers.popup()
+            picker = home.answers.get_popover().get_child()
+            picker.field.grab_focus()
+            picker.field.set_text("a")
+            home.receive({**current, "overview": {**home.view, "review": None}})
+            assert home.editor.get_editable() and picker.get_mapped() and picker.expired
+            target = app.window.get_focus()
+            assert target == picker.field or target.is_ancestor(picker.field)
+            target.insert_text("x", target.get_position())
+            assert "x" in picker.field.get_text()
+            picker.field.emit("activate")
+            assert host["text_of"](home.editor.get_buffer()) == draft
+            assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
+            picker.field.emit("stop-search")
+            home.receive(current)
+            assert not home.picker and not home.editor.get_editable() and not effects.exists()
+
         def jump(app):
             scroll = app.home.transcript.get_vadjustment()
             assert scroll.get_upper() > 2 * scroll.get_page_size()
@@ -745,6 +777,7 @@ def native(binary, reviewing=False):
                 (lambda app, _: app.window.get_mapped(), focus),
                 (ready_to_type, paste_long),
                 (has_text(draft), open_review),
+                (lambda app, _: app.home.review_key and app.home.review_area(), expire_answers, 140),
                 (lambda app, _: app.home.review_key and app.home.review_area(), jump, 140),
                 (lambda app, _: app.home.unread.get_sensitive(), missing, 550),
                 (presented, moved),

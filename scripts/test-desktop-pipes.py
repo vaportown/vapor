@@ -215,6 +215,12 @@ class Window:
         saved = self.packet["revision"]
         inbox = self.ask("browse", frame=self.packet["frame"], page=3)
         assert inbox["layout"]["reading"]["picker"] and len(inbox["requests"]) == 4
+        # Older v1 windows require all eight flags and know only the Workers control.
+        for layout in (panes, inbox["layout"]):
+            for mode in ("sessions", "reading", "collapsed"):
+                for flag in ("list", "reader", "back", "reply", "workers", "density", "balances", "editor"):
+                    assert type(layout[mode][flag]) is bool
+                assert not layout[mode]["workers"]
         assert all(set(row) == {"label", "selected"} for row in inbox["requests"])
         index = next(i for i, row in enumerate(inbox["requests"]) if "counters" in row["label"])
         menu = self.packet["frame"]
@@ -228,6 +234,7 @@ class Window:
         index = next(i for i, w in enumerate(missions["workers"]) if w["label"].startswith("Fix the resize test"))
         assert missions["worker"] is None
         assert missions["layout"]["reading"]["picker"] and missions["layout"]["reading"]["list"]
+        assert missions["layout"]["reading"]["workers"]
         menu = self.packet["frame"]
         self.ask("worker", frame=menu, index=len(missions["workers"]), error="missing")
         worker = self.ask("worker", frame=menu, index=index)

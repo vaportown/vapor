@@ -444,13 +444,15 @@ pub struct Panes {
     pub back: bool,
     pub reply: bool,
     pub picker: bool,
+    // v1 hosts that predate request picking only know the Workers control.
+    pub workers: bool,
     pub density: bool,
     pub balances: bool,
     pub editor: bool,
 }
 
 impl Panes {
-    fn decode(bits: u8) -> Option<Self> {
+    fn decode(bits: u8, workers: bool) -> Option<Self> {
         if bits & 3 == 0 || (bits & 56).count_ones() > 1 {
             return None;
         }
@@ -460,6 +462,7 @@ impl Panes {
             back: bits & 4 != 0,
             reply: bits & 8 != 0,
             picker: bits & 16 != 0,
+            workers: workers && bits & 16 != 0,
             density: bits & 32 != 0,
             balances: bits & 64 != 0,
             editor: bits & 128 != 0,
@@ -474,8 +477,9 @@ pub struct Layout {
     pub collapsed: Panes,
 }
 
-pub fn layout(caps: [bool; 6]) -> Option<Layout> {
-    let flags = caps
+pub fn layout(caps: [bool; 7]) -> Option<Layout> {
+    let [wide, review, reply, enter, workers, requests, balances] = caps;
+    let flags = [wide, review, reply, enter, workers || requests, balances]
         .into_iter()
         .rev()
         .fold(0u8, |bits, bit| (bits << 1) | u8::from(bit));
@@ -489,9 +493,9 @@ pub fn layout(caps: [bool; 6]) -> Option<Layout> {
         return None;
     }
     Some(Layout {
-        sessions: Panes::decode(plan[0])?,
-        reading: Panes::decode(plan[1])?,
-        collapsed: Panes::decode(plan[2])?,
+        sessions: Panes::decode(plan[0], workers)?,
+        reading: Panes::decode(plan[1], workers)?,
+        collapsed: Panes::decode(plan[2], workers)?,
     })
 }
 
@@ -636,24 +640,25 @@ mod tests {
     // [screen.widths]
     #[test]
     fn the_reader_keeps_its_context_when_the_sidebar_moves() {
-        let yes = [true, false, false, false, false, true];
+        let yes = [true, false, false, false, false, false, true];
         let wide = layout(yes).unwrap();
         assert_eq!(wide.sessions, wide.reading);
         assert!(wide.sessions.balances && wide.sessions.list && wide.sessions.reader);
         assert!(!wide.collapsed.list && wide.collapsed.balances && wide.collapsed.back);
-        for caps in 0..64 {
+        for caps in 0..128 {
             let bits = std::array::from_fn(|i| caps & (1 << i) != 0);
             let layout = layout(bits).unwrap();
             for mode in [&layout.sessions, &layout.reading, &layout.collapsed] {
                 assert!(mode.reader || mode.list);
                 assert_eq!(mode.editor, !bits[1]);
+                assert_eq!(mode.workers, mode.picker && bits[4]);
                 if bits[1] || bits[2] {
                     assert!(mode.reader && !mode.list && !mode.back && !mode.picker && !mode.reply);
                 }
             }
         }
-        assert!(Panes::decode(0).is_none());
-        assert!(Panes::decode(26).is_none());
+        assert!(Panes::decode(0, false).is_none());
+        assert!(Panes::decode(26, true).is_none());
     }
 
     #[test]

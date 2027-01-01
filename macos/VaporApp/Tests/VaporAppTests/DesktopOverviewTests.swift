@@ -121,7 +121,26 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertFalse(window.isVisible)
     }
 
-    // [screen.guard] [queue.answer-once]
+    // [screen.guard] Upgrading Home and the window independently keeps v1 readable.
+    func testAnOlderHomeStillProvidesTheWorkerPicker() throws {
+        let model = DesktopModel()
+        var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("text")) as? [String: Any])
+        var view = try XCTUnwrap(message["overview"] as? [String: Any])
+        let panes = ["list": true, "reader": true, "back": false, "reply": false,
+                     "workers": true, "density": false, "balances": false, "editor": true]
+        view["layout"] = ["sessions": panes, "reading": panes, "collapsed": panes]
+        view["controls"] = ["page": 4, "action": 4, "terminal": "missions",
+                            "choices": [["page": 4, "label": "Missions"]]]
+        view["workers"] = [["label": "Fix the resize test"]]
+        message["overview"] = view
+        model.receive(try JSONSerialization.data(withJSONObject: message))
+        let layout = try XCTUnwrap(model.packet?.overview?.layout)
+        XCTAssertTrue(layout.reading.showsPicker)
+        XCTAssertTrue(layout.sessions.showsPicker)
+        XCTAssertTrue(layout.collapsed.showsPicker)
+    }
+
+    // [screen.guard] [queue.answer-once] [screen.select]
     func testARefreshedListCannotRedirectAPickerOrConfirmAnAnswer() throws {
         _ = NSApplication.shared
         let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
@@ -133,12 +152,37 @@ final class DesktopOverviewTests: XCTestCase {
             if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let intent = message["intent"] as? [String: Any] { intents.append(intent) }
         }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
         model.receive(try packet("text"))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(window.makeFirstResponder(view.editor))
+        let selection = NSRange(location: 0, length: 4)
+        view.editor.setSelectedRange(selection)
+        func typeAfterRefresh() throws {
+            XCTAssertFalse(view.palette.isHidden)
+            XCTAssertNil(view.palette.source)
+            XCTAssertTrue(view.palette.visible.isEmpty)
+            let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+            XCTAssertTrue(field === view.palette.search.currentEditor())
+            field.insertText("x", replacementRange: field.selectedRange())
+            XCTAssertTrue(field.string.contains("x"))
+            XCTAssertEqual(view.editor.string, "text")
+            XCTAssertEqual(view.editor.selectedRange(), selection)
+            XCTAssertTrue(view.palette.control(view.palette.search, textView: field,
+                                               doCommandBy: #selector(NSResponder.insertNewline(_:))))
+            XCTAssertFalse(view.palette.isHidden)
+            XCTAssertTrue(view.palette.control(view.palette.search, textView: field,
+                                               doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+            XCTAssertTrue(view.palette.isHidden)
+            XCTAssertTrue(intents.isEmpty)
+        }
         view.choosePage(nil)
         let old = try XCTUnwrap(view.palette.source)
         let option = try XCTUnwrap(view.palette.visible.last)
         model.receive(try packet("text", frame: 2))
-        XCTAssertTrue(view.palette.isHidden)
+        try typeAfterRefresh()
         view.palette.picked?(old, option)
         XCTAssertTrue(intents.isEmpty)
         var offer: [String: Any] = ["key": "a", "options": ["Alpha", "Beta"], "confirm": "Send",
@@ -149,9 +193,13 @@ final class DesktopOverviewTests: XCTestCase {
         let second = try XCTUnwrap(view.palette.visible.last)
         offer["key"] = "b"
         model.receive(try packet("text", frame: 4, review: offer))
-        XCTAssertTrue(view.palette.isHidden)
+        try typeAfterRefresh()
         view.palette.picked?(source, second)
         XCTAssertTrue(intents.isEmpty)
+        view.chooseAnswer()
+        model.receive(try packet("text", frame: 5))
+        try typeAfterRefresh()
+        model.receive(try packet("text", frame: 6, review: offer))
         view.chooseAnswer()
         view.palette.search.stringValue = "Beta"
         view.palette.filter()

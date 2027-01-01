@@ -1072,7 +1072,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
         respond.isHidden = !canReply
         steer.isHidden = !canSteer
-        itemPicker.isHidden = panes?.picker != true
+        itemPicker.isHidden = panes?.showsPicker != true
         density.isHidden = !(panes?.density ?? (!reviewing && !canReply && !replying))
         answers.isHidden = !hasChoices
         let lineup = (split ? side : w - 270) - 2 * pad
@@ -1279,8 +1279,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     private func refresh() {
         guard let packet = model.packet else { return }
-        if let source = palette.source, !source.matches(packet) || model.refused {
-            palette.dismiss(restore: packet.overview != nil)
+        if packet.overview == nil {
+            palette.dismiss(restore: false)
+        } else if let source = palette.source, !source.matches(packet) || model.refused {
+            palette.expire()
         }
         if packet.overview == nil || readerEpoch != packet.epoch { resetReader() }
         if packet.overview == nil && model.refused { keepDraft(); return }

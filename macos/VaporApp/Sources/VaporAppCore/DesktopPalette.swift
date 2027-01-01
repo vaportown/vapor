@@ -91,6 +91,7 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
         guard !choices.isEmpty, isHidden else { return }
         source = stamp
         title.stringValue = heading
+        close.title = "Cancel"
         setAccessibilityLabel(heading)
         search.setAccessibilityLabel("Filter " + heading.lowercased())
         search.placeholderString = "Filter choices"
@@ -108,6 +109,22 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
         filter()
         window?.makeFirstResponder(search)
         changed?()
+    }
+
+    /// A background change must never redirect typing into a selected
+    /// draft. Retire all actions but keep the filter until the user leaves.
+    func expire() {
+        guard source != nil else { return }
+        source = nil
+        all = []
+        visible = []
+        table.reloadData()
+        title.stringValue = "Choices changed"
+        setAccessibilityLabel(title.stringValue)
+        close.title = "Close"
+        status.stringValue = "Press Esc and reopen to see the current choices."
+        search.setAccessibilityLabel(title.stringValue + ". " + status.stringValue)
+        needsLayout = true
     }
 
     func dismiss(restore: Bool = true) {
@@ -164,7 +181,7 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
     }
 
     func filter() {
-        guard !composing else { return }
+        guard source != nil, !composing else { return }
         let words = search.stringValue.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         visible = all.filter { entry in
             words.allSatisfy { entry.title.localizedStandardContains($0) || entry.group.localizedStandardContains($0) }

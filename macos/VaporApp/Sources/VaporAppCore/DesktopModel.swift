@@ -78,7 +78,9 @@ struct DesktopPacket: Decodable {
     }
 
     struct Panes: Decodable {
-        let list, reader, back, reply, picker, density, balances, editor: Bool
+        let list, reader, back, reply, workers, density, balances, editor: Bool
+        private let picker: Bool?
+        var showsPicker: Bool { picker ?? workers }
     }
 
     struct Layout: Decodable {
