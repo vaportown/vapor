@@ -27,10 +27,26 @@ home=(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --tar
 if [[ "${GITHUB_REF_TYPE:-}" != tag ]]; then
   days_log=$(mktemp)
   trap 'rm -f "$days_log"' EXIT
+  # A signal interrupts wait immediately. Give each Cargo command a process
+  # group so cancellation also reaches the test executable it started.
+  declare leader
+  trap '
+    trap "" HUP INT TERM
+    for leader in $(jobs -p); do
+      kill -TERM -- "-$leader" 2>/dev/null || true
+    done
+    wait
+    exit 1
+  ' HUP INT TERM
+  set -m
   "${home[@]}" thousands_of_days > "$days_log" 2>&1 &
   days=$!
-  "${home[@]}" thousands_of --skip thousands_of_days || failed=1
+  "${home[@]}" thousands_of --skip thousands_of_days &
+  walks=$!
+  wait "$walks" || failed=1
   wait "$days" || failed=1
+  set +m
+  trap - HUP INT TERM
   cat "$days_log"
 fi
 
