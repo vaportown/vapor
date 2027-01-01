@@ -468,124 +468,24 @@ fn an_unreadable_scratch_argument_is_a_usage_error_without_the_argument() {
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
-// [screen.person-only] [screen.widths]
 #[tokio::test]
-async fn layout_inspection_works_offline_without_writing_a_preference() {
+async fn retired_view_commands_stop_before_reading_or_writing_session_data() {
     let commands = [
-        "layout list --json",
-        "layout show --json",
-        "layout preview checks --size 60x30 --size 92x30 --size 218x60 --json",
-        "layout preview checks --size 60x30 --keep-model --json",
-        "layout preview checks --size 92x30 --size 218x60 --search --json",
-        "layout preview pull --json",
-        "layout preview checks --size 30000x90 --json",
-        "layout apply checks --json",
+        "layout preview checks",
+        "layout show",
+        "view sample",
+        "view propose",
+        "view publish",
     ];
     for ran in run_all(commands.map(str::to_owned)).await {
+        assert_eq!(ran.exit(), Some(2), "{}", ran.typed);
+        assert!(
+            ran.complained().contains("unknown subcommand"),
+            "{}",
+            ran.complained()
+        );
         assert!(ran.touched_nothing(), "{}", ran.typed);
-        let value: serde_json::Value = serde_json::from_str(&ran.said()).unwrap();
-        assert_eq!(value["version"], 1);
-        let which = commands.iter().position(|arg| *arg == ran.typed).unwrap();
-        if which >= 6 {
-            assert_eq!(ran.exit(), Some(2));
-            assert_eq!(value["ok"], false);
-            assert!(value["error"].is_string());
-            continue;
-        }
-        assert_eq!(ran.exit(), Some(0), "{}", ran.typed);
-        assert_eq!(value["ok"], true);
-        match which {
-            0 => assert_eq!(value["styles"].as_array().unwrap().len(), 3),
-            1 => assert_eq!(value["saved"], "default"),
-            _ => {
-                assert_eq!(value["source"], "sample");
-                assert_eq!(value["applied"], false);
-                let samples = value["samples"].as_array().unwrap();
-                for view in samples {
-                    assert_eq!(view["behavior_unchanged"], true, "{}", ran.typed);
-                }
-                let first = &samples[0];
-                match which {
-                    2 => {
-                        assert_eq!(first["changes"][0]["before"], "Opus");
-                        assert_eq!(samples[1]["hidden"], 1);
-                        assert!(samples[2]["changes"][0]["before"].is_null());
-                        assert_eq!(samples[2]["changes"][0]["after"], "2/7");
-                        assert_eq!(samples[2]["changes"][0]["tap_session"], "s2");
-                    }
-                    3 => {
-                        assert_eq!(value["keep_model"], true);
-                        assert_eq!(first["models_replaced"], 0);
-                        assert_eq!(first["hidden"], 1);
-                    }
-                    4 => {
-                        // Search uses the same tile widths as the grid.
-                        assert_eq!(value["search"], true);
-                        assert_eq!(first["hidden"], 1);
-                        assert_eq!(first["shown"], 0);
-                        assert_eq!(samples[1]["shown"], 1);
-                        assert_eq!(samples[1]["changes"][0]["tap_session"], "s2");
-                    }
-                    _ => assert_eq!(samples[1]["changes"][0]["after"], "#418"),
-                }
-            }
-        }
     }
-}
-
-#[test]
-fn view_samples_and_previews_share_the_document_format_without_a_daemon() {
-    use std::io::Write;
-    let programs = programs();
-    let home = tempfile::tempdir().unwrap();
-    let run = |args: &[&str], data: &[u8]| {
-        let mut child = std::process::Command::new(programs.path().join("vapor"))
-            .arg("view")
-            .args(args)
-            .env_clear()
-            .env("PATH", programs.path())
-            .env("HOME", home.path())
-            .current_dir(home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(data).unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let inspect = run(&["inspect"], &[]);
-    let contract: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
-    for (i, kind) in ["compare", "choices"].iter().enumerate() {
-        let sample = run(&["sample", kind], &[]);
-        assert!(sample.status.success(), "{sample:?}");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&sample.stdout).unwrap(),
-            contract["examples"][i]
-        );
-        let preview = run(
-            &[
-                "preview", "--size", "27x12", "--size", "92x30", "--size", "144x40", "--json",
-            ],
-            &sample.stdout,
-        );
-        assert!(preview.status.success(), "{preview:?}");
-        let conversation = run(
-            &["preview", "--conversation", "--json", "--size", "40x24"],
-            &sample.stdout,
-        );
-        let screen: serde_json::Value = serde_json::from_slice(&conversation.stdout).unwrap();
-        assert_eq!(screen[0]["panel_width"], 37);
-        assert!(screen[0]["inline_items"].as_u64().unwrap() > 0);
-        let pages: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
-        assert_eq!(pages[0]["inline_items"], 0);
-        assert_eq!(pages[1]["panel_width"], 40);
-        assert!(pages[2]["inline_items"].as_u64().unwrap() > 0);
-    }
-    for args in [&["preview", "--size", "0x1"][..], &["accept"], &["publish"]] {
-        assert!(!run(args, &[]).status.success());
-    }
-    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
 }
 
 // [shepherd.disk] Grid handles admission separately from the disk check.

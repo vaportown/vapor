@@ -200,15 +200,15 @@ assert stat.S_ISFIFO(copies.st_mode) and not os.get_blocking(62)
 assert os.environ["VAPOR_DESKTOP_COPY_PIPE"] == f"{copies.st_dev}:{copies.st_ino}"
 os.set_blocking(62, True)
 print('ready', flush=True)
-for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
+for code, name in [(6, 'search'), (27, 'closed'), (113, 'done')]:
     if os.read(0, 1) != bytes([code]):
         raise SystemExit(3)
-    if code == 15:
+    if code == 6:
         assert os.read(63, 128).endswith(b"1")
         text = memoryview(b"first\\0" + 150_000 * "€".encode() + b"\\0rest")
         while text:
             text = text[os.write(62, text):]
-    if code == 6:
+    if code == 27:
         assert os.read(63, 128) == b"0"
     print(name, flush=True)
 os.write(62, b" of it\\0")
@@ -220,11 +220,11 @@ os.write(62, b" of it\\0")
             settings.set_property("gtk-interface-reduced-motion", host["Gtk"].ReducedMotion.NO_PREFERENCE)
         settings.set_property("gtk-enable-animations", True)
         settings.set_property("gtk-enable-animations", False)
-        app.preview.emit("clicked")
+        app.search.emit("clicked")
 
     def restore_motion(app):
         app.terminal.get_settings().set_property("gtk-enable-animations", True)
-        app.search.emit("clicked")
+        app.send(b"\x1b")
 
     def ctrl_shift_c(app):
         types = host["Gdk"].ModifierType
@@ -239,7 +239,7 @@ os.write(62, b" of it\\0")
 
     def selected(app, _):
         words = app.terminal.get_text_selected(Vte.Format.TEXT) or ""
-        return look() == words and "review" in words
+        return look() == words and "search" in words
 
     def copy_and_close(app):
         """Only the last whole text counts, and closing the pipe loses none."""
@@ -286,14 +286,14 @@ os.write(62, b" of it\\0")
         [sys.executable, "-I", "-c", child],
         [
             ("ready", reduce),
-            ("review", lambda app: None),
+            ("search", lambda app: None),
             (copied(LONG), lambda app: None),
             (pasted(LONG), ctrl_shift_c),
             # Nothing is selected, so what was copied stays.
             (copied(LONG), select_all),
             (selected, copy_and_close),
             (copied("the last one"), restore_motion),
-            ("search", quit_slowly),
+            ("closed", quit_slowly),
         ],
     )
     assert closing == [(False, False)], closing
@@ -312,45 +312,35 @@ def check_screen(binary):
     os.environ["VAPOR_HOME_TEST_ROLE"] = "busy"
     home = Path(os.environ["HOME"])
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(home / "screen")
-    saved = home / "session-layout"
+    preference = home / "session-layout"
+    preference.write_text("checks")
 
     def narrow(app, text):
-        return 40 <= app.terminal.get_column_count() < 92 and "PR checks" in text
+        return 40 <= app.terminal.get_column_count() < 92 and "Find in titles" in text
 
     def wide(app, text):
         return app.terminal.get_column_count() >= 92 and "draft 123" in text
-
-    def applied(app, text):
-        return saved.exists() and saved.read_text() == "checks" and "draft 123" in text
-
-    def reopen(app):
-        assert not saved.exists(), "Cancel saved a preference"
-        app.preview.emit("clicked")
 
     journey(
         [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
         [
             ("Allow once", lambda app: app.send(b"draft 123")),
-            ("draft 123", lambda app: app.preview.emit("clicked")),
-            ("PR checks", lambda app: app.window.set_default_size(566, 595)),
-            (narrow, lambda app: app.send(b"\t")),
-            ("Before  ", lambda app: app.send(b"\x1b[B")),
-            (lambda app, text: "target · " in text.lower(), lambda app: app.send(b"\t")),
-            ("After  ", lambda app: app.send(b"\t")),
-            ("PR checks", lambda app: app.send(b"\x1b")),
+            ("draft 123", lambda app: app.search.emit("clicked")),
+            ("Find in titles", lambda app: app.window.set_default_size(566, 595)),
+            (narrow, lambda app: app.send(b"flaky")),
+            (lambda _, text: "Find in titles" not in text and "flaky upload" in text,
+             lambda app: app.send(b"\x1b")),
+            ("Find in titles", lambda app: app.send(b"\x1b")),
             ("draft 123", lambda app: app.window.set_default_size(1104, 740)),
-            (wide, reopen),
-            # Wait past the screen's 400 ms guard before accepting a new row.
-            ("Enter apply", lambda app: app.send(b"\r"), 600),
             # [screen.select] Ctrl+A twice, and Ctrl+C.
-            (applied, lambda app: app.send(b"\x01\x01\x03")),
+            (wide, lambda app: app.send(b"\x01\x01\x03")),
             (copied("draft 123"), lambda app: app.send(b"\x03\x03")),
             ("again to quit", lambda app: app.send(b"\x03")),
         ],
     )
-    # A fresh process must read the preference. Restore it through the same controls.
-    subprocess.run([*THIS, "--restore", binary], check=True)
-    assert saved.read_text() == "default"
+    # Starting another process must leave the old preference alone.
+    subprocess.run([*THIS, "--reopen", binary], check=True)
+    assert preference.read_text() == "checks"
     subprocess.run([*THIS, "--long-request", binary], check=True)
 
 
@@ -371,24 +361,18 @@ def long_request(binary):
     )
 
 
-def restore(binary):
-    def restored(app, text):
-        saved = Path(os.environ["HOME"]) / "session-layout"
-        return saved.read_text() == "default" and "Allow once" in text
-
+def reopen(binary):
     journey(
         [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
         [
-            ("Allow once", lambda app: app.preview.emit("clicked")),
-            ("In use   PR checks", lambda app: app.send(b"\r"), 600),
-            (restored, lambda app: app.send(b"\x03")),
+            ("Allow once", lambda app: app.send(b"\x03")),
             ("again to quit", lambda app: app.send(b"\x03")),
         ],
     )
 
 
 if __name__ == "__main__":
-    parts = {"--restore": restore, "--long-request": long_request, "--paste": paste, "--manager": slow_manager}
+    parts = {"--reopen": reopen, "--long-request": long_request, "--paste": paste, "--manager": slow_manager}
     if sys.argv[1:] and sys.argv[1] in parts:
         parts[sys.argv[1]](*sys.argv[2:])
         sys.exit(0)

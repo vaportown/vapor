@@ -90,7 +90,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public var onWriteInput: ((Data) -> Void)?
     public var onRequestOpenInRex: (() -> Void)?
     var onRequestMove: (() -> Void)?
-    var onCompositionChange: ((Bool) -> Void)?
     var movingBetweenHosts = false
     /// Tests replace it, because the general pasteboard belongs to the person at this Mac.
     var pasteboard = NSPasteboard.general
@@ -117,11 +116,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var lastGridCols: UInt16 = 0
     private var lastGridRows: UInt16 = 0
     private var lastCursorCell: (x: UInt16, y: UInt16) = (0, 0)
-    private var markedTextStorage = NSMutableAttributedString() {
-        didSet {
-            if (oldValue.length > 0) != hasMarkedText() { onCompositionChange?(hasMarkedText()) }
-        }
-    }
+    private var markedTextStorage = NSMutableAttributedString()
     private var markedSelection = NSRange(location: NSNotFound, length: 0)
     private var keyDownHandledByIME = false
     private var utf8Scratch = [UInt8](repeating: 0, count: 64)
@@ -809,24 +804,10 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         pasteboard.setString(text, forType: .string)
     }
 
-    func previewLayout() {
-        guard engine != nil, !hasMarkedText() else { return }
-        onWriteInput?(Data([0x0f]))
-    }
-
     public override func keyDown(with event: NSEvent) {
         guard let engine else { return }
 
         let flags = event.modifierFlags
-        if flags.intersection([.command, .control, .shift, .option]) == .control,
-           event.charactersIgnoringModifiers?.lowercased() == "o" {
-            if hasMarkedText() {
-                interpretKeyEvents([event])
-            } else if !event.isARepeat {
-                previewLayout()
-            }
-            return
-        }
         let ghosttyMods = ghosttyModsFrom(flags)
         let ghosttyKey = macOSKeyCodeToGhosttyKey(event.keyCode)
 

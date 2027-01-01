@@ -14,8 +14,8 @@ Open the Vapor screen in a desktop window.
   vapor desktop
 
 On macOS, install Vapor.app in /Applications. On Linux, use a graphical
-session with Python 3, PyGObject, GTK 4, and VTE for GTK 4. Press Ctrl+O in
-the window to preview session rows. Over SSH, run vapor --here instead.";
+session with Python 3, PyGObject, GTK 4, and VTE for GTK 4.
+Over SSH, run vapor --here.";
 
 fn launcher(platform: Platform, binary: &Path) -> Result<Command, String> {
     match platform {

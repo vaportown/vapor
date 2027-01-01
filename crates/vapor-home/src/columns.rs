@@ -50,7 +50,7 @@ pub struct Columns {
 }
 
 impl Columns {
-    /// The session reader and the view preview use the same text column.
+    /// The reader uses the detail column where it fits.
     pub(crate) fn conversation(&self) -> Margins {
         self.side.unwrap_or(self.main)
     }

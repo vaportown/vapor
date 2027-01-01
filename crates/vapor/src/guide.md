@@ -98,20 +98,7 @@ From their own terminal, the person can list across sessions and missions. They 
 
 In the project, `vapor work stats 7` shows the person open work, review and receipt queues, and recorded outcomes over seven days. Finishing a request does not prove acceptance. `vapor work share ID` prints one Field note with a key, title, status, update time, and applicable goal and next step. It sends nothing. Check those fields for private details before sharing the output. A copy conveys neither current status nor permission. Verify on the source computer with `vapor work find KEY` and `vapor work show ID`.
 
-## Make a session or mission view
-
-Show a comparison or a list of choices beside the work that produced it. Try `vapor view sample | vapor view preview --json` or `vapor view sample choices | vapor view preview --size 40x24 --size 144x40`. Both commands work offline. `vapor view inspect` prints the authoring limits, examples, and update rules as JSON. The preview shows the most space the panel can take on the board. Run `vapor view preview --conversation < view.json` for the session reader. A full pane can leave only a link. The person can open every row in the reader.
-
-1. Copy the sample structure into `view.json`. Give each item a short label and a stable ID. Reuse an ID only for the same item. Choose one unit for the comparison, use whole numbers, and write `null` for an unknown reading. Zero is a reading. Put context in the note and identify the run in `result`. Keep private data out. Vapor draws the text and optional bars. It accepts no scripts, terminal escapes, or links to run.
-2. Run `vapor view preview < view.json`. Check the smallest pane and the side column at 92 columns. Keep the title and result short. Put the important words first. Compare missing values and long labels with a complete row.
-3. Run `vapor view propose < view.json` from the session. For the mission's view, use `--mission` from its chat on each request. Each session and mission has room for one view. Tell the person to press Ctrl+T or tap Views under Usage. They can review the proposal, edit the layout, and pin a widget. Only they can accept a proposal. In Edit layout, they can copy the settings of a pinned view with the same layout and unit. Their data and choices stay with the original work. Keeping a choice changes only their view.
-4. Read `vapor view status` before the next result. When the view is active and no proposal is pending, use `vapor view publish --revision N < view.json` with that revision and the same title and layout. To change either, use `propose --revision N`. If the revision changed, read the status again and check which result belongs there. Never retry an old result against a newer revision without that check.
-
-## Preview session rows
-
-Run `vapor layout preview checks --json` to show how a count such as `2/7` fits beside a session. The command compares sample rows with the default. It reads no personal sessions and applies nothing. Use `pull` for PR numbers, `--search` for the session search, and repeat `--size 60x30 --size 144x40` to compare the same sample at two sizes. With `--keep-model`, a count or number needs unused space. Report what disappears, whether each `tap_session` matches its sample session, and whether `behavior_unchanged` is true in every sample. `vapor layout list --json` lists the choices and `vapor layout show --json` reads the saved choice.
-
-The person opens `vapor desktop` or the terminal screen. Ctrl+O previews their rows. M protects visible model names. Tab compares the current and proposed views. Tapping a session in either view names the target without opening it. Only the person applies the change with Enter on the review page. Esc cancels there. Leave the choice to them.
+## Read session activity
 
 A brief light under the selected title means the client reported fresh output. The sign beside it shows the session state even with motion off. Run `VAPOR_REDUCE_MOTION=1 vapor --here` to keep the screen still. The desktop window also follows the system motion setting.
 
