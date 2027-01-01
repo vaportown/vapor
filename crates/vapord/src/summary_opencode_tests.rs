@@ -87,6 +87,41 @@ fn local_usage_never_authenticates_another_model_or_a_tool_call() {
 }
 
 #[tokio::test]
+async fn ambiguous_local_replies_cannot_supply_a_summary() {
+    let app = Router::new()
+        .route("/valid", get(|| async { r#"{"done":true}"# }))
+        .route(
+            "/duplicate",
+            get(|| async { r#"{"done":false,"done":true}"# }),
+        )
+        .route(
+            "/nested",
+            get(|| async { r#"{"message":{"role":"tool","role":"assistant"}}"# }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let exercise = async {
+        assert_eq!(
+            request(port, "/valid", None, 4096).await,
+            Some(json!({"done":true}))
+        );
+        for path in ["/duplicate", "/nested"] {
+            assert!(request(port, path, None, 4096).await.is_none(), "{path}");
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = exercise => {},
+            _ = axum::serve(listener,app).into_future() => panic!("the loopback fixture stopped"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weights() {
     let tags = Arc::new(Mutex::new(json!({"models":[weights()]})));
     let calls = Arc::new(Mutex::new(Vec::new()));

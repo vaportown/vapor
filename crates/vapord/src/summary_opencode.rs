@@ -76,7 +76,7 @@ async fn exchange(
             .await
             .ok()?
             .to_bytes();
-        serde_json::from_slice(&raw).ok()
+        digest::decode_response(&raw)
     };
     tokio::pin!(exchange);
     tokio::select! {

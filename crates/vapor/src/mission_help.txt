@@ -11,7 +11,10 @@ For a reminder in this open conversation, use vapor monitor.
                        [--source NAME=KIND:TARGET] [--watches FILE|-] [--maintain]
                        [--target 500 [--flex 6h]] [--limit 650] [--for 5d]
                        [--until-done] [--max-checks N] [--until 6h] [--preview] [--json]
-  vapor mission list [--all] [--json]          --all adds archived missions
+  vapor mission list [--all] [--summary] [--json]
+      --all adds archived missions. --summary shows the last manager review,
+      new reports, tracked objectives, and a next step when available.
+      Its JSON omits briefs, worker assignments, and the full findings.
   vapor mission show [MISSION] [--log N] [--json | --follow]
 
   vapor mission watch|wait KEY [--mission ID] [--any A,B] [--all C,D] [--after 30m]

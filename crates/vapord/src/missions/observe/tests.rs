@@ -7,7 +7,7 @@ use serde_json::json;
 use std::fs;
 use vapor_events::{Append, Draft, Origin, Retention, Subject, Timestamp};
 
-fn source(kind: Kind, target: &str) -> Source {
+pub(super) fn source(kind: Kind, target: &str) -> Source {
     Source {
         kind,
         target: target.into(),
@@ -280,6 +280,7 @@ fn calendar_coalesces_late_polls_and_a_clock_rollback_cannot_repeat_a_tick() {
 
 // [missions.reads-only]
 #[tokio::test]
+#[ignore = "runs Git against a real repository under the observer deadline (scripts/long-tests.sh)"]
 async fn git_uses_only_project_refs_and_never_treats_a_ref_as_an_option() {
     crate::blocking::run(|| {
         let repo = tempfile::tempdir().unwrap();
@@ -290,11 +291,28 @@ async fn git_uses_only_project_refs_and_never_treats_a_ref_as_an_option() {
         let mut s = source(Kind::Git, "HEAD");
         s.test = Test::Eq;
         s.value = git(&["rev-parse", "HEAD"]);
-        assert_eq!(local::observe(root, &s).unwrap().matched, Some(true));
-        for invalid in ["--help", "HEAD:secret", "HEAD~1", "absent"] {
-            s.target = invalid.into();
-            assert!(local::observe(root, &s).is_err());
+        // On macOS, PATH can select a different Git during setup. Let the
+        // system launcher resolve its toolchain before timing the two reads.
+        #[cfg(target_os = "macos")]
+        {
+            let version = std::process::Command::new("/usr/bin/git")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(version.status.success(), "System Git failed to start");
         }
+        assert_eq!(local::observe(root, &s).unwrap().matched, Some(true));
+        for invalid in ["--help", "HEAD:secret", "HEAD~1"] {
+            s.target = invalid.into();
+            assert_eq!(local::observe(root, &s).unwrap_err(), local::READ);
+        }
+        // A timeout cannot stand in for Git rejecting a missing ref.
+        s.target = "absent".into();
+        assert_eq!(local::observe(root, &s).unwrap_err(), local::REF);
     })
     .await
     .unwrap();

@@ -1032,11 +1032,67 @@ fn any_key() -> impl Strategy<Value = &'static str> {
     ])
 }
 
-/// How often the work stands in the prompt and in what was sent.
-fn work(t: &Try) -> usize {
+/// Track the two words in order and in the same draft or start. A choice can
+/// stand between them, and the letters at the end of `@sit` belong to a name.
+fn work(t: &Try) -> Vec<String> {
     let sent = t.starts().into_iter().map(|start| start.1);
-    let all = sent.chain([t.text().to_owned()]);
-    all.map(|text| text.matches("Fix it").count()).sum()
+    let mut kept = Vec::new();
+    for text in sent.chain([t.text().to_owned()]) {
+        let words: Vec<_> = text
+            .split_whitespace()
+            .filter(|word| matches!(*word, "Fix" | "it"))
+            .collect();
+        if !words.is_empty() {
+            kept.push(words.join(" "));
+        }
+    }
+    kept
+}
+
+// [prompt.names] [prompt.models]
+#[test]
+fn a_name_between_two_words_leaves_both_in_one_start() {
+    for (name, choice, complete) in [
+        ("@sol", "Sol max", true),
+        ("@mission", "Mission", true),
+        ("@s", "Sol max", false),
+        ("@m", "Mission", false),
+    ] {
+        let mut t = Try::empty();
+        write(&mut t, "Fix it ");
+        t.press("home right right right space");
+        write(&mut t, name);
+        assert_eq!(t.text(), format!("Fix {name} it "));
+        assert_eq!(work(&t), ["Fix it"]);
+        let said = row(&t);
+        assert_eq!(said, if complete { "start" } else { "choose" }, "{name}");
+        assert_eq!(enter(&mut t, &said), said, "{name}");
+        if !complete {
+            waits(&t, "Fix it ", name);
+            assert_eq!(work(&t), ["Fix it"]);
+            t.press("enter");
+        }
+        let starts = t.starts();
+        assert!(
+            matches!(&starts[..], [(_, brief, target)] if brief == "Fix it" && target == choice),
+            "{name} started {starts:?}"
+        );
+        assert!(t.text().is_empty(), "{name}");
+        assert_eq!(work(&t), ["Fix it"]);
+    }
+}
+
+// [prompt.names]
+#[test]
+fn a_folder_name_can_end_in_the_letters_of_a_word() {
+    let mut t = Try::empty();
+    write(&mut t, "Fix it ");
+    t.press("left left left @sol back back ctrl+e back");
+    assert_eq!(t.text(), "Fix @sit");
+    assert_eq!(work(&t), ["Fix"]);
+    t.press("enter");
+    waits(&t, "Fix ", "@sit");
+    assert_eq!(work(&t), ["Fix"]);
 }
 
 /// A key or words, and whether they are pasted.
