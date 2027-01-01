@@ -180,6 +180,7 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         view = self.packet["overview"]
         assert len(view["rows"]) == 13 and not view["style"][6]
+        assert view["controls"]["action"] == 0 and view["composer"][0] < view["composer"][1]
         panes = view["layout"]
         assert panes["sessions"]["list"] and not panes["sessions"]["reader"]
         assert panes["reading"]["back"] and panes["reading"]["reader"]
@@ -210,18 +211,37 @@ class Window:
         assert os.write(self.writer, duplicate) == len(duplicate)
         resized = self.ask("resize", width=1164, zoom=115, compact=False)
         assert resized["style"][6] and resized["draft"]["text"] == text
+        assert resized["controls"]["action"] in (1, 2)
         saved = self.packet["revision"]
+        inbox = self.ask("browse", frame=self.packet["frame"], page=3)
+        assert inbox["layout"]["reading"]["picker"] and len(inbox["requests"]) == 4
+        # Older v1 windows require all eight flags and know only the Workers control.
+        for layout in (panes, inbox["layout"]):
+            for mode in ("sessions", "reading", "collapsed"):
+                for flag in ("list", "reader", "back", "reply", "workers", "density", "balances", "editor"):
+                    assert type(layout[mode][flag]) is bool
+                assert not layout[mode]["workers"]
+        assert all(set(row) == {"label", "selected"} for row in inbox["requests"])
+        index = next(i for i, row in enumerate(inbox["requests"]) if "counters" in row["label"])
+        menu = self.packet["frame"]
+        self.ask("request", frame=menu, index=len(inbox["requests"]), error="missing")
+        chosen = self.ask("request", frame=menu, index=index)
+        assert [i for i, row in enumerate(chosen["requests"]) if row["selected"]] == [index]
+        assert chosen["review"] is None and chosen["draft"] == resized["draft"]
+        assert chosen["selected"] == item["id"] and chosen["query"] == "flaky"
+        self.ask("request", frame=menu, index=0, error="stale")
         missions = self.ask("browse", frame=self.packet["frame"], page=4)
         index = next(i for i, w in enumerate(missions["workers"]) if w["label"].startswith("Fix the resize test"))
         assert missions["worker"] is None
-        assert missions["layout"]["reading"]["workers"] and missions["layout"]["reading"]["list"]
+        assert missions["layout"]["reading"]["picker"] and missions["layout"]["reading"]["list"]
+        assert missions["layout"]["reading"]["workers"]
         menu = self.packet["frame"]
         self.ask("worker", frame=menu, index=len(missions["workers"]), error="missing")
         worker = self.ask("worker", frame=menu, index=index)
         assert worker["worker"] == {"mission": "m0", "session": "m0-w0"}
         assert worker["reader"][0]["text"] == "Fix the resize test" and not worker["conversation"]["enter"]
         assert worker["selected"] == item["id"] and worker["draft"] == resized["draft"]
-        assert worker["layout"]["collapsed"]["workers"] and not worker["layout"]["collapsed"]["reply"]
+        assert worker["layout"]["collapsed"]["picker"] and not worker["layout"]["collapsed"]["reply"]
         self.ask("worker", frame=menu, index=index, error="stale")
         back = self.ask("browse", frame=self.packet["frame"], page=4)
         assert back["reader"] == missions["reader"] and back["worker"] is None

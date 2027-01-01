@@ -54,27 +54,33 @@ Click the menu bar icon to bring the window forward. When Vapor starts at login 
 
 Option-click the menu bar icon for the small view. Press Command+Return to move the same draft between the two views. With a mouse, click **More options** (⋯) and choose **Open window** or **Menu bar**.
 
-Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W closes the screen and leaves Vapor running. Press Command+0 in Vapor to bring the window back. Command+Q quits Vapor.
+Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Vapor remembers where you left the window and fits it to a remaining display if you unplug a monitor.
+
+Command+W closes the screen and leaves Vapor running. Press Command+0 in Vapor to bring the window back. Command+Tab returns to Vapor from another app. Command+Q quits Vapor.
 
 ## Read and edit in the overview
 
 Press Command+F to find a session by its title or by words from its history. Press Return in the search field to read the first result. Press Option+Command+F to see match counts by status. Choose **Needs you** to see only sessions waiting for you. **All** keeps the search and clears the status filter.
 
+Press Shift+Command+F to find text in the reader. Command+G moves to the next match and Shift+Command+G moves to the previous one. Press Esc to close the search.
+
 Select part of a reply, command, or path in the reader and press Option+Command+C to copy its whole text block. Command+C copies only your selection. Both keep the original line breaks.
 
 Press Command+K to choose **Activity**, **Needs you**, **Missions**, **Usage and connections**, **Settings**, or **Keyboard shortcuts**. Clear the search and the status filter to return to your place in the list.
+
+Type part of a name to narrow a list of sections, workers, models, or answers. Use the arrow keys to move the highlight. Return picks the highlighted row. A checkmark shows your current choice. Esc closes the list. Your session search stays in place.
 
 Drag the divider to resize the sidebar. Double-click the divider to reset it. Control+Command+S hides or shows the sidebar. In a narrow window, choose **Sessions** to return to the list.
 
 Use **View** to change row spacing or adjust text size. Command+Plus and Command+Minus change the size. Command+Option+0 restores the original size.
 
-Press Command+L to focus the prompt. Return inserts a line. Choose **Model** to check the model, effort, login, and folder. Press Shift+Command+O to insert file or folder paths. Review the paths before adding them as plain text. This step leaves the files on disk.
+Press Command+L to focus the prompt. Return inserts a line. The prompt grows as you type, then scrolls to leave the reader in view. Choose **Model** to check the model, effort, login, and folder. Press Shift+Command+O to insert file or folder paths. Review the paths before adding them as plain text. This step leaves the files on disk.
 
 With a session selected, press Command+R to write a reply. Command+N takes you back to your new session draft. If the agent is working, **Review queue** lets you send a message for the next turn. **Steer** can change the current turn.
 
 ## Review a draft or answer
 
-Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Review answer** when available. Picking an answer leaves the final confirmation to you. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
+Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Requests** to switch between requests. The selected item comes first. Choose **Review answer** when available. For approvals, choose **Open in terminal**. Picking an answer leaves the final confirmation to you. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
 
 If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
 

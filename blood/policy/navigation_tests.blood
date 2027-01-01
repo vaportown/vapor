@@ -5,7 +5,7 @@ namespace vaporpolicy
 
 test "[screen.guard] navigation never promotes an answer or a draft on its own" {
     for section in 0u8..8u8 {
-        for caps in 0u8..64u8 {
+        for caps in 0u8..128u8 {
             let result = navigation(section, caps)
             let page = (result & 255u32) - 1
             let choices = (result >> 8) & 255u32
@@ -19,12 +19,15 @@ test "[screen.guard] navigation never promotes an answer or a draft on its own" 
             if (caps & 1u8) == 0 {
                 assert page != 1 && page != 2 && (choices & 6u32) == 0
             }
+            if page != 3 && (caps & 64u8) != 0 { assert action == 0 }
             if action == 2 { assert (caps & 8u8) != 0 && page != 3 }
             if action == 3 { assert (caps & 16u8) != 0 && page == 3 }
             if route == 1 { assert (caps & 1u8) != 0 }
         }
     }
-    assert navigation(8, 0) == 0 && navigation(0, 64) == 0
+    assert navigation(8, 0) == 0 && navigation(0, 128) == 0
+    assert navigation(0, 70) == 0x0000f901u32
+    assert navigation(3, 94) == 0x0203f904u32
     assert navigation(0, 14) == 0x0002f901u32
     assert navigation(3, 30) == 0x0203f904u32
     assert navigation(2, 7) == 0x0101ff03u32

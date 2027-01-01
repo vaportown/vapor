@@ -713,6 +713,15 @@ pub enum From {
     Tab,
 }
 
+/// The same ordered requests and highlight that the terminal presents.
+#[cfg(feature = "desktop")]
+#[derive(Default)]
+pub struct DesktopInbox<'a> {
+    pub items: Vec<&'a vapor_proto::home::Need>,
+    pub selected: usize,
+    pub can_select: bool,
+}
+
 /// One part of the screen.
 pub trait Part {
     /// Names before fitting them to terminal cells, in this part's display order.
@@ -776,6 +785,16 @@ pub trait Part {
         _choice: &vapor_proto::home::Choice,
     ) -> Option<Did> {
         None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_inbox<'a>(&self, _home: &'a Home, _cx: &Cx) -> DesktopInbox<'a> {
+        DesktopInbox::default()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_request(&mut self, _home: &Home, _cx: &Cx, _index: usize) -> bool {
+        false
     }
 
     #[cfg(feature = "desktop")]

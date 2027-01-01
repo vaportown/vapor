@@ -34,7 +34,7 @@ public final class StatusBarController: NSObject {
         self.statusItem = item
         let screen = VaporPopoverController(daemonClient: daemonClient)
         self.popoverController = screen
-        self.presentation = VaporPresentation(screen: screen, presentPopover: { [weak item] panel in
+        self.presentation = VaporPresentation(screen: screen, preferences: .standard, presentPopover: { [weak item] panel in
             guard let button = item?.button, button.window != nil else { return }
             NSApp.activate()
             panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
