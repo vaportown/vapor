@@ -312,6 +312,7 @@ pub fn is_here(account: &AccountRecord, host: &vapor_proto::HostId) -> bool {
 pub(crate) fn launch(
     account: &AccountRecord,
     spec: &mut vapor_core::SpawnSpec,
+    timeout: Duration,
 ) -> Result<(), String> {
     if spec.argv.iter().any(|arg| conflicts(arg)) {
         return Err("A private Antigravity login needs its own server and settings. Remove the conflicting option.".into());
@@ -324,8 +325,8 @@ pub(crate) fn launch(
         .to_str()
         .ok_or("Check the path to Antigravity.")?
         .to_owned();
-    let command = verified_command_in(&home, account, &spec.program, Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+    let command =
+        verified_command_in(&home, account, &spec.program, timeout).map_err(|e| e.to_string())?;
     for (name, value) in command.get_envs() {
         if let (Some(name), Some(value)) = (name.to_str(), value.and_then(|v| v.to_str())) {
             spec.env.retain(|(key, _)| key != name);
