@@ -71,7 +71,7 @@ manual = {
 }
 # These commands run the ignored tests from each file after the timed suite.
 long_tests = Path("scripts/long-tests.sh").read_text().splitlines()
-wrapper = '"${tested[@]}" --lib --quiet -- --ignored swap::tests:: home_link::tests::'
+wrapper = '"${tested[@]}" --lib --quiet -- --ignored swap::tests:: home_link::tests:: harness_login::tests::'
 providers = '"${tested[@]}" --lib --quiet -- --ignored claude_reset::tests:: claude_usage::tests::'
 after_timer = {
     "crates/vapor/tests/first_session.rs": "--test first_session --quiet -- --ignored",
@@ -80,6 +80,7 @@ after_timer = {
     "crates/vapor/src/swap/tests/free_resets.rs": wrapper,
     "crates/vapor/src/swap/tests/rows_below.rs": wrapper,
     "crates/vapor/src/home_link/tests.rs": wrapper,
+    "crates/vapor/src/command/harness_login.rs": wrapper,
     "crates/vapor-providers/src/claude_reset_tests.rs": providers,
     "crates/vapor-providers/src/claude_usage.rs": providers,
 }

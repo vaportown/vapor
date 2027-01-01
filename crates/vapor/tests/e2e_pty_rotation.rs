@@ -18072,6 +18072,14 @@ exit(-e 'known' ? 0 : 57);
     /// Panes on one login that reach its limit at the same moment. Vapor's reading of that login
     /// is six hours old and shows room. Returns what went wrong in each.
     fn panes_at_one_limit(name: &str, panes: Vec<Pane>) -> Vec<String> {
+        // Five of these tests together can start thirteen terminals before
+        // counting the other tests. Mac runners failed to open PTYs in that
+        // burst. Keep the panes within a group concurrent and run one group
+        // at a time. A failure in another group must not skip this one.
+        static GROUP: Mutex<()> = Mutex::new(());
+        let _group = GROUP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         let store = LocalPoolStore::in_memory();
@@ -19863,11 +19871,6 @@ exec perl -e '
         real_pty_codex_takes_its_conversation_along_while_it_runs_another_codex,
         real_pty_antigravity_moves_at_its_limit_with_a_few_programs_below_it,
         real_pty_antigravity_moves_at_its_limit_with_a_hundred_programs_below_it,
-        real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
-        real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
-        real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
-        real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
-        real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_each_fresh_subscription_uses_its_own_model,
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
@@ -19880,6 +19883,8 @@ exec perl -e '
         real_pty_a_replacement_that_reports_only_its_folder_question_takes_over,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        // Space the five groups apart so the other slots can run single sessions.
+        real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
         real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits,
         real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
@@ -19896,6 +19901,7 @@ exec perl -e '
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
         real_pty_a_folder_that_the_person_added_needs_no_second_yes,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
+        real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
         real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
@@ -19912,6 +19918,7 @@ exec perl -e '
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_keys_that_opened_an_agent_hold_no_session_at_its_limit,
         real_pty_claude_busy_for_a_moment_after_a_move_still_gets_enter,
+        real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
         real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
@@ -19928,6 +19935,7 @@ exec perl -e '
         real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
         real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
+        real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_newer_release_learns_that_a_question_could_be_declined,
@@ -19944,6 +19952,7 @@ exec perl -e '
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
+        real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_answers_antigravitys_wrapped_mission_folder_once,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,

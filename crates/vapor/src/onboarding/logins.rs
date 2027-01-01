@@ -8,7 +8,6 @@
 use crate::client::{RegistrationError, VaporClient};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use vapor_core::ranking::{only_by_name, timed_hold};
 use vapor_os::private_file;
 use vapor_proto::home::Client;
@@ -16,10 +15,9 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
     PoolSnapshot, ProviderKind,
 };
-use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import, sharing};
-
-/// A client answers in about a second. This only ends one that hangs.
-const READ_WITHIN: Duration = Duration::from_secs(20);
+use vapor_providers::{
+    LOGIN_STATUS_TIMEOUT, claude, claude_auth, codex_rpc, host_identity, import, sharing,
+};
 
 pub(crate) const fn name(client: ProviderKind) -> &'static str {
     match client {
@@ -292,8 +290,11 @@ impl Place {
         let account = |email, subject| Reading::SignedIn(Account { email, subject });
         match self.client {
             ProviderKind::Claude => {
-                let status =
-                    claude_auth::status_for_profile(program, self.folder.as_deref(), READ_WITHIN);
+                let status = claude_auth::status_for_profile(
+                    program,
+                    self.folder.as_deref(),
+                    LOGIN_STATUS_TIMEOUT,
+                );
                 match claude_auth::status_login(status.as_ref()) {
                     claude_auth::StatusLogin::SignedIn(email) => {
                         let organization = status.as_ref().and_then(|s| s["orgId"].as_str());
@@ -304,17 +305,19 @@ impl Place {
                 }
             }
             ProviderKind::Codex => {
-                match codex_rpc::onboarding_login(program, &files, subject, READ_WITHIN) {
+                match codex_rpc::onboarding_login(program, &files, subject, LOGIN_STATUS_TIMEOUT) {
                     Ok(Some(login)) => account(login.email, login.identity),
                     Ok(None) => Reading::SignedOut,
                     Err(_) => Reading::Unknown,
                 }
             }
-            ProviderKind::Antigravity => match import::antigravity_email(program, READ_WITHIN) {
-                Ok(Some(email)) => account(email, None),
-                Ok(None) => Reading::SignedOut,
-                Err(_) => Reading::Unknown,
-            },
+            ProviderKind::Antigravity => {
+                match import::antigravity_email(program, LOGIN_STATUS_TIMEOUT) {
+                    Ok(Some(email)) => account(email, None),
+                    Ok(None) => Reading::SignedOut,
+                    Err(_) => Reading::Unknown,
+                }
+            }
         }
     }
 }
