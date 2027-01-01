@@ -2331,6 +2331,15 @@ impl LivePty {
             == Some(vapor_vt::PromptEcho::Complete)
     }
 
+    fn handoff_recap(&self, draft: Option<&str>) -> bool {
+        self.provider == ProviderKind::Codex
+            && !self.skip_handoff
+            && self.turn_activity() == SessionActivity::Idle
+            && vapor_vt::classify::codex_recap_over_editor(&self.screen, draft)
+            && !offers_paid_usage(&self.screen)
+            && is_limit_state(self.editor_state()).is_none()
+    }
+
     fn native_activity(&self) -> SessionActivity {
         self.reported
             .as_ref()
@@ -4565,6 +4574,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.pace,
         );
         let mut recap_escapes = 0u8;
+        let mut recap_selection = 0;
         let mut last_recap_escape: Option<Instant> = None;
         let mut recap_seen = false;
         let first_start = active.started;
@@ -6039,7 +6049,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     answerer = FolderAnswerer::finished(Instant::now());
                     resumes = crate::autopilot::LaunchAnswerer::finished(Instant::now());
                     imports = crate::autopilot::LaunchAnswerer::finished(Instant::now());
-                    recap_escapes = admission::MAX_RECAP_ESCAPES;
+                    // Codex can put the recap over the handoff after admission.
+                    // A click or key during the switch leaves it to the person.
+                    recap_selection = before_selection.generation;
+                    recap_escapes = 0;
                     last_recap_escape = None;
                     recap_seen = false;
                     continuation.client_replaced(unix_ms(active.started_at));
@@ -6487,19 +6500,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !imports.answered()
                 && imports.left_to_person().is_none()
                 && selection.generation == 0;
+            let first_client = handoff_receipts.is_empty();
             let wants_recap = self.config.auto_approve_folder
                 && !adopted
                 && view.recap_card
                 && recap_escapes < admission::MAX_RECAP_ESCAPES
                 && now.duration_since(active.started) <= crate::autopilot::STARTUP_WINDOW
-                && selection.generation == 0
+                && selection.generation == recap_selection
                 && selection.current()
-                && typing.generation == 0
                 && typing.current()
-                && router.enters() == 0
-                && active.enters_written.get() == 0;
+                && active.enters_written.get() == 0
+                && if first_client {
+                    typing.generation == 0 && router.enters() == 0
+                } else {
+                    !router.has_draft()
+                        && active
+                            .keeper
+                            .as_ref()
+                            .is_some_and(|keep| keep.recap_over_draft(&active, typing.generation))
+                };
             if wants_resume || wants_imports || wants_recap {
-                let allowed = match active.allows(&mut pending_output, |s| s.approve_folder) {
+                let allowed = match active.allows(&mut pending_output, |s| {
+                    s.approve_folder && (first_client || !wants_recap || s.handoff)
+                }) {
                     Allowed::Yes => true,
                     Allowed::No => {
                         if wants_resume {
@@ -7031,6 +7054,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &view,
                     now,
                 )?;
+                if update == keeper::Update::Redraw {
+                    approver.withdraw_offer();
+                    active.force_redraw(self.size.get());
+                }
                 if update != keeper::Update::Waiting || active.last_change > now {
                     view = ScreenView::read(&active);
                 }

@@ -939,7 +939,16 @@ impl HandoffAction {
     }
 
     pub(crate) fn prompt(self, cwd: &str, handoff_path: &Path, notes: &[Option<&str>]) -> String {
-        let mut prompt = self.header(Some(cwd), handoff_path);
+        self.prompt_at(Some(cwd), handoff_path, notes)
+    }
+
+    pub(crate) fn prompt_at(
+        self,
+        cwd: Option<&str>,
+        handoff_path: &Path,
+        notes: &[Option<&str>],
+    ) -> String {
+        let mut prompt = self.header(cwd, handoff_path);
         let mut separator = "\n\nNote: ";
         for note in notes
             .iter()
