@@ -160,6 +160,39 @@ fn closing_finished_sessions_explains_where_to_read_the_reply() {
     assert_eq!(chosen.to, [(setting, true)].into());
 }
 
+// [missions.reserve] [settings.first-run]
+#[test]
+fn extra_work_is_visible_and_can_be_declined_in_setup_and_settings() {
+    let settings = sample::quiet().settings;
+    let setting = Setting::MissionScaling;
+    for options in [Setting::FIRST_RUN.as_slice(), ALL.as_slice()] {
+        let list = List::of(options, &settings, &Chosen::default());
+        let row = item(&list, What::Switch(setting));
+        assert!(row.on);
+        let mut chosen = Chosen::default();
+        chosen.turn(row);
+        assert_eq!(chosen.to, [(setting, false)].into());
+        for width in [27, 40, 60, 80] {
+            let visible: Vec<_> = rows(&list, width, TALL)
+                .lines
+                .into_iter()
+                .filter(|l| l.key == setting.name())
+                .collect();
+            let spoken = text(&visible)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(spoken.contains("Scale missions"), "{spoken}");
+            assert!(spoken.contains("spare weekly quota"), "{spoken}");
+            assert!(
+                visible
+                    .iter()
+                    .all(|l| l.tap == Some(Tap(setting.name().into())))
+            );
+        }
+    }
+}
+
 #[test]
 fn a_sentence_stands_beside_its_name_or_under_it() {
     let settings = with(|settings| set(settings, Setting::ContinueTurns, false, None));
@@ -178,6 +211,7 @@ Vapor does these without asking.
 [✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Run Vapor Shepherd             Checks health and GitHub PRs every 2h.
                                    Removes merged worktrees after 7 days.
+[✓] Scale missions                 Use spare weekly quota for extra work.
 [ ] Local question hints           Send question lines to local Ollama.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
@@ -204,12 +238,14 @@ Vapor does these without asking.
 [✓] Run Vapor Shepherd
     Checks health and GitHub PRs every 2h.
     Removes merged worktrees after 7 days.
+[✓] Scale missions
+    Use spare weekly quota for extra work.
 [ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.";
-    assert_eq!(text(&rows(&list, 50, 23).lines), under);
+    assert_eq!(text(&rows(&list, 50, 25).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Default effort for new sessions
@@ -380,6 +416,7 @@ Vapor does these without asking.
 [✓] Session details in Rex
 [✓] Run Vapor Shepherd
     Removes merged worktrees after 7 days.
+[✓] Scale missions
 [ ] Local question hints
     Send question lines to local Ollama.
 [ ] Close finished sessions

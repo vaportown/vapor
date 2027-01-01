@@ -29,9 +29,14 @@ use vapor_telemetry::time::rfc3339;
 const T0: Secs = 1_800_000_000;
 const DAY: Secs = 24 * 60 * 60;
 
+#[path = "desk_scaling_tests.rs"]
+mod extra_work;
+
 /// What the stand-ins have done, and what they do next.
 #[derive(Default)]
 struct World {
+    spare: Option<vapor_proto::home::Usage>,
+    meter: Option<UsageSnapshot>,
     /// The key of every pane that Rex opened, the oldest first.
     panes: Vec<String>,
     /// The sessions whose client runs.
@@ -134,6 +139,10 @@ impl Hands for Stand {
         true
     }
 
+    fn spare_usage(&self) -> Option<vapor_proto::home::Usage> {
+        self.world().spare.clone()
+    }
+
     fn logins(&self) -> Vec<AccountRecord> {
         let world = self.world();
         let record = |(id, _): &(&str, _)| AccountRecord {
@@ -148,7 +157,7 @@ impl Hands for Stand {
             pinned_host: None,
             config_dir: None,
             readiness: world.readiness.clone().unwrap_or(AccountReadiness::Ready),
-            usage: None,
+            usage: world.meter.clone(),
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
@@ -196,7 +205,7 @@ impl Hands for Stand {
         logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
     }
 
-    fn begin(&self, new: NewSession) -> Result<String, No> {
+    fn begin(&self, new: NewSession, pass: Option<crate::missions::Spare>) -> Result<String, No> {
         let id = new.key;
         if self.world().checks_program {
             let program = crate::rex_client::session_program(&self.state);
@@ -209,6 +218,9 @@ impl Hands for Stand {
         if self.state.get_task(&id).is_none() {
             let (mission, role) = new.mission.unwrap();
             let mut task = task(&id);
+            if let Some(pass) = pass {
+                pass.pin(&mut task);
+            }
             task.host_id = Some(self.state.host_id().clone());
             task.cwd = new.folder;
             task.state = TaskState::Launching;
@@ -238,7 +250,7 @@ impl Hands for Stand {
     }
 
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No> {
-        self.begin(chat(mission, key))
+        self.begin(chat(mission, key), None)
     }
 
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
@@ -455,7 +467,7 @@ impl Bed {
         };
         let id = self.db().create_mission(&new, self.now()).unwrap().0.id;
         let chat = chat(&id, &format!("{id}-chat"));
-        let chat = self.stand.begin(chat).unwrap();
+        let chat = self.stand.begin(chat, None).unwrap();
         self.stand
             .change(&chat, |task| task.state = TaskState::Idle);
         id
@@ -2059,10 +2071,13 @@ fn archiving_waits_for_the_opening_before_settling_it_and_closes_a_late_pane() {
     // A request that was already on its way comes back after the archive.
     let session = bed
         .stand
-        .begin(NewSession {
-            mission: Some((id.clone(), Role::Worker)),
-            ..chat(&id, &start.key())
-        })
+        .begin(
+            NewSession {
+                mission: Some((id.clone(), Role::Worker)),
+                ..chat(&id, &start.key())
+            },
+            None,
+        )
         .unwrap();
     let late = News::Pane {
         mission: id.clone(),
@@ -3339,7 +3354,10 @@ fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
     allow(&[Family::Opus, Family::Astra]);
     assert_eq!(moves(claude, claude), there);
     // It goes back only to a model that is allowed.
-    let closed = || bed.stand.tokio.block_on(closed_to(&state, &wrapper));
+    let closed = || match bed.stand.tokio.block_on(closed_to(&state, &wrapper, None)) {
+        crate::missions::WorkerLogins::Except(closed) => closed,
+        _ => panic!("ordinary worker"),
+    };
     bed.stand.change(&session, |t| t.provider = codex);
     assert!(closed().is_empty());
     allow(&[Family::Astra]);

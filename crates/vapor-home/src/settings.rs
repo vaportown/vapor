@@ -33,6 +33,7 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::SessionQuestions,
     Setting::SessionDetails,
     Setting::Shepherd,
+    Setting::MissionScaling,
     Setting::QuestionHints,
     Setting::CloseFinished,
     Setting::SummarizeSessions,

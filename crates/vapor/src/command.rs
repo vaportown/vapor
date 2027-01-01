@@ -2337,7 +2337,7 @@ async fn handover_mission_folder(
 }
 
 async fn run_provider(
-    client: VaporClient,
+    mut client: VaporClient,
     provider: ProviderKind,
     task_id: Option<&str>,
     mut extra_args: Vec<String>,
@@ -2419,6 +2419,7 @@ async fn run_provider(
         }
         std::mem::forget(receipt);
         let task = own_record(&client, tid).await?;
+        client.check_mission_lease(&task);
         check_project(&task)?;
         if task.uses_connection() {
             return Err("Open this connection from the Vapor screen.".into());

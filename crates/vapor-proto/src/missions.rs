@@ -127,6 +127,9 @@ pub struct MissionRecord {
 /// The facet that ties a session to its mission. It is part of the session's own record, so a
 /// session that is resumed under a new record must take it along.
 pub const FACET: &str = "vapor.mission";
+/// A one-pass mission worker must ask the service for its own subscription
+/// before the client has a wrapper registration.
+pub const SPARE: &str = "vapor.mission.spare";
 
 pub fn facet(mission: &str, role: Role) -> serde_json::Value {
     facet_in(mission, role, None)
@@ -362,6 +365,16 @@ pub enum Act {
     Signal {
         name: String,
         key: String,
+    },
+    /// A manager can offer one independent assignment for spare usage.
+    /// It is optional and creates no ordinary queue entry.
+    Scale {
+        by: ScaleBy,
+        client: Client,
+        model: Family,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
+        brief: String,
     },
     /// Starts a worker. It waits while the mission has as many as it may.
     Start {
@@ -692,6 +705,10 @@ pub enum TurnCount {
     Findings {
         findings: u64,
     },
+    /// Until the worker starts, the scheduler must recheck spare capacity.
+    Scaling {
+        scaling: u64,
+    },
 }
 
 impl TurnCount {
@@ -700,7 +717,8 @@ impl TurnCount {
             Self::Ordinary(n)
             | Self::Planned { planned: n }
             | Self::Watched { watched: n }
-            | Self::Findings { findings: n } => n,
+            | Self::Findings { findings: n }
+            | Self::Scaling { scaling: n } => n,
         })
     }
 }
@@ -1088,9 +1106,39 @@ pub enum PauseReason {
     Failed,
 }
 
+/// [missions.reserve] More work can fit alongside the current work, or before
+/// the next review. Neither changes a schedule or a worker limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleBy {
+    Parallel,
+    Earlier,
+}
+
+/// A display hint, never permission to start a worker. No assignment,
+/// login, or forecast history goes into a mission summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Scaling {
+    /// Work history suggests a way to scale. No assignment is available.
+    Possible { parallel: bool },
+    /// A manager identified work. All checks still apply at launch.
+    Offered { by: ScaleBy, until: Secs },
+    /// This worker was admitted with spare weekly usage.
+    Working { by: ScaleBy, worker: u32 },
+}
+
+impl Scaling {
+    pub fn current(self, now: Secs) -> bool {
+        !matches!(self, Self::Offered { until, .. } if until <= now)
+    }
+}
+
 /// [missions.list] The list shows new activity without changing the saved status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MissionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scalable: Option<Scaling>,
     /// The most recent accepted review of this brief, independent of any
     /// later worker report, status warning, or change to the schedule.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1123,6 +1171,15 @@ impl<'de> Deserialize<'de> for MissionSummary {
         let serde_json::Value::Object(mut fields) = serde_json::Value::deserialize(d)? else {
             return Ok(Self::default());
         };
+        let scalable = fields
+            .remove("scalable")
+            .and_then(|v| serde_json::from_value::<Scaling>(v).ok())
+            .filter(|s| {
+                !matches!(
+                    s,
+                    Scaling::Working { worker: 0, .. } | Scaling::Offered { until: 0, .. }
+                )
+            });
         let activity = fields
             .remove("activity")
             .and_then(|v| serde_json::from_value(v).ok());
@@ -1158,6 +1215,7 @@ impl<'de> Deserialize<'de> for MissionSummary {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
         Ok(Self {
+            scalable,
             activity,
             review,
             incomplete,
@@ -1171,7 +1229,8 @@ impl<'de> Deserialize<'de> for MissionSummary {
 
 impl MissionSummary {
     pub fn is_empty(&self) -> bool {
-        self.activity.is_none()
+        self.scalable.is_none()
+            && self.activity.is_none()
             && self.review.is_none()
             && !self.incomplete
             && self.latest.is_none()

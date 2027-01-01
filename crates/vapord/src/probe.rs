@@ -251,6 +251,8 @@ pub(crate) struct Observation {
     pub login: Option<Login>,
     /// From this native reading and its two matching subscription checks only.
     pub summary_windows: Option<SummaryWindows>,
+    /// The same native Codex probe confirmed a subscription with no paid credits.
+    pub codex_included: bool,
     /// For [`Payers`].
     pub payer: Option<String>,
     /// When each reset that a Codex login has banked expires, from a native reading.
@@ -268,6 +270,7 @@ impl Observation {
             renewed: false,
             login: None,
             summary_windows: None,
+            codex_included: false,
             payer: None,
             banked: None,
         }
@@ -363,6 +366,7 @@ pub(crate) async fn probe_observations(
             let mut readiness_changed = false;
             let mut allows_usage = false;
             let mut summary_windows = None;
+            let mut codex_included = false;
             let mut banked = None;
             let mut login = None;
             let mut signed_in = None;
@@ -563,6 +567,7 @@ pub(crate) async fn probe_observations(
                         };
                         allows_usage =
                             r.verified_chatgpt && r.ordinary_usage_allowed && !r.rate_limit_reached;
+                        codex_included = allows_usage && r.included_only;
                         if unique_profile
                             && let Some(address) =
                                 r.email.as_deref().and_then(vapor_proto::login_address)
@@ -688,6 +693,7 @@ pub(crate) async fn probe_observations(
                     renewed,
                     login,
                     summary_windows,
+                    codex_included,
                     // A cached reading can be for anyone.
                     payer: signed_in.filter(|_| native || carried),
                     banked,

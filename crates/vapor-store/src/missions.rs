@@ -2185,7 +2185,12 @@ impl VaporStore {
                 let previous_watched = object
                     .get("turns")
                     .is_some_and(|t| t.get("watched").is_some());
-                let turns = if object.contains_key("findings") {
+                let opening = object
+                    .get("turns")
+                    .is_some_and(|t| t.get("scaling").is_some());
+                let turns = if opening {
+                    vapor_proto::missions::TurnCount::Scaling { scaling: count }
+                } else if object.contains_key("findings") {
                     vapor_proto::missions::TurnCount::Findings { findings: count }
                 } else if !reset_watches && previous_watched {
                     vapor_proto::missions::TurnCount::Watched { watched: count }

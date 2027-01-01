@@ -43,15 +43,114 @@ fn unbound(state: &DaemonState, folder: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The logins that a mission's worker can't move to, because the mission doesn't allow the model
-/// that it would go on with there. It can always stay in the client where it is.
-pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<AccountId> {
-    let task = state.task_id_for_session(&session.0);
-    let task = task.and_then(|id| state.get_task(&id));
+/// [missions.reserve] Keep the restriction with the session, including across
+/// a wrapper restart. An optional pass never rotates through the pool.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Spare {
+    pub login: AccountId,
+    pub family: vapor_proto::home::Family,
+    pub reset: u64,
+    pub spacing: u64,
+    pub until: u64,
+    pub brief_revision: u64,
+}
+
+impl Spare {
+    const FACET: &str = vapor_proto::missions::SPARE;
+
+    pub(crate) fn pin(&self, task: &mut TaskRecord) {
+        task.facets
+            .insert(Self::FACET.into(), serde_json::json!(self));
+    }
+
+    pub(crate) fn fits(
+        &self,
+        account: &AccountRecord,
+        usage: &vapor_proto::home::Usage,
+        windows: vapor_core::missions::scaling::Windows,
+        now: u64,
+    ) -> bool {
+        now < self.until
+            && self.login == account.id
+            && vapor_core::missions::scaling::capacity(usage, account, self.family, windows, now)
+                .is_some_and(|c| c.expires == self.reset && c.spacing <= self.spacing)
+    }
+}
+
+pub(crate) enum WorkerLogins {
+    Except(Vec<AccountId>),
+    One(Spare, Box<vapor_proto::home::Usage>),
+    None,
+}
+
+/// An ordinary worker can stay in the client where it is. A spare pass
+/// requires the exact subscription and week, even on a later lease.
+pub(crate) async fn closed_to(
+    state: &DaemonState,
+    session: &SessionId,
+    first: Option<&str>,
+) -> WorkerLogins {
+    let registered = state.task_id_for_session(&session.0);
+    let task = first
+        .or(registered.as_deref())
+        .and_then(|id| state.get_task(id));
+    if let Some(id) = first {
+        // A wrapper registers with an account ID only after acquiring
+        // its first lease. Only the tracked pending worker can request it.
+        let Some(task) = &task else {
+            return WorkerLogins::None;
+        };
+        let owns = match &task.session_id {
+            None => task.state == vapor_proto::TaskState::Launching,
+            Some(wrapper) => wrapper == session,
+        };
+        if !owns
+            || registered.as_deref().is_some_and(|known| known != id)
+            || !matches!(mission_of(task), Some((_, Role::Worker)))
+            || !task.facets.contains_key(Spare::FACET)
+        {
+            return WorkerLogins::None;
+        }
+    }
     let is_worker = |task: &TaskRecord| matches!(mission_of(task), Some((_, Role::Worker)));
     let Some(task) = task.filter(is_worker) else {
-        return Vec::new();
+        return WorkerLogins::Except(Vec::new());
     };
+    if let Some(saved) = task.facets.get(Spare::FACET) {
+        let Ok(pass) = serde_json::from_value::<Spare>(saved.clone()) else {
+            return WorkerLogins::None;
+        };
+        if Started::of(&task).is_none_or(|s| s.family != pass.family)
+            || task
+                .facets
+                .get(vapor_proto::FIRST_LOGIN)
+                .and_then(|v| v.as_str())
+                != Some(&pass.login.0)
+        {
+            return WorkerLogins::None;
+        }
+        let state = state.clone();
+        return crate::blocking::run(move || {
+            let current = mission_of(&task)
+                .and_then(|(id, _)| state.vapor_store().ok()?.mission_record(id).ok().flatten())
+                .is_some_and(|m| {
+                    m.status == vapor_proto::missions::Status::Active
+                        && !m.done
+                        && m.max_workers > 0
+                        && m.brief_revision == pass.brief_revision
+                        && (m.models.is_empty() || m.models.contains(&pass.family))
+                });
+            if current
+                && crate::settings::is_on(&state, vapor_proto::settings::Setting::MissionScaling)
+            {
+                WorkerLogins::One(pass, Box::new(crate::home::usage::read(&state)))
+            } else {
+                WorkerLogins::None
+            }
+        })
+        .await
+        .unwrap_or(WorkerLogins::None);
+    }
     let (state, logins) = (state.clone(), state.accounts().await);
     let closed = move || {
         let mission = mission_of(&task)?.0;
@@ -74,7 +173,7 @@ pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<A
         Some(others.map(|login| login.id).collect())
     };
     let closed = crate::blocking::run(closed).await;
-    closed.ok().flatten().unwrap_or_default()
+    WorkerLogins::Except(closed.ok().flatten().unwrap_or_default())
 }
 
 /// [missions.limit] The meter or project binding can change between queuing
