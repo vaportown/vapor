@@ -56,6 +56,65 @@ fn worker_status(session: &Session) -> &'static str {
     }
 }
 
+/// Keep a worker independent of the selected session and its reply draft.
+/// Reordering a mission must not silently switch the open reader to a sibling.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(super) struct Worker {
+    pub mission: String,
+    pub session: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct WorkerChoice {
+    pub label: String,
+    #[serde(skip)]
+    pub worker: Worker,
+}
+
+pub(super) fn workers(home: &Home) -> Vec<WorkerChoice> {
+    let mut result = Vec::new();
+    for mission in missions::in_order(home, false) {
+        for id in &mission.workers {
+            if let Some(session) = member(home, mission, id) {
+                let status = worker_status(session);
+                result.push(WorkerChoice {
+                    label: format!("{}  ·  {}  ·  {status}", session.title, mission.title),
+                    worker: Worker {
+                        mission: mission.id.clone(),
+                        session: id.clone(),
+                    },
+                });
+            }
+        }
+    }
+    result
+}
+
+impl Worker {
+    pub fn reader(&self, home: &Home, connected: bool) -> Option<Vec<presentation::Paragraph>> {
+        let mission = home.missions.iter().find(|m| m.id == self.mission)?;
+        let row = member(home, mission, &self.session)?;
+        let status = worker_status(row);
+        let subtitle = format!("{}  ·  {}  ·  {status}", mission.title, row.client.name());
+        let activity = super::reading(home, &self.session, false);
+        let passages: Vec<_> = activity
+            .iter()
+            .map(|p| (p.label, p.text.as_str(), p.code))
+            .collect();
+        presentation::Reader {
+            selection: Some([&row.title, &subtitle, &row.folder, &row.summary]),
+            passages: &passages,
+            connected,
+            empty: false,
+            filtered: false,
+            usage: "",
+            missions: &[],
+            needs: &[],
+        }
+        .paragraphs()
+    }
+}
+
 const NAMES: [&str; 8] = [
     "Overview",
     "Latest answer",
@@ -381,6 +440,7 @@ impl Screen {
                         "Command Z and Shift Command Z on Mac, Ctrl Z and Shift Ctrl Z on Linux"
                             .into(),
                     ),
+                    ("Find in reader".into(), "Shift Command F on Mac, Ctrl Alt F on Linux. Return finds the next match. Shift Return goes back. Escape closes Find.".into()),
                     ("Copy a text block".into(), "Select text in the reader, then press Option Command C on Mac or Ctrl Alt C on Linux.".into()),
                     ("Show or hide the sidebar".into(), "Control Command S on Mac, Ctrl Shift S on Linux".into()),
                     ("Go to a section".into(), "Command K on Mac, Ctrl K on Linux".into()),

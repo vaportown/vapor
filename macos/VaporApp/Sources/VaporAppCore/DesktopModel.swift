@@ -29,6 +29,21 @@ struct DesktopPacket: Decodable {
         let review: Review?
         let conversation: Conversation?
         let balances: [Balance]?
+        let layout: Layout?
+        let workers: [WorkerChoice]?
+        let worker: Worker?
+
+        var reading: String? {
+            guard review == nil else { return nil }
+            return showingSession ? selected : worker?.session
+        }
+
+        var validWorkers: Bool {
+            if worker == nil && workers?.isEmpty != false { return true }
+            guard controls?.page == 4, let workers, !workers.isEmpty, workers.allSatisfy({ !$0.label.isEmpty }) else { return false }
+            guard let worker else { return true }
+            return !worker.session.isEmpty && !worker.mission.isEmpty
+        }
 
         var validSections: Bool {
             guard let filters, let filter else { return self.filters == nil && self.filter == nil }
@@ -44,6 +59,27 @@ struct DesktopPacket: Decodable {
         var showingSession: Bool {
             selected != nil && (controls.map { $0.page == 1 || $0.page == 2 } ?? true)
         }
+    }
+
+    struct Panes: Decodable {
+        let list, reader, back, reply, workers, density, balances, editor: Bool
+    }
+
+    struct Layout: Decodable {
+        let sessions, reading, collapsed: Panes
+
+        func panes(collapsed: Bool, reading: Bool) -> Panes {
+            if collapsed { return self.collapsed }
+            return reading ? self.reading : sessions
+        }
+    }
+
+    struct Worker: Decodable {
+        let mission, session: String
+    }
+
+    struct WorkerChoice: Decodable {
+        let label: String
     }
 
     struct Section: Decodable {
@@ -245,7 +281,7 @@ final class DesktopModel {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
-                  view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
+                  view.validWorkers && view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
                   view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
                       view.reader.allSatisfy { (0...4).contains($0.role) && (0...32).contains($0.gap) }
               }) ?? true else { return }
@@ -336,6 +372,16 @@ final class DesktopModel {
         guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
               packet.overview?.filters?.contains(where: { $0.index == section }) == true else { return false }
         request(["op": "filter", "frame": frame, "section": section])
+        return true
+    }
+
+    @discardableResult
+    func inspectWorker(epoch: String, frame: UInt64, index: Int) -> Bool {
+        guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
+              let view = packet.overview, view.connected, view.controls?.page == 4,
+              view.controls?.choices.contains(where: { $0.page == 4 }) == true,
+              view.workers?.indices.contains(index) == true else { return false }
+        request(["op": "worker", "frame": frame, "index": index])
         return true
     }
 

@@ -201,6 +201,10 @@ class Window:
         view = self.packet["overview"]
         self.check_mission_reports(view)
         assert len(view["rows"]) == 13 and not view["style"][6]
+        panes = view["layout"]
+        assert panes["sessions"]["list"] and not panes["sessions"]["reader"]
+        assert panes["reading"]["back"] and panes["reading"]["reader"]
+        assert panes["reading"] == panes["collapsed"]
         assert sum(f["count"] for f in view["filters"][1:]) == len(view["rows"])
         first = self.packet["frame"]
         for choice in view["filters"][1:]:
@@ -228,6 +232,23 @@ class Window:
         resized = self.ask("resize", width=1164, zoom=115, compact=False)
         assert resized["style"][6] and resized["draft"]["text"] == text
         saved = self.packet["revision"]
+        missions = self.ask("browse", frame=self.packet["frame"], page=4)
+        index = next(i for i, w in enumerate(missions["workers"]) if w["label"].startswith("Fix the resize test"))
+        assert missions["worker"] is None
+        assert missions["layout"]["reading"]["workers"] and missions["layout"]["reading"]["list"]
+        menu = self.packet["frame"]
+        self.ask("worker", frame=menu, index=len(missions["workers"]), error="missing")
+        worker = self.ask("worker", frame=menu, index=index)
+        assert worker["worker"] == {"mission": "m0", "session": "m0-w0"}
+        assert worker["reader"][0]["text"] == "Fix the resize test" and not worker["conversation"]["enter"]
+        assert worker["selected"] == item["id"] and worker["draft"] == resized["draft"]
+        assert worker["layout"]["collapsed"]["workers"] and not worker["layout"]["collapsed"]["reply"]
+        self.ask("worker", frame=menu, index=index, error="stale")
+        back = self.ask("browse", frame=self.packet["frame"], page=4)
+        assert back["reader"] == missions["reader"] and back["worker"] is None
+        returned = self.ask("browse", frame=self.packet["frame"], page=1)
+        assert returned["selected"] == item["id"] and returned["query"] == "flaky"
+        assert self.packet["revision"] == saved
         self.ask("undo", revision=revision, redo=False, error="stale")
         self.ask("visible", active=False)
         self.ask("undo", revision=saved, redo=False, error="stale")

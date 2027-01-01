@@ -57,6 +57,10 @@ enum Intent {
         rows: Vec<String>,
         reader: Option<String>,
     },
+    Worker {
+        frame: u64,
+        index: usize,
+    },
     Browse {
         frame: u64,
         page: u8,
@@ -354,8 +358,11 @@ fn reading(home: &Home, id: &str, latest: bool) -> Vec<Passage> {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    layout: presentation::Layout,
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
+    workers: Vec<pages::WorkerChoice>,
+    worker: Option<pages::Worker>,
     conversation: super::detail::Conversation,
     style: [u16; 8],
     connected: bool,
@@ -372,6 +379,18 @@ struct Overview {
     launch: bool,
     question: bool,
     review: Option<review::Panel>,
+}
+
+impl Overview {
+    fn reading(&self) -> Option<&str> {
+        if self.review.is_some() {
+            None
+        } else if self.controls.session() {
+            self.selected.as_deref()
+        } else {
+            self.worker.as_ref().map(|w| w.session.as_str())
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -395,6 +414,7 @@ struct State {
     selected: Option<String>,
     filter: u8,
     page: u8,
+    worker: Option<pages::Worker>,
     frame: u64,
     revision: u64,
     last_ack: u64,
@@ -517,7 +537,19 @@ impl Screen {
             state.review.is_some(),
         )?;
         let mut balances = Vec::new();
-        let mut reader = if controls.page >= 3 {
+        let workers = if controls.page == 4 {
+            pages::workers(home)
+        } else {
+            Vec::new()
+        };
+        let worker = state
+            .worker
+            .as_ref()
+            .filter(|w| workers.iter().any(|item| &item.worker == *w))
+            .cloned();
+        let mut reader = if let Some(active) = &worker {
+            active.reader(home, connected)?
+        } else if controls.page >= 3 {
             self.desktop_page(controls.page, connected)?
         } else {
             let active = rows
@@ -614,7 +646,18 @@ impl Screen {
             } else {
                 Vec::new()
             };
+        let layout = presentation::layout([
+            state.style[6] > 0,
+            review.is_some(),
+            draft.reply.is_some(),
+            conversation.enter,
+            !workers.is_empty(),
+            !balances.is_empty(),
+        ])?;
         Some(Overview {
+            layout,
+            workers,
+            worker,
             balances,
             destinations,
             controls,
@@ -757,6 +800,7 @@ impl State {
             && matches!(
                 intent,
                 Intent::Browse { .. }
+                    | Intent::Worker { .. }
                     | Intent::Pick { .. }
                     | Intent::Read { .. }
                     | Intent::Search { .. }
@@ -808,11 +852,19 @@ impl State {
                 screen.last_key = screen.ms;
                 screen.stale = true;
             }
+            Intent::Worker { frame, index } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.connected || !view.controls.choices.iter().any(|item| item.page == 4) {
+                    return Err("section");
+                }
+                self.worker = Some(view.workers.get(index).ok_or("missing")?.worker.clone());
+            }
             Intent::Browse { frame, page } => {
                 let view = self.check_frame(screen, frame)?;
                 if !view.controls.choices.iter().any(|item| item.page == page) {
                     return Err("section");
                 }
+                self.worker = None;
                 self.page = page;
             }
             Intent::Pick {
@@ -909,10 +961,7 @@ impl State {
                             .rows
                             .windows(rows.len())
                             .any(|part| part.iter().map(|row| &row.id).eq(rows.iter())))
-                    || (reader.is_some()
-                        && (!view.controls.session()
-                            || view.review.is_some()
-                            || reader != view.selected))
+                    || (reader.is_some() && reader.as_deref() != view.reading())
                 {
                     return Err("viewport");
                 }
@@ -952,6 +1001,7 @@ impl State {
                     let cx = screen.cx(Which::Sessions);
                     screen.parts[Which::Sessions as usize].go_to(id, &screen.home, &cx);
                 }
+                self.worker = None;
                 self.page = u8::from(session.is_some());
                 self.selected = session;
             }
@@ -1088,11 +1138,13 @@ impl State {
             self.frame += 1;
             if let Some(view) = &next {
                 self.page = view.controls.page;
+                self.worker.clone_from(&view.worker);
                 self.selected.clone_from(&view.selected);
                 if !view.connected
                     || view.review.is_some()
                     || self.view.as_ref().is_none_or(|v| {
                         v.controls.page != view.controls.page
+                            || v.worker != view.worker
                             || v.selected != view.selected
                             || v.filter != view.filter
                             || v.query != view.query
@@ -1288,6 +1340,14 @@ mod tests {
             Some(sample::NOW + 600),
         ] {
             screen.home.sessions[0].state = SessionState::WaitingForUsage { until };
+            let options = pages::workers(&screen.home);
+            let choice = options
+                .iter()
+                .find(|c| c.worker.session == screen.home.sessions[0].id)
+                .unwrap();
+            assert!(choice.label.ends_with("Waiting for usage"));
+            let reader = choice.worker.reader(&screen.home, true).unwrap();
+            assert!(reader[1].text.ends_with("Waiting for usage"));
             assert_eq!(screen.home.sessions[0].section(), SessionSection::Working);
             for online in [false, true] {
                 let page = page_text(&screen, 4, online);
@@ -1348,6 +1408,122 @@ mod tests {
         assert!(!page_text(&screen, 4, false).contains("Next check"));
         screen.home.missions[0].state = MissionState::Archived;
         assert!(page_text(&screen, 4, true).contains("No current missions."));
+    }
+
+    // [screen.select] [sessions.open]
+    #[test]
+    fn a_worker_reader_cannot_take_over_the_selection_draft_or_another_mission() {
+        use vapor_proto::home::{MissionState, Role};
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Leave my draft here");
+        let revision = state.revision;
+        let selected = state.view.as_ref().unwrap().rows[0].id.clone();
+        let worker = |frame, index| Intent::Worker { frame, index };
+        assert!(state.handle(&mut screen, worker(state.frame, 0)).is_err());
+        state
+            .handle(
+                &mut screen,
+                Intent::Read {
+                    frame: state.frame,
+                    session: Some(selected.clone()),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        let missions = |frame| Intent::Browse { frame, page: 4 };
+        state.handle(&mut screen, missions(state.frame)).unwrap();
+        state.update(&mut screen);
+        screen.effects();
+        let entries = &state.view.as_ref().unwrap().workers;
+        let index = entries
+            .iter()
+            .position(|item| item.worker.session == "m0-w0")
+            .unwrap();
+        let count = entries.len();
+        assert!(
+            state
+                .handle(&mut screen, worker(state.frame, count))
+                .is_err()
+        );
+        let frame = state.frame;
+        let reorder = |screen: &mut Screen| {
+            screen
+                .home
+                .missions
+                .iter_mut()
+                .find(|m| m.id == "m0")
+                .unwrap()
+                .workers
+                .reverse()
+        };
+        reorder(&mut screen);
+        assert!(state.handle(&mut screen, worker(frame, index)).is_err());
+        reorder(&mut screen);
+        state.handle(&mut screen, worker(frame, index)).unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.reading(), Some("m0-w0"));
+        assert_eq!(view.reader[0].text, "Fix the resize test");
+        assert!(!view.conversation.enter);
+        let seen = |frame, id: &str| Intent::Presented {
+            frame,
+            rows: Vec::new(),
+            reader: Some(id.into()),
+        };
+        assert!(
+            state
+                .handle(&mut screen, seen(state.frame, &selected))
+                .is_err()
+        );
+        state
+            .handle(&mut screen, seen(state.frame, "m0-w0"))
+            .unwrap();
+        assert_eq!(screen.look.wanted.selected(), Some("m0-w0"));
+        reorder(&mut screen);
+        state.update(&mut screen);
+        assert_eq!(state.view.as_ref().unwrap().reading(), Some("m0-w0"));
+        state.handle(&mut screen, missions(state.frame)).unwrap();
+        state.update(&mut screen);
+        assert!(screen.look.wanted.selected().is_none());
+        assert!(state.worker.is_none());
+        reorder(&mut screen);
+        state.update(&mut screen);
+        state
+            .handle(&mut screen, worker(state.frame, index))
+            .unwrap();
+        state.update(&mut screen);
+        screen
+            .home
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "m0-w0")
+            .unwrap()
+            .role = Some(Role::Chat);
+        state.update(&mut screen);
+        assert!(state.worker.is_none());
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .workers
+                .iter()
+                .all(|w| w.worker.session != "m0-w0")
+        );
+        screen
+            .home
+            .missions
+            .iter_mut()
+            .find(|m| m.id == "m0")
+            .unwrap()
+            .state = MissionState::Archived;
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.workers.iter().all(|w| w.worker.mission != "m0"));
+        assert_eq!(view.selected, Some(selected));
+        assert_eq!(view.draft.text, "Leave my draft here");
+        assert_eq!(state.revision, revision);
+        no_writes(&mut screen);
     }
 
     // [usage.forecast] [screen.widths]
@@ -1437,6 +1613,37 @@ mod tests {
                 .iter()
                 .any(|p| p.text.contains("Unknown"))
         );
+    }
+
+    // [missions.list] [screen.select]
+    #[test]
+    fn worker_choices_follow_the_mission_list_without_moving_an_open_reader() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Keep my draft");
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page: 4 })
+            .unwrap();
+        state.update(&mut screen);
+        let frame = state.frame;
+        assert_eq!(state.view.as_ref().unwrap().workers[0].worker.mission, "m0");
+        screen.home.missions[1].state = MissionState::NeedsYou;
+        let worker = |frame| Intent::Worker { frame, index: 0 };
+        assert!(state.handle(&mut screen, worker(frame)).is_err());
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.workers[0].worker.mission, "m1");
+        let text = page_text(&screen, 4, true);
+        assert!(text.find("Move billing").unwrap() < text.find("Keep the test").unwrap());
+        state.handle(&mut screen, worker(state.frame)).unwrap();
+        state.update(&mut screen);
+        screen.home.missions[1].state = MissionState::Paused;
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.workers[0].worker.mission, "m0");
+        assert_eq!(view.reading(), Some("m1-w0"));
+        assert_eq!(view.draft.text, "Keep my draft");
+        no_writes(&mut screen);
     }
 
     // [missions.list] Both native hosts read the same paragraphs from Home.

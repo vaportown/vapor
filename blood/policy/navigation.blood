@@ -78,3 +78,30 @@ pub fn steady_prefix(seen: u32, top: u32, bottom: u32, height: u32,
     }
     seen.to_u64() + 1
 }
+
+/// Plan three local presentations up front so moving the divider and
+/// opening a reader never need another round trip. Fields in each byte
+/// are list, reader, back, reply, workers, density, balances, and editor.
+priv fn panels(flags: u8, mode: u8) -> u32 {
+    let wide = (flags & 1u8) != 0
+    let reviewing = (flags & 2u8) != 0
+    let replying = (flags & 4u8) != 0
+    if reviewing { return 2 }
+    if replying { return 130 }
+    let split = wide && mode != 2
+    let reader = split || mode != 0
+    let list = split || mode == 0
+    let sides = if split { 3u32 } else if list { 1u32 } else { 6u32 }
+    let control = if reader && (flags & 8u8) != 0 { 8u32 }
+        else if reader && (flags & 16u8) != 0 { 16u32 }
+        else { 32u32 }
+    let usage = if reader && (flags & 32u8) != 0 { 64u32 } else { 0u32 }
+    128u32 | sides | control | usage
+}
+
+@budget(max_heap_allocs: 0)
+@export("vapor_panes_v1")
+pub fn panes(flags: u8) -> u32 {
+    if flags > 63 { return 0 }
+    0x01000000u32 | panels(flags, 0) | (panels(flags, 1) << 8) | (panels(flags, 2) << 16)
+}
