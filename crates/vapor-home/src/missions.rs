@@ -390,6 +390,25 @@ pub(crate) fn session_status(mission: &Mission, home: &Home, cx: &Cx) -> String 
     }
 }
 
+/// [missions.list] Both native hosts use a title and one paragraph per
+/// mission. Keep the schedule and current update together. A long brief
+/// must not push the remaining missions out of the overview.
+#[cfg(feature = "desktop")]
+pub(crate) fn overview<'a>(home: &'a Home, cx: &Cx) -> Vec<(&'a str, String)> {
+    in_order(home, false)
+        .into_iter()
+        .map(|mission| {
+            let mut text = session_status(mission, home, cx);
+            let update = list_status(mission, cx);
+            if !update.is_empty() {
+                text.push('\n');
+                text.push_str(&cut(&update, vapor_core::missions::HEADLINE));
+            }
+            (mission.title.as_str(), text)
+        })
+        .collect()
+}
+
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
 fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
     let time = |at| match at <= cx.now {

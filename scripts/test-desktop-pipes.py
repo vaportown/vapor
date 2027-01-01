@@ -103,6 +103,10 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         view = self.packet["overview"]
         assert len(view["rows"]) == 13 and not view["style"][6]
+        # [missions.list] The native overview shares the terminal's latest update.
+        overview = "\n".join(p["text"] for p in view["reader"])
+        assert "Six answered today, none left." in overview and "problem" in overview
+        assert "Six issues need a reply" not in overview and "Write the upgrade guide" not in overview
         old_frame = self.packet["frame"]
         # Lose the middle snapshots. The latest reply still carries the entire view.
         self.send("search", query="fl")

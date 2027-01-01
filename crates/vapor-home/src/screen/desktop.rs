@@ -5,6 +5,7 @@
 //! Screen knows the current draft, ordered sessions, and live connection.
 //! The host can request a route. It cannot supply a key, answer or command.
 use super::{InView, Screen, Since, Which};
+use crate::missions;
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::sync::{
 };
 use std::time::Instant;
 use vapor_core::{find::Query, presentation};
-use vapor_proto::home::{Home, LineKind, MissionState, MomentKind, Session, SessionSection};
+use vapor_proto::home::{Home, LineKind, MomentKind, Session, SessionSection};
 
 const MAX_PACKET: usize = 8 << 20;
 
@@ -367,20 +368,14 @@ impl Screen {
             .iter()
             .map(|n| (n.from.as_str(), n.text.as_str()))
             .collect();
-        let missions: Vec<_> = home
-            .missions
+        let updates = if active.is_none() {
+            missions::overview(home, &self.cx(Which::Missions))
+        } else {
+            Vec::new()
+        };
+        let missions: Vec<_> = updates
             .iter()
-            .filter(|m| !matches!(m.state, MissionState::Archived))
-            .map(|m| {
-                (
-                    m.title.as_str(),
-                    if m.status.is_empty() {
-                        m.brief.as_str()
-                    } else {
-                        m.status.as_str()
-                    },
-                )
-            })
+            .map(|(title, text)| (*title, text.as_str()))
             .collect();
         let usage = home
             .usage
@@ -794,7 +789,7 @@ mod tests {
         screen::{self, Effect},
         view::{Code, Key},
     };
-    use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest};
+    use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest, MissionState};
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);
@@ -842,6 +837,50 @@ mod tests {
             .unwrap();
         state.update(s).unwrap();
         assert!(state.revision > revision);
+    }
+
+    // [missions.list] Both native hosts read the same paragraphs from Home.
+    #[test]
+    fn mission_summary_in_the_overview_tracks_new_reports_and_the_actual_state() {
+        let (mut screen, state) = open();
+        let overview = |screen: &Screen| {
+            screen
+                .desktop_overview(&state)
+                .unwrap()
+                .reader
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = overview(&screen);
+        assert!(text.contains("Six answered today, none left."), "{text}");
+        assert!(text.contains("scheduled") && text.contains("w1") && text.contains("problem"));
+        assert!(!text.contains("Six issues need a reply"));
+        assert!(!text.contains("Write the upgrade guide"));
+
+        let issues = &mut screen.home.missions[2];
+        issues.status = "Waiting for the count.".into();
+        issues.summary.status_first = true;
+        let text = overview(&screen);
+        assert!(text.contains("Waiting for the count.") && !text.contains("Six answered"));
+        screen.home.missions[2].summary.incomplete = true;
+        let text = overview(&screen);
+        assert!(text.contains("History incomplete") && !text.contains("Waiting for the count."));
+
+        let issues = &mut screen.home.missions[2];
+        issues.state = MissionState::Paused;
+        issues.status.clear();
+        issues.summary = Default::default();
+        issues.brief = "Check the new issues.\nDetailed instructions.".into();
+        let text = overview(&screen);
+        assert!(text.contains("paused") && text.contains("Check the new issues."));
+        assert!(!text.contains("Detailed instructions."));
+        assert!(text.find("Translate the help").unwrap() < text.find("Answer new issues").unwrap());
+        screen.home.missions[2].state = MissionState::Done;
+        assert!(overview(&screen).contains("done, still checking"));
+        screen.home.missions[2].next_check = None;
+        assert!(overview(&screen).contains("brief complete"));
     }
 
     // [screen.select] [screen.guard]
