@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep_until};
 use vapor_proto::{
     TaskState,
     below::{Details, HOLD_SECS, Limit, Member, Pane, PaneRead},
-    home::{Client, Home, Role, SessionState, WorkStatus},
+    home::{Home, Live, Role, SessionState, WorkStatus},
     settings::Setting,
     work::Subject,
 };
@@ -76,18 +76,14 @@ pub(crate) async fn read(
                         whole(&source, &mut data, request.log_through, &reading.home);
                     }
                     let row = &mut data.session;
-                    if row.client == Client::OpenCode
-                        && row.state == SessionState::Done
+                    if row.state == SessionState::Done
                         && row.turn_end.is_none()
-                        && row.summary.is_empty()
-                        && let Some(last) =
-                            super::recent::opencode_answer(&source, &row.id, expanded)
+                        && !data
+                            .live
+                            .iter()
+                            .any(|item| matches!(item, Live::Changing(_)))
                     {
-                        row.summary = if expanded {
-                            last
-                        } else {
-                            vapor_core::activity::shorten_message(&last)
-                        };
+                        data.answered = activity.answer.summarize(&source, row, expanded);
                     }
                     current(&source, &session, pid, &data).then_some(data)
                 });
@@ -244,6 +240,7 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         .collect();
     Some(Details {
         session,
+        answered: false,
         login_code,
         agents: login.and_then(|login| login.agents),
         fuel,

@@ -1259,6 +1259,145 @@ fn a_half_written_line_waits_for_its_end() {
     assert!(!bench.record.read(true).unwrap());
 }
 
+// [sessions.live] A marker without words completes only a fragment
+// from the same message. A tool or an error rules the whole message out.
+#[test]
+fn only_a_finished_claude_message_supplies_the_reply() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let partial = json!({"type":"assistant","message":{
+        "id":"n","stop_reason":null,"content":"First part."}});
+    let end = json!({"type":"assistant","message":{
+        "id":"n","stop_reason":"end_turn","content":[]}});
+    bench.add(&lines(&[asks("Check"), partial.clone()]));
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+    bench.add(&lines(&[
+        with(partial.clone(), "isSidechain", json!(true)),
+        end.clone(),
+    ]));
+    bench.read();
+    assert_eq!(bench.record.last_reply().unwrap().text, "First part.");
+
+    let mut different = end.clone();
+    different["message"]["id"] = json!("other");
+    let mut tool = calls("t", "Read", json!({}));
+    tool["message"]["id"] = json!("n");
+    let mut more = end.clone();
+    more["message"]["content"] = json!("More text");
+    for rows in [
+        vec![partial.clone(), different],
+        vec![partial.clone(), asks("Next"), end],
+        vec![tool, more.clone()],
+        vec![with(partial, "isApiErrorMessage", json!(true)), more],
+        vec![says(json!({"type":"text","text":"Progress"}))],
+    ] {
+        bench.add(&lines(&[asks("Again")]));
+        bench.add(&lines(&rows));
+        bench.read();
+        assert!(bench.record.last_reply().is_none(), "{rows:?}");
+    }
+    bench.add(&lines(&[
+        json!({"type":"assistant","message":{"id":"old","content":"Finished."}}),
+    ]));
+    bench.read();
+    assert_eq!(bench.record.last_reply().unwrap().text, "Finished.");
+}
+
+// [sessions.live] A new request can have no visible item at all.
+#[test]
+fn codex_turn_boundaries_retire_the_reply_without_showing_hidden_input() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let answer = lines(&[
+        event(
+            json!({"type":"item_completed","item":{"type":"AgentMessage",
+            "phase":"final_answer","content":[{"type":"text","text":"Ready."}]}}),
+        ),
+        event(json!({"type":"agent_message","message":"Ready."})),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "phase":"final_answer","content":[{"type":"output_text","text":"Ready."}]}}),
+        event(json!({"type":"task_complete","error":null})),
+    ]);
+    for boundary in [
+        event(json!({"type":"task_started"})),
+        event(json!({"type":"turn_started"})),
+        event(json!({"type":"turn_aborted"})),
+        event(json!({"type":"task_aborted"})),
+        event(json!({"type":"error"})),
+        event(json!({"type":"task_complete","error":"interrupted"})),
+        event(json!({"type":"user_message","message":"Hidden"})),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Hidden"}]}}),
+    ] {
+        bench.add(&answer);
+        let visible = bench.read();
+        assert_eq!(bench.record.last_reply().unwrap().text, "Ready.");
+        bench.add(&lines(std::slice::from_ref(&boundary)));
+        assert_eq!(bench.read(), visible);
+        assert!(bench.record.last_reply().is_none(), "{boundary}");
+    }
+}
+
+// [sessions.live] Visible progress and error text can end a record
+// without answering the request.
+#[test]
+fn tool_steps_and_errors_do_not_finish_a_turn_in_the_pane() {
+    let mut claude = Bench::new(ProviderKind::Claude);
+    let prose = says(json!({"type":"text","text":"Checking the branch."}));
+    let mut short = prose.clone();
+    short["message"]["stop_reason"] = json!("max_tokens");
+    for items in [
+        vec![prose.clone(), calls("t1", "Read", json!({}))],
+        vec![with(prose, "isApiErrorMessage", json!(true))],
+        vec![short],
+    ] {
+        claude.add(&lines(&items));
+        claude.read();
+        assert!(claude.record.last_reply().is_none());
+    }
+    let mut agent = Bench::new(ProviderKind::Antigravity);
+    let response = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "content":"Checked the branch."});
+    for item in [
+        with(response.clone(), "function_calls", json!([{"name":"list"}])),
+        with(response.clone(), "status", json!("FAILED")),
+    ] {
+        agent.add(&lines(&[item]));
+        agent.read();
+        assert!(agent.record.last_reply().is_none());
+    }
+    agent.add(&lines(&[response]));
+    agent.read();
+    assert_eq!(
+        agent.record.last_reply().unwrap().text,
+        "Checked the branch."
+    );
+}
+
+// [sessions.live]
+#[test]
+fn unreadable_requests_retire_the_previous_answer() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let mut end = says(json!({"type":"text","text":"Ready."}));
+    end["message"]["stop_reason"] = json!("end_turn");
+    let answer = lines(&[end]);
+    bench.add(&answer);
+    bench.read();
+    assert_eq!(bench.record.last_reply().unwrap().text, "Ready.");
+    bench.add(b"{");
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+    bench.add(b"bad}\n");
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+    bench.add(&answer);
+    bench.read();
+    assert!(bench.record.last_reply().is_some());
+    bench.add(&lines(&[asks(&"x".repeat(5 << 20))]));
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+}
+
 #[test]
 fn broken_and_huge_lines_are_passed_over() {
     let mut bench = Bench::new(ProviderKind::Claude);

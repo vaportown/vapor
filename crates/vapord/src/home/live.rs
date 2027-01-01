@@ -133,11 +133,12 @@ impl Lines {
 }
 
 /// A pane already shows the client's terminal. Use its reports and watch
-/// results without tailing another copy of the conversation in every tab.
+/// results while it works. Only a settled pane checks its own last answer.
 #[derive(Default)]
 pub(super) struct Pane {
     changes: Changes,
     pulls: Pulls,
+    pub(super) answer: super::recent::PaneAnswer,
 }
 
 impl Pane {

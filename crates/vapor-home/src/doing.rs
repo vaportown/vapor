@@ -80,7 +80,10 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
 /// The same in a tile, which has another row for the summary. So the summary keeps its place
 /// while the words above it change.
 pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> {
-    let live = home.live(&session.id);
+    above_in(session, home.live(&session.id), home, width)
+}
+
+pub(crate) fn above_in(session: &Session, live: &[Live], home: &Home, width: u16) -> Option<Line> {
     if let Some(change) = change(live, home) {
         return Some(fit::line(vec![change], Vec::new(), width));
     }

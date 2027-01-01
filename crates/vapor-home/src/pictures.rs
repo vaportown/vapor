@@ -199,7 +199,7 @@ impl Picture {
     }
 
     /// Writes the commands that give the terminal this picture under a number.
-    fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
+    pub(crate) fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
         transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
     }
 }
@@ -517,9 +517,15 @@ pub(crate) fn place(
     (cols, rows): (u16, u16),
 ) {
     let (x, y) = (x + 1, y + 1);
+    let _ = write!(out, "\x1b[{y};{x}H");
+    place_here(out, (id, copy), (cols, rows));
+}
+
+/// The rows below a client know their column but the dock chooses their row.
+pub(crate) fn place_here(out: &mut String, (id, copy): (u32, u32), (cols, rows): (u16, u16)) {
     let _ = write!(
         out,
-        "\x1b[{y};{x}H\x1b_Ga=p,i={id},p={copy},c={cols},r={rows},z=-1,C=1,q=2\x1b\\"
+        "\x1b_Ga=p,i={id},p={copy},c={cols},r={rows},z=-1,C=1,q=2\x1b\\"
     );
 }
 
@@ -665,6 +671,9 @@ pub(crate) mod tests {
                 rest = &rest[start + 1..];
                 if let Some(tail) = rest.strip_prefix('[') {
                     let end = tail.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                    if &tail[end..=end] == "G" {
+                        at.0 = tail[..end].parse::<u16>().unwrap() - 1;
+                    }
                     if let ("H", Some((row, col))) = (&tail[end..=end], tail[..end].split_once(';'))
                     {
                         let cell = |n: &str| n.parse::<u16>().unwrap() - 1;

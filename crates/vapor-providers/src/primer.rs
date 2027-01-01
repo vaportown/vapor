@@ -311,6 +311,7 @@ mod tests {
             .unwrap();
         assert!(guidance.contains("start") && guidance.contains("switch"));
         assert!(PRIMER.contains("standing permission") && PRIMER.contains("review")); // [land.commit]
+        assert!(PRIMER.contains("without asking again"));
         assert!(
             PRIMER.contains("Before pushing") && PRIMER.contains("preference <repo-url> <base>")
         );

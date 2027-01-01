@@ -13,8 +13,8 @@ use axum::{
     response::IntoResponse,
 };
 use vapor_proto::{
-    MAX_PEER_BATCH, MessageDeliveryMode, MessageUntil, ScopedMessage, SendSessionMessageResponse,
-    valid_peer_message_id,
+    MAX_PEER_BACKLOG, MAX_PEER_BATCH, MessageDeliveryMode, MessageUntil, ScopedMessage,
+    SendSessionMessageResponse, valid_peer_message_id,
 };
 use vapor_store::landings::{InboxPlan, InboxRow};
 
@@ -128,7 +128,7 @@ pub(super) async fn read(
 /// A late receipt for a previous attempt must never settle a new question.
 /// Each member therefore has to be on its first offer. Stop at the first
 /// other sender type or mode, even if that row currently has to wait.
-pub(super) fn batch(plan: &mut InboxPlan, waiting: &[InboxRow]) {
+pub(super) fn batch(plan: &mut InboxPlan, waiting: &[InboxRow], delayed: Option<u64>) {
     let Some(claim) = &mut plan.claim else { return };
     if !claim.carries.is_empty() || !valid_peer_message_id(&claim.id) {
         return;
@@ -137,20 +137,40 @@ pub(super) fn batch(plan: &mut InboxPlan, waiting: &[InboxRow]) {
         return;
     };
     let rows = &waiting[start..];
+    let overdue = |r: &InboxRow| delayed.is_some_and(|before| r.created <= before);
+    let backlog = overdue(&rows[0]);
     let count = rows
         .iter()
-        .take(MAX_PEER_BATCH)
+        .take(if backlog {
+            MAX_PEER_BACKLOG
+        } else {
+            MAX_PEER_BATCH
+        })
         .take_while(|r| {
             r.from_session
                 && r.session == rows[0].session
                 && r.claimed_at.is_none()
                 && r.delivery_mode.is_main_turn()
+                && (!backlog || overdue(r))
                 && matches!(r.source.as_str(), "msg" | "reply")
                 && valid_peer_message_id(&r.id)
                 && !plan.drop.iter().any(|(id, _)| id == &r.id)
         })
         .count();
     if count < 2 {
+        return;
+    }
+    claim
+        .carries
+        .extend(rows[1..count].iter().map(|r| r.id.clone()));
+    if backlog {
+        // Old coordination can contain deadlines. Preserve every line
+        // and let the recipient check what still applies in one turn.
+        plan.read_batch = true;
+        claim.text = format!(
+            "{count} session messages have waited at least 30 minutes. Run `vapor msg read {}` to read them together. Check which requests still apply.",
+            claim.id
+        );
         return;
     }
     let joined = rows[..count]
@@ -168,7 +188,4 @@ pub(super) fn batch(plan: &mut InboxPlan, waiting: &[InboxRow]) {
             )
         }
     };
-    claim
-        .carries
-        .extend(rows[1..count].iter().map(|r| r.id.clone()));
 }
