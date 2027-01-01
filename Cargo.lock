@@ -1588,6 +1588,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "vapor-core",
  "vapor-events",
 ]
 

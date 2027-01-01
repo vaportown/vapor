@@ -22,6 +22,15 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_notice_v1(
+        op: u8,
+        flags: u8,
+        now: u64,
+        updated: u64,
+        until: u64,
+        expires: u64,
+        arg: u64,
+    ) -> u8;
     fn vapor_join_v1(flags: u8, start: u64, added: u64, next: u64, removed: u64) -> u8;
     fn vapor_paint_v1(cells: *mut u8, len: usize) -> u32;
     fn vapor_turn_v1(step: u8, flags: u8, now: u64, due: u64) -> u8;
@@ -153,6 +162,22 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+/// Scalar boundary used by vapor-notify. The caller owns the operation
+/// tags and performs the request-specific checks inside the transaction.
+pub fn notification_step(op: u8, flags: u8, clock: [u64; 5]) -> Option<u8> {
+    let [now, updated, until, expires, arg] = clock;
+    // SAFETY: All arguments are scalars and the trap belongs to this call.
+    match unsafe {
+        (
+            vapor_notice_v1(op, flags, now, updated, until, expires, arg),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (plan @ 1..=15, 0) => Some(plan),
+        _ => None,
+    }
 }
 
 pub(crate) fn turn(step: u8, flags: u8, now: u64, due: u64) -> u8 {
