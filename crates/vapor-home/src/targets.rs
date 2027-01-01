@@ -110,6 +110,9 @@ struct Seen {
     /// A whole row can change its action while keeping its key, as a login does.
     tap: Option<Tap>,
     asks: bool,
+    /// For an inline request, the row in its text, independent of its
+    /// position among the title, actions, and other visible lines.
+    review: Option<String>,
     more: bool,
     /// The first cell of its column, and its row.
     place: (u16, u16),
@@ -183,8 +186,12 @@ impl Targets {
             let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
-            let old =
-                old.filter(|old| old.tap == row.tap && old.words == words && old.links == links);
+            let old = old.filter(|old| {
+                old.tap == row.tap
+                    && old.words == words
+                    && old.links == links
+                    && old.review == row.review
+            });
             let since = old.map_or(Since::Pending, |old| old.since);
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(Since::Pending, |old| old.still);
@@ -205,6 +212,7 @@ impl Targets {
                 links,
                 tap: row.tap.clone(),
                 asks: row.asks,
+                review: row.review.clone(),
                 more: row.more,
                 place,
                 from,
@@ -226,7 +234,15 @@ impl Targets {
     /// The row says and does the same as that row of an earlier frame, and so do the words that
     /// it is about.
     pub fn same(&self, row: usize, was: &Self, at: usize) -> bool {
-        let does = |s: &Seen| (s.nth, s.tap.clone(), s.words.clone(), s.links.clone());
+        let does = |s: &Seen| {
+            (
+                s.nth,
+                s.tap.clone(),
+                s.words.clone(),
+                s.links.clone(),
+                s.review.clone(),
+            )
+        };
         let asks = |all: &Self, row| {
             let words = all.item(row).filter(|s| s.asks);
             words.map(does).collect::<Vec<_>>()
@@ -284,7 +300,10 @@ impl Targets {
     /// wherever they stood: the key of each, and its number among the rows with this key.
     pub fn in_view(&self, ms: u64) -> impl Iterator<Item = (Which, &str, usize)> {
         let rows = self.request_rows().filter(move |s| s.since.held(ms));
-        rows.map(|s| (s.which, s.key.as_str(), s.nth))
+        rows.map(|s| match &s.review {
+            Some(key) => (s.which, key.as_str(), 0),
+            None => (s.which, s.key.as_str(), s.nth),
+        })
     }
 
     /// The rows in view of the item that this row belongs to, in the same region.

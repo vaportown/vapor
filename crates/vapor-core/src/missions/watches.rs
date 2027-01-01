@@ -707,73 +707,248 @@ impl Watch {
                 gates = every(gates, matched);
             }
         }
-        let Some(mut ready) = every(alternative, gates) else {
-            // Unknown breaks continuous evidence. Keep the last emitted edge
-            // and any newer pulse whose other gates have not reported yet.
-            self.since = None;
-            self.changed = None;
-            self.pending |= pulse && self.rule.absent_secs == 0;
+        let level = every(alternative, gates);
+        let absence = self.rule.absent_secs > 0;
+        if absence && heartbeat && level == Some(true) {
             self.heartbeat = now;
-            self.failures = self.failures.saturating_add(1);
-            self.message = "Waiting for a complete observation.".into();
-            return (self.failures == 3)
-                .then_some("needs diagnosis after three missing observations");
+        }
+        let reading = Reading {
+            level,
+            pulse,
+            now,
+            since: self.since.unwrap_or(now),
+            changed: if change {
+                now
+            } else {
+                self.changed.unwrap_or(now)
+            },
         };
-        self.failures = 0;
-        if self.rule.absent_secs > 0 {
-            if heartbeat && ready {
+        let decision = self.evaluate(reading);
+        if level.is_some() {
+            self.failures = 0;
+            if absence || decision == Decision::Fire {
+                for obs in self.observed.values_mut() {
+                    obs.changed = false;
+                }
+            }
+            self.ready = decision != Decision::Wait;
+            self.pending = matches!(decision, Decision::Hold(_));
+        }
+        if matches!(decision, Decision::Fire | Decision::Hold(_)) {
+            self.since = Some(reading.since);
+            self.changed = Some(reading.changed);
+        }
+        match decision {
+            Decision::Gap | Decision::Diagnose => {
+                // Unknown breaks continuous evidence. Keep the emitted edge
+                // and any pulse whose other gates have not reported yet.
+                self.since = None;
+                self.changed = None;
+                self.pending |= pulse && !absence;
                 self.heartbeat = now;
+                self.failures = self.failures.saturating_add(1);
+                self.message = "Waiting for a complete observation.".into();
+                return (decision == Decision::Diagnose)
+                    .then_some("needs diagnosis after three missing observations");
             }
-            ready = now.saturating_sub(self.heartbeat) >= self.rule.absent_secs;
-            pulse = false;
-            for obs in self.observed.values_mut() {
-                obs.changed = false;
+            Decision::Wait => {
+                self.since = None;
+                self.changed = None;
+                self.message = "Waiting for the condition.".into();
+            }
+            Decision::Steady => self.message = "Waiting for a new edge.".into(),
+            Decision::Hold(until) => self.message = format!("Condition pending until {until}."),
+            Decision::Fire => {
+                self.message = "Condition met.".into();
+                return Some(if absence {
+                    "missed its heartbeat"
+                } else {
+                    "matched"
+                });
             }
         }
+        None
+    }
+
+    fn evaluate(&self, reading: Reading) -> Decision {
+        #[cfg(feature = "blood")]
+        if let Some(choice) = self.linked(reading) {
+            return choice;
+        }
+        self.reference(reading)
+    }
+
+    #[cfg(feature = "blood")]
+    fn linked(&self, reading: Reading) -> Option<Decision> {
+        let level = match reading.level {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let flags = level
+            | u8::from(self.ready) << 2
+            | u8::from(self.pending) << 3
+            | u8::from(reading.pulse) << 4
+            | u8::from(self.failures == 2) << 5;
+        // One clock sample, then the start and duration of each window.
+        // A missing previous emission has no cooldown, even at time zero.
+        let times = [
+            reading.now,
+            self.heartbeat,
+            self.rule.absent_secs,
+            reading.since,
+            self.rule.for_secs,
+            reading.changed,
+            self.rule.debounce_secs,
+            self.last.unwrap_or(0),
+            self.last.map_or(0, |_| self.rule.cooldown_secs),
+        ];
+        match (reading.level, crate::blood::watch(flags, &times)?) {
+            (None, (1, 0)) if self.failures != 2 => Some(Decision::Gap),
+            (None, (2, 0)) if self.failures == 2 => Some(Decision::Diagnose),
+            (Some(_), (3, 0)) => Some(Decision::Wait),
+            (Some(_), (4, 0)) => Some(Decision::Steady),
+            (Some(_), (5, at)) if at > reading.now => Some(Decision::Hold(at)),
+            (Some(_), (6, 0)) => Some(Decision::Fire),
+            _ => None,
+        }
+    }
+
+    fn reference(&self, reading: Reading) -> Decision {
+        let Some(level) = reading.level else {
+            return if self.failures == 2 {
+                Decision::Diagnose
+            } else {
+                Decision::Gap
+            };
+        };
+        let absent = self.rule.absent_secs;
+        let ready = if absent > 0 {
+            reading.now.saturating_sub(self.heartbeat) >= absent
+        } else {
+            level
+        };
         if !ready {
-            self.since = None;
-            self.changed = None;
-            self.pending = false;
-            self.ready = false;
-            self.message = "Waiting for the condition.".into();
-            return None;
+            return Decision::Wait;
         }
-        if !self.ready || pulse {
-            self.pending = true;
+        let fresh = reading.pulse && absent == 0;
+        if self.ready && !self.pending && !fresh {
+            return Decision::Steady;
         }
-        self.ready = true;
-        if !self.pending {
-            self.message = "Waiting for a new edge.".into();
-            return None;
-        }
-        if change || self.changed.is_none() {
-            self.changed = Some(now);
-        }
-        let since = *self.since.get_or_insert(now);
-        let allowed = since
+        let allowed = reading
+            .since
             .saturating_add(self.rule.for_secs)
-            .max(
-                self.changed
-                    .unwrap_or(now)
-                    .saturating_add(self.rule.debounce_secs),
-            )
+            .max(reading.changed.saturating_add(self.rule.debounce_secs))
             .max(
                 self.last
                     .map_or(0, |at| at.saturating_add(self.rule.cooldown_secs)),
             );
-        if now < allowed {
-            self.message = format!("Condition pending until {allowed}.");
-            return None;
-        }
-        self.pending = false;
-        self.message = "Condition met.".into();
-        for obs in self.observed.values_mut() {
-            obs.changed = false;
-        }
-        Some(if self.rule.absent_secs > 0 {
-            "missed its heartbeat"
+        if reading.now < allowed {
+            Decision::Hold(allowed)
         } else {
-            "matched"
-        })
+            Decision::Fire
+        }
+    }
+}
+
+/// All I/O, names, cursors, rule versions, and text stay with the host.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    level: Option<bool>,
+    pulse: bool,
+    now: Secs,
+    since: Secs,
+    changed: Secs,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Gap,
+    Diagnose,
+    Wait,
+    Steady,
+    Hold(Secs),
+    Fire,
+}
+
+#[cfg(all(test, feature = "blood"))]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // [missions.wait] Compare the foreign result itself. A fallback must not
+    // turn a refused call or a mismatched deadline into a passing test.
+    fn compare(watch: &Watch, reading: Reading) {
+        assert_eq!(
+            watch.linked(reading),
+            Some(watch.reference(reading)),
+            "{watch:?} {reading:?}"
+        );
+    }
+
+    #[test]
+    fn watch_facts_and_deadline_boundaries() {
+        for facts in 0u8..16 {
+            for level in [None, Some(false), Some(true)] {
+                let mut watch = Watch {
+                    ready: facts & 1 != 0,
+                    pending: facts & 2 != 0,
+                    failures: if facts & 4 != 0 { 2 } else { 3 },
+                    heartbeat: 10,
+                    ..Watch::default()
+                };
+                for absence in [0, 10] {
+                    watch.rule.absent_secs = absence;
+                    for (hold, debounce, cool) in [(0, 0, 0), (20, 7, 5), (1, 10, 5), (1, 3, 8)] {
+                        watch.rule.for_secs = hold;
+                        watch.rule.debounce_secs = debounce;
+                        watch.rule.cooldown_secs = cool;
+                        for last in [None, Some(0), Some(12)] {
+                            watch.last = last;
+                            for now in [0, 9, 19, 20, 21, u64::MAX] {
+                                compare(
+                                    &watch,
+                                    Reading {
+                                        level,
+                                        pulse: facts & 8 != 0,
+                                        now,
+                                        since: 0,
+                                        changed: 10,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn watch_clocks_and_durations(
+            t in any::<[u64; 9]>(),
+            flags in any::<u8>(),
+            level in proptest::option::of(any::<bool>()),
+        ) {
+            let watch = Watch {
+                rule: Rule {
+                    absent_secs: if flags & 16 == 0 { 0 } else { t[2] },
+                    for_secs: t[4],
+                    debounce_secs: t[6],
+                    cooldown_secs: t[8],
+                    ..Rule::default()
+                },
+                ready: flags & 1 != 0,
+                pending: flags & 2 != 0,
+                failures: if flags & 4 == 0 { 2 } else { u32::MAX },
+                heartbeat: t[1],
+                last: (flags & 32 != 0).then_some(t[7]),
+                ..Watch::default()
+            };
+            compare(&watch, Reading {
+                level, pulse: flags & 8 != 0, now: t[0], since: t[3], changed: t[5]
+            });
+        }
     }
 }

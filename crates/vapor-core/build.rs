@@ -60,6 +60,7 @@ fn build_policy() {
         "extern uint8_t vapor_sections_v1(uint8_t filter, uint8_t *rows_ptr, size_t rows_len, uint32_t *counts_ptr, size_t counts_len);",
         "extern uint64_t vapor_focus_v1(uint8_t by_key, uint64_t here, uint64_t first, uint64_t last, uint64_t count);",
         "extern uint8_t vapor_mission_v1(uint8_t flags, uint64_t now, uint64_t report, uint64_t poll);",
+        "extern uint8_t vapor_watch_v1(uint8_t flags, const uint64_t *times_ptr, size_t times_len, uint64_t *until_ptr, size_t until_len);",
         "extern uint8_t vapor_forecast_v1(uint64_t previous, uint64_t latest, uint64_t now, uint8_t resets, uint64_t back);",
         "extern uint8_t vapor_notice_v1(uint8_t op, uint8_t flags, uint64_t now, uint64_t updated, uint64_t until, uint64_t expires, uint64_t arg);",
         "extern uint8_t vapor_join_v1(uint8_t flags, uint64_t start, uint64_t added, uint64_t next, uint64_t removed);",
