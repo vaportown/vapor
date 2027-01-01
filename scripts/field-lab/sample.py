@@ -63,6 +63,12 @@ class Sample:
                 SELECT count(*) FROM field_changes c JOIN field_entries e ON e.id=c.entry
                 WHERE e.project=?
             """, (key,)).fetchone()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='field_renewals'").fetchone():
+                count, latest = db.execute("""
+                    SELECT count(*), max(at) FROM field_renewals WHERE project=?
+                """, (key,)).fetchone()
+                revision += count
+                at = max(at, latest or 0)
             db.row_factory = sqlite3.Row
             rows = db.execute("""
                 SELECT change.event AS id, e.kind, e.topic, e.body AS text, e.file,

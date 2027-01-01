@@ -590,11 +590,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     {
         eprintln!("vapord: WAL checkpoint did not finish before shutdown");
     }
-    if let Some(db) = state.vapor_store_if_open()
-        && let Ok(Err(err)) = crate::blocking::run(move || db.checkpoint_passive()).await
-    {
-        eprintln!("vapord: final WAL checkpoint failed: {err}");
-    }
+    final_checkpoint(&state).await;
 
     #[cfg(unix)]
     if let Some(path) = socket_cleanup_path {
@@ -608,6 +604,78 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     // or becomes the next daemon.
     std::mem::forget(profile);
     Ok(restarting && !stopped_meanwhile(stop).await)
+}
+
+async fn final_checkpoint(state: &DaemonState) {
+    if let Some(db) = state.vapor_store_if_open()
+        && let Ok(Err(err)) = crate::blocking::run(move || {
+            // [field.project] The listener closes the event log before it
+            // drains requests. Their replies can outlive the checkpointer.
+            vapor_store::field::stats::flush(&db);
+            db.checkpoint_passive()
+        })
+        .await
+    {
+        eprintln!("vapord: final WAL checkpoint failed: {err}");
+    }
+}
+
+// [field.project] An HTTP request can return after the listener closes the
+// event log. Hold a competing write to leave its count pending without a timer.
+#[tokio::test]
+async fn final_checkpoint_saves_a_field_reply_after_the_event_log_closes() {
+    use vapor_proto::field::{Action, Board};
+    use vapor_store::field::{Author, stats};
+
+    let dir = crate::TempDir::new("late-field-reply");
+    let state =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+            .unwrap();
+    let handle = crate::events_v2::spawn_wal_checkpoint(state.clone());
+    state.event_log().close();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    let db = state.vapor_store().unwrap();
+    let path = state.database_path().unwrap();
+    let other = vapor_store::sqlite_ffi::open_raw_for_tests(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let board = Board::default();
+    let bytes = serde_json::to_vec(&board).unwrap().len();
+    stats::record(
+        &db,
+        "project",
+        stats::Client::Vapor(Author::Person),
+        &Action::Read(Default::default()),
+        Some((&board, bytes)),
+        1,
+        Duration::ZERO,
+    );
+    assert_eq!(stats::pending(&db), stats::enabled());
+    other.execute_batch("ROLLBACK").unwrap();
+    final_checkpoint(&state).await;
+    assert!(!stats::pending(&db));
+
+    // A report on the original handle would also include buffered counts.
+    let report = vapor_store::VaporStore::field_local(
+        &path,
+        "project",
+        None,
+        Action::Stats {
+            days: 1,
+            storage: false,
+        },
+        || 1,
+    )
+    .unwrap()
+    .stats
+    .unwrap();
+    assert_eq!(report.total.calls, u64::from(stats::enabled()));
+    assert_eq!(
+        report.total.response_bytes,
+        report.total.calls * bytes as u64
+    );
 }
 
 /// Whether someone stopped the daemon, as `vapor daemon stop` does, while it ended its work to

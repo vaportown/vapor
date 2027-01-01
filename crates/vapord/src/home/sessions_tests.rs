@@ -1833,24 +1833,31 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     book.write_at(&second, 1, 102, "Delay in another project", None);
 
     let app = crate::http::router(state.clone());
-    let send = |who: &str, root: &Path, action: Value| {
+    let request = |who: &str, body: Value| {
         let req = Request::post(ROUTE)
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {who}"))
-            .body(Body::from(
-                json!({"folder":root,"action":action}).to_string(),
-            ))
+            .body(Body::from(body.to_string()))
             .unwrap();
         let reply = app.clone().oneshot(req);
         async move {
             let r = reply.await.unwrap();
             let status = r.status();
+            if matches!(status, StatusCode::OK | StatusCode::CONFLICT) {
+                assert_eq!(r.headers()["content-type"], "application/json");
+            }
+            if status == StatusCode::OK {
+                assert_eq!(r.headers()["cache-control"], "no-store");
+            }
             let body = to_bytes(r.into_body(), 65536).await.unwrap();
             (
                 status,
                 serde_json::from_slice::<Value>(&body).unwrap_or_default(),
             )
         }
+    };
+    let send = |who: &str, root: &Path, action: Value| {
+        request(who, json!({"folder":root,"action":action}))
     };
     let read = json!({"read":{"words":"delay", "chapters":true, "since":101, "until":103}});
     assert_eq!(
@@ -1880,6 +1887,10 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     assert_eq!(unavailable["project"], seen["project"]);
     assert!(!unavailable.to_string().contains(&writer.cwd));
     assert_eq!(seen["chapters"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["searched_chapters"], true);
+    let filtered = json!({"read":{"words":"delay","chapters":true,"kind":"note"}});
+    let (_, records) = send(&agent, &folder, filtered).await;
+    assert!(records.get("searched_chapters").is_none());
     let chapter = &seen["chapters"][0];
     assert_eq!(chapter["session"], "writer");
     assert_eq!(chapter["number"], 1);
@@ -1903,7 +1914,23 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
 
     let note = json!({"write":{"kind":"note","topic":"retries","file":"src/parser.rs",
         "text":"Wait before trying again.","source":chapter["source"]}});
-    let (status, written) = send(&agent, &other, note.clone()).await;
+    // [field.project] Reads explain the session's starting project.
+    // Writes refuse a different or missing project before changing either one.
+    let reserve = json!({"reserve":{"topic":"retry","text":"Review parser",
+        "files":["a","b"],"worker":"reader","key":"w1","source":chapter["source"]}});
+    for wrong in [&other, &other.join("missing")] {
+        for action in [note.clone(), reserve.clone()] {
+            let (status, error) = send(&agent, wrong, action).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert!(error["error"].as_str().unwrap().contains("project"));
+        }
+    }
+    let inventory = json!({"status":{"notes":5}});
+    for path in [&folder, &other] {
+        let (_, board) = send("person", path, inventory.clone()).await;
+        assert_eq!(board["entries"], json!([]));
+    }
+    let (status, written) = send(&agent, &folder, note.clone()).await;
     assert_eq!(status, StatusCode::OK, "{written}");
     assert_eq!(written["project"], seen["project"]);
     assert_eq!(written["entries"][0]["session"], "writer");
@@ -1948,6 +1975,16 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     assert_eq!(renumbered["chapters"][0]["number"], 1);
     assert_eq!(renumbered["chapters"][0]["source"], chapter["source"]);
 
+    // [field.project] Lose the reply while the chapter can be cited.
+    assert_eq!(
+        send(&agent, &folder, reserve.clone()).await.0,
+        StatusCode::OK
+    );
+    let (status, conflict) = send("person", &folder, reserve.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["conflicts"][0]["kind"], "reserved");
+    let n = &conflict["conflicts"][0]["id"];
+
     book.write_at(&talk, 2, 102, "Use a delay only on overload", None);
     let (_, changed) = send("person", &folder, file).await;
     assert_eq!(changed["entries"], written["entries"]);
@@ -1968,6 +2005,115 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
         send(&agent, &folder, forged).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    let (_, current) = send(&agent, &folder, inventory.clone()).await;
+    let renew = json!({"renew":{"targets":[{"id":n,"revision":1}]}});
+    assert_eq!(
+        send(&agent, &other, renew.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(send(&agent, &folder, renew).await.0, StatusCode::OK);
+    let late = json!({"done":n});
+    let (status, conflict) = send(&agent, &folder, late).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["conflicts"][0]["kind"], "stale");
+    let changes = json!({"status":{"notes":5,"after":current["status"]["cursor"]}});
+    let (_, delta) = send(&agent, &folder, changes).await;
+    assert_eq!(delta["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["entries"][0]["revision"], 2);
+
+    // [field.project] A retry can recover the original IDs and their current
+    // revisions. A different request cannot use the withdrawn chapter.
+    let (status, again) = send(&agent, &folder, reserve.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["entries"][0], delta["entries"][0]);
+    assert_eq!(again["entries"][0]["worker"], "reader");
+    assert_eq!(again["entries"][0]["session"], "writer");
+    assert_eq!(again["entries"][1]["file"], "b");
+    assert_eq!(again["entries"][1]["revision"], 1);
+    let mut changed = reserve.clone();
+    changed["reserve"]["files"] = json!(["free"]);
+    assert_eq!(
+        send(&agent, &folder, changed.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    changed["reserve"]["key"] = json!("w2");
+    let (status, error) = send(&agent, &folder, changed).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(error["error"].as_str().unwrap().contains("chapter"));
+    // [field.project] A second session sees the same note in two views.
+    // Its retry gets the file only after the original writer releases it.
+    let mut reader = task("field-reader");
+    reader.cwd = writer.cwd.clone();
+    reader.session_id = Some(SessionId("two".into()));
+    reader.host_id = writer.host_id.clone();
+    book.talk(&mut reader, 4);
+    let (_, peer) = state.tokens().issue("two", "report").unwrap().unwrap();
+    assert_eq!(send(&peer, &folder, reserve).await.0, StatusCode::CONFLICT);
+    for action in [
+        json!({"status":{"notes":5}}),
+        json!({"read":{"file":"src/parser.rs"}}),
+    ] {
+        let (status, board) = send(&peer, &folder, action).await;
+        assert_eq!(status, StatusCode::OK, "{board}");
+        assert!(
+            board["entries"]
+                .as_array()
+                .unwrap()
+                .contains(&written["entries"][0])
+        );
+    }
+    let take = json!({"reserve":{"topic":"peer","text":"Review the change.","files":["a"]}});
+    assert_eq!(
+        send(&peer, &folder, take.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let finish = json!({"finish":{"targets":[{"id":n,"revision":2}]}});
+    assert_eq!(send(&agent, &folder, finish).await.0, StatusCode::OK);
+    assert_eq!(send(&peer, &folder, take).await.0, StatusCode::OK);
+    let report = json!({"stats":{"days":1}});
+    let (status, metrics) = send(&agent, &folder, report.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, uncounted) = request(
+        &agent,
+        json!({"folder":folder,"action":inventory,"skip_stats":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!uncounted["entries"].as_array().unwrap().is_empty());
+    let (status, after) = request(
+        &agent,
+        json!({"folder":folder,"action":report,"skip_stats":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["stats"]["recording"], false);
+    assert_eq!(after["stats"]["total"], metrics["stats"]["total"]);
+    if metrics["stats"]["recording"] == true {
+        assert_eq!(metrics["stats"]["total"]["files_renewed"], 1);
+        assert_eq!(metrics["stats"]["total"]["replays"], 1);
+        // [field.project] Count the compact JSON body, including the project
+        // label, cursor, and the explanation sent alongside a stale release.
+        for (operation, reply) in [("changes", &delta), ("done", &conflict)] {
+            let row = metrics["stats"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["caller"] == "session" && row["operation"] == operation)
+                .unwrap();
+            assert_eq!(row["calls"], 1);
+            assert_eq!(
+                row["response_bytes"],
+                serde_json::to_vec(reply).unwrap().len()
+            );
+        }
+        let total = &metrics["stats"]["total"];
+        assert_eq!(total["repeat_peer_notes_30m"], 1);
+        assert_eq!(total["files_after_peer_conflict_1h"], 1);
+        assert_eq!(total["observed_handoffs"], 1);
+        assert!(total["active_sessions_sum_60s"].as_u64() > total["activity_samples"].as_u64());
+        assert!(!metrics["stats"].to_string().contains("field-reader"));
+    }
     writer.state = TaskState::Exited;
     put(state, &writer);
     assert_eq!(send(&agent, &folder, read).await.0, StatusCode::FORBIDDEN);

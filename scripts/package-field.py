@@ -56,7 +56,18 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
     assert first["session"] == "local:ada"
     assert f"Reservation #{first['id']} is active." in run("--as", "ben", *work, ok=False)
     assert json.loads(run("find", "--file", "src/upload.rs", "--json"))["entries"] == [first]
-    run("--as", "ada", "done", str(first["id"]))
+    # [field.project] Recover a lost renewal from the extracted binary.
+    status = json.loads(run("status", "--json"))["status"]
+    args = ("--as", "ada", "renew", f'{first["id"]}:1', "--key", "attempt1", "--json")
+    run(*args)
+    assert json.loads(run(*args))["replayed"]
+    stale = json.loads(run("--as", "ada", "done", str(first["id"]), "--json", ok=False))
+    assert stale["conflicts"][0]["kind"] == "stale"
+    run("--as", "ada", "done", f'{first["id"]}:2')
+    changes = json.loads(run("status", "--after", status["cursor"], "--json"))
+    assert changes["status"]["removed"] == [first["id"]]
+    numbers = json.loads(run("stats", "--storage", "--json"))["stats"]
+    assert numbers["storage"]["renewals"] == numbers["total"]["files_renewed"] == 1
     second, = json.loads(run("--as", "ben", *work, "--json"))["entries"]
     assert second["session"] == "local:ben" and first["id"] != second["id"]
     assert not list(project.iterdir())
