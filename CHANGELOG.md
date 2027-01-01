@@ -10,8 +10,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Find a session without leaving the reader.** Press Command+K on Mac or Ctrl+K on Linux. Type a title or folder from the current results. Switch between the latest answer and activity, find text in the reader, and copy one block.
 - **Review before sending.** Choose a request in Needs you. Read the full text before confirming an answer. For an agent already at work, you can queue a reply or review a change to the current turn.
 - **Check a mission’s progress.** Read new reports, see why a mission is waiting, and check when Vapor will look again. You can also read a worker’s latest answer. A worker that has run out of quota shows **Waiting for usage**.
-- **Plan around usage limits.** See how much quota remains and when Vapor last checked it. When a session chart refreshes, the last chart stays visible until the new one is ready.
-In the terminal, open a session or mission to see its fuel use over time.
+- **Plan around usage limits.** See how much quota remains and when Vapor last checked it. In the terminal, open a session or mission to see its fuel use over time. The last session chart stays visible until a refresh finishes.
 - **Work from the terminal or the window.** The two views share Home, including search, draft history, and review checks. Blood now drives the order of work, terminal updates, and notification decisions in release builds.
 - **Catch up after a break.** The rows below a session show its latest work or saved answer. Delayed messages from other sessions can share one notice. Messages you send stay separate.
 - **Answer in Needs you.** See the available answers as soon as you select a request. Scroll through long questions with the mouse wheel or Page Up and Page Down. Review a command or file change in full before you decide.
