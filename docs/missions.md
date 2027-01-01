@@ -225,7 +225,7 @@ The Vapor screen lists your missions. First comes what needs you, then what work
 
 Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
 
-The project name sits beside the client icon. In a text terminal, you’ll see `Cld`, `Cdx`, or `Agy` for Claude Code, Codex, or Antigravity. Vapor shows the client the open workers share, or the chat’s client when no workers are open. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
+The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 
 A mission can meet its brief and keep checking. Look for the next check before deciding to archive it. A completed mission with no next check has stopped. A pause at report time can leave work unfinished.
 
