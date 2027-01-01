@@ -80,6 +80,7 @@ public final class VaporPopoverController: NSViewController {
 
     var readyForUpdate: Bool {
         automaticUpdates && !isOpen && !isTerminalRunning && !changingWake
+            && !desktopView.model.unsaved && !desktopView.hasComposition
     }
     public var onRequestOpenInRex: (() -> Void)?
     public var onRequestMissionChecks: (() -> Void)?
@@ -100,6 +101,11 @@ public final class VaporPopoverController: NSViewController {
 
     private let headerView = ScreenHeader()
     public let terminalView = TerminalCanvasView(frame: .zero, fontSize: 12.5)
+    private(set) lazy var desktopView = DesktopView(defaults: defaults)
+    var screenResponder: NSResponder {
+        desktopView.isHidden ? terminalView : desktopView.preferredResponder
+    }
+
     private let bannerContainer = NSView()
     private let bannerLabel = NSTextField(labelWithString: "")
     private let restartButton = NSButton()
@@ -170,6 +176,17 @@ public final class VaporPopoverController: NSViewController {
     private func buildLayout(in root: NSView) {
         headerView.translatesAutoresizingMaskIntoConstraints = false
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        desktopView.translatesAutoresizingMaskIntoConstraints = false
+        desktopView.model.send = { [weak self] data in self?.pty?.sendDesktop(data) }
+        desktopView.onPresentation = { [weak self] visible in
+            guard let self else { return }
+            self.desktopView.isHidden = !visible
+            self.terminalView.isHidden = visible
+            self.view.layoutSubtreeIfNeeded()
+            if self.isOpen {
+                self.view.window?.makeFirstResponder(self.screenResponder)
+            }
+        }
         bannerContainer.translatesAutoresizingMaskIntoConstraints = false
 
         headerView.menuButton.target = self
@@ -178,7 +195,7 @@ public final class VaporPopoverController: NSViewController {
         headerView.recoveryButton.action = #selector(recoverNotifications)
         headerView.onBackgroundClick = { [weak self] in
             guard let self else { return }
-            self.view.window?.makeFirstResponder(self.terminalView)
+            self.view.window?.makeFirstResponder(self.screenResponder)
         }
 
         bannerContainer.wantsLayer = true
@@ -205,12 +222,18 @@ public final class VaporPopoverController: NSViewController {
 
         root.addSubview(headerView)
         root.addSubview(terminalView)
+        root.addSubview(desktopView)
         root.addSubview(bannerContainer)
 
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: root.topAnchor),
             headerView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            desktopView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            desktopView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            desktopView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            desktopView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
 
             terminalView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             terminalView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -281,7 +304,8 @@ public final class VaporPopoverController: NSViewController {
         } else {
             pty?.reduceMotion(reduceMotion)
         }
-        view.window?.makeFirstResponder(terminalView)
+        desktopView.attach(true)
+        view.window?.makeFirstResponder(screenResponder)
     }
 
     func screenDidClose() {
@@ -289,11 +313,12 @@ public final class VaporPopoverController: NSViewController {
         inDesktopWindow = false
         isOpen = false
         pty?.reduceMotion(true)
+        desktopView.attach(false)
         scheduleIdleTeardown()
     }
 
     public func handleMemoryPressure() {
-        if !isOpen {
+        if !isOpen && !desktopView.model.unsaved && !desktopView.hasComposition {
             teardownTerminalNow()
         }
     }
@@ -352,7 +377,7 @@ public final class VaporPopoverController: NSViewController {
             return
         }
         startTerminal()
-        view.window?.makeFirstResponder(terminalView)
+        if !desktopView.hasComposition { view.window?.makeFirstResponder(screenResponder) }
     }
 
     public func teardownTerminalNow(waitForExit: Bool = false) {
@@ -360,6 +385,7 @@ public final class VaporPopoverController: NSViewController {
         redraw = nil
         idleTeardownWorkItem?.cancel()
         idleTeardownWorkItem = nil
+        desktopView.disconnect()
         terminalView.detach()
         pty?.stop(waitForExit: waitForExit)
         pty = nil
@@ -417,6 +443,12 @@ public final class VaporPopoverController: NSViewController {
                 heightPx: heightPx,
                 autoStart: false,
                 reduceMotion: reduceMotion,
+                onDesktop: { [weak self] data in
+                    DispatchQueue.main.async {
+                        guard let self, self.sessionGeneration == expectedGeneration else { return }
+                        self.desktopView.receive(data)
+                    }
+                },
                 onOutput: { [weak newEngine] data in
                     guard let newEngine else { return }
                     newEngine.writeVT(data)
@@ -453,7 +485,7 @@ public final class VaporPopoverController: NSViewController {
         guard generation == sessionGeneration else { return }
         teardownTerminalNow()
         if code == 0 {
-            if isOpen {
+            if isOpen && !desktopView.model.unsaved {
                 onRequestClose?()
             }
         } else if isOpen {
@@ -464,7 +496,8 @@ public final class VaporPopoverController: NSViewController {
     private func scheduleIdleTeardown() {
         idleTeardownWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isOpen else { return }
+            guard let self, !self.isOpen, !self.desktopView.model.unsaved,
+                  !self.desktopView.hasComposition else { return }
             self.teardownTerminalNow()
         }
         idleTeardownWorkItem = work
@@ -508,6 +541,11 @@ public final class VaporPopoverController: NSViewController {
         onRequestMove?()
     }
 
+    @objc private func overviewClicked() {
+        guard !terminalView.hasMarkedText() else { return }
+        desktopView.showOverview()
+    }
+
     @objc private func openInRexClicked() {
         onRequestOpenInRex?()
     }
@@ -548,8 +586,18 @@ public final class VaporPopoverController: NSViewController {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
         if isOpen, let window = view.window, window.isKeyWindow {
-            window.makeFirstResponder(terminalView)
+            restoreScreenFocus(in: window)
         }
+    }
+
+    func restoreScreenFocus(in window: NSWindow) {
+        guard !desktopView.hasComposition else { return }
+        if !desktopView.isHidden, let focused = window.firstResponder as? NSView,
+           !focused.isHiddenOrHasHiddenAncestor,
+           focused.isDescendant(of: desktopView) || focused === desktopView.search.currentEditor() {
+            return
+        }
+        window.makeFirstResponder(screenResponder)
     }
 
     public func buildContextMenu() -> NSMenu {
@@ -558,6 +606,12 @@ public final class VaporPopoverController: NSViewController {
         let move = NSMenuItem(title: moveTitle, action: #selector(moveClicked), keyEquivalent: "\r")
         move.target = self
         menu.addItem(move)
+
+        if desktopView.isHidden, desktopView.model.packet != nil {
+            let overview = NSMenuItem(title: "Show overview", action: #selector(overviewClicked), keyEquivalent: "")
+            overview.target = self
+            menu.addItem(overview)
+        }
 
         let openRex = NSMenuItem(title: "Open Vapor in Rex", action: #selector(openInRexClicked), keyEquivalent: "o")
         openRex.target = self

@@ -54,8 +54,14 @@ fn inspecting_an_address_keeps_only_the_open_reply_and_its_draft() {
     click(&mut s, "Report");
     assert!(text(&mut s).contains(REPORT));
     assert!(s.look.wanted.is_empty());
+    // [screen.guard] The link owns Enter until dismissed, even if the
+    // underlying prompt has focus. An overview must not cover that action.
+    #[cfg(feature = "desktop")]
+    assert!(!s.can_switch());
     send(&mut s, Input::Key(Key::plain(Code::Esc)));
     assert!(!s.look.wanted.is_empty());
+    #[cfg(feature = "desktop")]
+    assert!(s.can_switch());
 
     let mut s = replies::pinned(true, 240);
     s.home

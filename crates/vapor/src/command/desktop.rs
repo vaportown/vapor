@@ -12,6 +12,10 @@ const HELP: &str = "\
 Open the Vapor screen in a desktop window.
 
   vapor desktop
+  vapor desktop --protocol
+
+Use --protocol to print the native view protocol version without opening a
+window. A terminal-only build prints 0.
 
 On macOS, install Vapor.app in /Applications. On Linux, use a graphical
 session with Python 3, PyGObject, GTK 4, and VTE for GTK 4.
@@ -41,8 +45,12 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
+    if args == ["--protocol"] {
+        println!("{}", vapor_home::run::DESKTOP_PROTOCOL);
+        return Ok(0);
+    }
     if !args.is_empty() {
-        return Err("Use `vapor desktop` without any arguments.".into());
+        return Err("Use `vapor desktop` or `vapor desktop --protocol`.".into());
     }
     if crate::client::in_a_session() {
         return Err("Ask the person to open `vapor desktop` in their own terminal.".into());
@@ -90,6 +98,8 @@ mod tests {
         assert_eq!(args[2], include_str!("desktop.py"));
         assert_eq!(args[3], file.as_os_str());
         assert!(launcher(Platform::Other, file).is_err());
+        assert_eq!(run(&["--protocol".into()]), Ok(0));
+        assert!(run(&["--protocol".into(), "write".into()]).is_err());
         assert!(run(&["--apply".into()]).is_err());
     }
 }

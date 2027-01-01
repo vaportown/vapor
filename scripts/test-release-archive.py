@@ -125,6 +125,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
         assert version == f"{name} {tag[1:]}", version
+    assert subprocess.check_output([str(extracted / "vapor"), "desktop", "--protocol"], text=True, timeout=10).strip() == "1"
     assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == f"vapor-trail {trail_version}"
     if not args.package_only:
         suites = [

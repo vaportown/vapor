@@ -45,6 +45,10 @@ fn build_policy() {
     assert!(status.success(), "Blood policy build failed");
     let declarations = fs::read_to_string(header).unwrap();
     for required in [
+        "extern uint8_t vapor_admit_v1(uint32_t action, uint64_t picked, uint64_t current, uint8_t caps);",
+        "extern uint64_t vapor_reader_v1(uint8_t flags, uint32_t asks, uint32_t missions, const uint8_t *code_ptr, size_t code_len, uint64_t *out_ptr, size_t out_len);",
+        "extern uint64_t vapor_edit_v1(const uint8_t *source_ptr, size_t source_len, uint64_t anchor, uint64_t caret, const uint8_t *insert_ptr, size_t insert_len, uint8_t *out_ptr, size_t out_len);",
+        "extern uint8_t vapor_style_v1(uint32_t width, uint16_t zoom, uint8_t compact, uint16_t *sizes_ptr, size_t sizes_len);",
         "extern uint8_t vapor_held_v1(uint64_t first, uint64_t at);",
         "extern uint8_t vapor_observe_v1(uint8_t flags, uint64_t reserve, uint64_t recover, uint64_t prior, uint64_t current);",
         "extern int32_t vaporpolicy_rt_last_trap_code(void);",
@@ -54,6 +58,79 @@ fn build_policy() {
             "Unexpected Blood ABI. Check {required}"
         );
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        darwin_waits(&out);
+    }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=vapor_policy");
+}
+
+/// Darwin's address waits only ship on 14.4 and later. Resolve Blood's two
+/// internal calls during a partial link, keeping these names local to this
+/// object so unrelated libraries still get the platform's implementations.
+#[cfg(feature = "blood")]
+fn darwin_waits(out: &std::path::Path) {
+    use std::{env, fs, process::Command};
+    println!("cargo:rerun-if-changed=apple_wait.c");
+    let run = |name: &str, args: &[&str]| {
+        let result = Command::new(name)
+            .args(args)
+            .current_dir(out)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    let archive = "libvapor_policy.a";
+    let members = String::from_utf8(run("ar", &["-t", archive])).unwrap();
+    assert_eq!(
+        members
+            .lines()
+            .filter(|name| !name.starts_with("__.SYMDEF"))
+            .collect::<Vec<_>>(),
+        ["prelink.o"]
+    );
+    fs::write(
+        out.join("policy.o"),
+        run("ar", &["-p", archive, "prelink.o"]),
+    )
+    .unwrap();
+    let target = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64-apple-macos14.0",
+        "x86_64" => "x86_64-apple-macos14.0",
+        other => panic!("Unsupported macOS architecture {other}"),
+    };
+    let wait = concat!(env!("CARGO_MANIFEST_DIR"), "/apple_wait.c");
+    run(
+        "clang",
+        &[
+            "-target", target, "-Oz", "-std=c11", "-c", wait, "-o", "wait.o",
+        ],
+    );
+    run(
+        "clang",
+        &[
+            "-target",
+            target,
+            "-nostdlib",
+            "-r",
+            "policy.o",
+            "wait.o",
+            "-o",
+            "private.o",
+        ],
+    );
+    let external = String::from_utf8(run("nm", &["-g", "private.o"])).unwrap();
+    assert!(
+        !external.contains("_os_sync_"),
+        "Unexpected public Darwin wait symbol"
+    );
+    let local = "libvapor_private.a";
+    let _ = fs::remove_file(out.join(local));
+    run("ar", &["rcs", local, "private.o"]);
+    fs::rename(out.join(local), out.join(archive)).unwrap();
 }

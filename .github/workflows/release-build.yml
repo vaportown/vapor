@@ -106,7 +106,7 @@ jobs:
         env:
           VAPOR_OFFICIAL_BUILD: ${{ github.event_name == 'push' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
         run: |
-          cargo build --release --locked --target "$TARGET" --features vapor-core/blood --bin vapor-runtime --bin vapor-plugin-host --bin vapor-field
+          cargo build --release --locked --target "$TARGET" --features vapor-home/desktop --bin vapor-runtime --bin vapor-plugin-host --bin vapor-field
           mode=standard
           if [[ "$VAPOR_OFFICIAL_BUILD" == 1 ]]; then mode=official; fi
           echo "VAPOR_SIZE_MODE=$mode" >> "$GITHUB_ENV"
@@ -222,7 +222,7 @@ jobs:
           VAPOR_OFFICIAL_BUILD: "1"
           VAPOR_SIZE_MODE: official
         run: |
-          cargo build --release --locked --target "$TARGET" --features vapor-core/blood --bin vapor-runtime --bin vapor-plugin-host
+          cargo build --release --locked --target "$TARGET" --features vapor-home/desktop --bin vapor-runtime --bin vapor-plugin-host
           stage="$RUNNER_TEMP/official-size"
           sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
           cp "dist/vapor-$TAG-$TARGET"/vapor-trail-* "$stage/"

@@ -2,13 +2,34 @@
 // SPDX-License-Identifier: MIT
 
 //! The only boundary with the Blood policy library. The build checks its generated header.
-//! Inputs are scalars. The exports retain nothing and receive no host capabilities.
+//! The exports retain no borrowed buffers and receive no host capabilities.
 
 use crate::capacity::Change;
 
 unsafe extern "C" {
     fn vapor_held_v1(first: u64, at: u64) -> u8;
     fn vapor_observe_v1(flags: u8, reserve: u64, recover: u64, prior: u64, current: u64) -> u8;
+    fn vapor_edit_v1(
+        source: *const u8,
+        source_len: usize,
+        anchor: u64,
+        caret: u64,
+        insert: *const u8,
+        insert_len: usize,
+        out: *mut u8,
+        out_len: usize,
+    ) -> u64;
+    fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
+    fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
+    fn vapor_reader_v1(
+        flags: u8,
+        asks: u32,
+        missions: u32,
+        code: *const u8,
+        code_len: usize,
+        out: *mut u64,
+        out_len: usize,
+    ) -> u64;
     fn vaporpolicy_rt_last_trap_code() -> i32;
 }
 
@@ -51,10 +72,202 @@ pub(crate) fn observe(
     }
 }
 
+/// Apply a single committed replacement. Refuse a range inside a grapheme,
+/// invalid output, or a final document larger than the host's field limit.
+pub fn replace(
+    source: &str,
+    anchor: usize,
+    caret: usize,
+    insert: &str,
+    limit: usize,
+) -> Option<String> {
+    if anchor.max(caret) > source.len() {
+        return None;
+    }
+    let len = (source.len() - anchor.abs_diff(caret)).checked_add(insert.len())?;
+    if len > limit {
+        return None;
+    }
+    let mut out = vec![0; len];
+    // SAFETY: inputs are UTF-8 borrows that outlive the call. The exact output
+    // allocation is disjoint and stays live through validation of the result.
+    let (result, trap) = unsafe {
+        let result = vapor_edit_v1(
+            source.as_ptr(),
+            source.len(),
+            anchor as u64,
+            caret as u64,
+            insert.as_ptr(),
+            insert.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        (result, vaporpolicy_rt_last_trap_code())
+    };
+    if trap != 0 || result.checked_sub(1) != Some(len as u64) {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The inherited channel binds each view to a single Home instance. A pick
+/// must still refer to the same displayed version when it reaches that Home.
+#[derive(Clone, Copy)]
+pub enum Control {
+    Frame = 1,
+    Document,
+    Return,
+    Confirm,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Availability {
+    pub active: bool,
+    pub connected: bool,
+    pub editable: bool,
+    pub reviewed: bool,
+}
+
+impl Availability {
+    pub fn accepts(self, action: Control, displayed: u64, live: u64) -> bool {
+        let caps = u8::from(self.active)
+            | (u8::from(self.connected) << 1)
+            | (u8::from(self.editable) << 2)
+            | (u8::from(self.reviewed) << 3);
+        // SAFETY: All inputs are numeric. A refusal, trap or unknown tag disables the control.
+        let result = unsafe {
+            let result = vapor_admit_v1(action as u32, displayed, live, caps);
+            (result, vaporpolicy_rt_last_trap_code())
+        };
+        result == (2, 0)
+    }
+}
+
+/// Input text stays in Home. The Blood view chooses which fields appear, in
+/// what order, and how to style them. Each host measures the actual system font.
+pub struct Reader<'a> {
+    pub selection: Option<[&'a str; 4]>,
+    pub passages: &'a [(&'a str, &'a str, bool)],
+    pub connected: bool,
+    pub empty: bool,
+    pub filtered: bool,
+    pub usage: &'a str,
+    pub missions: &'a [(&'a str, &'a str)],
+    pub needs: &'a [(&'a str, &'a str)],
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Paragraph {
+    pub text: String,
+    pub role: u8,
+    pub gap: u8,
+}
+
+impl Reader<'_> {
+    fn field(&self, source: u8, at: usize) -> Option<&str> {
+        Some(match source {
+            1..=4 => self.selection?[(source - 1) as usize],
+            5 => self.passages.get(at)?.0,
+            6 => self.passages.get(at)?.1,
+            7 => "Overview",
+            8 => "Offline. This is the last saved view.",
+            9 => "No matching sessions. Try fewer words.",
+            10 => "No sessions yet. Write a prompt below to get started.",
+            11 => "Usage",
+            12 => self.usage,
+            13 => "Missions",
+            14 => self.missions.get(at)?.0,
+            15 => self.missions.get(at)?.1,
+            16 => "Needs you",
+            17 => self.needs.get(at)?.0,
+            18 => self.needs.get(at)?.1,
+            19 => "Select a session to read its latest messages.",
+            _ => return None,
+        })
+    }
+
+    pub fn paragraphs(&self) -> Option<Vec<Paragraph>> {
+        let flags = u8::from(self.selection.is_some())
+            | (u8::from(self.connected) << 1)
+            | (u8::from(self.empty) << 2)
+            | (u8::from(self.filtered) << 3)
+            | (u8::from(!self.usage.is_empty()) << 4);
+        let asks = u32::try_from(self.needs.len()).ok()?;
+        let missions = u32::try_from(self.missions.len()).ok()?;
+        let code: Vec<u8> = self.passages.iter().map(|item| u8::from(item.2)).collect();
+        let mut plan = vec![0; 10 + 2 * (self.needs.len() + self.missions.len() + code.len())];
+        // SAFETY: Distinct, initialized slices are borrowed only for this call.
+        // A result names indices into the original slices, never raw pointers.
+        let (count, trap) = unsafe {
+            let n = vapor_reader_v1(
+                flags,
+                asks,
+                missions,
+                code.as_ptr(),
+                code.len(),
+                plan.as_mut_ptr(),
+                plan.len(),
+            );
+            (n, vaporpolicy_rt_last_trap_code())
+        };
+        if trap != 0 || count == 0 {
+            return None;
+        }
+        let mut paragraphs = Vec::new();
+        for &word in plan.get(..usize::try_from(count).ok()?)? {
+            let role = (word >> 8) as u8;
+            let gap = (word >> 16) as u8;
+            if role > 4 || gap > 32 {
+                return None;
+            }
+            let text = self.field(word as u8, usize::try_from(word >> 24).ok()?)?;
+            if !text.is_empty() {
+                paragraphs.push(Paragraph {
+                    text: text.to_owned(),
+                    role,
+                    gap,
+                });
+            }
+        }
+        Some(paragraphs)
+    }
+}
+
+/// Heading, body, row, secondary, code, padding, sidebar, and row height in logical points.
+pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 8]> {
+    let mut sizes = [0; 8];
+    // SAFETY: the entire array is initialized and the export borrows it exclusively.
+    let (result, trap) = unsafe {
+        let result = vapor_style_v1(width, zoom, compact.into(), sizes.as_mut_ptr(), sizes.len());
+        (result, vaporpolicy_rt_last_trap_code())
+    };
+    (result == 1 && trap == 0).then_some(sizes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{capacity, presentation};
+
+    #[test]
+    fn document_and_type_scale_agree_with_the_host() {
+        let text = "a👩🏽‍💻e\u{301}b";
+        assert_eq!(
+            replace(text, 16, 1, "é\n", 8).as_deref(),
+            Some("aé\ne\u{301}b")
+        );
+        assert_eq!(replace(text, 16, 1, "é\n", 7), None);
+        assert_eq!(replace(text, 16, 17, "x", 32), None);
+        assert_eq!(replace(text, 1, usize::MAX, "", 32), None);
+        assert_eq!(replace("a", 1, 0, "", 32).as_deref(), Some(""));
+        assert_eq!(replace("", 0, 0, "x", 32).as_deref(), Some("x"));
+        assert_eq!(
+            style(1164, 100, false),
+            Some([21, 15, 14, 12, 13, 9, 376, 42])
+        );
+        assert_eq!(style(480, 200, true), Some([42, 30, 28, 24, 26, 4, 0, 60]));
+        assert_eq!(style(480, 201, true), None);
+    }
 
     const VALUES: [u64; 16] = [
         0,
