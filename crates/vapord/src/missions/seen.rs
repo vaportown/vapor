@@ -301,26 +301,23 @@ fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
 
 /// A name for the newest failed check or merge of a session's pull request, and what to say.
 fn landing(task: &TaskRecord) -> Option<(String, String)> {
-    use vapor_core::landing::{
-        FAILED_WATCH, MERGE_MISSING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING,
-    };
+    use vapor_core::landing::{FAILED_WATCH, MERGE_MISSING};
 
     let landing = task.landing()?;
     let (pr, detail) = (&landing.url, landing.detail.trim());
     let result = crate::landing::base_detail(detail);
     let key = || format!("{pr}/{}/{detail}", landing.phase.as_str());
     let what = match landing.phase {
-        // A failed watch stays ineligible to merge even when the check recovers.
-        // Keep its problem and de-duplication key, but lead with the latest result.
-        LandingPhase::Failed
-            if matches!(
-                result,
-                RERUN_PASSED | RERUN_CONFLICT | RERUN_PENDING | RERUN_INCOMPLETE
-            ) =>
-        {
-            return Some((key(), format!("{detail}. {FAILED_WATCH} {pr}")));
+        // A failed watch stays ineligible to merge. Its detail can now
+        // describe a retry or a separate approval, even on the same head.
+        LandingPhase::Failed => {
+            let latest = if detail.is_empty() {
+                "a previous check failed"
+            } else {
+                detail
+            };
+            return Some((key(), format!("{latest}. {FAILED_WATCH} {pr}")));
         }
-        LandingPhase::Failed => "a check failed on",
         LandingPhase::Abandoned => "Vapor stopped watching",
         _ if result == MERGE_MISSING => "check the missing merge request for",
         _ if landing.merge_refused => "the merge was refused for",
@@ -350,36 +347,40 @@ mod tests {
 
         let url = "https://github.com/o/r/pull/7";
         let mut task = task("m-1-w1");
-        for detail in [
-            "Required failed",
-            RERUN_PASSED,
-            RERUN_CONFLICT,
-            RERUN_PENDING,
-            RERUN_INCOMPLETE,
-            "checks passed after a failure elsewhere",
+        for (detail, passed, total) in [
+            ("action requested by Approval", 1, 2),
+            ("action requested by Approval failed", 0, 1),
+            ("Required failed", 0, 1),
+            (RERUN_PASSED, 1, 1),
+            (RERUN_CONFLICT, 1, 1),
+            (RERUN_PENDING, 0, 1),
+            (RERUN_INCOMPLETE, 0, 0),
+            ("checks passed after a failure elsewhere", 0, 1),
+            ("", 0, 0),
         ] {
-            for suffix in ["", "; no live session to message"] {
-                let receipt = format!("{detail}{suffix}");
+            for (merge, suffix) in [(false, ""), (true, "; no live session to message")] {
+                let receipt = format!("{detail}{suffix}")
+                    .trim_start_matches("; ")
+                    .to_owned();
                 task.facets.insert(
                     vapor_proto::LANDING_FACET.into(),
                     json!({
-                        "repo":"o/r","pr":7,"url":url,"phase":"failed","merge":false,
-                        "checks_passed":u8::from(matches!(detail, RERUN_PASSED | RERUN_CONFLICT)),
-                        "checks_total":1,"detail":receipt
+                        "repo":"o/r","pr":7,"url":url,"phase":"failed","merge":merge,
+                        "checks_passed":passed,"checks_total":total,"detail":receipt
                     }),
                 );
                 let (key, text) = landing(&task).unwrap();
                 assert_eq!(key, format!("{url}/failed/{receipt}"));
-                if matches!(
-                    detail,
-                    "Required failed" | "checks passed after a failure elsewhere"
-                ) {
-                    assert_eq!(text, format!("a check failed on {url}: {receipt}"));
+                if receipt.is_empty() {
+                    assert!(text.starts_with("a previous check failed"));
                 } else {
                     assert!(text.starts_with(&receipt), "{text}");
-                    assert!(text.contains(url) && text.contains(FAILED_WATCH));
-                    assert!(!text.contains("a check failed on"));
                 }
+                assert!(text.contains(url) && text.contains(FAILED_WATCH));
+                assert!(!text.contains("a check failed on"));
+                task.facets.get_mut(vapor_proto::LANDING_FACET).unwrap()["phase"] =
+                    json!("checking");
+                assert!(landing(&task).is_none());
             }
         }
     }
