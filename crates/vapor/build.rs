@@ -23,6 +23,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/completions.rs");
     println!("cargo:rerun-if-changed=src/command/desktop.py");
     pack("desktop", include_str!("src/command/desktop.py"));
+    println!("cargo:rerun-if-changed=src/command/desktop_entry.py");
+    pack(
+        "desktop_entry",
+        include_str!("src/command/desktop_entry.py"),
+    );
     // The guide, help, and completions repeat commands and flags. Compress
     // them together and compile each command's byte range into its reader.
     let mut reference = String::new();

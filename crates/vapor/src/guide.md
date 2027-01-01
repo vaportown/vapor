@@ -108,6 +108,8 @@ A brief light under the selected title means the client reported fresh output. T
 
 Use `vapor desktop --protocol` to check the installed program without opening a window. It prints `1` for a native overview or `0` for the terminal view alone. The overview and `vapor --here` share the same Home screen. A person can search sessions, copy text, paste into the prompt, and review an eligible prompt or reply before sending. Return adds a line. **Review in terminal** takes the same draft to the terminal for any additional checks. **Go to** opens the available pages, including **Keyboard shortcuts**.
 
+On Linux, check `vapor desktop --help` for launcher support. A person can run `vapor desktop --install-launcher` in their own terminal to add Vapor to Applications. The command adds a launcher and icon for their account. A Vapor session can check the requirements but cannot install the launcher or open the window.
+
 ## Check what changed in Vapor
 
 Run `vapor --version` and find that version in the [changelog](https://github.com/vaportown/vapor/blob/main/CHANGELOG.md). If an entry is missing, check [GitHub Releases](https://github.com/vaportown/vapor/releases). When a later release fixes a problem, name the version with the fix.
