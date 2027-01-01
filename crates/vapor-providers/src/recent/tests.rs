@@ -1259,6 +1259,42 @@ fn a_half_written_line_waits_for_its_end() {
     assert!(!bench.record.read(true).unwrap());
 }
 
+// [sessions.live] Visible progress and error text can end a record
+// without answering the request.
+#[test]
+fn tool_steps_and_errors_do_not_finish_a_turn_in_the_pane() {
+    let mut claude = Bench::new(ProviderKind::Claude);
+    let prose = says(json!({"type":"text","text":"Checking the branch."}));
+    let mut short = prose.clone();
+    short["message"]["stop_reason"] = json!("max_tokens");
+    for items in [
+        vec![prose.clone(), calls("t1", "Read", json!({}))],
+        vec![with(prose, "isApiErrorMessage", json!(true))],
+        vec![short],
+    ] {
+        claude.add(&lines(&items));
+        claude.read();
+        assert!(claude.record.last_reply().is_none());
+    }
+    let mut agent = Bench::new(ProviderKind::Antigravity);
+    let response = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "content":"Checked the branch."});
+    for item in [
+        with(response.clone(), "function_calls", json!([{"name":"list"}])),
+        with(response.clone(), "status", json!("FAILED")),
+    ] {
+        agent.add(&lines(&[item]));
+        agent.read();
+        assert!(agent.record.last_reply().is_none());
+    }
+    agent.add(&lines(&[response]));
+    agent.read();
+    assert_eq!(
+        agent.record.last_reply().unwrap().text,
+        "Checked the branch."
+    );
+}
+
 // [sessions.live]
 #[test]
 fn unreadable_requests_retire_the_previous_answer() {

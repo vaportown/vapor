@@ -399,20 +399,58 @@ fn an_answered_turn_keeps_its_label_when_the_title_runs_long() {
 // its brief. Keep the name of the action visible above a working chat.
 #[test]
 fn a_long_mission_title_leaves_room_for_the_details_key() {
-    use vapor_proto::home::{Role, SessionState};
+    use vapor_proto::home::{Place, Role, SessionState};
     let mut pane = Pane::new(99, 60, vec![]);
     let mut data = details();
     let mut mission = crate::sample::busy().missions.remove(0);
     mission.title = "Measure startup and record the cold run. ".repeat(7);
+    mission.status = "Comparing startup times.".into();
     data.session.repository = Some("work".into());
     data.session.role = Some(Role::Chat);
     data.session.state = SessionState::Working;
     data.mission = Some(mission);
-    pane.below.details(Some(data), pane.ms);
+    pane.below.details(Some(data.clone()), pane.ms);
     let text = pane.text();
     for word in ["Mission chat", "F6 Details", "Measure startup", "work"] {
         assert!(text.contains(word), "{word} missing from {text}");
     }
+    assert!(text.contains("Comparing startup times."));
+    data.session.state = SessionState::Done;
+    data.session.place = Place::Elsewhere;
+    data.session.turn_end = None;
+    data.session.summary = "The builds matched.".into();
+    data.answered = true;
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    for word in [
+        "Mission chat",
+        "F6 Details",
+        "Turn done",
+        "The builds matched.",
+    ] {
+        assert!(text.contains(word), "{word} missing from {text}");
+    }
+}
+
+// [sessions.live] A branch by itself is a valid answer to a question.
+#[test]
+fn a_reply_that_names_the_branch_beats_an_older_chapter() {
+    use vapor_proto::home::{Place, SessionState};
+    let mut pane = Pane::new(80, 24, vec![]);
+    let mut data = details();
+    data.session.place = Place::Elsewhere;
+    data.session.state = SessionState::Done;
+    data.session.turn_end = None;
+    data.session.branch = Some("fix/profile".into());
+    data.session.summary = "fix/profile".into();
+    data.chapters[0].summary = "Looking up the branch".into();
+    data.answered = true;
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    assert!(
+        text.contains("fix/profile") && !text.contains("Looking up"),
+        "{text}"
+    );
 }
 
 // [sessions.live] [screen.widths] An image belongs to the heading alone.
@@ -1038,6 +1076,10 @@ fn summaries_wrap_and_cannot_send_terminal_commands() {
     p.below.shown(p.ms);
     let preview = p.text();
     assert!(preview.contains(&data.session.title), "{preview}");
+    assert!(
+        preview.contains("Working") && preview.contains("F6"),
+        "{preview}"
+    );
     assert!(preview.contains("final note"), "{preview}");
     assert_eq!(p.stands(), (false, 3));
     for key in [F6, ESC] {

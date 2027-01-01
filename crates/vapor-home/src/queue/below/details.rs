@@ -406,6 +406,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         _ => Tone::Text,
     };
     let label = status(data);
+    let answered = label == TURN_DONE;
     let chat = data.mission.as_ref().filter(|_| s.role == Some(Role::Chat));
     let title = chat.map_or(&s.title, |m| &m.title);
     let waiting =
@@ -415,39 +416,44 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         Live::Doing(text) => Some(text.as_str()),
         _ => None,
     });
-    let words = [
-        waiting.as_deref(),
-        change.as_deref(),
-        chat.map(|m| m.status.as_str()),
-        Some(s.summary.as_str()),
-        data.chapters.first().map(|c| c.summary.as_str()),
-        activity,
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .find(|t| {
-        !t.is_empty() && *t != title.trim() && *t != label && Some(*t) != s.branch.as_deref()
-    });
+    let words = if answered {
+        // The reply can be as short as the branch name. A mission
+        // manager's progress belongs to a different conversation.
+        Some(s.summary.trim()).filter(|t| !t.is_empty())
+    } else {
+        [
+            waiting.as_deref(),
+            change.as_deref(),
+            chat.map(|m| m.status.as_str()),
+            Some(s.summary.as_str()),
+            data.chapters.first().map(|c| c.summary.as_str()),
+            activity,
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|t| {
+            !t.is_empty() && *t != title.trim() && *t != label && Some(*t) != s.branch.as_deref()
+        })
+    };
     // A question or a short split leaves just one row. Keep the latest
     // work there, with the full title one click away.
     let compact = words.filter(|_| rows < 14).map(markdown::plain);
     let name = compact.as_deref().unwrap_or(title);
     // A finished turn and an unused prompt have the same open circle.
     // Give its label room ahead of a long title, even in a short split.
-    let answered = label == TURN_DONE;
     let room = usize::from(Head::room(cx.width));
-    let minimum = if answered || data.mission.is_some() || name.width() > room.saturating_sub(25) {
-        // A title that needs shortening can also make space for the
-        // full F6 hint. A short title should stay whole.
-        room.saturating_sub(42).max(if answered { 7 } else { 10 })
-    } else {
-        name.width()
-    };
-    let gap = if answered && cx.width < 48 {
+    // Leave space for the full details key on a mission or a finished
+    // turn. Elsewhere let it shorten to F6 before cutting the title.
+    let keep_hint = answered || data.mission.is_some();
+    let minimum = room
+        .saturating_sub(if keep_hint { 42 } else { 25 })
+        .max(if cx.width < 48 { 7 } else { 10 });
+    let gap = if cx.width < 48 { " " } else { " · " };
+    let key_gap = if !keep_hint && name.width() >= minimum {
         " "
     } else {
-        " · "
+        gap
     };
     let left = vec![
         Token::new(tone, label).or(if answered { 7 } else { 4 }, ""),
@@ -463,7 +469,11 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         let (tone, age) = tiles::updated(s, &data.live, cx);
         right.push(Token::new(tone, age).gap(" ").or(1, ""));
     }
-    right.push(Token::new(Tone::Text, "F6 Details").gap(gap).or(2, "F6"));
+    right.push(
+        Token::new(Tone::Text, "F6 Details")
+            .gap(key_gap)
+            .or(2, "F6"),
+    );
     let mut lines = Head::about(sign, left)
         .right(right)
         .tap(OPEN)

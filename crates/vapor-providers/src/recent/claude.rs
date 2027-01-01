@@ -4,7 +4,9 @@
 //! Claude Code writes a row for each block of a message, and one for each result.
 
 use super::{Shelf, came_back, doing, edited, signed, stopped, unsuccessful, whole};
-use crate::claude::{extract_text_content, main_record, parse_claude_turn, recent_turn};
+use crate::claude::{
+    extract_text_content, final_message, main_record, parse_claude_turn, recent_turn,
+};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
@@ -36,6 +38,12 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
         Some("assistant") => {
             let id = row["message"]["id"].as_str();
             shelf.calls.message(id.unwrap_or_default());
+            if row["isApiErrorMessage"] == true
+                || row["message"]["model"] == "<synthetic>"
+                || (!row["message"]["stop_reason"].is_null() && !final_message(row))
+            {
+                shelf.answered = false;
+            }
         }
         // A request or an interruption. What is typed while a call runs has another type.
         Some("user") if !blocks().any(is_result) => {
@@ -50,6 +58,8 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     for block in blocks() {
         match block["type"].as_str() {
             Some("tool_use") => {
+                // Some calls have no visible entry of their own.
+                shelf.answered = false;
                 let id = block["id"].as_str().unwrap_or_default();
                 shelf.calls.begin(id, does(block), shelf.now);
                 call(shelf, block);
