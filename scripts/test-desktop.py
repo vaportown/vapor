@@ -617,6 +617,7 @@ def native(binary, reviewing=False):
         # The running window and its launcher must use the same icon.
         identity = app.get_application_id()
         assert identity == app.window.get_icon_name() == GLib.get_prgname()
+        assert GLib.get_application_name() == app.window.get_title() == "Vapor"
         # Let the Wayland compositor focus each new toplevel.
         if os.environ.get("GDK_BACKEND") == "wayland":
             app.window.present()

@@ -2170,6 +2170,7 @@ class Desktop(Gtk.Application):
         # X11 uses the program name for the window class. The desktop
         # entry and Wayland toplevel use the same application ID.
         GLib.set_prgname(APP_ID)
+        GLib.set_application_name("Vapor")
         super().__init__(application_id=APP_ID)
         self.command = command
         self.window = None
@@ -2362,8 +2363,6 @@ class Desktop(Gtk.Application):
 if __name__ == "__main__":
     if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
         sys.exit("No graphical display. Run vapor --here in this terminal.")
-    GLib.set_application_name("Vapor")
-    GLib.set_application_name("Vapor")
     app = Desktop([sys.argv[1], "--here"])
     status = app.run([APP_ID])
     sys.exit(app.failure or status)
