@@ -25,7 +25,7 @@ Usage: check-clients.py look FOLDER   installs into FOLDER, compares, and writes
                                       missing any more.
 """
 import codecs, concurrent.futures, contextlib, fcntl, hashlib, http.server, json, multiprocessing, os, pathlib, platform, pty, re, select
-import runpy, shutil, signal, struct, subprocess, sys, termios, time, traceback
+import runpy, shutil, signal, struct, subprocess, sys, tempfile, termios, time, traceback
 from dataclasses import dataclass, field
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -441,11 +441,10 @@ def reads(output, log=subprocess.DEVNULL, key="claude"):
     return None if p.returncode else p.stdout.decode().splitlines()
 
 
-def opens(home, name, port, limit=20):
+def opens(home, name, port, session, limit=20):
     """Whether our readers find a dialog that Claude Code opens in a session."""
-    dialogs, folder, config = CLIENTS["claude"].dialogs, home / "session" / "work", home / "session" / "settings"
-    shutil.rmtree(home / "session", ignore_errors=True)
-    folder.mkdir(parents=True)
+    dialogs, folder, config = CLIENTS["claude"].dialogs, session / "work", session / "settings"
+    folder.mkdir()
     config.mkdir()
     dialog, output, typed, until = dialogs[name], b"", False, time.monotonic() + limit
     found, after = dialog.found.replace("FOLDER", str(folder)), dialog.after
@@ -455,13 +454,17 @@ def opens(home, name, port, limit=20):
     with terminal(folder, program(home, "claude"), "--permission-mode", "default", CLAUDE_CONFIG_DIR=str(config),
                   ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}/{list(dialogs).index(name)}", ANTHROPIC_AUTH_TOKEN="sample",
                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1",
-                  HOME=str(home / "session")) as (read, types):
+                  HOME=str(session)) as (read, types):
         while time.monotonic() < until:
             new = read()
             output += new
             if dialog.typed and not typed:
                 # The start screen can keep moving.
                 if "❯".encode() in output and (not new or time.monotonic() > until - limit * 3 / 4):
+                    # A folder question uses the same arrow as the editor.
+                    shown = reads(output)
+                    if shown is None or any(row.startswith("folder ") for row in shown):
+                        return False
                     types(dialog.typed)
                     time.sleep(PAUSE)
                     types("\r")
@@ -476,11 +479,10 @@ def opens(home, name, port, limit=20):
     return False
 
 
-def pages(home, key, dialog, port, limit=20):
+def pages(home, key, dialog, port, session, limit=20):
     """Read the prompt before and after opening the queue or moving to the next question."""
-    folder = home / "session" / "work"
-    shutil.rmtree(folder.parent, ignore_errors=True)
-    folder.mkdir(parents=True)
+    folder = session / "work"
+    folder.mkdir()
     url = f"http://127.0.0.1:{port}"
     env = dict(HOME=str(folder.parent), HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
                NO_PROXY="localhost,127.0.0.1", DO_NOT_TRACK="1")
@@ -552,9 +554,13 @@ def unread(home, key="claude"):
 def found_dialog(home, key, name):
     dialogs = CLIENTS[key].dialogs
     handler = {"claude": Service, "codex": Responses, "agy": AGY_QUESTIONS["Gemini"]}[key]
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    # A checkout can change which folder the client asks about. Keep the
+    # work and profile separate from the download, even on a retry.
+    with (tempfile.TemporaryDirectory(prefix="vapor-dialog-") as path,
+          http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server):
+        session = pathlib.Path(path).resolve()
         if key == "claude":
-            server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(home / "session" / "work")))
+            server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(session / "work")))
         else:
             server.use = dialogs[name].use
         server.sent = False
@@ -569,8 +575,8 @@ def found_dialog(home, key, name):
         service.start()
         try:
             if key == "claude":
-                return opens(home, name, server.server_port)
-            return pages(home, key, dialogs[name], server.server_port)
+                return opens(home, name, server.server_port, session)
+            return pages(home, key, dialogs[name], server.server_port, session)
         finally:
             service.terminate()
             service.join(timeout=3)

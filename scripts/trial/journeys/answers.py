@@ -402,8 +402,14 @@ def two_below(home):
     home.app.key("right")
     home.app.key("enter")
     until(lambda: any("Sans" in call["prompt"] for call in home.calls("prompt")), lambda: f"the client was told {home.calls('prompt')}", 30)
-    text = home.front("Which color?", picture="one-is-left")
-    home.check("Which font?" not in text.split("Question")[-1], f"the answered question still stands there: {text[-300:]}")
+    # The client can echo the answer above the folded row. Check the row
+    # itself, then reopen the deferred question without sending an answer.
+    home.front("Which color?", "Ctrl+Q answer", picture="one-is-left")
+    row = " ".join(home.app.text().rstrip().rpartition("\n")[2].split())
+    home.check("Which color?" in row and "Ctrl+Q answer" in row and "of 2" not in row and "Which font?" not in row,
+               f"only the deferred color question should remain below the client: {row}")
+    home.app.key("q", "ctrl")
+    home.front("Which color?", "Blue", "Green", "Esc back", picture="reopened-color")
 
 
 @journey("queue.answer-once", limit=150)

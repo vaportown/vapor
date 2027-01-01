@@ -75,12 +75,12 @@ read -rn 1 -t 1 # A Mac can lose what a program writes right before it ends.
 # Like the real one it loses what is typed too early, and what is typed into the question about a folder.
 # The first session of all ends at once, so its dialog needs the second attempt.
 SESSION = """#!/bin/bash
-[ -e "$HOME/../began" ] || { touch "$HOME/../began"; exit; }
+[ -e "$0.began" ] || { touch "$0.began"; exit; }
 [ "$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC$CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL" = sample11 ] || exit
 grep -q '"disableDeepLinkRegistration": "disable"' "$CLAUDE_CONFIG_DIR/settings.json" && [ "$HOME" != "$PWD" ] || exit
 grep -q '"hasCompletedOnboarding": true' "$CLAUDE_CONFIG_DIR/.claude.json" && [ "$*" = "--permission-mode default" ] || exit
 grep -q 'Accepted": false' "$CLAUDE_CONFIG_DIR/.claude.json" && echo "folder $PWD" && read -r typed && exit
-[ -e "$HOME/../moves" ] && while sleep 0.02; do echo -n .; done &
+[ -e "$0.moves" ] && while sleep 0.02; do echo -n .; done &
 stty -icanon min 0 time 3
 [ "$(head -c 1)" ] && exit
 stty icanon
@@ -154,6 +154,29 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
              "a page of questions", "a request to write a file", "a panel")
     check.CLIENTS["claude"].dialogs.update({name: dialogs[name] for name in drawn})
     check.opens.__defaults__ = (10,)
+    # The first arrow can belong to a folder question. Even the test client
+    # must never get a prompt or an Enter meant for the message editor.
+    real_terminal, pressed = check.terminal, []
+    @contextlib.contextmanager
+    def trust(work, *args, **kwargs):
+        assert not work.is_relative_to(home)
+        output = iter(["folder /work\n❯ Yes, I trust this folder\n".encode(), b""])
+        def read_next():
+            value = next(output, None)
+            if value is None:
+                raise OSError("ended")
+            return value
+        with contextlib.suppress(OSError):
+            yield read_next, pressed.append
+    check.terminal = trust
+    assert not check.found_dialog(home, "claude", "a question of its own")
+    assert not pressed, "the folder question took the message"
+    check.terminal = real_terminal
+
+    # Starting a version comparison inside a checkout must leave it alone.
+    kept_file = home / "session" / "keep"
+    kept_file.parent.mkdir(exist_ok=True)
+    kept_file.touch()
     # The service runs in a process of its own, so its log is only seen in the file.
     with open(folder / "log", "w+") as log, contextlib.redirect_stdout(said):
         kept = os.dup(2)
@@ -166,6 +189,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
         log.seek(0)
         assert log.read().count("PRIVATE") == 1, "only what the reader says while it is built"
     assert "find 4 of 6 dialogs" in said.getvalue(), said.getvalue()
+    assert kept_file.is_file(), "checking a dialog replaced an existing session folder"
     check.READ = ["sh", "-c", "cat"]
     # A count instead of a prompt or an unchanged first page must be a failure,
     # even if the other page is correct.
@@ -188,18 +212,19 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
                         yield read, pressed.append
                     assert pressed[len(setup):] == ([move] if first == dialog.found else []), (key, first, last, pressed)
                 check.terminal = page
-                assert check.pages(home, key, dialog, 1) == ok
+                with tempfile.TemporaryDirectory() as session:
+                    assert check.pages(home, key, dialog, 1, pathlib.Path(session)) == ok
     check.terminal, check.QUIET = terminal, quiet
     check.CLIENTS["claude"].dialogs.clear()
     check.CLIENTS["claude"].dialogs["a panel"] = dataclasses.replace(dialogs["a panel"], typed="/help", found="panel Help")
-    (home / "moves").touch()
+    (home / ".local/bin/claude.moves").touch()
     check.opens.__defaults__, check.QUIET = (3,), 2  # A busy machine can stop what moves for a moment.
     with contextlib.redirect_stdout(said):
         assert check.unread(home) == [], "it is there while something moves"
     check.QUIET = 0.1
     told, tells = os.pipe()
     if not (stopped := os.fork()):
-        check.opens = lambda home, name, port: os.write(tells, b"%d" % port) and signal.pause()
+        check.opens = lambda home, name, port, session: os.write(tells, b"%d" % port) and signal.pause()
         os._exit(bool(check.unread(home)))
     os.close(tells)
     port, until = int(os.read(told, 9)), time.monotonic() + 20
