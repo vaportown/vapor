@@ -20,7 +20,7 @@ use crate::view::{
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use vapor_core::find::{CLOSED, Found, Query};
+use vapor_core::find::{CLOSED, Found, Query, SearchCache};
 use vapor_proto::home::{
     Chapter, Home, HomeReply, HomeRequest, Mission, MissionState, Place, Session, SessionSection,
     SessionState,
@@ -93,6 +93,7 @@ pub struct Sessions {
 
     field: Field,
     query: Query,
+    search: SearchCache,
     /// Where each session matches the search.
     found: HashMap<String, Found>,
     /// What the daemon found among the closed sessions, and for which words.
@@ -374,14 +375,18 @@ impl Sessions {
         let query = Query::new(self.field.text());
         let mut found = HashMap::new();
         if !query.is_empty() {
+            let mut cache = std::mem::take(&mut self.search);
             let chapters = self.chapters(home);
             let all: Vec<_> = self.all(home).collect();
-            let hits = chapters.find_many(&query, &all);
+            let hits = chapters.search(&mut cache, &query, &all);
             found.extend(
                 all.into_iter()
                     .zip(hits)
                     .filter_map(|(s, hit)| Some((s.id.clone(), hit?))),
             );
+            self.search = cache;
+        } else {
+            self.search = SearchCache::default();
         }
         (self.query, self.found) = (query, found);
     }
@@ -422,7 +427,7 @@ impl Sessions {
         self.show = Show::All;
         self.told.clear();
         self.field.take();
-        (self.query, self.found) = Default::default();
+        (self.query, self.found, self.search) = Default::default();
         if let Item::Chapter(id, _) = &self.at {
             self.at = Item::Session(id.clone());
         }

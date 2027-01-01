@@ -230,7 +230,7 @@ impl VaporStore {
     ) -> Result<Board, String> {
         match action {
             Action::Read(q) => {
-                let page = self.field_page(project, q.read()?, now(), false)?;
+                let page = self.field_page(project, q.read()?, now(), false, None)?;
                 Ok(Board {
                     entries: page.entries,
                     more: page.more,
@@ -364,7 +364,17 @@ impl VaporStore {
     }
 
     pub fn field_read(&self, project: &str, q: &Query, now: u64) -> Result<FieldPage, String> {
-        self.field_page(project, q.read()?, now, q.chapters)
+        self.field_read_timed(project, q, now, None)
+    }
+
+    pub fn field_read_timed(
+        &self,
+        project: &str,
+        q: &Query,
+        now: u64,
+        timing: Option<&mut stats::ReadTiming>,
+    ) -> Result<FieldPage, String> {
+        self.field_page(project, q.read()?, now, q.chapters, timing)
     }
 
     fn field_reader<T>(
@@ -394,6 +404,7 @@ impl VaporStore {
         read: Read<'_>,
         now: u64,
         chapters: bool,
+        timing: Option<&mut stats::ReadTiming>,
     ) -> Result<FieldPage, String> {
         let q = match read {
             Read::Ask {
@@ -402,6 +413,9 @@ impl VaporStore {
                 related,
             } => {
                 return self.field_reader(file.is_none() || related, |conn| {
+                    if let Some(timing) = timing {
+                        timing.mark(stats::Phase::Reader);
+                    }
                     conn.with_snapshot(|conn| {
                         suggest::suggestions(
                             conn,
@@ -418,6 +432,9 @@ impl VaporStore {
         };
         let scan = !q.words.is_empty() || q.history || q.until.is_some();
         self.field_reader(scan, |conn| {
+            if let Some(timing) = timing {
+                timing.mark(stats::Phase::Reader);
+            }
             conn.with_snapshot(|conn| {
                 let current = project_time(conn, project, now)?;
                 let at = q.until.map_or(current, |until| current.min(until - 1));

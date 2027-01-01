@@ -325,11 +325,12 @@ fn can_reopen(task: &TaskRecord) -> bool {
 
 /// Search only the summaries that belong to this project. Leave the task lock
 /// before resolving folders and never copy the prompt or the client output.
+/// Borrow the text while matching. Number every chapter before filtering.
 pub(crate) fn project_chapters(
     state: &DaemonState,
     session: Option<&str>,
     mut belongs: impl FnMut(&str) -> bool,
-    mut visit: impl FnMut((&str, Chapter)),
+    mut visit: impl FnMut(&str, u32, &Written),
 ) {
     let sources: Vec<_> = searchable(state, true, |task| task.cwd.clone())
         .into_iter()
@@ -339,7 +340,9 @@ pub(crate) fn project_chapters(
     for batch in sources.chunks(16) {
         let stories = state.home_kept().read_stories(state, batch, false);
         for (source, story) in batch.iter().zip(stories) {
-            story.citations(&source.session).for_each(&mut visit);
+            for (chapter, number) in story.chapters().into_iter().zip(1..) {
+                visit(&source.session, number, chapter);
+            }
         }
     }
 }
@@ -908,15 +911,27 @@ struct Lane {
     newest: (Secs, String),
 }
 
-struct Written {
-    source: String,
+pub(crate) struct Written {
+    pub(crate) source: String,
     /// The first digest revision and start time identify and order chapters.
     first: u64,
     opened: Secs,
-    title: String,
-    summary: String,
+    pub(crate) title: String,
+    pub(crate) summary: String,
     /// When its last turn started.
-    at: Secs,
+    pub(crate) at: Secs,
+}
+
+impl Written {
+    pub(crate) fn numbered(&self, session: &str, number: u32) -> Chapter {
+        Chapter {
+            session: session.to_owned(),
+            number,
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            at: self.at,
+        }
+    }
 }
 
 /// Vapor writes a note where a summary would be when a turn failed or was too long.
@@ -994,23 +1009,10 @@ impl Story {
     }
 
     fn numbered<'a>(&'a self, session: &'a str) -> impl Iterator<Item = Chapter> + 'a {
-        self.citations(session).map(|(_, chapter)| chapter)
-    }
-
-    fn citations<'a>(&'a self, session: &'a str) -> impl Iterator<Item = (&'a str, Chapter)> {
-        let numbered = self.chapters().into_iter().zip(1..);
-        numbered.map(move |(chapter, number)| {
-            (
-                chapter.source.as_str(),
-                Chapter {
-                    session: session.to_owned(),
-                    number,
-                    title: chapter.title.clone(),
-                    summary: chapter.summary.clone(),
-                    at: chapter.at,
-                },
-            )
-        })
+        self.chapters()
+            .into_iter()
+            .zip(1..)
+            .map(move |(chapter, number)| chapter.numbered(session, number))
     }
 
     #[cfg(test)]

@@ -796,6 +796,43 @@ fn a_search_reads_titles_and_every_chapter() {
     assert!(!part.open());
 }
 
+// [sessions.search] [sessions.open] Feed changes can race a key. A later
+// Enter must address the visible session, even if the text stayed identical.
+#[test]
+fn typing_follows_chapter_edits_hiding_and_replacement() {
+    for width in [40, 60, 80] {
+        let mut home = busy();
+        home.sessions.truncate(2);
+        let mut chapter = home.chapters[0].clone();
+        chapter.session = home.sessions[0].id.clone();
+        chapter.summary = "zebra".into();
+        home.chapters = vec![chapter];
+        let mut part = opened(&home);
+        let cx = cx(width);
+        say(&mut part, &home, "zebr");
+        assert_eq!(part.at, Item::Session("s0".into()));
+        home.chapters[0].summary = "horse".into();
+        home.sessions[1].title = "zebra".into();
+        part.changed(&home, &cx);
+        part.key(Key::plain(Code::Char('a')), &home, &cx);
+        assert_eq!(part.at, Item::Session("s1".into()));
+        home.sessions[1].mission = Some("mission".into());
+        part.changed(&home, &cx);
+        assert!(part.found.is_empty());
+        assert!(!draw(&part, &home, width).contains(">●"));
+        let mut next = home.sessions.pop().unwrap();
+        next.id = "replacement".into();
+        next.mission = None;
+        home.sessions.push(next);
+        part.changed(&home, &cx);
+        assert_eq!(part.at, Item::Session("replacement".into()));
+        assert_eq!(
+            part.key(Key::plain(Code::Enter), &home, &cx),
+            Did::And(Then::Detail("replacement".into()))
+        );
+    }
+}
+
 // [sessions.search]
 #[test]
 fn the_best_match_comes_first_whether_it_is_open_or_closed() {
