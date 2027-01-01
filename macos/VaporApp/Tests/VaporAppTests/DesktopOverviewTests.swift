@@ -7,6 +7,38 @@ import XCTest
 
 @MainActor
 final class DesktopOverviewTests: XCTestCase {
+    // [screen.widths] Measure the small labels over their real system backgrounds.
+    func testSupportingTextStaysLegibleAcrossAppearances() throws {
+        _ = NSApplication.shared
+        func luminance(_ color: NSColor, over ground: NSColor) -> CGFloat {
+            let alpha = color.alphaComponent
+            func linear(_ ink: CGFloat, _ paper: CGFloat) -> CGFloat {
+                let x = alpha * ink + (1 - alpha) * paper
+                return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(color.redComponent, ground.redComponent)
+                + 0.7152 * linear(color.greenComponent, ground.greenComponent)
+                + 0.0722 * linear(color.blueComponent, ground.blueComponent)
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                     .accessibilityHighContrastDarkAqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            appearance.performAsCurrentDrawingAppearance {
+                for surface in [NSColor.textBackgroundColor, .windowBackgroundColor] {
+                    guard let text = NSColor.vaporDetail.usingColorSpace(.sRGB),
+                          let background = surface.usingColorSpace(.sRGB) else {
+                        XCTFail("Cannot read the colors for \(name.rawValue)")
+                        return
+                    }
+                    let ink = luminance(text, over: background)
+                    let base = luminance(background, over: background)
+                    let ratio = (max(ink, base) + 0.05) / (min(ink, base) + 0.05)
+                    XCTAssertGreaterThanOrEqual(ratio, 4.5, name.rawValue)
+                }
+            }
+        }
+    }
+
     // [screen.widths]
     func testWindowFitsTheRemainingDisplayWithoutLosingItsMinimumSize() {
         let main = NSRect(x: 0, y: 42, width: 1280, height: 704)
@@ -119,6 +151,60 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertTrue(picker.isHidden)
         XCTAssertEqual(picks, [chosen])
         XCTAssertFalse(window.isVisible)
+    }
+
+    // [screen.select] [screen.widths]
+    func testPickerShowsDistinctPathsWithoutHoveringAsTheWindowResizes() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 660), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        let host = NSView(frame: window.frame)
+        window.contentView = host
+        let picker = DesktopPalette(frame: host.bounds)
+        host.addSubview(picker)
+        let path = "/projects/" + String(repeating: "folder", count: 10)
+        let suffix = "/" + String(repeating: "更新", count: 18) + "/repository"
+        let options = ["first", "second"].map { key in
+            DesktopPalette.Choice(title: path + "/" + key + suffix, group: "Folder",
+                                  selected: false, target: .session(key))
+        }
+        let short = DesktopPalette.Choice(title: "Fix the upload test", group: "Session · Antigravity · /src/vapor",
+                                          selected: false, target: .session("work"))
+        let source = DesktopPalette.Source(epoch: "first", frame: 10, question: nil)
+        picker.show("Go to", choices: [short] + options, from: source, size: 14)
+        let table = picker.table
+        var heights = [CGFloat]()
+        for width in [CGFloat(800), 360, 800] {
+            picker.setFrameSize(NSSize(width: width, height: 650))
+            picker.layoutSubtreeIfNeeded()
+            table.layoutSubtreeIfNeeded()
+            for index in 0...2 {
+                let cell = try XCTUnwrap(table.view(atColumn: 0, row: index, makeIfNecessary: true) as? NSTableCellView)
+                cell.layoutSubtreeIfNeeded()
+                let title = try XCTUnwrap(cell.textField)
+                let group = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== title })
+                XCTAssertEqual(title.stringValue, picker.visible[index].title)
+                XCTAssertFalse(title.frame.intersects(group.frame))
+                for field in [title, group] {
+                    XCTAssertTrue(cell.bounds.contains(field.frame))
+                    XCTAssertTrue(field.cell?.wraps == true)
+                    let area = NSRect(x: 0, y: 0, width: field.frame.width, height: 10000)
+                    XCTAssertGreaterThanOrEqual(field.frame.height, try XCTUnwrap(field.cell).cellSize(forBounds: area).height)
+                }
+                if index == 0, width == 800 {
+                    XCTAssertEqual(cell.bounds.height, table.rowHeight)
+                    XCTAssertGreaterThanOrEqual(group.frame.width, group.intrinsicContentSize.width)
+                }
+                if index == 1 { heights.append(cell.bounds.height) }
+            }
+        }
+        XCTAssertGreaterThan(heights[0], table.rowHeight)
+        XCTAssertGreaterThan(heights[1], heights[0])
+        XCTAssertEqual(heights[0], heights[2])
+        picker.search.stringValue = "second"
+        picker.filter()
+        XCTAssertEqual(picker.visible.map(\.target), [.session("second")])
+        XCTAssertGreaterThan(table.rect(ofRow: 0).height, table.rowHeight)
     }
 
     // [screen.guard] Upgrading Home and the window independently keeps v1 readable.

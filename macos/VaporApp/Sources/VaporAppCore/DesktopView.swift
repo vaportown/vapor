@@ -50,6 +50,12 @@ final class DesktopActionButton: DesktopButton {
 
     var stillCurrent: Bool { pressed == nil || pressed == current?() }
 
+    override func accessibilityPerformPress() -> Bool {
+        var sent = false
+        trackPress { sent = super.accessibilityPerformPress() }
+        return sent
+    }
+
     override func mouseDown(with event: NSEvent) {
         trackPress { super.mouseDown(with: event) }
     }
@@ -92,7 +98,7 @@ final class DesktopEditor: NSTextView {
         let line = NSRect(x: x, y: textContainerOrigin.y, width: max(0, bounds.width - 2*x),
                           height: ceil(font.ascender - font.descender + font.leading + 2))
         (hint as NSString).draw(in: line, withAttributes: [
-            .font: font, .foregroundColor: NSColor.placeholderTextColor
+            .font: font, .foregroundColor: NSColor.vaporDetail
         ])
     }
 
@@ -243,7 +249,7 @@ private final class SessionCell: NSTableCellView {
     private func applyColors() {
         let selected = backgroundStyle == .emphasized
         title.textColor = selected ? .alternateSelectedControlTextColor : .labelColor
-        detail.textColor = selected ? .alternateSelectedControlTextColor : .secondaryLabelColor
+        detail.textColor = selected ? .alternateSelectedControlTextColor : .vaporDetail
         badge.contentTintColor = selected ? .alternateSelectedControlTextColor : tint
     }
 
@@ -293,6 +299,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let compose = DesktopScrollView(frame: .zero)
     private let info = NSTextField(labelWithString: "")
     private let status = NSTextField(labelWithString: "")
+    let toolbar = DesktopSections()
     private let smaller = DesktopButton(title: "A−", target: nil, action: nil)
     private let larger = DesktopButton(title: "A+", target: nil, action: nil)
     private let density = DesktopButton(title: "Compact", target: nil, action: nil)
@@ -407,6 +414,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         isHidden = true
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
         setAccessibilityLabel("Vapor overview")
 
         if let icon = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil) {
@@ -505,7 +514,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
         unread.isHidden = true
         action.current = { [weak self] in
-            guard let self, active, action.isEnabled, let window, let packet = model.packet else { return nil }
+            guard let self, active, palette.isHidden, action.isEnabled, let window, let packet = model.packet else { return nil }
             let rect = window.convertToScreen(action.convert(action.bounds, to: nil))
             return .init(epoch: packet.epoch, frame: packet.frame, key: packet.overview?.review?.key,
                          label: action.title, bounds: rect, area: reviewing == nil ? nil : reviewArea)
@@ -522,9 +531,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         section.target = self
         section.action = #selector(chooseRoute)
         section.setAccessibilityLabel("Go to")
-        emptyList.textColor = .secondaryLabelColor
+        emptyList.textColor = .vaporDetail
         emptyList.alignment = .center
-        status.textColor = .secondaryLabelColor
+        status.textColor = .vaporDetail
+        toolbar.setAccessibilityElement(true)
+        toolbar.setAccessibilityRole(.group)
+        toolbar.setAccessibilityLabel("Pages")
+        toolbar.navigate = { [weak self] page in self?.changePage(page) }
         for label in [info, status] {
             label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingMiddle
@@ -536,7 +549,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.alignment = .top
         balances.setAccessibilityLabel("Weekly usage remaining")
         for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, findBar, transcript, compose, search, filterButton, section, destination,
-                            smaller, larger, density,
+                            toolbar, smaller, larger, density,
                             open, back, action, info, status, cancel, answers, respond, itemPicker, steer, unread] { addSubview(item) }
         palette.picked = { [weak self] source, choice in self?.pick(source, choice) }
         palette.changed = { [weak self] in
@@ -731,6 +744,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         switch choice.target {
         case let .section(page):
             if model.browse(frame: source.frame, page: page) { showReader() }
+        case let .session(id):
+            if model.readSession(epoch: source.epoch, frame: source.frame, id: id) { showReader() }
         case let .request(index):
             if model.selectRequest(epoch: source.epoch, frame: source.frame, index: index) { showReader() }
         case let .worker(index):
@@ -825,7 +840,14 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             return Choice(title: returning ? "Back to Missions" : entry.label, group: "",
                           selected: !returning && controls.page == entry.page, target: .section(entry.page))
         }
-        offer("Go to", pages + requestChoices(packet) + workerChoices(packet), packet)
+        var choices = pages + requestChoices(packet) + workerChoices(packet)
+        if model.canChooseSession, let view = packet.overview, view.connected {
+            choices += view.rows.map { row in
+                Choice(title: row.title, group: "Session · \(row.client) · \(row.folder)",
+                       selected: false, target: .session(row.id))
+            }
+        }
+        offer("Go to", choices, packet)
     }
 
     private func showReader() {
@@ -921,6 +943,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     @objc func changeDensity(_ sender: Any?) { toggleDensity() }
     @objc func showTerminal(_ sender: Any?) { terminal() }
 
+    private func changePage(_ page: Int) {
+        guard !hasComposition, palette.isHidden, model.canChooseSession, let packet = model.packet,
+              model.browse(frame: packet.frame, page: page) else { return }
+        showReader()
+    }
+
     @objc func showSummary(_ sender: Any?) {
         guard !hasComposition, let packet = model.packet else { return }
         if packet.overview?.controls != nil {
@@ -929,6 +957,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             model.request(["op": "read", "frame": packet.frame, "session": NSNull()])
         }
         showReader()
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        if !palette.isHidden { return [palette] }
+        return super.accessibilityChildren()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -1090,6 +1123,16 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         smaller.frame = NSRect(x: w-270, y: 7, width: 39, height: 28)
         status.isHidden = !split && !reviewing && !replying
         status.frame = NSRect(x: origin+14, y: 11, width: max(0, w-origin-288), height: 23)
+        let first = split ? status.frame.minX + ceil(status.intrinsicContentSize.width) + 14 : back.frame.maxX + 12
+        let last = smaller.frame.minX - 12
+        let size = toolbar.intrinsicContentSize
+        toolbar.isHidden = toolbar.buttons.isEmpty || size.width <= 0 || size.width > last - first ||
+            reviewing || replying || (!split && back.isHidden)
+        if !toolbar.isHidden {
+            toolbar.frame = NSRect(x: floor(last - size.width), y: floor((top - size.height) / 2),
+                                   width: size.width, height: size.height)
+            if split { status.frame.size.width = max(0, toolbar.frame.minX - status.frame.minX - 8) }
+        }
         sidebar.frame = NSRect(x: 0, y: top, width: split ? side - 7 : w,
                                height: max(1, h-top-(split ? 0 : footer)))
         emptyList.isHidden = !showList || !rows.isEmpty || reviewing || replying
@@ -1198,6 +1241,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 status.stringValue = "Enlarge the window or use Terminal"
             }
             status.toolTip = status.stringValue
+            status.setAccessibilityLabel(status.stringValue)
         }
         let range = table.rows(in: table.visibleRect)
         var ids: [String] = []
@@ -1368,14 +1412,22 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             summary = "\(rows.count) of \(view.total) sessions"
         }
         if filter != 0 { summary += " · " + filterLabel }
-        if view.waiting == true { summary += " · Searching history…" }
-        status.stringValue = view.connected ? summary : "Offline · Saved view"
+        // A background search must not move the navigation controls out
+        // from under the pointer. Keep the count in the shorter label.
+        let searching = view.waiting == true
+        let progress = "\(rows.count) \(unit) in \(view.total) · Searching…"
+        status.stringValue = view.connected ? (searching ? progress : summary) : "Offline · Saved view"
         if view.connected {
             if view.review != nil { status.stringValue = "Review before sending" }
             else if replying { status.stringValue = draft.model }
         }
-        status.toolTip = status.stringValue
+        let fullStatus = searching && view.connected && !replying && view.review == nil
+            ? summary + " · Searching history…" : status.stringValue
+        status.toolTip = fullStatus
+        status.setAccessibilityLabel(fullStatus)
         status.font = .systemFont(ofSize: min(style[3], 16), weight: .medium)
+        toolbar.update(packet)
+        toolbar.isEnabled = model.canChooseSession && view.connected
         info.font = .systemFont(ofSize: min(style[3], 16))
         let route = [draft.model, draft.folder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         info.stringValue = view.connected ? route : "Offline · \(route)"
@@ -1383,7 +1435,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if packet.error != nil { info.stringValue = "The view changed. Try again." }
         if model.refused { info.stringValue = "Unsaved. Copy the draft before restoring." }
         info.toolTip = info.stringValue
-        info.textColor = model.refused || packet.error != nil ? .systemRed : .secondaryLabelColor
+        info.textColor = model.refused || packet.error != nil ? .systemRed : .vaporDetail
         if let panel = view.review {
             action.title = panel.confirm
             info.stringValue = replying ? "Review your message" : (panel.options.isEmpty ? "Review your prompt" : "Review your answer")
@@ -1454,7 +1506,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for value in values {
             let title = NSTextField(labelWithString: value.client)
             title.font = .systemFont(ofSize: style[3], weight: .medium)
-            title.textColor = .secondaryLabelColor
+            title.textColor = .vaporDetail
             let amount = NSTextField(labelWithString: value.label)
             amount.font = .systemFont(ofSize: style[2], weight: .semibold)
             let column = NSStackView(views: [title, amount])
@@ -1489,7 +1541,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             blocks.append(NSRange(location: body.length, length: text.utf16.count))
             body.append(NSAttributedString(string: text + "\n", attributes: [
                 .font: font, .paragraphStyle: paragraph,
-                .foregroundColor: secondary ? NSColor.secondaryLabelColor : NSColor.labelColor
+                .foregroundColor: secondary ? NSColor.vaporDetail : NSColor.labelColor
             ]))
         }
         let heading = NSFont.systemFont(ofSize: style[0], weight: .semibold)

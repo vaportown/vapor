@@ -536,6 +536,8 @@ impl Screen {
                 state.review.is_some(),
                 draft.text.trim().is_empty(),
             ],
+            state.style[6] > 0,
+            draft.reply.is_some(),
         )?;
         let conversation = self.desktop_conversation(
             selected.as_deref().filter(|_| controls.session()),
@@ -2111,6 +2113,12 @@ mod tests {
             assert!(screen.look.wanted.selected().is_none());
             let view = state.view.as_ref().unwrap();
             assert_eq!(view.controls.page, page);
+            let direct: Vec<_> = view.controls.toolbar.iter().map(|it| it.page).collect();
+            if matches!(page, 1 | 2) {
+                assert_eq!(direct, [0, 1, 2]);
+            } else {
+                assert_eq!(direct, [0, 3, 4, 5]);
+            }
             assert_eq!(view.selected.as_ref(), Some(&id));
             assert_eq!(view.draft.text, "Return here");
             assert_eq!(state.revision, revision);

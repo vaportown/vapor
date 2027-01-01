@@ -106,3 +106,14 @@ pub fn panes(flags: u8) -> u32 {
     if flags > 63 { return 0 }
     0x01000000u32 | panels(flags, 0) | (panels(flags, 1) << 8) | (panels(flags, 2) << 16)
 }
+
+/// Direct links are a subset of Go to. A wide window shows Overview,
+/// Needs you, Missions and Usage. A session keeps its two reading modes
+/// together. No links while replying, offline, or reviewing a decision.
+@budget(max_heap_allocs: 0)
+@export("vapor_toolbar_v1")
+pub fn toolbar(page: u8, menu: u8, mode: u8) -> u8 {
+    if mode != 1 || page > 7 { return 0 }
+    let pages = if page == 1 || page == 2 { 7u8 } else { 57u8 }
+    menu & pages
+}
