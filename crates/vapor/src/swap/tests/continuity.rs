@@ -799,6 +799,64 @@ fn the_recap_of_a_new_login_after_a_wrapper_update_can_be_dismissed() {
     assert!(!pty.owns_recap(false, adopted, router.typing()));
 }
 
+// [limit.safe] The last private frame can still be visible when control
+// returns from committing the switch. A redraw can arrive on the next tick.
+#[test]
+fn a_private_echo_cannot_send_a_handoff_on_the_first_foreground_tick() {
+    use keeper::{Keeper, Kind, Update};
+    use vapor_vt::samples::CODEX_IDLE;
+    let line = "Continue the previous request";
+    let draft = CODEX_IDLE.replace("Ask Codex to do anything", line);
+    for case in ["steady", "partial", "changed", "typing"] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        pty.draw(draft.as_bytes());
+        let start = Instant::now();
+        let mut keep = Keeper::handoff(line, None, 0, start);
+        keep.wrote(Some(pty.last_change), false, start);
+        // The switch can take longer than every normal Enter delay.
+        let visible = start + Duration::from_secs(5);
+        keep.revealed(0, visible, &config.pace);
+        pty.keeper = Some(Box::new(keep));
+        let mut tick = |pty: &mut LivePty, now| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                now,
+            )
+            .unwrap()
+        };
+        assert!(tick(&mut pty, visible) == Update::Waiting, "{case}");
+        assert!(tick(&mut pty, visible + POLL_INTERVAL) == Update::Waiting);
+        assert!(written.text().is_empty(), "{case}");
+        match case {
+            "partial" => pty.draw(
+                draft
+                    .replace("← for agents · ? for shortcuts", "partial status")
+                    .as_bytes(),
+            ),
+            "changed" => pty.draw(draft.replace(line, "Someone else's draft").as_bytes()),
+            "typing" => router.forward(b"x"),
+            _ => {}
+        }
+        let update = tick(&mut pty, visible + config.pace.enter_delay);
+        assert_eq!(update == Update::Enter(Kind::Handoff), case == "steady");
+        let expected = match case {
+            "steady" => "\r",
+            "typing" => "x",
+            _ => "",
+        };
+        assert_eq!(written.text(), expected, "{case}");
+        assert_eq!(pty.enters_written.get(), u64::from(case == "steady"));
+    }
+}
+
 // [limit.safe] A visible draft can have an unreadable footer. A lost
 // resize can also leave the reader waiting for a frame that never comes.
 #[test]
