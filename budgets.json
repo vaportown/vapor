@@ -57,6 +57,6 @@
     "x86_64-unknown-linux-gnu": {"imageMiB": 24.40625, "executablesMiB": 24.671875},
     "aarch64-apple-darwin": {"imageMiB": 19.203125, "executablesMiB": 19.46875},
     "x86_64-unknown-linux-musl": {"imageMiB": 25.703125, "executablesMiB": 26.0625},
-    "aarch64-unknown-linux-musl": {"imageMiB": 20.859375, "executablesMiB": 21.171875}
+    "aarch64-unknown-linux-musl": {"imageMiB": 20.914024353027344, "executablesMiB": 21.23058319091797}
   }
 }
