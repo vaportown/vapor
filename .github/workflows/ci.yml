@@ -69,8 +69,7 @@ jobs:
           "$stage/cargo-deny" --log-level warn --all-features check advisories licenses bans sources
       - run: cargo fmt --all -- --check
         if: ${{ !cancelled() }}
-      - &clippy
-        if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
       - &pack
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -84,6 +83,53 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+      # Compile the three programs while the other Linux runner builds
+      # the workspace tests. Keep these outputs out of the saved lint build.
+      - &field_node
+        if: ${{ !cancelled() }}
+        name: Use the Node test reporter from the Field example
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Build the programs for the Linux checks
+        id: programs
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin vapor --bin vapord --bin vapor-field
+      - name: Replay a failure, a repair, and a stale mission after a restart
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          python3 -IB scripts/test-work-upgrade.py target/debug
+          python3 -IB scripts/test-run-work-upgrade.py target/debug
+          python3 -B scripts/field-lab/test_lab.py
+          python3 -B scripts/field-lab/check_replay.py
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$(mktemp -d)" target/debug/vapor-field --as ci replay mission.worker.wait -- \
+            cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
+      - name: Find a session and keep the draft through a Linux window resize
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends python3-gi gir1.2-vte-3.91 xvfb xauth dbus-x11 fonts-dejavu-core
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+          terminal=$(python3 -I scripts/desktop-fixture.py)
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py "$terminal"
+      - name: Test the app protocol with disposable logins
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: python3 scripts/test-agent.py
+      - name: Build and exercise the Qt panel offscreen
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qt6-base-dev qt6-qpa-plugins
+          cmake -S sdk/qt -B "$RUNNER_TEMP/panel"
+          cmake --build "$RUNNER_TEMP/panel" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/panel" --output-on-failure
+      - name: Check idle inhibition and cleanup after process exit
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked -p vapor-os --example qualify_keep_awake
+          python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
 
   test:
     runs-on: ubuntu-latest
@@ -120,48 +166,9 @@ jobs:
           else:
               raise SystemExit("All three runs exceeded the workspace test budget.")
           PY
-      - name: Use the Node test reporter from the Field example
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "24"
-      - name: Replay a failure, a repair, and a stale mission after a restart
-        run: |
-          cargo build --locked --bin vapor --bin vapord --bin vapor-field
-          python3 -IB scripts/test-work-upgrade.py target/debug
-          python3 -IB scripts/test-run-work-upgrade.py target/debug
-          python3 -B scripts/field-lab/test_lab.py
-          python3 -B scripts/field-lab/check_replay.py
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          HOME="$(mktemp -d)" target/debug/vapor-field --as ci replay mission.worker.wait -- \
-            cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
-      - name: Find a session and keep the draft through a Linux window resize
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends python3-gi gir1.2-vte-3.91 xvfb xauth dbus-x11 fonts-dejavu-core
-          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
-          terminal=$(python3 -I scripts/desktop-fixture.py)
-          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py
-          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py "$terminal"
-      - &long
-        if: ${{ !cancelled() }}
+      - *field_node
+      - if: ${{ !cancelled() }}
         run: bash scripts/long-tests.sh
-      - name: Test the app protocol with disposable logins
-        if: ${{ !cancelled() }}
-        run: python3 scripts/test-agent.py
-      - name: Build and exercise the Qt panel offscreen
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends qt6-base-dev qt6-qpa-plugins
-          cmake -S sdk/qt -B "$RUNNER_TEMP/panel"
-          cmake --build "$RUNNER_TEMP/panel" --parallel 2
-          ctest --test-dir "$RUNNER_TEMP/panel" --output-on-failure
-      - name: Check idle inhibition and cleanup after process exit
-        if: ${{ !cancelled() }}
-        run: |
-          cargo build --locked -p vapor-os --example qualify_keep_awake
-          python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
       - *pack
       - *save
 

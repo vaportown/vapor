@@ -196,11 +196,11 @@ def exercise(binaries, home):
     class Local(http.client.HTTPConnection):
         def connect(self):
             self.sock = socket.socket(socket.AF_UNIX)
-            self.sock.settimeout(5)
+            self.sock.settimeout(self.timeout)
             self.sock.connect(str(endpoint))
 
-    def request(path, body=None, *, method=None):
-        with contextlib.closing(Local("localhost")) as connection:
+    def request(path, body=None, *, method=None, timeout=5):
+        with contextlib.closing(Local("localhost", timeout=timeout)) as connection:
             # Only this disposable daemon and its synthetic logins exist in home.
             headers = {"Content-Type": "application/json"}
             token = home / ".local/share/vapor/local-token"
@@ -216,8 +216,20 @@ def exercise(binaries, home):
     with subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as daemon:
         try:
-            wait_for(lambda: endpoint.exists() and (home / ".local/share/vapor/local-token").exists(),
-                     "disposable daemon did not start")
+            def ready():
+                # The daemon binds its socket before it starts serving requests.
+                assert daemon.poll() is None, "disposable daemon exited during startup"
+                if not endpoint.exists() or not (home / ".local/share/vapor/local-token").exists():
+                    return False
+                try:
+                    status, reply = request("/v1/health", timeout=1)
+                except (ConnectionError, TimeoutError, FileNotFoundError):
+                    return False
+                assert status == 200 and isinstance(reply, dict) and reply.get("status") == "ok", (
+                    "unexpected daemon health response")
+                return True
+
+            wait_for(ready, "disposable daemon did not start")
             replay(binaries / "vapor", home, env, account, request)
         finally:
             daemon.terminate()
