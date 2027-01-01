@@ -4,7 +4,7 @@
 //! [sessions.open] [missions.list] Both hosts receive the same paragraphs.
 //! Only Home knows which destination a link in this frame can open.
 
-use super::{Screen, Which, pages, reading};
+use super::{Screen, Transcript, Which, pages, reading};
 use crate::{missions, queue, tiles, view::cut};
 use serde::Serialize;
 use vapor_core::presentation::{Paragraph, Reader};
@@ -157,7 +157,14 @@ impl Screen {
                 doc.line(2, tiles::doing(s, home, &self.cx(Which::Sessions)), 10);
             }
         }
-        let mut passages = reading(home, &s.id, !activity && worker.is_none());
+        let page = if activity {
+            Transcript::Activity
+        } else if worker.is_some() {
+            Transcript::Worker
+        } else {
+            Transcript::Latest
+        };
+        let mut passages = reading(home, s, page);
         if activity
             && let Some(text) =
                 crate::fuel::session(&home.fuel, &s.id).and_then(crate::fuel::summary)

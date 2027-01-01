@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::{Family, Moment, Now, Recent, Secs, Session};
+use vapor_proto::home::{Family, Moment, Now, Recent, RecentTurn, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 use vapor_store::locks::Mutex;
@@ -428,7 +428,7 @@ impl Eyes {
                 seq: self.next_seq(),
                 moments: Vec::new(),
                 more: false,
-                superseded: false,
+                turn: None,
             })
             .collect()
     }
@@ -490,6 +490,7 @@ impl PaneAnswer {
         let Some(last) = self.read(state, &session.id, expanded) else {
             return false;
         };
+        session.summary_at = None;
         session.summary = if expanded {
             last.text
         } else {
@@ -854,7 +855,7 @@ impl Seen {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
-                superseded: false,
+                turn: None,
                 moments,
             });
         }
@@ -868,7 +869,7 @@ impl Seen {
                 seq: 0,
                 moments: vec![],
                 more: false,
-                superseded: false,
+                turn: None,
             });
         }
         let record = self.record.as_mut()?;
@@ -886,23 +887,33 @@ impl Seen {
             }
             _ => return None,
         };
+        let turn = self.record.as_ref().map(Record::recent_turn);
         if let Some((_, digest)) = self.finished {
             self.detail?;
             // Never substitute a summary or a newer turn for this result.
-            let last = moments.into_iter().rev().find(|m| matches_final(m, digest));
+            let last = moments
+                .into_iter()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| matches_final(m, digest));
+            let pinned = last.as_ref().map(|(i, _)| RecentTurn {
+                start: 0,
+                asked_at: turn.filter(|t| t.start <= *i).and_then(|t| t.asked_at),
+                answered: true,
+            });
             return Some(Recent {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
-                superseded: false,
-                moments: last.into_iter().collect(),
+                turn: pinned,
+                moments: last.into_iter().map(|(_, m)| m).collect(),
             });
         }
         Some(Recent {
             session: session.to_owned(),
             seq: 0,
             more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
-            superseded: self.record.as_ref().is_some_and(Record::reply_superseded),
+            turn,
             moments,
         })
     }

@@ -471,6 +471,7 @@ fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below
             state: SessionState::Working,
             turn_end: None,
             cut_off: false,
+            summary_at: None,
             uses_current_settings: false,
             archive_revision: None,
             place: Place::Elsewhere,

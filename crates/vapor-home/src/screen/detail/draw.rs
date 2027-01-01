@@ -132,8 +132,9 @@ impl Cache {
                     }
                 )
         });
+        let summary = tiles::report(session, recent);
         if self.stamp == Some(stamp)
-            && self.summary == session.summary
+            && self.summary == summary
             && self.compact == compact
             && self.fuel.as_ref() == fuel
             && self.work_status == home.work_status
@@ -142,7 +143,7 @@ impl Cache {
         {
             return;
         }
-        self.summary.clone_from(&session.summary);
+        summary.clone_into(&mut self.summary);
         self.compact = compact;
         self.fuel = fuel.cloned();
         self.outcomes.clear();

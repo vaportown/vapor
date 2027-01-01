@@ -41,6 +41,15 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     if !main_record(row) {
         return;
     }
+    let blocks = || row["message"]["content"].as_array().into_iter().flatten();
+    let is_result = |block: &Value| block["type"] == "tool_result";
+    // Start before parsing so the request itself belongs to this turn.
+    if row["type"] == "user" && !blocks().any(is_result) {
+        shelf.clear_reply();
+        shelf.calls.stop();
+    } else if row["type"] == "attachment" && row["attachment"]["type"] == "queued_command" {
+        shelf.clear_reply();
+    }
     let parse = if shelf.reading == super::Reading::Receipt {
         parse_claude_turn
     } else {
@@ -57,23 +66,10 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             asked(shelf, &turn.text);
         }
     }
-    let blocks = || row["message"]["content"].as_array().into_iter().flatten();
-    let is_result = |block: &Value| block["type"] == "tool_result";
-    match row["type"].as_str() {
-        Some("assistant") => {
-            let id = row["message"]["id"].as_str();
-            shelf.calls.message(id.unwrap_or_default());
-            shelf.answered = shelf.claude_reply.observe(row, said);
-        }
-        // A request or an interruption. What is typed while a call runs has another type.
-        Some("user") if !blocks().any(is_result) => {
-            shelf.clear_reply();
-            shelf.calls.stop();
-        }
-        Some("attachment") if row["attachment"]["type"] == "queued_command" => {
-            shelf.clear_reply();
-        }
-        _ => {}
+    if row["type"] == "assistant" {
+        let id = row["message"]["id"].as_str();
+        shelf.calls.message(id.unwrap_or_default());
+        shelf.answered = shelf.claude_reply.observe(row, said);
     }
     for block in blocks() {
         match block["type"].as_str() {

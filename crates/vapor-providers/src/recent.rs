@@ -30,7 +30,9 @@ use tasks::Tasks;
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
 use vapor_core::secrets::redact_secrets;
 use vapor_os::private_file::open_regular;
-use vapor_proto::home::{LineKind, Live, MOMENTS, Moment, MomentKind, MomentLine, Secs};
+use vapor_proto::home::{
+    LineKind, Live, MOMENTS, Moment, MomentKind, MomentLine, RecentTurn, Secs,
+};
 use vapor_proto::{AccountRecord, ProviderKind};
 use workflows::{Runs, Told};
 
@@ -159,7 +161,7 @@ impl Record {
     /// Reports a change to the visible moments or the last reply's status.
     /// A `deep` look also goes back to older moments.
     pub fn read(&mut self, deep: bool) -> io::Result<bool> {
-        let superseded = self.reply_superseded();
+        let turn = self.recent_turn();
         let read = self.tail.read(&mut self.shelf, self.take, deep);
         self.shelf.trim();
         // A task can finish before its launch row, or wake up again without
@@ -173,9 +175,7 @@ impl Record {
                 self.shelf.changed = true;
             }
         }
-        read.map(|()| {
-            std::mem::take(&mut self.shelf.changed) || superseded != self.reply_superseded()
-        })
+        read.map(|()| std::mem::take(&mut self.shelf.changed) || turn != self.recent_turn())
     }
 
     /// What the person asked first. A copy begins with what they asked in another conversation,
@@ -266,19 +266,25 @@ impl Record {
         self.tail.more()
     }
 
-    /// [sessions.live] The last visible words can predate a filtered request.
-    /// Only describe a reply here. Tool activity has its own state.
-    pub fn reply_superseded(&self) -> bool {
-        self.shelf.entries.back().is_some_and(|entry| {
-            entry.moment.kind == MomentKind::Said
-                && (entry.moment.open || !self.shelf.answered || !self.tail.complete())
-        })
+    /// [sessions.live] The boundary survives later calls and hidden prompts.
+    pub fn recent_turn(&self) -> RecentTurn {
+        let shelf = &self.shelf;
+        RecentTurn {
+            start: shelf.first,
+            asked_at: shelf.asked_at,
+            answered: shelf.answered
+                && self.tail.complete()
+                && shelf.entries.len() > shelf.first
+                && shelf.entries.back().is_some_and(|entry| {
+                    entry.moment.kind == MomentKind::Said && !entry.moment.open
+                }),
+        }
     }
 
     /// [sessions.live] The complete answer to the current request, if available.
     pub fn last_reply(&self) -> Option<Moment> {
         let entry = self.shelf.entries.back()?;
-        if entry.moment.kind != MomentKind::Said || self.reply_superseded() {
+        if !self.recent_turn().answered {
             return None;
         }
         let mut reply = entry.moment.clone();
@@ -328,6 +334,9 @@ struct Shelf {
     /// The last answers by ID, time, and output. Keep no words for metering.
     output: VecDeque<(u64, Secs, u64)>,
     entries: VecDeque<Entry>,
+    /// Count of retained entries before the current request.
+    first: usize,
+    asked_at: Option<Secs>,
     /// Whether the newest turn has an answer, including turns whose
     /// opening words stay out of the list.
     answered: bool,
@@ -389,6 +398,8 @@ fn read_in_full(kind: MomentKind) -> bool {
 
 impl Shelf {
     fn clear_reply(&mut self) {
+        self.first = self.entries.len();
+        self.asked_at = None;
         self.answered = false;
         self.claude_reply = claude::Reply::default();
     }
@@ -467,6 +478,8 @@ impl Shelf {
     fn words(&mut self, kind: MomentKind, text: &str) {
         self.answered = kind == MomentKind::Said && !text.trim().is_empty();
         let text = if kind == MomentKind::Asked {
+            self.first = self.entries.len();
+            self.asked_at = (self.now != 0).then_some(self.now);
             self.output.clear();
             if is_vapor_automated_prompt(text) || is_question_reply(text) {
                 return;
@@ -499,6 +512,9 @@ impl Shelf {
             .rposition(|entry| entry.moment.kind == MomentKind::Agent && entry.call == id)
         {
             self.entries.remove(at);
+            if at < self.first {
+                self.first -= 1;
+            }
         }
         let name = clean(label, 96);
         let entry = self.add(id, MomentKind::Agent, &name);
@@ -561,6 +577,7 @@ impl Shelf {
             .take(8)
             .for_each(|entry| save(entry, false));
         newest().take(MOMENTS).for_each(|entry| save(entry, false));
+        self.first = kept.iter().take(self.first).filter(|&&keep| keep).count();
         let mut kept = kept.into_iter();
         self.entries.retain(|_| kept.next().unwrap_or_default());
     }

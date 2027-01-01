@@ -254,7 +254,7 @@ fn markdown_in_history_activity_and_the_summary_leaves_prompts_and_commands_alon
             session: "s0".into(),
             seq: 214,
             more: false,
-            superseded: false,
+            turn: None,
             moments: notes,
         });
         for (page, words) in [
@@ -662,7 +662,7 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
         session: "s0".into(),
         seq: 999,
         more: false,
-        superseded: false,
+        turn: None,
         moments: vec![
             moment(MomentKind::Asked, "Which command?".into()),
             moment(
@@ -1311,7 +1311,7 @@ fn session_column_shows_the_first_answer_on_arrival() {
                 session: "s0".into(),
                 seq: 23,
                 more: false,
-                superseded: false,
+                turn: None,
                 moments: vec![
                     serde_json::from_value(serde_json::json!({
                         "kind":MomentKind::Said,"text":"The fixture passed","at":sample::NOW
@@ -1349,7 +1349,7 @@ fn session_column_a_quick_return_retains_the_end_until_the_preview_request() {
         session: "s0".into(),
         seq: 27,
         more: false,
-        superseded: false,
+        turn: None,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":words,"at":sample::NOW
@@ -1419,7 +1419,7 @@ pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
         session: "s0".into(),
         seq: 91,
         more: false,
-        superseded: false,
+        turn: None,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":answer, "at":sample::NOW
@@ -1694,7 +1694,7 @@ fn returning_to_a_missing_answer_offers_reopening_without_reusing_a_preview() {
         session: "s0".into(),
         seq: 92,
         more: false,
-        superseded: false,
+        turn: None,
         moments: Vec::new(),
     };
     screen.daemon(
@@ -1747,7 +1747,7 @@ fn a_result_arrives_above_the_same_answer_and_leaves_on_reset() {
             session: "s0".into(),
             seq: 999,
             more: false,
-            superseded: false,
+            turn: None,
             moments: vec![
                 serde_json::from_value(serde_json::json!({
                     "kind": MomentKind::Said, "text": "Waiting for checks.", "at": sample::NOW
@@ -2089,7 +2089,7 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
         session: "s0".into(),
         seq: 999,
         more: false,
-        superseded: false,
+        turn: None,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":"Answer here","at":sample::NOW
@@ -2205,7 +2205,7 @@ fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
             session: "s0".into(),
             seq: 1,
             more: false,
-            superseded: false,
+            turn: None,
             moments: Vec::new(),
         };
         for (ask, kind, reply) in [
@@ -2320,7 +2320,7 @@ fn idle_sessions_borrow_missing_summaries_only_while_visible() {
     // A filtered next request changes no visible words. Move the old answer
     // to history without offering it as a summary of that next turn.
     let mut stale = serde_json::to_value(screen.home.recent("s0").unwrap()).unwrap();
-    stale["superseded"] = true.into();
+    stale["turn"] = serde_json::json!({"start":1,"asked_at":null,"answered":false});
     stale["seq"] = 2.into();
     screen.daemon(
         FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {

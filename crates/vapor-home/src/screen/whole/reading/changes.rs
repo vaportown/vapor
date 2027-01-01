@@ -34,7 +34,7 @@ pub(super) fn hears(screen: &mut Screen, id: &str, seq: u64, moments: Vec<Moment
         session: id.into(),
         seq,
         more: false,
-        superseded: false,
+        turn: None,
         moments,
     };
     let change = HomeChange {

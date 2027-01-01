@@ -608,9 +608,9 @@ How to decide:
 {limit}{schedule}{auto_stop}{checks}
 Your answer is one JSON object and nothing else:
 
-{{"status": "Two screen tests failed after the parser merged. A worker is reproducing both failures.", "next_check": "{example}", "done": false, "totals": {{"p0": 0, "p1": 0}}, "actions": []}}
+{{"status": "...", "next_check": "{example}", "done": false, "totals": {{"p0": 0, "p1": 0}}, "actions": []}}
 
-- `status` is one line for the person. The first sentence must stand alone on a small card. Lead with the verified change or remaining blocker in about eight words. Keep qualifications with the claim they limit. If nothing changed, say which evidence is missing. Add the next action if work remains. Vapor shows the next check separately. Skip the mission title and routine log details. Keep the question in `ask` and explain what it blocks here.
+- `status` is one line of plain text for the person. The first sentence must stand alone. Lead with the verified change or blocker in about eight words. Keep each qualification with its claim. If nothing changed, say what evidence is missing. Include a next action only if the records show it. Skip the title and routine log details. Vapor shows the next check separately. Keep the question in `ask` and explain what it blocks here.
 - `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You wake for results from workers you assign, failures, 20 minutes of worker silence, and messages from the person or another mission. So choose a late time while workers work.
 - `done` is true when the brief is met and you checked it. {done_line}
 - `totals` counts distinct P0 and P1 findings in the whole report, including assigned, deferred, and verified findings. Count from the evidence, including this turn, even if you need more turns to record them all. Use zero when there are none. Vapor checks both totals against the saved records before completion.

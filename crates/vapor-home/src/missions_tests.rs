@@ -52,6 +52,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         launch: None,
         cut_off: false,
         turn_end: None,
+        summary_at: None,
         uses_current_settings: false,
         archive_revision: None,
         ultra: false,
@@ -1315,7 +1316,7 @@ fn ran(lines: usize) -> Recent {
             removed: None,
         }],
         more: false,
-        superseded: false,
+        turn: None,
     }
 }
 

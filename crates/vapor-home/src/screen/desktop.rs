@@ -321,7 +321,7 @@ fn row(session: &Session, list: &DesktopList<'_>, home: &Home, cx: &crate::view:
         status,
         client: session.client.name(),
         folder: session.folder.clone(),
-        summary: session.summary.clone(),
+        summary: tiles::report(session, home.recent(&session.id)).to_owned(),
     }
 }
 
@@ -332,52 +332,68 @@ struct Passage {
     code: bool,
 }
 
-fn reading(home: &Home, id: &str, latest: bool) -> Vec<Passage> {
-    let Some(recent) = home.recent.iter().find(|r| r.session == id) else {
+enum Transcript {
+    Latest,
+    Activity,
+    Worker,
+}
+
+fn reading(home: &Home, session: &Session, page: Transcript) -> Vec<Passage> {
+    let Some(recent) = home.recent(&session.id) else {
         return vec![];
     };
-    let items = if latest && let Some(session) = home.session(id) {
-        let focus = tiles::Latest::new(session, home);
-        let current = if focus.previous {
-            focus.ask
-        } else {
-            focus.answer
+    let passage = |m: &vapor_proto::home::Moment| {
+        let (label, code) = match m.kind {
+            MomentKind::Asked => ("Request", false),
+            MomentKind::Said => ("Reply", false),
+            MomentKind::Update => ("Progress", false),
+            MomentKind::ReasoningSummary => ("Summary", false),
+            MomentKind::Agent => ("Agent", false),
+            MomentKind::Ran => ("Command", true),
+            MomentKind::Read => ("Read", true),
+            MomentKind::Edited => ("Edited", true),
+            MomentKind::Used => ("Tool", true),
         };
-        focus
-            .update
-            .or(current)
-            .map_or(&[][..], std::slice::from_ref)
-    } else {
-        recent.moments.as_slice()
+        let mut text = m.text.clone();
+        for line in &m.lines {
+            text.push('\n');
+            text.push_str(match line.kind {
+                LineKind::Added => "+ ",
+                LineKind::Removed => "- ",
+                LineKind::Failed => "Failed  ",
+                LineKind::Plain => "",
+            });
+            text.push_str(&line.text);
+        }
+        Passage { label, text, code }
     };
-    items
-        .iter()
-        .map(|m| {
-            let (label, code) = match m.kind {
-                MomentKind::Asked => ("Request", false),
-                MomentKind::Said => ("Reply", false),
-                MomentKind::Update => ("Progress", false),
-                MomentKind::ReasoningSummary => ("Summary", false),
-                MomentKind::Agent => ("Agent", false),
-                MomentKind::Ran => ("Command", true),
-                MomentKind::Read => ("Read", true),
-                MomentKind::Edited => ("Edited", true),
-                MomentKind::Used => ("Tool", true),
-            };
-            let mut text = m.text.clone();
-            for line in &m.lines {
-                text.push('\n');
-                text.push_str(match line.kind {
-                    LineKind::Added => "+ ",
-                    LineKind::Removed => "- ",
-                    LineKind::Failed => "Failed  ",
-                    LineKind::Plain => "",
-                });
-                text.push_str(&line.text);
-            }
-            Passage { label, text, code }
-        })
-        .collect()
+    if matches!(page, Transcript::Activity) {
+        return recent.moments.iter().map(passage).collect();
+    }
+    let focus = tiles::Latest::new(session, home);
+    let current = focus.update.or(if focus.previous {
+        focus.ask
+    } else {
+        focus.answer
+    });
+    let mut rows: Vec<_> = current.into_iter().map(passage).collect();
+    // [missions.list] A worker has one reader. Keep the log below the
+    // current exchange, and omit only the exact moment already shown.
+    if matches!(page, Transcript::Worker) && recent.moments.len() > rows.len() {
+        rows.push(Passage {
+            label: "Activity",
+            text: String::new(),
+            code: false,
+        });
+        rows.extend(
+            recent
+                .moments
+                .iter()
+                .filter(|m| current.is_none_or(|lead| !std::ptr::eq(*m, lead)))
+                .map(passage),
+        );
+    }
+    rows
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -736,7 +752,11 @@ impl Screen {
             if reader.as_ref() == Some(id) {
                 return false;
             }
-            if self.home.session(id).is_some_and(tiles::needs_excerpt) {
+            let session = self
+                .home
+                .session(id)
+                .or_else(|| self.parts[Which::Sessions as usize].closed_session(id));
+            if session.is_some_and(tiles::needs_excerpt) {
                 sessions.push(id.clone());
                 return false;
             }
@@ -1567,6 +1587,19 @@ mod tests {
         r.moments[0].text = "Both jobs passed.".into();
         let shown = read(&screen);
         assert!(shown.find(&s.summary).unwrap() < shown.find("Both jobs passed.").unwrap());
+
+        // A digest with an older request time must not lead the pinned answer.
+        let r = &mut screen.home.recent[0];
+        r.moments[0].text = "The build failed.".into();
+        r.turn = Some(vapor_proto::home::RecentTurn {
+            start: 0,
+            asked_at: Some(sample::NOW - 10),
+            answered: true,
+        });
+        s.summary_at = Some(sample::NOW - 20);
+        let doc = screen.session_document(&s, None, false, true).unwrap();
+        assert!(!doc.rows.iter().any(|p| p.text.contains(&s.summary)));
+        assert!(doc.rows.iter().any(|p| p.text == "The build failed."));
     }
 
     // [missions.list] [queue.changed] Identical text must not redirect a link.
@@ -1821,9 +1854,27 @@ mod tests {
             .handle(&mut screen, seen(state.frame, "m0-w0"))
             .unwrap();
         assert_eq!(screen.look.wanted.selected(), Some("m0-w0"));
+        screen.home.recent.push(
+            serde_json::from_value(serde_json::json!({
+                "session":"m0-w0", "seq":2, "moments":[
+                    {"at":1, "kind":"ran","text":"Previous command"},
+                    {"at":2, "kind":"said","text":"The timeout is fixed."}
+                ]
+            }))
+            .unwrap(),
+        );
         reorder(&mut screen);
         state.update(&mut screen);
         assert_eq!(state.view.as_ref().unwrap().reading(), Some("m0-w0"));
+        let rows = &state.view.as_ref().unwrap().reader;
+        let position = |text: &str| rows.iter().position(|p| p.text == text).unwrap();
+        assert!(position("The timeout is fixed.") < position("Previous command"));
+        assert_eq!(
+            rows.iter()
+                .filter(|p| p.text == "The timeout is fixed.")
+                .count(),
+            1
+        );
         state.handle(&mut screen, missions(state.frame)).unwrap();
         state.update(&mut screen);
         assert!(screen.look.wanted.selected().is_none());
@@ -2224,7 +2275,20 @@ mod tests {
                 },
             )
             .unwrap();
+        screen.home.recent.push(
+            serde_json::from_value(serde_json::json!({
+                "session":"old", "seq":2, "moments":[
+                    {"at":1, "kind":"said","text":"An old result."},
+                    {"at":2, "kind":"ran","text":"An old command."},
+                    {"at":3, "kind":"said","text":"The newest reply."}
+                ]
+            }))
+            .unwrap(),
+        );
         state.update(&mut screen);
+        let reader = &state.view.as_ref().unwrap().reader;
+        assert!(reader.iter().any(|p| p.text == "The newest reply."));
+        assert!(!reader.iter().any(|p| p.text.starts_with("An old ")));
         state
             .handle(
                 &mut screen,
@@ -2498,10 +2562,11 @@ mod tests {
             removed: None,
         })
         .collect();
-        let answer = reading(&home, &id, true);
+        let session = home.session(&id).unwrap();
+        let answer = reading(&home, session, Transcript::Latest);
         assert_eq!(answer.len(), 1);
         assert_eq!(answer[0].text, "progress");
-        let activity = reading(&home, &id, false);
+        let activity = reading(&home, session, Transcript::Activity);
         assert_eq!(activity.len(), 4);
         assert!(activity[1].code);
         assert!(!activity[2].code);

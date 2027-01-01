@@ -111,6 +111,33 @@ fn compact_cards_keep_the_result_at_rest_and_live_work_during_a_turn() {
     }
 }
 
+// [sessions.chapters] The digest writer can lag behind a complete reply.
+#[test]
+fn a_completed_turn_outranks_an_earlier_digest() {
+    let mut home = busy();
+    let mut row = session(SessionState::Done);
+    row.summary = "Tests passed.".into();
+    row.summary_at = Some(100);
+    home.recent = vec![
+        serde_json::from_value(serde_json::json!({
+            "session":row.id,"seq":7, "moments":[
+                {"at":100,"kind":"asked","text":"Test locally."},
+                {"at":115,"kind":"said","text":"All green."},
+                {"at":120,"kind":"asked","text":"Test in CI."},
+                {"at":130,"kind":"said","text":"Tests failed.\n\nDetails."}
+            ]
+        }))
+        .unwrap(),
+    ];
+    assert_eq!(Latest::new(&row, &home).summary, "");
+    assert_eq!(summary(&row, &home), "Tests failed.");
+    assert!(needs_excerpt(&row));
+    row.summary_at = Some(120);
+    row.summary = "CI failed on Linux.".into();
+    assert_eq!(Latest::new(&row, &home).summary, row.summary);
+    assert_eq!(summary(&row, &home), row.summary);
+}
+
 // [sessions.live] An unanswered question is more urgent than the last outcome.
 #[test]
 fn compact_cards_put_the_request_before_distinct_context() {
@@ -1135,7 +1162,7 @@ fn a_preview_keeps_the_turn_and_chapter_together_and_groups_the_team() {
         assert!(rows.len() <= 36);
     }
     // A single free row must show the agents, not a heading on its own.
-    let compact = text(&activity::inline(&session, &recent.moments, 80, 5));
+    let compact = text(&activity::inline(&session, Some(&recent), 80, 5));
     assert_eq!(compact.len(), 5);
     assert!(compact[4].contains("● checks") && compact[4].contains("○ review"));
     recent
@@ -1338,7 +1365,7 @@ fn older_moments_come_in_above_and_move_nothing() {
     let recent = |more| Recent {
         moments: newest.to_vec(),
         more,
-        superseded: false,
+        turn: None,
         ..upload()
     };
     let session = session(SessionState::Working);
@@ -1472,10 +1499,11 @@ fn markdown_reaches_the_compact_session_and_chapter_previews() {
     session.summary = "**Ready** on `main`".into();
     let mut chapter = home.chapters.remove(0);
     chapter.summary = "See [test results](https://github.com/demo/app/pull/51)".into();
-    let moments = [moment(MomentKind::Said, "Found **nine** fixes.")];
+    let mut recent = upload();
+    recent.moments = vec![moment(MomentKind::Said, "Found **nine** fixes.")];
     for width in [40, 60, 80] {
         let cx = cx(width, 40);
-        let inline = activity::inline(&session, &moments, width.into(), 4);
+        let inline = activity::inline(&session, Some(&recent), width.into(), 4);
         for (line, word) in inline.iter().zip(["Ready", "nine"]) {
             assert!(
                 line.left.iter().any(|p| matches!(p, Piece::Text {
@@ -1593,7 +1621,7 @@ proptest! {
         rows in 0_u16..60,
         works in any::<bool>(),
     ) {
-        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false, superseded: false };
+        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false, turn: None };
         let state = if works { SessionState::Working } else { SessionState::NeedsYou };
         let (session, home, cx) = (session(state), busy(), cx(width, rows));
         let tile = tile(&session, Some(&recent), &home, &cx);
@@ -1713,7 +1741,7 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
         seq: 1,
         moments: Vec::new(),
         more: false,
-        superseded: false,
+        turn: None,
     };
     let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
     assert_eq!(text(&same), rows);
@@ -1826,11 +1854,13 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         assert_eq!(columns(screen.frame()), across, "{cols}");
     }
     let frame = screen.frame();
-    let high: BTreeSet<_> = frame
+    // A tall grid also watches a two-row card with no transcript yet.
+    // Otherwise its first update could never make it grow.
+    let open: BTreeSet<_> = frame
         .rows
         .iter()
         .filter(session_tile)
-        .filter(|row| row.nth.is_some_and(|n| n >= HEAD))
+        .filter(|row| home.session(&row.key).unwrap().state != SessionState::Closed)
         .map(|row| row.key.clone())
         .collect();
     let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
@@ -1847,7 +1877,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     };
     let (read, _) = look(&mut screen, 1_000);
     // The closed ones have a row each, which says nothing of what they did.
-    assert_eq!(read, high.into_iter().collect::<Vec<_>>());
+    assert_eq!(read, open.into_iter().collect::<Vec<_>>());
     // Every session in Rex has a record, and the newest of it is there.
     let newest = read
         .iter()
@@ -2118,7 +2148,7 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
         assert_eq!(compact(&home)[1], "Two tests passed.");
         let line = doing::line(&session, &[], &home, &cx, width);
         assert_eq!(line.text(), "Two tests passed.");
-        let inline = activity::inline(&session, &home.recent[0].moments, width.into(), 4);
+        let inline = activity::inline(&session, Some(&home.recent[0]), width.into(), 4);
         let shown = text(&inline).join("\n");
         assert!(
             shown.contains("Two tests passed.") && !shown.contains("No summary yet"),

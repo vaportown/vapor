@@ -171,6 +171,8 @@ pub struct Place {
     pub column: u16,
     pub top: usize,
     pub rows: usize,
+    /// Keep asking for activity even while the card uses only its heading.
+    tall: bool,
     /// The name of a group whose items have no room.
     pub name: Option<Line>,
 }
@@ -178,7 +180,7 @@ pub struct Place {
 impl Place {
     /// It has room for what its session did last.
     pub const fn is_tall(&self) -> bool {
-        self.rows >= TALL.0
+        self.tall
     }
 }
 
@@ -288,7 +290,7 @@ impl Wall {
         let available = room.saturating_sub(names);
         let height_limit = height.rows(&shelves, available, across);
         let measure = height != Height::Three
-            && (height_limit == 4 || height_limit == 3 && shelves.len() <= available);
+            && (height_limit >= 4 || height_limit == 3 && shelves.len() <= available);
         let mut wall = Self::default();
         for shelf in shelves {
             let rows = if measure {
@@ -329,6 +331,11 @@ impl Wall {
             };
             waits.extend(wall.squeeze(group, height, across, room));
         }
+        if height_limit >= TALL.0 {
+            for place in &mut wall.places {
+                place.tall = place.rows > 1;
+            }
+        }
         wall.fold(waits, across);
         wall
     }
@@ -355,6 +362,7 @@ impl Wall {
             column,
             top,
             rows,
+            tall: false,
             name: None,
         });
     }
@@ -672,6 +680,18 @@ mod tests {
             [("a1", 0, 1, 2), ("a2", 1, 1, 2), ("outside1", 0, 4, 2)]
         );
         assert_eq!(wall.rows, 6);
+    }
+
+    // [screen.rows] [sessions.live]
+    #[test]
+    fn the_tall_grid_keeps_watching_short_sessions_without_blank_rows() {
+        let outside = Group {
+            last: true,
+            ..group("outside", 1)
+        };
+        let wall = Wall::measured(vec![group("a", 2), outside], 2, 70, Height::Tall, |_, _| 2);
+        assert_eq!(wall.rows, 6);
+        assert!(wall.places.iter().all(Place::is_tall));
     }
 
     #[test]

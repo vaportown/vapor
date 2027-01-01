@@ -790,6 +790,9 @@ pub struct Session {
     /// One line: the newest summary, or what the session is doing until there is one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Start of the turn this digest describes. Absent for status lines and local answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_at: Option<Secs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -894,13 +897,22 @@ pub struct Recent {
     pub seq: u64,
     /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
     pub moments: Vec<Moment>,
-    /// The last reply belongs to history. A filtered request, failed turn,
-    /// or incomplete record can retire it without adding any visible words.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub superseded: bool,
+    /// A filtered request can begin a turn without adding any visible words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<RecentTurn>,
     /// Older moments may follow soon and stand before these. The preview leaves them room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub more: bool,
+}
+
+/// [sessions.live] Which part of the visible history belongs to this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentTurn {
+    /// Index of the first moment in this turn, or the length if none are visible.
+    pub start: usize,
+    pub asked_at: Option<Secs>,
+    /// Whether the last moment is a complete answer. A plan can be current without being final.
+    pub answered: bool,
 }
 
 impl Recent {
@@ -2583,6 +2595,7 @@ mod tests {
             launch: None,
             cut_off: false,
             turn_end: None,
+            summary_at: None,
             uses_current_settings: false,
             archive_revision: None,
             ultra: false,

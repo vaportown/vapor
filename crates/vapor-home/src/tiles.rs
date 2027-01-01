@@ -83,7 +83,7 @@ pub(crate) fn in_group(
     let now = (room > 1 + needed)
         .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
         .flatten();
-    let summary = !session.summary.is_empty() || local_reply(session, home).is_some();
+    let summary = !report(session, recent).is_empty() || local_reply(session, recent).is_some();
     let reserve = needed.max(usize::from(summary || now.is_some()));
     let name = Marked::default().plain(&session.title);
     let mut rows = label(session, name, home, cx, labels, tone, room > 1 + reserve);
@@ -309,7 +309,8 @@ fn current_subtitle(session: &Session) -> bool {
 /// The current question or wait can leave room for the outcome that led to it.
 /// A landing line belongs only to its own decision, even during a handoff.
 pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
-    if session.summary.is_empty() || session.turn_end == Some(TurnEnd::Landing) {
+    let summary = report(session, home.recent(&session.id));
+    if summary.is_empty() || session.turn_end == Some(TurnEnd::Landing) {
         return "";
     }
     if session.turn_end.is_some()
@@ -321,9 +322,9 @@ pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
         return "";
     }
     if session.state == SessionState::NeedsYou {
-        return need(session, home).map_or("", |n| beside_request(&session.summary, n));
+        return need(session, home).map_or("", |n| beside_request(summary, n));
     }
-    &session.summary
+    summary
 }
 
 /// Prefer the actual request over a paraphrase. A report can continue
@@ -400,15 +401,15 @@ impl<'a> Latest<'a> {
                 .iter()
                 .rposition(|m| m.kind == kind && !m.text.trim().is_empty())
         };
-        let asked = last(MomentKind::Asked);
+        let first = first_in_turn(recent).min(moments.len());
+        let asked = last(MomentKind::Asked).filter(|&i| i >= first);
         let said = last(MomentKind::Said);
-        let start = asked.max(said).map_or(0, |i| i + 1);
+        let start = first.max(asked.max(said).map_or(0, |i| i + 1));
         let update = moments[start..]
             .iter()
             .rfind(|m| m.kind == MomentKind::Update && !m.text.trim().is_empty());
         let answer = said.map(|i| &moments[i]);
-        let retired = recent.is_some_and(|r| r.superseded);
-        let previous = retired || asked > said;
+        let previous = asked > said || said.is_some_and(|i| i < first);
         let summary = context(session, home);
         let repeats = update
             .or(answer)
@@ -416,7 +417,7 @@ impl<'a> Latest<'a> {
         let superseded = previous && (said.is_some() || update.is_some());
         Self {
             summary: if repeats || superseded { "" } else { summary },
-            ask: asked.filter(|_| !retired).map(|i| &moments[i]),
+            ask: asked.map(|i| &moments[i]),
             answer,
             previous,
             update,
@@ -472,15 +473,15 @@ fn about(
         [] => did,
         _ => {
             let mut chapter = contents(session, chapters, at, &space, mark);
+            let summary = report(session, recent);
             if compact
                 && at == 0
                 && session.state != SessionState::NeedsYou
-                && !session.summary.is_empty()
-                && (chapters[0].summary.is_empty()
-                    || !session.summary.ends_with(&chapters[0].summary))
+                && !summary.is_empty()
+                && (chapters[0].summary.is_empty() || !summary.ends_with(&chapters[0].summary))
             {
                 chapter.push(Line::heading("", "Latest summary"));
-                chapter.extend(prose(&session.summary, under(cx), 2, Tone::Text));
+                chapter.extend(prose(summary, under(cx), 2, Tone::Text));
             }
             chapter
         }
@@ -607,7 +608,7 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
         SessionState::NeedsYou => {
             let Some(need) = need(session, home) else {
-                return plain(&session.summary);
+                return plain(report(session, home.recent(&session.id)));
             };
             let text = &need.text;
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -635,7 +636,7 @@ pub(crate) fn finished_answer(recent: &Recent) -> Option<&Moment> {
     match recent.moments.as_slice() {
         [answer]
             if !recent.more
-                && !recent.superseded
+                && recent.turn.is_none_or(|t| t.answered && t.start == 0)
                 && answer.kind == MomentKind::Said
                 && !answer.open
                 && !answer.text.trim().is_empty() =>
@@ -648,17 +649,54 @@ pub(crate) fn finished_answer(recent: &Recent) -> Option<&Moment> {
 
 /// [sessions.live] Only visible rows that need a local summary request words.
 pub(crate) fn needs_excerpt(session: &Session) -> bool {
+    !session.finished() && can_use_reply(session)
+}
+
+fn can_use_reply(session: &Session) -> bool {
     matches!(session.state, SessionState::Done | SessionState::Closed)
         && !session.cut_off
         && session.turn_end.is_none()
-        && session.summary.is_empty()
+        && (session.summary.is_empty() || session.summary_at.is_some())
 }
 
-fn local_reply<'a>(session: &Session, home: &'a Home) -> Option<&'a str> {
-    if !needs_excerpt(session) {
+/// [sessions.chapters] A digest can lag behind the conversation. Compare
+/// request times, since a reply may take hours to arrive. When the request
+/// isn't in the preview, prefer a complete newer answer over an uncertain lead.
+pub(crate) fn report<'a>(session: &'a Session, recent: Option<&Recent>) -> &'a str {
+    let (Some(at), Some(r)) = (session.summary_at, recent) else {
+        return &session.summary;
+    };
+    let asked = match r.turn {
+        Some(t) => t.asked_at,
+        None => r
+            .moments
+            .iter()
+            .rev()
+            .find(|m| m.kind == MomentKind::Asked)
+            .map(|m| m.at),
+    };
+    let stale = if let Some(asked) = asked {
+        at < asked || (session.finished() && at != asked)
+    } else {
+        session.finished()
+            || r.turn.is_some_and(|t| t.start > 0)
+            || r.moments
+                .last()
+                .is_some_and(|m| m.kind == MomentKind::Said && m.at > at)
+    };
+    if stale { "" } else { &session.summary }
+}
+
+fn local_reply<'a>(session: &Session, recent: Option<&'a Recent>) -> Option<&'a str> {
+    let recent = recent?;
+    if !can_use_reply(session)
+        || !report(session, Some(recent)).is_empty()
+        || recent
+            .turn
+            .is_some_and(|t| !t.answered || t.start >= recent.moments.len())
+    {
         return None;
     }
-    let recent = home.recent(&session.id).filter(|r| !r.superseded)?;
     if session.finished() {
         return finished_answer(recent).map(|m| m.text.as_str());
     }
@@ -673,27 +711,33 @@ fn final_words<'a>(session: &Session, last: &'a Moment) -> Option<&'a str> {
 
 /// [sessions.chapters] Keep the excerpt out of the saved session and search index.
 pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
-    match local_reply(session, home) {
+    let recent = home.recent(&session.id);
+    match local_reply(session, recent) {
         Some(text) => Cow::Owned(vapor_core::activity::shorten_message(text)),
-        None => Cow::Borrowed(&session.summary),
+        None => Cow::Borrowed(report(session, recent)),
     }
+}
+
+fn first_in_turn(recent: Option<&Recent>) -> usize {
+    recent.and_then(|r| r.turn).map_or(0, |turn| turn.start)
 }
 
 /// The full history can outlive the reader while the preview request travels.
 /// Keep an older OpenCode answer out of the current turn's preview.
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
-    if recent.is_some_and(|r| r.superseded) {
-        return &[];
-    }
     if session.client == Client::OpenCode {
         return turn(session, recent);
     }
     conversation(session, recent)
+        .get(first_in_turn(recent)..)
+        .unwrap_or_default()
 }
 
 /// A new request supersedes any question from the preceding turn.
 pub(crate) fn turn<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
-    let moments = conversation(session, recent);
+    let moments = conversation(session, recent)
+        .get(first_in_turn(recent)..)
+        .unwrap_or_default();
     if let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked) {
         return &moments[at..];
     }

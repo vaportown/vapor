@@ -256,13 +256,15 @@ async fn a_hidden_request_retires_only_the_tiles_summary() {
     bed.asks(TALK, "Vapor: Session messages are waiting.");
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), ["One", "Tests passed."]);
-    let preview = |s: &Screen| serde_json::to_value(s.home.recent("a").unwrap()).unwrap();
-    assert_eq!(preview(&screen)["superseded"], true);
+    let preview = |s: &Screen| s.home.recent("a").unwrap().turn.unwrap();
+    assert_eq!(preview(&screen).start, 2);
+    assert!(!preview(&screen).answered);
     assert!(!screen.next().await);
     say("Build failed.");
     assert!(screen.next().await);
     assert_eq!(screen.words("a").last(), Some(&"Build failed."));
-    assert!(preview(&screen).get("superseded").is_none());
+    assert_eq!(preview(&screen).start, 2);
+    assert!(preview(&screen).answered);
 }
 
 // [sessions.live] A pane missing a generated summary can use its own

@@ -2163,6 +2163,36 @@ fn session_detail_omits_the_missing_first_summary() {
     assert!(story.find(&Query::new("unavailable"), "Session").is_none());
 }
 
+// [sessions.chapters] Do not promote a previous report for an unavailable turn.
+#[test]
+fn an_unavailable_digest_never_carries_a_previous_success_forward() {
+    let turn = |n, text: &str| DigestTurn {
+        turn: n,
+        exchange_id: format!("e_{n:024}"),
+        source_revision: format!("{n:064}"),
+        revision: n,
+        previous_revision: n - 1,
+        starts_chapter: true,
+        started_at_secs: n * 10,
+        short_turn: text.into(),
+        chapter_title: Some("Build".into()),
+        chapter_so_far: text.into(),
+    };
+    let lane = Lane::of(
+        "conversation",
+        vec![
+            turn(1, "All tests passed."),
+            turn(2, vapor_proto::chapters::INTERRUPTED_TURN),
+        ],
+    );
+    let story = Story(vec![Arc::new(lane)]);
+    assert_eq!(story.newest(), "");
+    assert_eq!(
+        story.numbered("s").next().unwrap().summary,
+        "All tests passed."
+    );
+}
+
 // [screen.person-only] An older client cannot create or edit an attachment.
 #[tokio::test]
 async fn obsolete_view_requests_have_no_route_or_action() {

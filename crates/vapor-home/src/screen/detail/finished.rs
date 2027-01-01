@@ -139,7 +139,7 @@ impl Screen {
         let recent = session.and_then(|s| self.home.recent(&s.id));
         let stamp = recent.map(|r| (r.seq, width));
         let fuel = session.and_then(|s| crate::fuel::session(&self.home.fuel, &s.id));
-        let summary = session.map_or("", |s| s.summary.as_str());
+        let summary = session.map_or("", |s| tiles::report(s, recent));
         if stamp != done.stamp || fuel != done.fuel.as_ref() || summary != done.summary {
             done.stamp = stamp;
             summary.clone_into(&mut done.summary);

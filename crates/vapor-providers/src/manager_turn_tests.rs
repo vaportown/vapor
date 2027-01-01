@@ -230,6 +230,7 @@ impl Bench {
             launch: None,
             cut_off: false,
             turn_end: None,
+            summary_at: None,
             uses_current_settings: false,
             archive_revision: None,
             ultra: false,
@@ -970,6 +971,8 @@ fn the_prompt_the_shape_and_the_types_agree() {
     assert_eq!(told, acts.len());
     let example = prompt.lines().find(|l| l.starts_with(r#"{"status""#));
     let example: Value = serde_json::from_str(example.unwrap()).unwrap();
+    // [missions.turn] Keep invented progress out of the status example.
+    assert_eq!(example["status"], "...");
     assert!(text.starts_with(r#"{"type":"object","properties":{"status":"#));
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());

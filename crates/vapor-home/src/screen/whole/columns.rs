@@ -26,6 +26,32 @@ fn visible(screen: &mut Screen, which: Which, prefix: &str) -> usize {
         .len()
 }
 
+// [screen.rows] [sessions.live] The last card has a title and a one-line update.
+#[test]
+fn the_tall_sessions_grid_gives_unused_rows_back_to_missions() {
+    let mut screen = opened(sample::busy(), true, 300, 95);
+    screen.frame();
+    let id = screen
+        .home
+        .sessions
+        .iter()
+        .find(|s| s.title == "Check the backup job")
+        .unwrap()
+        .id
+        .clone();
+    let outside = screen.tiles.wall.find(&id).unwrap();
+    assert_eq!(outside.rows, 2);
+    assert!(outside.is_tall());
+    assert_eq!(
+        screen.missions.area.start as usize,
+        screen.tiles.body.start as usize + screen.tiles.wall.rows
+    );
+    let before = screen.missions.area.start;
+    super::updates::say(&mut screen, &id, "Found a missing archive.", 2_000);
+    assert!(text(&mut screen).contains("Found a missing archive."));
+    assert!(screen.missions.area.start > before);
+}
+
 // [screen.rows] [screen.tap] [screen.widths] The shorter neighbor used to end
 // its background and its hit area a row before the next pair of cards.
 #[test]

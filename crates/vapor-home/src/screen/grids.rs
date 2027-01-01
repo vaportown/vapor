@@ -235,10 +235,10 @@ impl Screen {
         };
         let cx = self.cx(which);
         let place = |groups, part: &dyn Part| {
-            // Keep the lines used to size a compact shelf for the paint pass.
+            // Reuse the measured lines for the paint pass.
             let mut cards = HashMap::new();
             let wall = Wall::measured(groups, across, rows.len(), height, |key, rows| {
-                let lines = part.tile(
+                let mut lines = part.tile(
                     key,
                     &self.home,
                     &Cx {
@@ -246,6 +246,12 @@ impl Screen {
                         ..cx
                     },
                 );
+                while lines
+                    .last()
+                    .is_some_and(|line| line.left.is_empty() && line.right.is_empty())
+                {
+                    lines.pop();
+                }
                 let count = lines.len();
                 cards.insert(key.to_owned(), lines);
                 count
