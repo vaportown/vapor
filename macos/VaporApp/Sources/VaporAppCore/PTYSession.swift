@@ -230,6 +230,7 @@ public final class PTYSession: @unchecked Sendable {
     private var readingStarted = false
     private var closed = false
     private let reaper: ProcessReaper
+    private let desktop: DesktopChannel?
     private let motionWriter: FileHandle?
     private var reduced: Bool?
 
@@ -246,6 +247,7 @@ public final class PTYSession: @unchecked Sendable {
         heightPx: UInt16 = 816,
         autoStart: Bool = true,
         reduceMotion: Bool? = nil,
+        onDesktop: ((Data?) -> Void)? = nil,
         onOutput: @escaping (Data) -> Void,
         onExit: @escaping (Int32) -> Void
     ) throws {
@@ -281,6 +283,7 @@ public final class PTYSession: @unchecked Sendable {
             }
         }
         defer { try? motion?.reader.close() }
+        desktop = onDesktop == nil ? nil : DesktopChannel()
         motionWriter = motion?.writer
         reduced = reduceMotion
         let pid: pid_t
@@ -290,6 +293,7 @@ public final class PTYSession: @unchecked Sendable {
                 arguments: arguments,
                 environment: resolvedEnv,
                 motion: motion,
+                desktop: desktop,
                 workingDirectory: workingDirectory,
                 slaveFD: slave,
                 slavePath: slavePath
@@ -301,6 +305,7 @@ public final class PTYSession: @unchecked Sendable {
         }
 
         _ = Darwin.close(slave)
+        if let onDesktop { desktop?.read(onDesktop) }
         self.masterFD = master
         self.reaper = ProcessReaper(pid: pid, onExit: onExit)
 
@@ -348,6 +353,8 @@ public final class PTYSession: @unchecked Sendable {
 
         source.resume()
     }
+
+    func sendDesktop(_ packet: Data) { desktop?.send(packet) }
 
     public func write(_ data: Data) {
         guard !data.isEmpty else { return }
@@ -507,6 +514,8 @@ public final class PTYSession: @unchecked Sendable {
         for key in strippedSessionEnvKeys {
             env.removeValue(forKey: key)
         }
+        env.removeValue(forKey: "VAPOR_DESKTOP_INTENTS")
+        env.removeValue(forKey: "VAPOR_DESKTOP_VIEWS")
         env.removeValue(forKey: "VAPOR_DESKTOP_MOTION_PIPE")
         env.removeValue(forKey: "VAPOR_DESKTOP_REDUCE_MOTION")
         env["TERM"] = "xterm-256color"
@@ -528,6 +537,7 @@ public final class PTYSession: @unchecked Sendable {
         arguments: [String],
         environment: [String: String],
         motion: MotionPipe?,
+        desktop: DesktopChannel?,
         workingDirectory: String?,
         slaveFD: Int32,
         slavePath: String?
@@ -571,6 +581,7 @@ public final class PTYSession: @unchecked Sendable {
         if let motion, posix_spawn_file_actions_adddup2(&fileActions, motion.reader.fileDescriptor, 63) == 0 {
             environment["VAPOR_DESKTOP_MOTION_PIPE"] = motion.identity
         }
+        try desktop?.inherit(&fileActions, environment: &environment)
         let envStrings = environment.map { "\($0.key)=\($0.value)" }
 
         let cArgv = argvStrings.map { strdup($0) } + [nil]

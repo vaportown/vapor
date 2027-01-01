@@ -8,6 +8,7 @@ Package {
     src: "."
     caps: []
     test_caps: [.Fs]
+    deps: [Dep { name: "ui.doc", source: .Blood }, Dep { name: "ui.authority", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    ffi: Ffi { symbols: ["vapor_held_v1", "vapor_observe_v1"] }
+    ffi: Ffi { symbols: ["vapor_held_v1", "vapor_observe_v1", "vapor_edit_v1", "vapor_style_v1", "vapor_admit_v1", "vapor_reader_v1"] }
 }

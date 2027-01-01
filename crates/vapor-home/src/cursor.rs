@@ -375,6 +375,85 @@ impl Field {
         self.at
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn anchor(&self) -> usize {
+        self.from.unwrap_or(self.at)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn desktop_select(&mut self, anchor: usize, caret: usize) -> bool {
+        if anchor.max(caret) > self.text().len()
+            || !self.text().is_char_boundary(anchor)
+            || !self.text().is_char_boundary(caret)
+        {
+            return false;
+        }
+        // A desktop shows all pasted lines. A caret inside a folded paste
+        // opens that fold for the next trip back to the terminal, too.
+        let inside = |r: &Range<usize>| {
+            (r.start < anchor && anchor < r.end) || (r.start < caret && caret < r.end)
+        };
+        let boundary = |at| {
+            let mut cursor = GraphemeCursor::new(at, self.text().len(), true);
+            cursor.is_boundary(self.text(), 0) == Ok(true)
+        };
+        if !boundary(anchor) || !boundary(caret) {
+            return false;
+        }
+        self.all.folds.retain(|r| !inside(r));
+        self.let_go();
+        self.from = (anchor != caret).then_some(anchor);
+        self.at = caret;
+        self.column = None;
+        true
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn desktop_replace(
+        &mut self,
+        anchor: usize,
+        caret: usize,
+        insert: &str,
+        typing: bool,
+    ) -> bool {
+        let insert = self.clean(insert);
+        let Some(doc) =
+            vapor_core::presentation::replace(self.text(), anchor, caret, &insert, MOST)
+        else {
+            return false;
+        };
+        let start = anchor.min(caret);
+        let end = anchor.max(caret);
+        // Preserve marks, folds outside the splice and one canonical undo history.
+        if !self.text().is_char_boundary(start) || !self.text().is_char_boundary(end) {
+            return false;
+        }
+        let Some(replacement) = doc.get(start..start + insert.len()) else {
+            return false;
+        };
+        if !doc.starts_with(&self.text()[..start])
+            || !doc.ends_with(&self.text()[end..])
+            || !self.desktop_select(anchor, caret)
+        {
+            return false;
+        }
+        let mut bit = Bit::plain(replacement.to_owned());
+        if !typing && self.comes_back(replacement) {
+            (bit.of, bit.kept) = (self.brought(&self.clip), self.clip.bit.kept.clone());
+        }
+        self.change(start..end, bit, typing && anchor == caret)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn desktop_history(&mut self, redo: bool) -> bool {
+        if redo {
+            self.redo();
+        } else {
+            self.undo();
+        }
+        true
+    }
+
     /// The closed session whose limits the request here has: the first one that a word of it came
     /// from.
     pub(crate) fn session(&self) -> Option<&str> {

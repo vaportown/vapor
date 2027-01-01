@@ -22,6 +22,41 @@ Compare output, side effects, and recovery. Measure before and after on the same
 Report what changed, the evidence, and what you could not test.
 <!-- hraness-vapor:end -->
 
+## Replay the native desktop journey
+
+Use the pinned Blood compiler from `bash scripts/setup-blood.sh`. In a configured
+shell, build a private test terminal and replay the handoff at 40, 60, and 80 columns.
+
+```sh
+terminal=$(python3 -IB scripts/desktop-fixture.py --desktop)
+python3 -IB scripts/test-desktop-pipes.py "$terminal"
+```
+
+On a Mac with a logged-in window server and the Swift package dependencies,
+use the offscreen test host. It stays inactive, uses a private pasteboard and
+writes only its own synthetic views to a new directory.
+
+```sh
+snapshots=$(mktemp -d)
+VAPOR_MAC_TEST_NATIVE_TERMINAL="$terminal" VAPOR_MAC_TEST_SNAPSHOTS="$snapshots" \
+  swift test --package-path macos/VaporApp --filter DesktopTests/testOneNativeDraftFollowsTheRealScreen
+```
+
+Inspect the overview, selected reader, compact list and reopened reader.
+Paste a multiline draft, undo and redo it, find a session, select its title,
+enlarge the text, return to the list and reopen the same result. Switch back
+to the terminal and recover the selected emoji in the same draft. Run
+`swift test --package-path macos/VaporApp --filter DesktopOverviewTests`
+to check recovery after a refused edit or a disconnected channel.
+
+On Linux use the GTK and VTE packages in the Blood CI job, a private D-Bus
+session and Xvfb. This also checks that moving the selection in the terminal
+without editing the text replaces the previous selection in the window.
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py --native "$terminal"
+```
+
 ## Protect the person and their work
 
 - Keep private material local. Never read or log tokens, passwords, signing keys, or other secrets.

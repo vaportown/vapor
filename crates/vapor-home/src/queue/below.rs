@@ -780,10 +780,11 @@ impl Below {
     /// While something is `selected`, those are about that.
     fn rule(&self, cx: &Cx, selected: Foot) -> Line {
         let dim = |text: &str| Token::new(Tone::Dim, text);
+        let chord = "Ctrl+Q";
         let turn = |does| {
             let action = dim(does).gap(" ");
             vec![
-                Token::new(Tone::Text, "Ctrl+Q"),
+                Token::new(Tone::Text, chord),
                 if cx.width < 32 {
                     action.or(6, "")
                 } else {
@@ -832,7 +833,9 @@ impl Below {
         let prompt =
             need.kind == NeedKind::Question && !need.care && !need.failed && !first.is_empty();
         let name = if prompt {
-            Token::title(tone, first, first.width().min(10))
+            // Keep the key and its two-cell gap even in a narrow split.
+            let room = usize::from(Head::room(cx.width)).saturating_sub(chord.width() + 2);
+            Token::title(tone, first, first.width().min(room.clamp(4, 10)))
         } else if need.care {
             Token::new(tone, called(need)).or(4, "High risk")
         } else {

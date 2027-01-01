@@ -575,6 +575,12 @@ impl Sessions {
 }
 
 impl Part for Sessions {
+    #[cfg(feature = "desktop")]
+    fn desktop_sessions<'a>(&'a self, home: &'a Home) -> Vec<&'a Session> {
+        let list = self.listed(home);
+        list.main.into_iter().chain(list.outside).collect()
+    }
+
     fn head(&self, home: &Home, _cx: &Cx) -> Option<Head> {
         if !self.open && !has_open(home) && home.recently_closed == 0 {
             return None;

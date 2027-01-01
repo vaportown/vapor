@@ -1345,6 +1345,41 @@ fn a_folded_form_still_names_its_question() {
     }
 }
 
+// [queue.first] [screen.widths] A split can narrow after the question
+// was put aside. Keep the way back beside the first words.
+#[test]
+fn a_narrow_split_keeps_the_key_to_reopen_the_question() {
+    for (prompt, first) in [
+        ("Which drink do you want?", "Whi"),
+        ("お飲み物はいかがですか？", "お"),
+    ] {
+        let mut pane = Pane::new(
+            80,
+            30,
+            vec![Need {
+                client: Some(Client::OpenCode),
+                text: format!("Drink · 1 of 2\n{prompt}"),
+                ..part(1)
+            }],
+        );
+        assert_eq!(pane.click("Later"), Some(later("part-1")));
+        for cols in (20..40).rev() {
+            pane.cols = cols;
+            pane.below.resize(cols, 30, pane.ms);
+            pane.below.shown(pane.ms);
+            pane.wait();
+            let row = pane.text();
+            assert_eq!(pane.stands(), (false, 1));
+            assert!(
+                row.contains(first) && row.contains("Ctrl+Q"),
+                "{cols} {row}"
+            );
+        }
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.below.here());
+    }
+}
+
 // [queue.first] [queue.person-answers] Only the redundant Question label
 // gives way to the prompt. A permission keeps its warning.
 #[test]

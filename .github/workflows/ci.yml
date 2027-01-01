@@ -176,8 +176,17 @@ jobs:
       - run: python3 -IB scripts/check-blood.py
       - run: cargo clippy --locked -p vapor-core --features blood --all-targets -- -D warnings
       - run: cargo test --locked -p vapor-core --features blood --lib
-      - run: cargo test --locked -p vapor-home --features vapor-core/blood --lib
+      - run: cargo clippy --locked -p vapor-home --features desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p vapor-home --features desktop --lib
       - run: cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::tests
+      - name: Edit a draft across the native Linux and terminal views
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends python3-gi gir1.2-vte-3.91 xvfb xauth dbus-x11 fonts-dejavu-core
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
+          terminal=$(python3 -IB scripts/desktop-fixture.py --desktop)
+          python3 -IB scripts/test-desktop-pipes.py "$terminal"
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py --native "$terminal"
 
   # A Mac needs ten minutes to compile everything, so three of them share the packages.
   mac:
@@ -205,11 +214,21 @@ jobs:
       - name: Replay the pinned Swift agent client
         if: matrix.part == 'programs'
         run: bash scripts/test-agent-swift.sh
+      - name: Exercise the private macOS 14.0 address waits
+        if: matrix.part == 'rest'
+        run: |
+          clang -std=c11 -target arm64-apple-macos14.0 -O2 -Wall -Wextra -Werror scripts/test-apple-wait.c -o "$RUNNER_TEMP/test-wait"
+          "$RUNNER_TEMP/test-wait"
+      - name: Set up Blood for the Mac desktop
+        if: matrix.part == 'rest'
+        run: bash scripts/setup-blood.sh
       - name: Test and build Vapor.app
         if: matrix.part == 'rest'
         run: |
           terminal=$(python3 -I scripts/desktop-fixture.py)
-          VAPOR_MAC_TEST_TERMINAL="$terminal" swift test --package-path macos/VaporApp
+          native=$(python3 -IB scripts/desktop-fixture.py --desktop)
+          python3 -IB scripts/test-desktop-pipes.py "$native"
+          VAPOR_MAC_TEST_TERMINAL="$terminal" VAPOR_MAC_TEST_NATIVE_TERMINAL="$native" swift test --package-path macos/VaporApp
           bash scripts/build-mac-app.sh --app-only "$RUNNER_TEMP/Vapor.app"
           python3 scripts/test-mac-app-install.py "$RUNNER_TEMP/Vapor.app"
           "$RUNNER_TEMP/Vapor.app/Contents/MacOS/Vapor" --self-test
