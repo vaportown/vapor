@@ -50,6 +50,186 @@ impl Question {
     pub fn has_hidden_draft(&self) -> bool {
         !self.private.is_empty() && matches!(self.control, Control::Window { .. })
     }
+
+    /// [queue.changed] When the pointer leaves a long draft, Codex
+    /// replaces it with a label. Accept only its exact abbreviation
+    /// while moving to a named choice. Never edit or send that label.
+    #[must_use]
+    pub fn same_write_in(&self, before: &Self) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if self.private == before.private {
+            return true;
+        }
+        let editing = |q: &Self| {
+            matches!(&q.control, Control::Draft { labels, selected, .. }
+            if *selected == labels.len() + 1)
+        };
+        if !editing(before) || editing(self) {
+            return false;
+        }
+        // A long word can move below its number on leaving the
+        // editor. Keep its hard breaks out of the grapheme count.
+        let below = self
+            .private
+            .first()
+            .is_some_and(|s| s.ends_with('.') && !s.contains(". "));
+        let (Some(text), Some(shown)) = (before.private_lines(), self.private_lines()) else {
+            return false;
+        };
+        let text = text.collect::<Vec<_>>();
+        let shown = shown.collect::<Vec<_>>();
+        if below && text == shown {
+            return true;
+        }
+        let separator = if below { "" } else { " " };
+        let text = text.join(separator);
+        let shown = shown.join(separator);
+        // Codex's other_label takes at most 512 bytes, then abbreviates
+        // beyond 128 graphemes. Count a combined character as one.
+        let text = &text[..text.floor_char_boundary(512)];
+        let mut parts = text.grapheme_indices(true);
+        let Some((end, _)) = parts.nth(125) else {
+            return false;
+        };
+        parts.nth(2).is_some() && shown.strip_suffix("...") == Some(&text[..end])
+    }
+
+    fn private_lines(&self) -> Option<impl Iterator<Item = &str>> {
+        let (first, rest) = self.private.split_first()?;
+        let (_, text) = first.split_once('.')?;
+        let text = text.strip_prefix(' ').unwrap_or(text);
+        Some(
+            std::iter::once(text).filter(|s| !s.is_empty()).chain(
+                rest.iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_start()),
+            ),
+        )
+    }
+
+    /// [queue.changed] A narrow view can stand for the expanded
+    /// question while the person edits. Neither view authorizes a key
+    /// in the other. Check each against its own exact draw before use.
+    #[must_use]
+    pub fn expands_write_in(&self, narrow: &Self) -> bool {
+        let (Some(mut text), Some(lines)) = (self.write_in(), narrow.private_lines()) else {
+            return false;
+        };
+        // Only the wide editor supplies the text. Each break in the
+        // pane can stand for one space or split a word in two.
+        for line in lines {
+            let Some(rest) = text.strip_prefix(line) else {
+                return false;
+            };
+            text = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        text.is_empty()
+            && narrow.wrapped_write_in()
+            && self.pending == narrow.pending
+            && self.submit == narrow.submit
+            && same_wrapped_body(&self.body, &narrow.body)
+    }
+
+    #[must_use]
+    pub fn wrapped_write_in(&self) -> bool {
+        matches!(&self.control, Control::Draft { labels, selected, .. }
+            if *selected == labels.len() + 1)
+            && self.private.iter().skip(1).any(|s| !s.trim().is_empty())
+    }
+
+    /// [queue.person-answers] Only the active editor shows the person's
+    /// words verbatim. A label on an unselected row can be a summary.
+    #[must_use]
+    pub fn write_in(&self) -> Option<&str> {
+        let Control::Draft { editable: true, .. } = self.control else {
+            return None;
+        };
+        self.private.first()?.split_once(". ").map(|(_, text)| text)
+    }
+
+    /// [queue.changed] After Ctrl+U, require the empty editor on the
+    /// same question. A literal "Other" in the editor is not its hint.
+    #[must_use]
+    pub fn cleared_write_in(
+        &self,
+        next: &Self,
+        screen: &crate::VtScreen,
+        lines: &[String],
+    ) -> bool {
+        let (
+            Control::Draft {
+                labels,
+                editable: true,
+                ..
+            },
+            Control::Choices {
+                labels: choices,
+                selected,
+            },
+        ) = (&self.control, &next.control)
+        else {
+            return false;
+        };
+        let Some((hint, names)) = choices.split_last() else {
+            return false;
+        };
+        if !next.drawn_choice
+            || next.kind != self.kind
+            || self.pending != next.pending
+            || self.submit != next.submit
+            || names != labels
+            || *selected != choices.len()
+            || !matches!(hint.as_str(), "Other" | "Other (write an answer)")
+        {
+            return false;
+        }
+        let (row, col) = screen.cursor();
+        let prefix = format!("  › {selected}. ");
+        if col != crate::rows::text_width(&prefix)
+            || !lines
+                .get(row)
+                .is_some_and(|s| s.strip_prefix(&prefix) == Some(hint))
+            || !screen.bold_pointer(row)
+            || !screen.dim_from(row, col)
+        {
+            return false;
+        }
+        next.body
+            .rsplit_once(&format!("\n{selected}. {hint}\n\n"))
+            .is_some_and(|(before, after)| {
+                self.body
+                    .strip_prefix(before)
+                    .and_then(|s| s.strip_prefix('\n'))
+                    == Some(after)
+            })
+    }
+}
+
+// The footer spaces its shortcuts out. A different width can put
+// a newline there, between words, or inside a word in either view.
+fn same_wrapped_body(mut left: &str, mut right: &str) -> bool {
+    fn gap<'a>(s: &mut &'a str) -> &'a str {
+        let rest = s.trim_start();
+        let space = &s[..s.len() - rest.len()];
+        *s = rest;
+        space
+    }
+    loop {
+        let a = gap(&mut left);
+        let b = gap(&mut right);
+        if a.is_empty() != b.is_empty() && !a.contains('\n') && !b.contains('\n') {
+            return false;
+        }
+        let Some(c) = left.chars().next() else {
+            return right.is_empty();
+        };
+        let Some(rest) = right.strip_prefix(c) else {
+            return false;
+        };
+        left = &left[c.len_utf8()..];
+        right = rest;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +263,12 @@ pub enum Control {
     Notes {
         selected: usize,
     },
+    /// The labels exclude the write-in. The cursor may be one past them.
+    Draft {
+        labels: Vec<String>,
+        selected: usize,
+        editable: bool,
+    },
     Choices {
         labels: Vec<String>,
         selected: usize,
@@ -99,17 +285,50 @@ pub enum Recovery {
     ClearLine,
 }
 
-/// The Codex editor shows at most six lines of text. Reserve room for
-/// margins, the choice number, and the rest of the visible prompt before
-/// starting a paste. A long word can wrap without a space.
+/// Reserve room for margins, the choice number, and the rest of
+/// the visible prompt. Codex shows at most six rows of the editor.
 #[must_use]
-pub fn echo_fits(text: &str, panel: &Question, (height, width): (usize, usize)) -> bool {
-    use unicode_width::UnicodeWidthStr;
+pub fn echo_room(panel: &Question, (height, width): (usize, usize)) -> (usize, usize) {
     let cols = width.saturating_sub(10);
+    // A draft hides its input row and the gap before the footer. Count
+    // both before clearing, just as we will for the empty editor.
+    let hidden = if matches!(panel.control, Control::Draft { .. }) {
+        2
+    } else {
+        0
+    };
     let rows = height
-        .saturating_sub(panel.original.lines().count())
+        .saturating_sub(panel.original.lines().count() + hidden)
         .saturating_add(1)
         .min(6);
+    (rows, cols)
+}
+
+#[must_use]
+pub fn echo_fits(text: &str, panel: &Question, size: (usize, usize)) -> bool {
+    echo_fits_in(text, echo_room(panel, size))
+}
+
+/// [queue.changed] The editor and the daemon check the same limits
+/// before handing a replacement to the wrapper.
+#[must_use]
+pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
+    if !safe(text) {
+        Some("Use one line of text.")
+    } else if matches!(text, "Other" | "Other (write an answer)") {
+        Some("This matches the Codex hint.")
+    } else if text.contains("  ") {
+        Some("Use single spaces between words.")
+    } else if !echo_fits_in(text, room) {
+        Some("Shorten your answer to fit the Codex editor.")
+    } else {
+        None
+    }
+}
+
+// A long word can wrap without a space.
+fn echo_fits_in(text: &str, (rows, cols): (usize, usize)) -> bool {
+    use unicode_width::UnicodeWidthStr;
     if cols < 8 || text.chars().count() > 999 || text.contains("  ") {
         return false;
     }
@@ -166,6 +385,22 @@ fn option(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((position(number.as_bytes())?, label.trim()))
+}
+
+// [queue.unsure] Codex can put the final label entirely below its
+// number. Require a complete indented tail. Its text stays private.
+fn label_below_number(line: &str, tail: &[String]) -> Option<(usize, &'static str)> {
+    let number = line.strip_prefix("    ")?.strip_suffix('.')?;
+    let n = position(number.as_bytes())?;
+    let indent = " ".repeat(line.len() + 1);
+    if tail.first()?.trim().is_empty()
+        || !tail
+            .iter()
+            .all(|row| row.is_empty() || row.starts_with(&indent) && option(row.trim()).is_none())
+    {
+        return None;
+    }
+    Some((n, ""))
 }
 
 fn remaining(time: &str) -> Option<u32> {
@@ -641,7 +876,13 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             || (kind == Kind::Async && row == "Type your answer")
         {
             text = true;
-        } else if let Some((n, label)) = option(literal) {
+        } else if let Some((n, label)) = option(literal).or_else(|| {
+            if kind == Kind::Async && screen.is_some() && selected_row.is_some() && !pointed {
+                label_below_number(line, &region[index + 1..stop - start])
+            } else {
+                None
+            }
+        }) {
             if editor && !notes && pointed {
                 return None;
             }
@@ -702,6 +943,18 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     if !has_prompt || (selected.is_none() && !text) {
         return None;
     }
+    // [queue.unsure] Only the parsed pointer can certify a menu.
+    // A bold submit key with an ordinary pointer can be a paste
+    // before we ever saw the empty editor.
+    let mut drawn_choice = false;
+    if let (Some(screen), Some(row)) = (screen, selected_row) {
+        let top = bottom - visible.len();
+        drawn_choice = screen.bold_pointer(top + start + row);
+        let submit_row = visible[stop..].iter().position(|s| !s.trim().is_empty())?;
+        if !drawn_choice && screen.bold_lead(top + stop + submit_row) {
+            return None;
+        }
+    }
     let mut private_rows = Vec::new();
     let mut recovery = None;
     // Codex renders a write-in draft in the final option, or a reverse
@@ -724,6 +977,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             i
         };
         let draft = &region[private..stop - start];
+        private_rows = draft.to_vec();
         if sequence_valid
             && !ambiguous_rows
             && pending.is_some()
@@ -764,6 +1018,35 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 // A narrow pane can clip the cancel binding. Don't send
                 // Escape unless Codex draws that binding in full.
                 recovery = Some(Control::Recover(Recovery::Expand));
+            } else if !search && drawn_choice && valid && !text && window.is_none() {
+                // [queue.first] The last option belongs to the person.
+                // Retain all complete named choices and compare the draft
+                // locally, ignoring only the pointer that an arrow moves.
+                // Ctrl+U clears only up to the cursor. Require the end of
+                // one fully visible line, with no collapsed paste or image.
+                let prefix = format!("  › {total}. ");
+                let editable = focused
+                    && draft.len() == 2
+                    && draft[1].is_empty()
+                    && draft[0]
+                        .strip_prefix(&prefix)
+                        .is_some_and(|s| s.trim() == s && !s.contains(['[', ']', '…']))
+                    && screen.is_some_and(|s| {
+                        let row = bottom - visible.len() + start + i;
+                        let end = crate::rows::text_width(&draft[0]);
+                        s.cursor() == (row, end)
+                            && end < s.cols().saturating_sub(1)
+                            && !s.dim_from(row, crate::rows::text_width(&prefix))
+                    });
+                if focused {
+                    private_rows[0] = private_rows[0].replacen('›', " ", 1);
+                }
+                labels.pop();
+                recovery = Some(Control::Draft {
+                    labels: std::mem::take(&mut labels),
+                    selected: cursor,
+                    editable,
+                });
             } else if !search
                 && focused
                 && cursor == total
@@ -781,7 +1064,6 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 });
             }
         }
-        private_rows = draft.to_vec();
         original.truncate(private);
         body.truncate(private);
         valid = false;
@@ -816,18 +1098,6 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     } else {
         Control::Preview
     };
-    // [queue.unsure] Only the parsed pointer can certify a menu.
-    // A bold submit key with an ordinary pointer can be a paste
-    // before we ever saw the empty editor.
-    let mut drawn_choice = false;
-    if let (Some(screen), Some(row)) = (screen, selected_row) {
-        let top = bottom - visible.len();
-        drawn_choice = screen.bold_pointer(top + start + row);
-        let submit_row = visible[stop..].iter().position(|s| !s.trim().is_empty())?;
-        if !drawn_choice && screen.bold_lead(top + stop + submit_row) {
-            return None;
-        }
-    }
     // Changing a key binding must also invalidate an in-flight step.
     body.extend_from_slice(&end[index..]);
     let body = body.join("\n");

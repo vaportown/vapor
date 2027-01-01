@@ -578,6 +578,47 @@ def native(binary, reviewing=False):
         assert chosen == [3]
         window.destroy()
 
+    def check_divider():
+        # Deliver real GTK allocations and moves between two Home frames,
+        # without waiting for the window resize timer.
+        home = host["Overview"](SimpleNamespace())
+        home.build_panes()
+        panes = home.panes
+        panes.set_start_child(Gtk.Box(width_request=200))
+        panes.set_end_child(Gtk.Box(width_request=300))
+        home.layout_split(376)
+        panes.allocate(1104, 200, -1, None)
+        assert panes.get_position() == 376 and home.preferred_split is None
+        panes.set_position(333)
+        assert home.preferred_split == 333
+        panes.allocate(550, 200, -1, None)
+        assert panes.get_position() < 333 and home.preferred_split == 333
+        home.layout_split(0)
+        panes.allocate(1104, 200, -1, None)
+        home.layout_split(376)
+        assert panes.get_position() == 333
+
+        # The window can return to its original width before the resize
+        # timer sees any change. No new Home frame will arrive.
+        home.app.window = SimpleNamespace(get_mapped=lambda: True, get_width=panes.get_width)
+        home.app.closing = False
+        home.width = panes.get_width()
+        home.view = {}
+        home.fit_prompt = lambda: None
+        requests = []
+        home.metrics = lambda: requests.append("resize")
+        panes.set_position(760)
+        panes.allocate(940, 200, -1, None)
+        assert panes.get_position() < 760 and home.preferred_split == 760
+        panes.allocate(1104, 200, -1, None)
+        assert home.resized() and not requests
+        assert panes.get_position() == 760
+        panes.allocate(940, 200, -1, None)
+        panes.set_position(panes.props.min_position)
+        panes.allocate(1104, 200, -1, None)
+        home.layout_split(376)
+        assert panes.get_position() == home.preferred_split == panes.props.min_position
+
     def check_page_targets():
         home = host["Overview"](SimpleNamespace())
         home.width = 1600
@@ -610,6 +651,7 @@ def native(binary, reviewing=False):
         assert sent == [dict(op="browse", frame=1, page=2)]
 
     check_page_targets()
+    check_divider()
     check_choices()
     check_menu_focus()
 
@@ -661,6 +703,7 @@ def native(binary, reviewing=False):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
         assert app.search.get_tooltip_text() == "Find a session (Ctrl+F)"
         home.panes.set_position(333)
+        assert home.preferred_split == 333
         assert not app.home.review.get_sensitive()
         assert app.home.review.get_label() == "Review prompt…"
         buf = app.home.editor.get_buffer()

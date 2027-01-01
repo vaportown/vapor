@@ -26,6 +26,8 @@ pub const FORMAT: u32 = 18;
 pub const IDLE_MS: u64 = 6_000;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
+/// An answer control that requests the active draft without sending it.
+pub const EDIT_DRAFT: &str = "edit-draft";
 /// A request may name the process that sends it, so that the daemon needn't search all of
 /// them. It is a hint: the daemon checks that this process holds the connection.
 pub const PROCESS: &str = "x-vapor-process";
@@ -2239,6 +2241,11 @@ pub enum HomeRequest {
         seen: String,
         given: Given,
     },
+    /// [queue.person-answers] Only the screen that opens the editor gets the draft.
+    ReadAnswer {
+        need: String,
+        seen: String,
+    },
     /// Moves an item to the end of the queue.
     Later {
         need: String,
@@ -2361,9 +2368,24 @@ pub enum Refusal {
     Failed,
 }
 
+/// A terminal draft must stay out of diagnostic output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerDraft(pub String);
+
+impl std::fmt::Debug for AnswerDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerDraft")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    AnswerDraft {
+        text: AnswerDraft,
+        /// Rows and columns available for the client's echo.
+        room: (usize, usize),
+    },
     Input {
         offer: Box<Availability>,
     },
