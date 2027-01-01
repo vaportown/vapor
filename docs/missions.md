@@ -51,6 +51,24 @@ The preview flags a deadline before the first wake and lists required checks tha
 
 For a fixed daily start, combine `--every 1d` with `--next` and a future timestamp including its UTC offset. Intervals use elapsed time. Missed runs count as one, and a scheduled worker that is busy skips its next run. A scheduled judgment reads the evidence available to the manager. When a check must fetch a new observation, use a named source or assign the check to a worker. The GitHub trigger uses the local `gh` login for github.com and backs off on poll errors.
 
+### Use spare weekly quota
+
+Run `vapor mission list --summary` to find scalable missions. Open a mission to see the manager’s proposal status and how ordinary usage affects extra starts. Use matching builds of `vapor` and `vapord` from this source.
+
+| What you see | What Vapor can do |
+| --- | --- |
+| The manager can propose work | Open findings or repeated assignments suggest another task could help. This label alone starts nothing. |
+| The manager proposed work | One independent task can run before the next review. The offer expires within a day. |
+| A worker has spare weekly usage | The worker can finish its task even if demand rises. Vapor checks the forecast again before another start. |
+
+For example, a manager can propose testing one more saved example against a baseline. If the mission allows one worker, it can make an earlier pass once the current worker finishes. A mission with separate checkouts and a higher worker limit can also run another worker in parallel. The manager must keep external reads on schedule and use material already available for the extra task.
+
+Vapor considers extra work in the last two days before the login’s weekly reset. Both the pool and the client must expect unused quota. Vapor checks the weekly balance and any five-hour limit. A weekly limit alone suffices only when the provider confirms that plan. Vapor projects spending at the faster of the recent and usual rates. A shrinking surplus reduces the number of workers and increases the time between starts. Extra starts stop when regular work could use the balance or the readings go stale.
+
+The login must cover the chosen model with its subscription. Paid or separate logins cannot substitute. Pauses, worker limits, and fuel limits still apply.
+
+Run `vapor settings mission-scaling` to check the switch. It defaults to on after you confirm Settings. In your own terminal, run `vapor settings mission-scaling off` to stop extra starts or `vapor settings mission-scaling on` to allow them again. Your regular schedule stays in place.
+
 ### Wait for one result and keep other work moving
 
 The second attempt of a GitHub Actions run is in flight. You want its result, and you want someone to check the examples whenever the guide changes. In the project folder, preview both requests with matching builds of `vapor` and `vapord` from this source.

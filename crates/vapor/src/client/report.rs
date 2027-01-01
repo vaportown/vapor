@@ -1233,6 +1233,7 @@ mod tests {
         // report sends: the client reports with the local token.
         let cloud = token_file("cloud", "local-secret");
         let client = super::super::VaporClient {
+            spare_task: None,
             endpoint: Some(ep.clone()),
             fallback: None,
             bearer_token: Some("cloud-token".into()),
@@ -1371,6 +1372,7 @@ mod tests {
         .await;
         let file = token_file("retry", "fixture");
         let client = super::super::VaporClient {
+            spare_task: None,
             endpoint: Some(ep),
             fallback: None,
             bearer_token: None,
@@ -1418,6 +1420,7 @@ mod tests {
         }))
         .await;
         let client = super::super::VaporClient {
+            spare_task: None,
             endpoint: Some(ep),
             fallback: None,
             bearer_token: None,

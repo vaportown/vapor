@@ -55,6 +55,7 @@ enum Command {
     OpenCode(opencode::Action),
     Connections(Vec<String>),
     ConnectionWrapper(String),
+    MissionWrapper(ProviderKind, String),
     Grid(Vec<String>),
     Trail(Vec<String>),
     History(Vec<String>),
@@ -231,11 +232,13 @@ impl Command {
             Self::Version => "version",
             Self::Home { .. } => "tui",
             Self::NativeResumeWrapper { .. } | Self::SessionResume { .. } => "sessions resume",
-            Self::RunProvider { provider, .. } => match provider {
-                ProviderKind::Claude => "claude",
-                ProviderKind::Codex => "codex",
-                ProviderKind::Antigravity => "agy",
-            },
+            Self::RunProvider { provider, .. } | Self::MissionWrapper(provider, _) => {
+                match provider {
+                    ProviderKind::Claude => "claude",
+                    ProviderKind::Codex => "codex",
+                    ProviderKind::Antigravity => "agy",
+                }
+            }
             Self::PoolLs => "harness ls",
             Self::PoolAdd { .. } => "harness add",
             Self::PoolImport => "harness import",
@@ -285,6 +288,17 @@ where
 
     let command = crate::compat::aliases::command(first.as_str());
     let mut iter = usage::or_help(command, iter.collect()).into_iter();
+    if let Some((_, provider)) = vapor_proto::missions::SPARE_WRAPPERS
+        .into_iter()
+        .find(|(word, _)| command == *word)
+    {
+        return match (iter.next().as_deref(), iter.next(), iter.next()) {
+            (Some("--task"), Some(id), None) if !id.is_empty() => {
+                Ok(Command::MissionWrapper(provider, id))
+            }
+            _ => Err("Start extra work from a mission.".into()),
+        };
+    }
     match command {
         "-h" | "--help" | "help" => Ok(Command::Help),
         // The other commands know the word themselves.
@@ -1279,6 +1293,7 @@ pub async fn run_from_env() -> ExitCode {
                 cmd,
                 Command::RunProvider { .. }
                     | Command::NativeResumeWrapper { .. }
+                    | Command::MissionWrapper(..)
                     | Command::RexRestore(_)
             ) =>
         {
@@ -1522,6 +1537,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::OpenCode(action) => opencode::run(action).await,
         Command::Connections(args) => connections::run(args).await,
         Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
+        Command::MissionWrapper(provider, id) => {
+            run_session_command(provider, Some(id), Vec::new(), SessionLaunch::Spare).await
+        }
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::SessionInput(args) => crate::session_approval::input(&args).await,
@@ -2024,6 +2042,9 @@ https://vapor.town/docs/grid#host
         Command::PoolRenew { account_id } => {
             let client = VaporClient::from_env()?;
             println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
+            println!(
+                "Enter any verification code on Claude’s page. To return to it, choose Open browser in Needs you."
+            );
             let resp = client.renew_sign_in(&AccountId(account_id)).await?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2240,6 +2261,7 @@ fn shell_folder() -> Option<String> {
 
 enum SessionLaunch {
     Provider,
+    Spare,
     NativeResume,
     Rex(Box<vapor_providers::rex_recovery::Checkpoint>),
     /// The client runs already: an earlier release handed its session to this one.
@@ -2337,7 +2359,7 @@ async fn handover_mission_folder(
 }
 
 async fn run_provider(
-    client: VaporClient,
+    mut client: VaporClient,
     provider: ProviderKind,
     task_id: Option<&str>,
     mut extra_args: Vec<String>,
@@ -2346,10 +2368,13 @@ async fn run_provider(
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
     let reopens = matches!(launch, SessionLaunch::NativeResume);
+    let spare = matches!(launch, SessionLaunch::Spare);
     let (restore, mut handover) = match launch {
         SessionLaunch::Rex(item) => (Some(item), None),
         SessionLaunch::Handed(handed) => (None, Some(*handed)),
-        SessionLaunch::Provider | SessionLaunch::NativeResume => (None, None),
+        SessionLaunch::Provider | SessionLaunch::NativeResume | SessionLaunch::Spare => {
+            (None, None)
+        }
     };
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())
         .or_else(|error| handover.is_some().then_some(Autopilot::OFF).ok_or(error))?;
@@ -2419,6 +2444,10 @@ async fn run_provider(
         }
         std::mem::forget(receipt);
         let task = own_record(&client, tid).await?;
+        if spare && !task.facets.contains_key(vapor_proto::missions::SPARE) {
+            return Err("This worker no longer has a reservation.".into());
+        }
+        client.check_mission_lease(&task);
         check_project(&task)?;
         if task.uses_connection() {
             return Err("Open this connection from the Vapor screen.".into());
@@ -4013,6 +4042,25 @@ mod tests {
                 Command::Field(vec_s(&["find", "--file", "src/upload.rs"]))
             );
         }
+    }
+
+    // [missions.reserve] A wrapper that predates extra work must see a
+    // command it cannot interpret as the start of a regular session.
+    #[test]
+    fn a_mission_wrapper_accepts_only_its_task() {
+        for (name, provider) in vapor_proto::missions::SPARE_WRAPPERS {
+            let command = parse_args(vec_s(&[name, "--task", "work"])).unwrap();
+            assert_eq!(command, Command::MissionWrapper(provider, "work".into()));
+            assert!(command.session().is_none());
+            for args in [
+                vec![name],
+                vec![name, "--task", ""],
+                vec![name, "--task", "work", "--subscription"],
+            ] {
+                assert!(parse_args(vec_s(&args)).is_err());
+            }
+        }
+        assert!(parse_args(vec_s(&["mission-opencode", "--task", "work"])).is_err());
     }
 
     #[test]

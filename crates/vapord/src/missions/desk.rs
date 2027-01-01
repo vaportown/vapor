@@ -6,6 +6,9 @@
 //! Everything here blocks, and nothing here reads the clock. So a test can run a whole week in
 //! a moment. `super::keep` calls it from the daemon.
 
+#[path = "desk_scaling.rs"]
+mod scaling;
+
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
@@ -254,6 +257,7 @@ impl Desk {
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
         let mut problems = BTreeMap::new();
+        let mut offers = scaling::Offers::default();
         for managed in db.managed_with_problems(&mut problems)? {
             if disabled_shepherds.contains(&managed.mission.id) {
                 continue;
@@ -274,6 +278,7 @@ impl Desk {
             }
             let mission = &known.managed.mission.id;
             let held = waiting.contains_key(mission);
+            offers.observe(known.view(clock), held);
             if !held {
                 self.tell_chat(&known, clock);
             }
@@ -345,6 +350,11 @@ impl Desk {
         }
         usage::note_turns(&self.state, thinkers);
         drop(turns);
+        // [missions.reserve] Ordinary sessions, workers, and manager turns
+        // have first choice. The next look picks up any new opening.
+        if thinkers == 0 && problems.is_empty() && tasks.is_empty() && most > 0 {
+            self.admit_extra(offers, clock);
+        }
         let mut tidied = lock(&self.tidied);
         if tidied.is_none_or(|at| clock.awake >= at + TIDY) {
             *tidied = Some(clock.awake);
@@ -938,7 +948,9 @@ impl Desk {
                 worker,
                 session,
             } => match self.worker(mission, worker, clock) {
-                Ok(Some((mission, worker))) if worker.key == *key && worker.session == *session => {
+                Ok(Some((mission, worker, extra)))
+                    if worker.key == *key && worker.session == *session =>
+                {
                     if mission.folder != folder.0 {
                         return News::Again;
                     }
@@ -982,8 +994,9 @@ impl Desk {
                     // this worker or queued a different opening meanwhile.
                     if copy.is_some() {
                         match self.worker(&mission.id, &worker.name, clock) {
-                            Ok(Some((m, w)))
-                                if m.folder == mission.folder
+                            Ok(Some((m, w, current)))
+                                if current == extra
+                                    && m.folder == mission.folder
                                     && w.key == *key
                                     && w.session == *session => {}
                             Ok(_) => return News::Nothing,
@@ -1002,7 +1015,11 @@ impl Desk {
                     {
                         return News::Again;
                     }
-                    asked(key, self.open(&mission, &worker, session.as_deref(), copy))
+                    let launch = if extra { Some(clock) } else { None };
+                    asked(
+                        key,
+                        self.open(&mission, &worker, session.as_deref(), copy, launch),
+                    )
                 }
                 Ok(_) => News::Nothing,
                 Err(why) => {
@@ -1060,7 +1077,7 @@ impl Desk {
         mission: &str,
         name: &str,
         clock: Clock,
-    ) -> Result<Option<(MissionRecord, Worker)>, String> {
+    ) -> Result<Option<(MissionRecord, Worker, bool)>, String> {
         let Some(managed) = self.db()?.managed_mission(mission)? else {
             return Ok(None);
         };
@@ -1093,7 +1110,11 @@ impl Desk {
                 return Ok(None);
             }
         }
-        Ok(Some((managed.mission, worker.clone())))
+        Ok(Some((
+            managed.mission,
+            worker.clone(),
+            manager.optional_start(worker),
+        )))
     }
 
     fn open(
@@ -1102,6 +1123,7 @@ impl Desk {
         worker: &Worker,
         session: Option<&str>,
         copy: Option<git::Copy>,
+        extra: Option<Clock>,
     ) -> Result<String, No> {
         let mut prompt = super::keep::prompt(mission, worker, copy.as_ref());
         if let Some(say) = worker.say.as_ref().filter(|_| worker.ran) {
@@ -1117,13 +1139,20 @@ impl Desk {
             };
         }
         if let Some(session) = session {
+            if extra.is_some() {
+                return Err(No::new(Refusal::UsedUp, "Check the original extra start."));
+            }
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }
         let choices = models::choices(&self.state);
         let wish = self.wish(mission, &choices);
         let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
         let rows = self.hands.worker_models(&mission.models);
-        let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
+        let start = if extra.is_some() {
+            wanted
+        } else {
+            available_worker(&wish, choices.quality, &wanted, &rows, &mission.models)
+        };
         if worker.scheduled
             && let Some(level) = mission.effort
             && (start.effort != Some(level)
@@ -1139,7 +1168,19 @@ impl Desk {
             );
             return Err(No::new(Refusal::UsedUp, why));
         }
-        let login = self.named_login(&rows, &start)?;
+        let (login, pass) = if let Some(clock) = extra {
+            let grant = self.confirm_extra(mission, worker, &start, &rows, clock);
+            let pass = grant.ok_or_else(|| No::new(Refusal::UsedUp, "Spare usage changed."))?;
+            prompt = format!(
+                "This is one optional pass. Finish with a report after one bounded task. \
+                Use existing materials only. Do not make external reads or writes, spend money, \
+                start other agents, schedule work, or change mission settings. Stop if the task \
+                overlaps other work or these limits leave nothing useful to do.\n\n{prompt}"
+            );
+            (Some(pass.login.0.clone()), Some(pass))
+        } else {
+            (self.named_login(&rows, &start)?, None)
+        };
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         let (folder, mission_folder) = match copy {
             Some(copy) => (
@@ -1148,19 +1189,22 @@ impl Desk {
             ),
             None => (mission.folder.clone(), None),
         };
-        self.hands.begin(NewSession {
-            openrouter_model: None,
-            key: worker.key.clone(),
-            prompt,
-            title: Some(format!("{}: {title}", worker.name)),
-            family: start.family,
-            effort: start.effort,
-            ultra: start.ultra == Some(true),
-            folder,
-            mission_folder,
-            login,
-            mission: Some((mission.id.clone(), Role::Worker)),
-        })
+        self.hands.begin(
+            NewSession {
+                openrouter_model: None,
+                key: worker.key.clone(),
+                prompt,
+                title: Some(format!("{}: {title}", worker.name)),
+                family: start.family,
+                effort: start.effort,
+                ultra: start.ultra == Some(true),
+                folder,
+                mission_folder,
+                login,
+                mission: Some((mission.id.clone(), Role::Worker)),
+            },
+            pass,
+        )
     }
 
     /// A worker goes to a login that is billed per token only by its name. Such a login has room

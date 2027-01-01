@@ -17,6 +17,7 @@ pub(crate) use native::{ask as ask_client, opencode as opencode_question};
 mod questions;
 pub(crate) use questions::report as report_question;
 mod steps;
+pub(crate) use steps::{SignIn, SignIns};
 
 pub(crate) use held::Place;
 pub(crate) use menus::{MAX_BODY as MENU_BODY, report, wrapper as verified_wrapper};

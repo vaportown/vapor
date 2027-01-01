@@ -650,6 +650,11 @@ pub enum Then {
     Tap(Which, Tap),
     /// Show these words in the choice line until the next key.
     Say(String),
+    /// Keep directions for the sign-in page with the request that opened it.
+    SignIn {
+        request: (String, String),
+        opened: bool,
+    },
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].
     Edit(String),
     /// Show the page with every key.
