@@ -229,6 +229,8 @@ A mission can meet its brief and keep checking. Look for the next check before d
 
 While a mission waits, **landing** means an idle session has a live pull request watch. **Manager follow-up** means the remaining objectives need investigation or verification and no worker is handling them. A scheduled time tells you when Vapor checks again. A question or work in progress takes priority.
 
+When a check fails and someone reruns it, the mission log shows the latest result. Even after the rerun passes, the original watch cannot request a merge for that commit and base. The manager still needs to verify the pull request and its next step.
+
 A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Details keep the latest unread result and problem in log order. One worker’s result can leave another worker’s problem unresolved. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
 
 On a Mac, open **Mission checks** from the menu bar to see that evidence alongside the required checks you pinned. Choose **Open in Rex** for the full mission. The window lists only missions with pinned checks.
