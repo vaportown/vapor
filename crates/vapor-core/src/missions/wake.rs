@@ -33,6 +33,56 @@ pub fn target(raw: &str) -> Result<String, String> {
     Ok(format!("{repo}#{run_id}"))
 }
 
+/// One snapshot drives the whole planning pass. Only the host can commit
+/// a step, compare an observed revision or charge an approved turn.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Decision {
+    pub(super) expired: bool,
+    pub(super) blocked: bool,
+    due: bool,
+    pub(super) chat: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Conditions {
+    report: Option<Secs>,
+    waiting: bool,
+    notify: bool,
+    active: bool,
+    quiet: bool,
+    has_chat: bool,
+    poll: Secs,
+}
+
+impl Conditions {
+    #[cfg(feature = "blood")]
+    fn linked(self, now: Secs) -> Option<Decision> {
+        let flags = u8::from(self.report.is_some())
+            | (u8::from(self.waiting) << 1)
+            | (u8::from(self.notify) << 2)
+            | (u8::from(self.active) << 3)
+            | (u8::from(self.quiet) << 4)
+            | (u8::from(self.has_chat) << 5);
+        let mask = crate::blood::mission(flags, now, self.report.unwrap_or_default(), self.poll)?;
+        Some(Decision {
+            expired: mask & 1 != 0,
+            blocked: mask & 2 != 0,
+            due: mask & 4 != 0,
+            chat: mask & 8 != 0,
+        })
+    }
+
+    fn portable(self, now: Secs) -> Decision {
+        let expired = self.report.is_some_and(|at| now >= at);
+        Decision {
+            expired,
+            blocked: expired || self.waiting || self.notify,
+            due: self.active && self.waiting && !expired && now >= self.poll,
+            chat: !self.quiet || self.has_chat,
+        }
+    }
+}
+
 impl Manager {
     pub fn turn_model(&self, client: Client, repairs: u32) -> Option<Family> {
         if !self.wake.judging {
@@ -52,26 +102,40 @@ impl Manager {
         self.plan.github_run.is_some() && self.wake.observed_at.is_none()
     }
 
+    pub(super) fn decision(&self, now: Secs, active: bool, has_chat: bool) -> Decision {
+        let conditions = Conditions {
+            report: self.plan.report_at,
+            waiting: self.awaiting_run(),
+            notify: self.plan.notify_only,
+            active,
+            quiet: self.plan.quiet_start(),
+            has_chat,
+            poll: self.wake.poll_at,
+        };
+        #[cfg(feature = "blood")]
+        if let Some(step) = conditions.linked(now) {
+            return step;
+        }
+        conditions.portable(now)
+    }
+
     pub fn blocks_assignments(&self, now: Secs) -> bool {
-        self.expired(now) || self.awaiting_run() || self.plan.notify_only
+        self.decision(now, false, false).blocked
     }
 
     pub fn expired(&self, now: Secs) -> bool {
-        self.plan.report_at.is_some_and(|at| now >= at)
+        self.decision(now, false, false).expired
     }
 }
 
 impl<'a> View<'a> {
     pub fn poll_due(&self) -> Option<&'a str> {
-        let m = self.manager;
-        if self.mission.status != Status::Active
-            || !m.awaiting_run()
-            || m.expired(self.now)
-            || self.now < m.wake.poll_at
-        {
-            return None;
-        }
-        m.plan.github_run.as_deref()
+        let run = self.manager.plan.github_run.as_deref()?;
+        let active = self.mission.status == Status::Active;
+        self.manager
+            .decision(self.now, active, self.mission.chat.is_some())
+            .due
+            .then_some(run)
     }
 
     /// Ignore stale responses, including a completion delivered after pause and resume.
@@ -206,5 +270,30 @@ impl Work<'_> {
             self.step.status_line.clone(),
             None,
         );
+    }
+}
+
+#[cfg(all(test, feature = "blood"))]
+#[test]
+fn linked_decision_matches_every_planner_state_at_both_boundaries() {
+    for bits in 0_u8..64 {
+        for (report, poll) in [(0, 0), (5, 7), (7, 5), (5, 5), (u64::MAX, u64::MAX)] {
+            let conditions = Conditions {
+                report: (bits & 1 != 0).then_some(report),
+                waiting: bits & 2 != 0,
+                notify: bits & 4 != 0,
+                active: bits & 8 != 0,
+                quiet: bits & 16 != 0,
+                has_chat: bits & 32 != 0,
+                poll,
+            };
+            for now in [0, 1, 4, 5, 6, 7, 8, u64::MAX - 1, u64::MAX] {
+                assert_eq!(
+                    conditions.linked(now),
+                    Some(conditions.portable(now)),
+                    "{conditions:?} at {now}"
+                );
+            }
+        }
     }
 }

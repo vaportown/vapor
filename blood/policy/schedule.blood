@@ -1,0 +1,45 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Time decisions for the mission planner and usage line. All times are
+/// supplied by the caller. A deadline at zero is distinct from no deadline.
+namespace vaporpolicy
+
+/// Return expiration, blocked assignments, a due observation, and permission
+/// to open the chat during planning. The host still checks the latest mission
+/// revision and compares the observed run before accepting any result.
+@budget(max_heap_allocs: 0)
+@export("vapor_mission_v1")
+pub fn mission(flags: u8, now: u64, report: u64, poll: u64) -> u8 {
+    if flags > 63 { return 0 }
+    let timed = (flags & 1u8) != 0
+    let waiting = (flags & 2u8) != 0
+    let notify = (flags & 4u8) != 0
+    let active = (flags & 8u8) != 0
+    let quiet = (flags & 16u8) != 0
+    let has_chat = (flags & 32u8) != 0
+    let expired = timed && now >= report
+    let blocked = expired || waiting || notify
+    let due = active && waiting && !expired && now >= poll
+    let chat = !quiet || has_chat
+    let mask = 128u8
+    if expired { mask |= 1u8 }
+    if blocked { mask |= 2u8 }
+    if due { mask |= 4u8 }
+    if chat { mask |= 8u8 }
+    mask
+}
+
+/// Keep a forecast from jumping for small changes. A reset can invalidate
+/// the old estimate even if the two estimates differ by only one second.
+/// Compare differences so the last representable instant is ordinary input.
+@budget(max_heap_allocs: 0)
+@export("vapor_forecast_v1")
+pub fn forecast(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8 {
+    if resets > 1 { return 0 }
+    if latest <= now || previous <= now { return 1 }
+    if latest - now <= 3600 || previous - now <= 3600 { return 1 }
+    if resets == 1 && previous >= back { return 1 }
+    let movement = if latest >= previous { latest - previous } else { previous - latest }
+    if movement < 3600 || movement <= (latest - now) / 5 { 2 } else { 1 }
+}

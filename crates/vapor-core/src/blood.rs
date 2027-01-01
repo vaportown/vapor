@@ -23,6 +23,8 @@ unsafe extern "C" {
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
     fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
+    fn vapor_mission_v1(flags: u8, now: u64, report: u64, poll: u64) -> u8;
+    fn vapor_forecast_v1(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8;
     fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
     fn vapor_notice_v1(
         op: u8,
@@ -191,6 +193,41 @@ pub fn sections(filter: u8, rows: &mut [u8]) -> Option<[u32; 7]> {
             .get(usize::from(filter))
             .is_some_and(|&n| n as usize == rows.iter().filter(|&&v| v != 0).count()))
     .then_some(counts)
+}
+
+pub(crate) fn mission(flags: u8, now: u64, report: u64, poll: u64) -> Option<u8> {
+    // SAFETY: Only scalar facts cross the boundary. Capture this call's trap
+    // before asking the policy for any other decision.
+    match unsafe {
+        (
+            vapor_mission_v1(flags, now, report, poll),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (mask @ 128..=143, 0) => Some(mask),
+        _ => None,
+    }
+}
+
+pub(crate) fn forecast(previous: u64, latest: u64, now: u64, reset: Option<u64>) -> Option<bool> {
+    // SAFETY: The presence bit distinguishes a reset at zero from no reset.
+    // No references cross the boundary and the runtime keeps no observations.
+    match unsafe {
+        (
+            vapor_forecast_v1(
+                previous,
+                latest,
+                now,
+                u8::from(reset.is_some()),
+                reset.unwrap_or_default(),
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (1, 0) => Some(false),
+        (2, 0) => Some(true),
+        _ => None,
+    }
 }
 
 pub(crate) fn focus(
