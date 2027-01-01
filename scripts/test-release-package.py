@@ -23,11 +23,68 @@ PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
 MARK_LICENSE = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
 
-# Every size budget needs a build, and every build needs limits.
-build = WORKFLOW.split("\n  build:\n", 1)[1].split("\n    steps:", 1)[0]
-targets = re.findall(r"^ +- target: (\S+)$", build, re.M)
-limits = json.loads((ROOT / "budgets.json").read_text())["releaseTargets"]
-assert sorted(targets) == sorted(limits), (targets, sorted(limits))
+
+def workflow_jobs(text):
+    return dict(re.findall(r"(?ms)^  ([\w-]+):[^\n]*\n(.*?)(?=^  \S|\Z)", text.split("\njobs:\n", 1)[1]))
+
+
+def check_archive_jobs():
+    jobs = workflow_jobs(WORKFLOW)
+
+    def fields(job, **expected):
+        for key, value in expected.items():
+            actual = re.findall(rf"(?m)^    {key.replace('_', '-')}: *(.*)$", jobs[job])
+            assert actual == [value], (job, key, actual, value)
+
+    # Each installation waits for exactly the archives it downloads.
+    assert {name for name, body in jobs.items() if re.search(r"(?m)^    needs:", body)} == {
+        "consumer_mac", "consumer_linux", "install"}
+    fields("consumer_mac", needs="build_mac", runs_on="macos-15", strategy="*mac", steps="&consume")
+    fields("consumer_linux", needs="build_gnu", runs_on="ubuntu-26.04", strategy="*gnu", steps="*consume")
+    fields("install", needs="[build_gnu, build_musl_x86]", runs_on="ubuntu-24.04")
+    assert "name: release-${{ matrix.target }}" in jobs["consumer_mac"]
+    assert "pattern: release-x86_64-unknown-linux-*" in jobs["install"]
+
+    # Every size budget needs a build under the name read by release-budget.py.
+    targets = {
+        "gnu": ("x86_64-unknown-linux-gnu", "ubuntu-24.04"),
+        "musl_x86": ("x86_64-unknown-linux-musl", "ubuntu-24.04"),
+        "musl_arm": ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm"),
+        "mac": ("aarch64-apple-darwin", "macos-latest"),
+    }
+    limits = json.loads((ROOT / "budgets.json").read_text())["releaseTargets"]
+    assert sorted(target for target, _ in targets.values()) == sorted(limits)
+    assert {name for name in jobs if name.startswith("build_")} == {"build_" + key for key in targets}
+    assert "      TARGET: ${{ matrix.target }}\n" in jobs["build_gnu"]
+    for key, (target, runner) in targets.items():
+        job = "build_" + key
+        anchor = "&" if key == "gnu" else "*"
+        fields(job, name="Build (${{ matrix.target }})", runs_on=runner, strategy="&" + key,
+               env=anchor + "target", steps=anchor + "archive")
+        assert re.findall(r"(?m)^        target: (.+)$", jobs[job]) == [f"[{target}]"]
+
+    # [screen.fast] Run the same serial measurements on both musl runners.
+    # Pull requests use independent jobs. Tags and manual builds run them inline.
+    assert "continue-on-error" not in WORKFLOW
+    assert {job for job, body in jobs.items() if re.search(r"(?m)^    if:", body)} == {"static_x86", "static_arm"}
+    for arch in ("x86", "arm"):
+        key = "musl_" + arch
+        job = "static_" + arch
+        fields(job, runs_on=targets[key][1], strategy="*" + key, env="*target",
+               steps="&measure" if arch == "x86" else "*measure")
+        assert "    if: github.event_name == 'pull_request'\n" in jobs[job]
+    assert re.findall(r"(?m)^      - (.+)$", jobs["static_x86"]) == [
+        "*checkout", "*revision", "*static_tools", "*rust", "*remap", "run: *check_static"]
+    assert ("        if: github.event_name != 'pull_request' && endsWith(matrix.target, '-musl')\n"
+            '        run: &check_static bash scripts/check-static-perf.sh "$TARGET"\n') in jobs["build_gnu"]
+
+    ci = workflow_jobs((ROOT / ".github/workflows/ci.yml").read_text())
+    assert "    uses: ./.github/workflows/release-build.yml\n" in ci["release"]
+    assert "    if: github.event_name != 'push'\n" in ci["release"]
+    assert re.search(r"(?m)^    needs: .*\brelease\b", ci["required"])
+
+
+check_archive_jobs()
 
 # A manual CI run can reach the reusable build, but must never reach the signer.
 release = (ROOT / ".github/workflows/release.yml").read_text()
@@ -44,7 +101,7 @@ assert "make_latest" not in release
 
 # The certificate stays away from the build, which runs the code of every dependency. The archive
 # gets its signature before the manifest names its digest, and its tests before anybody gets it.
-jobs = dict(re.findall(r"(?ms)^  ([\w-]+):[^\n]*\n(.*?)(?=^  \S|\Z)", release.split("\njobs:\n", 1)[1]))
+jobs = workflow_jobs(release)
 assert {name: re.findall(r"(?m)^    needs: (.+)$", body) for name, body in jobs.items()} == {
     "build": [], "codesign": ["build"], "signed": ["codesign"], "manifest": ["codesign"],
     "sign": ["manifest"], "publish": ["[sign, signed]"],
@@ -106,7 +163,9 @@ check_field_downloads()
 
 
 def named_step(name):
-    return WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+    step, = (body for body in WORKFLOW.split("\n      - ") if body.startswith(f"name: {name}\n")
+             or re.match(rf"&[\w-]+\n        name: {re.escape(name)}\n", body))
+    return step
 
 
 def command(name):
