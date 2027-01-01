@@ -260,11 +260,20 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
 }
 
 /// When Vapor looks at it again. A mission that waits for usage goes on when there is some.
-fn check(mission: &Mission, cx: &Cx) -> Option<String> {
-    if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
+pub(crate) fn next_check(mission: &Mission) -> Option<Secs> {
+    if !active(mission)
+        || matches!(
+            mission.state,
+            MissionState::WaitingForUsage { until: Some(_) }
+        )
+    {
         return None;
     }
-    let at = mission.next_check?;
+    mission.next_check
+}
+
+fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+    let at = next_check(mission)?;
     // The row has the minute, so this has it, too. `when` rounds to hours from a day on.
     let words = match at.saturating_sub(cx.now) {
         86_400.. => clock(at, cx.now, cx.utc_offset),
@@ -355,7 +364,7 @@ fn pause(mission: &Mission, now: Secs) -> &'static str {
     if mission.failed {
         "failed"
     } else if report_pause(mission, now) == Some(ReportPause::Limited) {
-        "paused at report, stop limit reached"
+        "paused at report time, stop limit reached"
     } else if mission.report_pause.is_some() {
         "paused at report time"
     } else {
@@ -372,7 +381,7 @@ pub(crate) fn session_status(mission: &Mission, needs_you: bool, cx: &Cx) -> Str
     }
 }
 
-pub(crate) fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
+fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
     match mission.state {
         MissionState::Resting => mission
             .summary
@@ -389,21 +398,31 @@ pub(crate) fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> Stri
     }
 }
 
-/// [missions.list] Both native hosts use a title and one paragraph per
-/// mission. Keep the schedule and current update together. A long brief
-/// must not push the remaining missions out of the overview.
+/// [missions.list] The native reader gives an estimate its own line only
+/// while connected. A saved time cannot tell us that usage has returned.
 #[cfg(feature = "desktop")]
-pub(crate) fn overview<'a>(home: &'a Home, cx: &Cx) -> Vec<(&'a str, String)> {
+pub(crate) fn desktop_title(mission: &Mission, home: &Home, cx: &Cx) -> String {
+    let state = match mission.state {
+        MissionState::WaitingForUsage { .. } => "waits for usage".into(),
+        _ => session_state(mission, request(mission, home).is_some(), cx),
+    };
+    format!("{}  ·  {state}", mission.title)
+}
+
+/// The overview has room for one update. Leave the full reports and the
+/// manager's review on the Missions page.
+#[cfg(feature = "desktop")]
+pub(crate) fn overview(home: &Home, cx: &Cx, connected: bool) -> Vec<(String, String)> {
     in_order(home, false)
         .into_iter()
         .map(|mission| {
-            let mut text = session_status(mission, request(mission, home).is_some(), cx);
-            let update = list_status(mission, cx);
-            if !update.is_empty() {
-                text.push('\n');
-                text.push_str(&cut(&update, vapor_core::missions::HEADLINE));
+            let mut title = desktop_title(mission, home, cx);
+            if connected && let Some(next) = check(mission, cx) {
+                title.push_str(" · ");
+                title.push_str(&next);
             }
-            (mission.title.as_str(), text)
+            let update = list_status(mission, cx);
+            (title, cut(&update, vapor_core::missions::HEADLINE))
         })
         .collect()
 }

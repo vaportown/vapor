@@ -242,6 +242,17 @@ fn pool<'a>(meters: impl IntoIterator<Item = &'a Meter>, now: u64) -> Vec<Tank<'
         .collect()
 }
 
+fn keep_forecast(shown: u64, at: u64, now: u64, resets: Option<u64>) -> bool {
+    #[cfg(feature = "blood")]
+    if let Some(keep) = crate::blood::forecast(shown, at, now, resets) {
+        return keep;
+    }
+    let moved = shown.abs_diff(at);
+    shown.min(at).saturating_sub(now) > HOUR
+        && (moved < HOUR || moved <= (at - now) / 5)
+        && resets.is_none_or(|back| shown < back)
+}
+
 /// Keeps the run-out that the line shows until the estimate has moved by an hour and by a
 /// fifth of the time left. Without this it changes 16 times a day instead of 4 or 5.
 pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
@@ -253,10 +264,8 @@ pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
                 resets,
                 to_claim,
             },
-        ) if shown.min(at) > now + HOUR => {
-            let moved = shown.abs_diff(at);
-            let keep =
-                (moved < HOUR || moved * 5 <= at - now) && resets.is_none_or(|back| shown < back);
+        ) => {
+            let keep = keep_forecast(shown, at, now, resets);
             Outlook::Depleted {
                 at: if keep { shown } else { at },
                 resets,

@@ -1,0 +1,45 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[missions.wait] only an active wait can be polled before its deadline" {
+    for flags in 0u8..64u8 {
+        for now in 0u64..9u64 {
+            let step = mission(flags, now, 6, 3)
+            let past = (flags & 1u8) == 1 && now >= 6
+            assert (step & 128u8) != 0
+            assert ((step & 1u8) != 0) == past
+            assert ((step & 2u8) == 0) == (!past && (flags & 6u8) == 0)
+            assert ((step & 4u8) != 0) == (!past && now >= 3 && (flags & 10u8) == 10u8)
+            assert ((step & 8u8) != 0) == ((flags & 48u8) != 16u8)
+        }
+    }
+    assert mission(64, 1, 0, 0) == 0
+    assert (mission(11, std.u64.MAX, std.u64.MAX, 0) & 7u8) == 3
+    assert (mission(10, std.u64.MAX, 0, std.u64.MAX) & 7u8) == 6
+}
+
+test "[missions.stop] replay a report due at the same time as a poll" (seed: u64, mut t: std.Tape) {
+    let deadline = t.pick(86400)
+    let live = t.pick(2) == 1
+    let poll = t.pick(deadline + 1)
+    let now = if deadline > 0 && t.pick(2) == 0 { deadline - 1 } else { deadline }
+    let mask = mission(if live { 11u8 } else { 3u8 }, now, deadline, poll)
+    assert ((mask & 1u8) != 0) == (now == deadline)
+    assert ((mask & 4u8) != 0) == (live && poll <= now && now < deadline)
+    assert (mask & 2u8) != 0
+}
+
+test "[usage.forecast] a nearby reset takes priority over a steady estimate" {
+    assert forecast(14400, 18000, 0, 0, 0) == 2
+    assert forecast(14399, 18000, 0, 0, 0) == 1
+    assert forecast(14400, 17999, 0, 1, 14400) == 1
+    assert forecast(14400, 17999, 0, 1, 14401) == 2
+    assert forecast(3600, 3700, 0, 0, 0) == 1
+    assert forecast(3601, 3700, 0, 0, 0) == 2
+    assert forecast(5000, std.u64.MAX, 0, 0, 0) == 1
+    assert forecast(std.u64.MAX, std.u64.MAX-1, 0, 0, 0) == 2
+    assert forecast(0, 0, std.u64.MAX, 0, 0) == 1
+    assert forecast(6000, 6001, 0, 2, 0) == 0
+}

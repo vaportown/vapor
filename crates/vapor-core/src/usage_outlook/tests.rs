@@ -1220,6 +1220,62 @@ fn the_run_out_stays_until_the_estimate_has_moved_enough() {
 }
 
 #[test]
+fn steady_uses_current_resets_and_claims_even_when_it_keeps_the_old_time() {
+    let old = depleted(u64::MAX - 50, u64::MAX - 1);
+    let at = u64::MAX - 48;
+    let new = Outlook::Depleted {
+        at,
+        resets: Some(u64::MAX),
+        to_claim: 3,
+    };
+    assert_eq!(
+        steady(Some(old), new, 0),
+        Outlook::Depleted {
+            at: u64::MAX - 50,
+            resets: Some(u64::MAX),
+            to_claim: 3
+        }
+    );
+    assert_eq!(steady(Some(old), new, u64::MAX), new);
+    assert_eq!(steady(Some(depleted(4000, 5000)), new, 1), new);
+}
+
+#[test]
+fn forecast_decisions_match_wide_arithmetic_at_each_threshold() {
+    let times = [
+        0,
+        1,
+        3600,
+        3601,
+        7199,
+        7200,
+        14399,
+        14400,
+        18000,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for now in [0, 1, 3600, u64::MAX - 1, u64::MAX] {
+        for shown in times {
+            for at in times {
+                for resets in [None, Some(0), Some(shown), Some(shown.saturating_add(1))] {
+                    let diff = u128::from(shown.abs_diff(at));
+                    let expected = u128::from(shown.min(at)) > u128::from(now) + 3600
+                        && (diff < 3600 || diff * 5 + u128::from(now) <= u128::from(at))
+                        && resets.is_none_or(|back| back > shown);
+                    assert_eq!(keep_forecast(shown, at, now, resets), expected);
+                    #[cfg(feature = "blood")]
+                    assert_eq!(
+                        crate::blood::forecast(shown, at, now, resets),
+                        Some(expected)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn times_are_short_and_on_the_readers_clock() {
     let says = |at| when(at, NOW, 0);
     assert_eq!(says(NOW - 5), "now");

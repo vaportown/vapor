@@ -2677,7 +2677,10 @@ fn mission_summary_in_session_details_keeps_the_actual_state() {
     row.report_pause = Some(ReportPause::Resume { revision: 9 });
     assert_eq!(status(&row, &home), "paused at report time");
     row.report_pause = Some(ReportPause::Limited);
-    assert_eq!(status(&row, &home), "paused at report, stop limit reached");
+    assert_eq!(
+        status(&row, &home),
+        "paused at report time, stop limit reached"
+    );
     let mut need = crate::sample::busy().needs.remove(0);
     need.mission = Some(row.id.clone());
     need.kind = NeedKind::Question;
@@ -2806,5 +2809,30 @@ fn mission_summary_follows_the_row_through_a_reorder_and_acknowledgement() {
         );
         press_in(&mut part, &home, &pane, &[Code::Esc]);
         assert_eq!(part.chosen(), Some("docs"));
+    }
+}
+
+// [missions.wait] [missions.stop]
+#[test]
+fn a_saved_timer_is_not_a_promised_check_after_a_pause() {
+    let mut item = mission("work", "Fix tests", MissionState::Paused);
+    item.next_check = Some(NOW + 3600);
+    for state in [
+        MissionState::Paused,
+        MissionState::Archived,
+        MissionState::WaitingForUsage {
+            until: Some(NOW + 9000),
+        },
+    ] {
+        item.state = state;
+        assert_eq!(check(&item, &cx(60)), None);
+    }
+    for state in [
+        MissionState::Working,
+        MissionState::Resting,
+        MissionState::Done,
+    ] {
+        item.state = state;
+        assert!(check(&item, &cx(60)).is_some());
     }
 }

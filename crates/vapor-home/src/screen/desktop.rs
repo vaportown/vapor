@@ -550,13 +550,13 @@ impl Screen {
                 .map(|n| (n.from.as_str(), n.text.as_str()))
                 .collect();
             let updates = if active.is_none() {
-                missions::overview(home, &self.cx(Which::Missions))
+                missions::overview(home, &self.cx(Which::Missions), connected)
             } else {
                 Vec::new()
             };
             let missions: Vec<_> = updates
                 .iter()
-                .map(|(title, text)| (*title, text.as_str()))
+                .map(|(title, text)| (title.as_str(), text.as_str()))
                 .collect();
             // On a split view the full balances have their own native row.
             // Narrow readers keep selectable, wrapping text instead.
@@ -1258,6 +1258,143 @@ mod tests {
         assert!(state.revision > revision);
     }
 
+    fn page_text(screen: &Screen, section: u8, connected: bool) -> String {
+        screen
+            .desktop_page(section, connected)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // [missions.wait] [sessions.count]
+    #[test]
+    fn a_worker_waiting_for_usage_is_grouped_with_work_but_described_as_waiting() {
+        use vapor_proto::home::{Role, SessionState};
+        let (mut screen, _) = open();
+        let home = &mut screen.home;
+        home.missions.truncate(1);
+        let row = &mut home.sessions[0];
+        let mission = &mut home.missions[0];
+        row.title = "Check links".into();
+        row.role = Some(Role::Worker);
+        row.mission = Some(mission.id.clone());
+        mission.workers = vec![row.id.clone()];
+        for until in [
+            None,
+            Some(sample::NOW - 1),
+            Some(sample::NOW),
+            Some(sample::NOW + 600),
+        ] {
+            screen.home.sessions[0].state = SessionState::WaitingForUsage { until };
+            assert_eq!(screen.home.sessions[0].section(), SessionSection::Working);
+            for online in [false, true] {
+                let page = page_text(&screen, 4, online);
+                assert!(page.contains("Check links  ·  Waiting for usage"), "{page}");
+                assert!(!page.contains("Check links  ·  Working"));
+            }
+        }
+        screen.home.sessions[0].state = SessionState::Working;
+        assert!(page_text(&screen, 4, true).contains("Check links  ·  Working"));
+        screen.home.sessions[0].mission = Some("another".into());
+        let page = page_text(&screen, 4, true);
+        assert!(page.contains("Worker details unavailable"));
+        assert!(!page.contains("Check links"));
+    }
+
+    // [missions.wait] [missions.stop] [screen.guard]
+    #[test]
+    fn a_mission_shows_its_workers_and_only_a_check_it_can_still_make() {
+        use vapor_proto::home::{MissionState, ReportPause};
+        let (mut screen, mut state) = open();
+        let home = &mut screen.home;
+        home.missions.truncate(1);
+        let row = home.sessions.first_mut().unwrap();
+        row.title = "Fix the layout".into();
+        let mission = &mut home.missions[0];
+        row.role = Some(vapor_proto::home::Role::Worker);
+        row.mission = Some(mission.id.clone());
+        mission.workers = vec![row.id.clone(), "missing-private-identifier".into()];
+        mission.waiting = vec!["Waiting on the layout".into()];
+        mission.next_check = Some(sample::NOW + 3600);
+        mission.state = MissionState::Paused;
+        mission.failed = false;
+        mission.report_pause = Some(ReportPause::Limited);
+        state.update(&mut screen);
+        let preview = state.view.as_ref().unwrap();
+        assert!(
+            preview
+                .reader
+                .iter()
+                .any(|p| p.text.contains("paused at report time, stop limit reached"))
+        );
+        let text = page_text(&screen, 4, true);
+        assert!(text.contains("stop limit reached") && text.contains("Fix the layout"));
+        assert!(text.contains("Waiting on the layout"));
+        assert!(
+            text.contains("Worker details unavailable")
+                && !text.contains("missing-private-identifier")
+        );
+        assert!(!text.contains("Next check"));
+        screen.home.missions[0].state = MissionState::WaitingForUsage {
+            until: Some(sample::NOW + 600),
+        };
+        let text = page_text(&screen, 4, true);
+        assert!(text.contains("Usage expected") && !text.contains("Next check"));
+        assert!(!page_text(&screen, 4, false).contains("Usage expected"));
+        screen.home.missions[0].state = MissionState::Resting;
+        assert!(page_text(&screen, 4, true).contains("Next check"));
+        assert!(!page_text(&screen, 4, false).contains("Next check"));
+        screen.home.missions[0].state = MissionState::Archived;
+        assert!(page_text(&screen, 4, true).contains("No current missions."));
+    }
+
+    // [usage.forecast] [screen.widths]
+    #[test]
+    fn stale_and_signed_out_readings_cannot_look_like_current_quota() {
+        use vapor_proto::home::{LoginState, Outlook};
+        let (mut screen, _) = open();
+        let usage = &mut screen.home.usage;
+        usage.clients.truncate(1);
+        usage.logins.truncate(1);
+        let login = &mut usage.logins[0];
+        login.windows.truncate(1);
+        login.windows[0].left = 83;
+        login.windows[0].resets = Some(sample::NOW + 1200);
+        login.read = Some(sample::NOW);
+        login.state = LoginState::SignedOut;
+        let c = &mut usage.clients[0];
+        c.left = Some(61);
+        for outlook in [Outlook::NoneUsable, Outlook::NotRead, Outlook::NotSetUp] {
+            c.outlook = outlook;
+            let snapshot = pages::Balance::new(c, true);
+            assert!(snapshot.left.is_none());
+            assert_eq!(snapshot.label, "Last read 61%");
+        }
+        c.outlook = Outlook::NoneUsable;
+        let text = page_text(&screen, 5, true);
+        assert!(text.contains("Signed out") && text.contains("Last read 83%"));
+        assert!(!text.contains("83% left") && !text.contains("Resets "));
+        screen.home.usage.logins[0].state = LoginState::Ready;
+        screen.home.usage.clients[0].outlook = Outlook::Depleted {
+            at: sample::NOW,
+            resets: None,
+            to_claim: 0,
+        };
+        let ready = page_text(&screen, 5, true);
+        assert!(ready.contains("83% left") && ready.contains("Resets "));
+        assert!(ready.contains("Status  ·  Sessions paused"));
+        let offline = page_text(&screen, 5, false);
+        assert!(offline.contains("Last read 83%") && !offline.contains("Resets "));
+        screen.home.usage.logins[0].read = Some(sample::NOW - 3600);
+        let old = page_text(&screen, 5, true);
+        assert!(old.contains("Stale reading") && old.contains("Last read 83%"));
+        assert!(!old.contains("83% left"));
+        screen.home.usage.logins[0].windows[0].left = 255;
+        assert!(page_text(&screen, 5, true).contains("Unknown"));
+    }
+
     // [screen.widths]
     #[test]
     fn split_and_compact_views_agree_about_an_unavailable_or_stale_balance() {
@@ -1344,6 +1481,40 @@ mod tests {
         assert!(overview(&screen).contains("done, still checking"));
         screen.home.missions[2].next_check = None;
         assert!(overview(&screen).contains("brief complete"));
+    }
+
+    // [missions.list] [missions.wait] [screen.guard]
+    #[test]
+    fn mission_summary_keeps_the_report_but_drops_a_disconnected_timer() {
+        use vapor_proto::missions::MissionActivity;
+        let (mut screen, state) = open();
+        let issues = screen.home.missions.remove(2);
+        screen.home.missions = vec![issues];
+        let overview = |screen: &Screen| {
+            screen
+                .desktop_overview(&state)
+                .unwrap()
+                .reader
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let row = &mut screen.home.missions[0];
+        row.state = MissionState::Resting;
+        row.next_check = Some(sample::NOW + 600);
+        row.summary.activity = Some(MissionActivity::Landing);
+        let online = overview(&screen);
+        assert!(online.contains("landing · check in 10m"), "{online}");
+        assert!(online.contains("Six answered today"));
+        assert!(page_text(&screen, 4, true).contains("Next check"));
+        screen.missed_feed();
+        let saved = overview(&screen);
+        assert!(!saved.contains("check in 10m"), "{saved}");
+        assert!(saved.contains("landing") && saved.contains("Six answered today"));
+        let page = page_text(&screen, 4, false);
+        assert!(!page.contains("Next check") && page.contains("w1 result #4"));
+        no_writes(&mut screen);
     }
 
     fn open_missions() -> (Screen, impl Fn(&Screen) -> String) {
@@ -1473,8 +1644,9 @@ mod tests {
     #[test]
     fn mission_summary_in_the_reader_keeps_an_elapsed_usage_wait() {
         let (mut screen, read) = open_missions();
+        screen.home.missions.truncate(1);
         for at in [sample::NOW - 120, sample::NOW] {
-            let row = &mut screen.home.missions[2];
+            let row = &mut screen.home.missions[0];
             row.state = MissionState::WaitingForUsage { until: Some(at) };
             row.next_check = Some(at);
             let page = read(&screen);
@@ -1482,7 +1654,14 @@ mod tests {
                 page.contains("waits for usage") && !page.contains("waits until now"),
                 "{page}"
             );
-            assert!(page.contains("Check due"));
+            assert!(page.contains("Waiting for a new usage reading."));
+            assert!(!page.contains("Check due") && !page.contains("Next check"));
+            let offline = page_text(&screen, 4, false);
+            assert!(offline.contains("waits for usage"));
+            assert!(!offline.contains("new usage reading") && !offline.contains("Check due"));
+            screen.home.missions[0].state = MissionState::Resting;
+            assert!(read(&screen).contains("Check due now"));
+            assert!(!page_text(&screen, 4, false).contains("Check due"));
         }
         no_writes(&mut screen);
     }

@@ -8,7 +8,10 @@ use super::{Route, Screen, Which};
 use crate::missions;
 use serde::Serialize;
 use vapor_core::presentation;
-use vapor_proto::home::{ClientUse, LoginState, Mission, Outlook, Secs, WakeMode};
+use vapor_proto::home::{
+    ClientUse, Home, LoginState, Mission, MissionState, Outlook, Role, Secs, Session, SessionState,
+    WakeMode,
+};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct Balance {
@@ -19,7 +22,11 @@ pub(super) struct Balance {
 
 impl Balance {
     pub fn new(client: &ClientUse, online: bool) -> Self {
-        let last = !online || matches!(client.outlook, Outlook::Stale { .. });
+        let last = !online
+            || matches!(
+                client.outlook,
+                Outlook::Stale { .. } | Outlook::NotSetUp | Outlook::NoneUsable | Outlook::NotRead
+            );
         let percent = client.left.filter(|p| *p <= 100);
         let label = match (percent, last) {
             (Some(left), false) => format!("{left}% left"),
@@ -31,6 +38,21 @@ impl Balance {
             label,
             left: percent.filter(|_| !last),
         }
+    }
+}
+
+fn member<'a>(home: &'a Home, mission: &Mission, id: &str) -> Option<&'a Session> {
+    home.session(id).filter(|s| {
+        s.role == Some(Role::Worker) && s.mission.as_deref() == Some(mission.id.as_str())
+    })
+}
+
+// The list groups a usage wait with active work. The worker itself is waiting.
+fn worker_status(session: &Session) -> &'static str {
+    if matches!(session.state, SessionState::WaitingForUsage { .. }) {
+        "Waiting for usage"
+    } else {
+        super::SECTIONS[usize::from(super::section(session))]
     }
 }
 
@@ -152,11 +174,7 @@ impl Screen {
             4 => {
                 let cx = self.cx(Which::Missions);
                 for mission in missions::in_order(home, false) {
-                    let state = missions::session_state(
-                        mission,
-                        mission.request(&home.needs).is_some(),
-                        &cx,
-                    );
+                    let title = missions::desktop_title(mission, home, &cx);
                     let mut lines = updates(mission, self.now);
                     if !mission.folder.is_empty() {
                         lines.push(mission.folder.clone());
@@ -172,16 +190,32 @@ impl Screen {
                         lines.push(checks.summary());
                         lines.extend(checks.problem.iter().cloned());
                     }
-                    if let Some(next) = mission.next_check {
-                        let label = if next <= self.now {
-                            "Check due"
-                        } else {
-                            "Next check"
-                        };
-                        lines.push(format!("{label}  ·  {}", time(next)));
+                    if connected {
+                        let time = |at| crate::forecast::clock(at, self.now, self.utc_offset);
+                        if let MissionState::WaitingForUsage { until: Some(at) } = mission.state {
+                            if at > self.now {
+                                lines.push(format!("Usage expected  ·  {}", time(at)));
+                            } else {
+                                lines.push("Waiting for a new usage reading.".into());
+                            }
+                        } else if let Some(next) = missions::next_check(mission) {
+                            lines.push(if next <= self.now {
+                                "Check due now".into()
+                            } else {
+                                format!("Next check  ·  {}", time(next))
+                            });
+                        }
                     }
                     if !mission.workers.is_empty() {
                         lines.push(format!("Workers  ·  {}", mission.workers.len()));
+                        for worker in &mission.workers {
+                            if let Some(row) = member(home, mission, worker) {
+                                let status = worker_status(row);
+                                lines.push(format!("{}  ·  {status}", row.title));
+                            } else {
+                                lines.push("Worker details unavailable".into());
+                            }
+                        }
                     }
                     lines.extend(mission.findings.iter().map(|f| f.text.clone()));
                     lines.extend(mission.waiting.iter().cloned());
@@ -192,7 +226,7 @@ impl Screen {
                     {
                         lines.push(format!("{}  ·  {}\n{}", log.by, time(log.at), log.text));
                     }
-                    entries.push((format!("{}  ·  {state}", mission.title), lines.join("\n")));
+                    entries.push((title, lines.join("\n")));
                 }
                 if entries.is_empty() {
                     "No current missions."
@@ -209,9 +243,8 @@ impl Screen {
                             crate::forecast::line(client.outlook, self.now, self.utc_offset)
                     {
                         let kind = match client.outlook {
-                            Outlook::Spare { .. }
-                            | Outlook::Depleted { .. }
-                            | Outlook::OnPace { .. } => "Estimate",
+                            Outlook::Depleted { at, .. } if at > self.now => "Estimate",
+                            Outlook::Spare { .. } | Outlook::OnPace { .. } => "Estimate",
                             _ => "Status",
                         };
                         amount.push_str(&format!("\n{kind}  ·  {next}"));
@@ -219,7 +252,10 @@ impl Screen {
                     entries.push((name.into(), amount));
                 }
                 for login in &home.usage.logins {
+                    let late = crate::usage::late(login, self.now);
+                    let fresh = connected && late.is_none();
                     let state = match &login.state {
+                        LoginState::Ready if !fresh => "Last seen ready",
                         LoginState::Ready => "Ready",
                         LoginState::Empty => "Out of usage",
                         LoginState::SignedOut => "Signed out",
@@ -237,7 +273,7 @@ impl Screen {
                     };
                     let plural = if count == 1 { "" } else { "s" };
                     lines.push(format!("{count} {noun}{plural}"));
-                    if let Some(age) = crate::usage::late(login, self.now) {
+                    if let Some(age) = late {
                         lines.push(format!("Stale reading  ·  {age}"));
                     } else if connected
                         && login.state == LoginState::Ready
@@ -248,17 +284,31 @@ impl Screen {
                             crate::usage::rate(speed)
                         ));
                     }
-                    if let LoginState::OnHold { reason, .. } = &login.state {
+                    if let LoginState::OnHold { reason, until } = &login.state {
                         lines.push(reason.clone());
+                        if connected && let Some(at) = until.filter(|at| *at > self.now) {
+                            let time = crate::forecast::clock(at, self.now, self.utc_offset);
+                            lines.push(format!("Hold ends  ·  {time}"));
+                        }
                     }
                     if let Some(read) = login.read {
                         lines.push(format!("Last checked  ·  {}", time(read)));
                     }
                     lines.extend(login.trouble.iter().cloned());
                     for window in &login.windows {
-                        let mut line = format!("{}  ·  {}% left", window.name, window.left);
-                        if let Some(at) = window.resets {
-                            line.push_str(&format!("  ·  Resets {}", time(at)));
+                        let live = fresh
+                            && matches!(
+                                login.state,
+                                LoginState::Ready | LoginState::Empty | LoginState::Kept
+                            );
+                        let mut line = match window.left {
+                            101.. => format!("{}  ·  Unknown", window.name),
+                            left if live => format!("{}  ·  {left}% left", window.name),
+                            left => format!("{}  ·  Last read {left}%", window.name),
+                        };
+                        if live && let Some(at) = window.resets.filter(|at| *at > self.now) {
+                            let time = crate::forecast::clock(at, self.now, self.utc_offset);
+                            line.push_str(&format!("  ·  Resets {time}"));
                         }
                         lines.push(line);
                     }
