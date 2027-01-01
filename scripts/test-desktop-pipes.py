@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# Copyright 2027 XTE Industries LLC
+# SPDX-License-Identifier: MIT
+
+"""Drive the actual Home and both inherited pipes with a private stand-in."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import sys
+import tempfile
+import termios
+import time
+
+
+def identity(fd):
+    stat = os.fstat(fd)
+    return f"{stat.st_dev}:{stat.st_ino}"
+
+
+class Window:
+    def __init__(self, terminal, profile, width):
+        intents, self.writer = os.pipe()
+        self.reader, views = os.pipe()
+        self.pid, self.master = pty.fork()
+        if not self.pid:
+            try:
+                os.chdir(profile)
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, width, 0, 0))
+                os.dup2(intents, 60)
+                os.dup2(views, 61)
+                os.execve(terminal, [terminal, "--exact", "the_program_in_the_terminal", "--nocapture"], {
+                    "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": "busy",
+                    "VAPOR_HOME_TEST_SAVED": profile + "/saved",
+                    "VAPOR_DESKTOP_INTENTS": identity(60), "VAPOR_DESKTOP_VIEWS": identity(61),
+                })
+            finally:
+                os._exit(1)
+        os.close(intents)
+        os.close(views)
+        self.pending = bytearray()
+        self.number = 0
+        self.packet = None
+
+    def close(self):
+        for fd in (self.writer, self.reader, self.master):
+            os.close(fd)
+        try:
+            os.kill(self.pid, signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        for _ in range(100):
+            if os.waitpid(self.pid, os.WNOHANG)[0]:
+                return
+            time.sleep(0.01)
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
+        raise AssertionError("the private Home did not exit after terminal closure")
+
+    def receive(self, until):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            while b"\n" in self.pending:
+                line, _, self.pending = self.pending.partition(b"\n")
+                packet = json.loads(line)
+                assert packet["v"] == 1 and packet["epoch"]
+                if self.packet:
+                    for field in ("ack", "revision", "frame"):
+                        assert packet[field] >= self.packet[field]
+                self.packet = packet
+                if until(packet):
+                    return packet
+            for fd in select.select([self.master, self.reader], [], [], 0.1)[0]:
+                data = os.read(fd, 65536)
+                assert data, "the stand-in stopped during a request"
+                if fd == self.reader:
+                    self.pending.extend(data)
+        raise AssertionError(f"no reply for input {self.number}")
+
+    def send(self, op, **args):
+        self.number += 1
+        line = json.dumps({"v": 1, "epoch": self.packet["epoch"], "id": self.number,
+                           "intent": {"op": op, **args}}).encode() + b"\n"
+        assert os.write(self.writer, line) == len(line)
+        return line
+
+    def ask(self, op, error=None, **args):
+        self.send(op, **args)
+        packet = self.receive(lambda p: p["ack"] == self.number)
+        assert packet["error"] == error, (op, packet["error"])
+        return packet["overview"]
+
+    def exercise(self):
+        self.receive(lambda p: p["ack"] == 0)
+        self.ask("visible", active=True)
+        self.ask("overview", width=480, zoom=100, compact=True)
+        if not self.packet["overview"]:
+            self.receive(lambda p: p["overview"] is not None)
+        view = self.packet["overview"]
+        assert len(view["rows"]) == 13 and not view["style"][6]
+        old_frame = self.packet["frame"]
+        # Lose the middle snapshots. The latest reply still carries the entire view.
+        self.send("search", query="fl")
+        self.send("search", query="flak")
+        result = self.ask("search", query="flaky")
+        assert result["query"] == "flaky"
+        item = next(r for r in result["rows"] if r["title"] == "Fix the flaky upload test")
+        self.ask("read", frame=old_frame, session=item["id"], error="stale")
+        detail = self.ask("read", frame=self.packet["frame"], session=item["id"])
+        assert detail["reader"][0]["text"] == item["title"]
+        revision = self.packet["revision"]
+        text = "one 👩🏽‍💻\ncafé 更新"
+        duplicate = self.send("replace", revision=revision, anchor=0, caret=0, insert=text, typing=False)
+        assert os.write(self.writer, duplicate) == len(duplicate)
+        resized = self.ask("resize", width=1164, zoom=115, compact=False)
+        assert resized["style"][6] and resized["draft"]["text"] == text
+        saved = self.packet["revision"]
+        self.ask("undo", revision=revision, redo=False, error="stale")
+        self.ask("visible", active=False)
+        self.ask("undo", revision=saved, redo=False, error="stale")
+        self.ask("visible", active=True)
+        assert self.ask("undo", revision=saved, redo=False)["draft"]["text"] == ""
+        assert self.ask("undo", revision=self.packet["revision"], redo=True)["draft"]["text"] == text
+        end = len("one 👩🏽‍💻".encode())
+        assert self.ask("terminal", frame=self.packet["frame"], revision=self.packet["revision"],
+                        anchor=end, caret=4, route="prompt") is None
+        self.ask("visible", active=True)
+        draft = self.ask("overview", width=480, zoom=100, compact=True)["draft"]
+        assert [draft[k] for k in ("text", "anchor", "caret")] == [text, end, 4]
+
+
+if __name__ == "__main__":
+    for columns in (40, 60, 80):
+        with tempfile.TemporaryDirectory() as profile:
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, columns)
+            try:
+                window.exercise()
+            finally:
+                window.close()
+            print(f"Home passed at {columns} columns.")

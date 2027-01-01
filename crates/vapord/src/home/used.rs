@@ -61,6 +61,7 @@ pub(crate) struct Shown {
 pub(crate) struct Board {
     shown: Mutex<HashMap<String, Shown>>,
     charts: Mutex<history::Charts>,
+    panes: Mutex<HashMap<String, std::sync::Weak<()>>>,
     rates: Mutex<Option<[TokenRate; 3]>>,
     /// The looks in a row that came to nothing.
     failed: AtomicU32,

@@ -28,16 +28,39 @@ const COPIES: &str = "VAPOR_DESKTOP_COPY_PIPE";
 #[cfg(unix)]
 const WRITER: i32 = 62;
 
+// Inherited only by a desktop Home. Both ends are blocking and used on
+// separate threads. A PTY editor must inherit neither descriptor.
+#[cfg(unix)]
+const INTENTS: &str = "VAPOR_DESKTOP_INTENTS";
+#[cfg(unix)]
+const VIEWS: &str = "VAPOR_DESKTOP_VIEWS";
+#[cfg(unix)]
+const INPUT: i32 = 60;
+#[cfg(unix)]
+const OUTPUT: i32 = 61;
+
 struct Desktop {
     reduced: AtomicBool,
     #[cfg(unix)]
     pipe: Option<File>,
     #[cfg(unix)]
     copies: Option<File>,
+    #[cfg(unix)]
+    intents: Option<File>,
+    #[cfg(unix)]
+    views: Option<File>,
 }
 
 static DESKTOP: LazyLock<Desktop> = LazyLock::new(|| Desktop {
     reduced: AtomicBool::new(std::env::var(INITIAL).as_deref() == Ok("1")),
+    #[cfg(unix)]
+    intents: std::env::var(INTENTS)
+        .ok()
+        .and_then(|id| inherited(INPUT, &id, OFlags::RDONLY)),
+    #[cfg(unix)]
+    views: std::env::var(VIEWS)
+        .ok()
+        .and_then(|id| inherited(OUTPUT, &id, OFlags::WRONLY)),
     #[cfg(unix)]
     pipe: std::env::var(PIPE)
         .ok()
@@ -84,10 +107,24 @@ fn inherited(at: i32, id: &str, mode: OFlags) -> Option<File> {
     (unsafe { libc::fcntl(at, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then_some(pipe)
 }
 
+/// The desktop is present only if both directions belong to this Home instance.
+#[cfg(unix)]
+pub fn desktop_channel() -> Option<(File, File)> {
+    Some((
+        DESKTOP.intents.as_ref()?.try_clone().ok()?,
+        DESKTOP.views.as_ref()?.try_clone().ok()?,
+    ))
+}
+
 /// Only a replacement screen inherits the pipes, with the last value it read.
 pub fn pass_desktop_pipes(command: &mut Command) {
     #[cfg(unix)]
-    for (pipe, at) in [(&DESKTOP.pipe, READER), (&DESKTOP.copies, WRITER)] {
+    for (pipe, at) in [
+        (&DESKTOP.pipe, READER),
+        (&DESKTOP.copies, WRITER),
+        (&DESKTOP.intents, INPUT),
+        (&DESKTOP.views, OUTPUT),
+    ] {
         use std::os::unix::process::CommandExt;
         if pipe.is_none() {
             continue;
@@ -178,7 +215,8 @@ fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
             assert!(reader().is_none(), "the editor inherited the pipe");
             assert!(!terminal.copy_to_desktop("editor").unwrap());
             // It has neither one under another number.
-            let pipes = [PIPE, COPIES].map(|name| std::env::var(name).unwrap());
+            assert!(desktop_channel().is_none());
+            let pipes = [PIPE, COPIES, INTENTS, VIEWS].map(|name| std::env::var(name).unwrap());
             for fd in 0..256 {
                 // SAFETY: fstat only fills in the zeroed value, and fails for a closed one.
                 let (found, stat) = unsafe {
@@ -195,6 +233,11 @@ fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
             assert!(!desktop_reduces_motion(), "replayed the launch value");
             let (_pair, terminal) = on_a_terminal();
             assert!(terminal.copy_to_desktop("the last\0 one").unwrap());
+            let (mut input, mut views) = desktop_channel().unwrap();
+            let mut bytes = [0; 5];
+            input.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"hello");
+            views.write_all(b"ready").unwrap();
             std::process::exit(COMPLETED);
         }
         Ok("screen") => {}
@@ -207,9 +250,17 @@ fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
             // Neither may sit where the child puts the other one.
             let high = |fd| File::from(rustix::io::fcntl_dupfd_cloexec(fd, 64).unwrap());
             let (pipe, copies) = (high(OwnedFd::from(pipe)), high(copies.into()));
+            let intents = high(crate::command_output::filled_pipe(b"hello").unwrap());
+            let (mut shown, views) = std::io::pipe().unwrap();
+            let views = high(views.into());
             let mut launch = child("screen");
             launch.env(INITIAL, "1");
-            for (pipe, name, at) in [(pipe, PIPE, READER), (copies, COPIES, WRITER)] {
+            for (pipe, name, at) in [
+                (pipe, PIPE, READER),
+                (copies, COPIES, WRITER),
+                (intents, INTENTS, INPUT),
+                (views, VIEWS, OUTPUT),
+            ] {
                 let meta = pipe.metadata().unwrap();
                 launch.env(name, format!("{}:{}", meta.dev(), meta.ino()));
                 // SAFETY: the child only maps the owned file and clears close-on-exec.
@@ -225,6 +276,9 @@ fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
                 }
             }
             run(launch);
+            let mut presented = Vec::new();
+            shown.read_to_end(&mut presented).unwrap();
+            assert_eq!(presented, b"ready");
             let mut texts = String::new();
             copied.read_to_string(&mut texts).unwrap();
             let (whole, cut) = texts.rsplit_once('\0').unwrap();
@@ -239,6 +293,7 @@ fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
     let mode = OFlags::WRONLY | OFlags::NONBLOCK;
     assert!(inherited(WRITER, "0:0", mode).is_none());
     assert!(desktop_reduces_motion());
+    assert!(desktop_channel().is_some());
     assert!(reader().is_some());
     let (pair, terminal) = on_a_terminal();
     terminal.raw().unwrap();

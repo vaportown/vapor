@@ -86,7 +86,7 @@ pub(super) struct Reading {
     began: Instant,
     /// When the next reading may begin.
     rested: Instant,
-    home: Home,
+    pub(super) home: Home,
 }
 
 /// One open screen.
@@ -117,18 +117,35 @@ impl Feed {
             changed: None,
         }
     }
+}
 
-    /// Every part of the screen, read after `since`.
-    async fn read_after(&mut self, since: Instant) -> Option<Arc<Reading>> {
-        let state = self.state.clone();
+impl Reading {
+    /// A screen needs a reading after `since`. Session panes can also share
+    /// the current reading until another part of Home changes.
+    pub(super) async fn shared(
+        state: &DaemonState,
+        wake: &mut watch::Receiver<u64>,
+        since: Option<Instant>,
+    ) -> Option<Arc<Self>> {
         // One screen reads. The others wait for it here and take what it found.
         let mut last = state.home_signal().reading.lock().await;
         // Before it reads, so that a change during the reading brings it back here.
-        let changes = *self.wake.borrow_and_update();
-        if let Some(reading) = last.upgrade().filter(|reading| reading.began > since) {
+        let changes = *wake.borrow_and_update();
+        if let Some(reading) = last.upgrade().filter(|reading| {
+            since.map_or_else(
+                || {
+                    let retry = matches!(
+                        reading.home.work_status,
+                        vapor_proto::home::WorkStatus::Unavailable(_)
+                    ) && reading.began.elapsed() >= Duration::from_secs(5);
+                    (reading.changes == changes && !retry) || reading.rested > Instant::now()
+                },
+                |at| reading.began > at,
+            )
+        }) {
             // It may have missed a change that this screen counts as seen.
             if reading.changes != changes {
-                self.wake.mark_changed();
+                wake.mark_changed();
             }
             return Some(reading);
         }
@@ -145,7 +162,9 @@ impl Feed {
         *last = Arc::downgrade(&reading);
         Some(reading)
     }
+}
 
+impl Feed {
     /// Waits until the screen differs from what was sent last.
     pub(super) async fn next(&mut self) -> Option<HomeEvent> {
         loop {
@@ -187,7 +206,7 @@ impl Feed {
                 }
             }
             let since = since.unwrap_or_else(Instant::now);
-            let reading = self.read_after(since).await?;
+            let reading = Reading::shared(&self.state, &mut self.wake, Some(since)).await?;
             self.changed = None;
             let mut home = reading.home.clone();
             self.reading = Some(reading);

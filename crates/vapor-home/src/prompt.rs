@@ -1932,6 +1932,37 @@ impl News {
 }
 
 impl Part for Prompt {
+    #[cfg(feature = "desktop")]
+    fn desktop_prompt(&self) -> Option<&Field> {
+        (self.review.is_none()
+            && matches!(self.under, Under::Nothing)
+            && !self.voice.is_open()
+            && self.asks.is_empty()
+            && self.unsent.is_empty()
+            && self.again.is_none()
+            && self.anyway.is_none()
+            && self.wish.is_none())
+        .then_some(&self.field)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_choice(&self, home: &Home) -> (String, String) {
+        let choice = self.shown(home).choice(home);
+        (named(&choice), choice.folder.unwrap_or_default())
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_edit(&mut self, edit: &mut dyn FnMut(&mut Field) -> bool, home: &Home) -> bool {
+        if self.desktop_prompt().is_none() || !edit(&mut self.field) {
+            return false;
+        }
+        self.started = None;
+        self.said = None;
+        self.history.edited();
+        self.pasted(&[], true, home);
+        true
+    }
+
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         if self.review.is_some() {
             return Some(

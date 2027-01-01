@@ -51,9 +51,10 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     func showPopover() {
+        if window != nil && screen.desktopView.hasComposition { return }
         if let popover {
             popover.contentViewController?.view.window?.makeKey()
-            screen.view.window?.makeFirstResponder(screen.terminalView)
+            screen.view.window?.makeFirstResponder(screen.screenResponder)
             return
         }
         // Show an empty container first. AppKit can decline to show a popover
@@ -84,9 +85,10 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     func showWindow() {
+        if popover != nil && screen.desktopView.hasComposition { return }
         if let window {
             presentWindow(window)
-            window.makeFirstResponder(screen.terminalView)
+            window.makeFirstResponder(screen.screenResponder)
             return
         }
         let desktop = NSWindow(

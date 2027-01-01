@@ -158,6 +158,11 @@ impl Tty {
 }
 
 impl Host for Tty {
+    #[cfg(all(unix, feature = "desktop"))]
+    fn desktop(&self) -> Option<(std::fs::File, std::fs::File)> {
+        vapor_os::terminal::desktop_channel()
+    }
+
     fn listen(&mut self, into: Sender<Event>) {
         self.into = Some(into);
         self.start();

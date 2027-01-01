@@ -813,7 +813,7 @@ impl Session {
 
 /// Only relinquish a workspace once both the client and its broker exist.
 pub(in crate::command) struct Running {
-    child: tokio::process::Child,
+    child: crate::swap::direct::Child,
     forms: Option<forms::Server>,
     listener: TcpListener,
     session: Arc<Session>,
@@ -827,18 +827,25 @@ impl Running {
         on_answer: Option<F>,
     ) -> impl Future<Output = ()> + use<F> {
         let endpoint = self.forms.as_ref().map(forms::Server::endpoint);
+        let rows = self.child.rows();
         let works = self.works();
         let answers = on_answer.map(|send| (self.session.stops.subscribe(), send));
         let provider = self.session.target.provider();
+        let screen = client.clone();
+        let id = session.clone();
         async move {
-            if let Some(endpoint) = endpoint {
-                let questions = endpoint.watch(client, session, works);
-                if let Some((stops, send)) = answers {
-                    tokio::join!(questions, endpoint.followups(stops, provider, send));
-                } else {
-                    questions.await;
+            let pane = screen.watch_opencode_pane(id, rows);
+            let forms = async {
+                if let Some(endpoint) = endpoint {
+                    let questions = endpoint.watch(client, session, works);
+                    if let Some((stops, send)) = answers {
+                        tokio::join!(questions, endpoint.followups(stops, provider, send));
+                    } else {
+                        questions.await;
+                    }
                 }
-            }
+            };
+            tokio::join!(pane, forms);
         }
     }
     pub(super) fn is_local(&self) -> bool {
@@ -864,12 +871,10 @@ impl Running {
     }
 }
 
-fn spawn_tui(home: &Path, cmd: Command) -> Result<tokio::process::Child, String> {
+fn spawn_tui(home: &Path, cmd: Command) -> Result<crate::swap::direct::Child, String> {
     // The folder can acquire a binding while the server loads the model.
     check_unbound(home, None, &[])?;
-    tokio::process::Command::from(cmd)
-        .kill_on_drop(true)
-        .spawn()
+    crate::swap::direct::Child::spawn(cmd)
         .map_err(|_| "Could not start OpenCode. Run vapor opencode install.".into())
 }
 

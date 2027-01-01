@@ -27,6 +27,8 @@ use vapor_proto::home::{
 };
 
 mod activity;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod detail;
 mod feed;
 mod grids;
@@ -2328,7 +2330,7 @@ impl Screen {
         } else {
             self.focus
         };
-        if plain && free[0] {
+        if plain && (free[0] || targets::leaves_last_page(&self.frame, which, key.code)) {
             let cx = self.cx(which);
             if self.targets.resume_page(
                 &self.frame,

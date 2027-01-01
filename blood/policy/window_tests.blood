@@ -1,0 +1,49 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] a control belongs to its displayed version and active host" {
+    for action in 1u32..5u32 {
+        for flags in 0u8..16u8 {
+            assert admit(action, 0, 0, flags) == 1
+            assert admit(action, 11, 12, flags) == 1
+            assert admit(action, 12, 11, flags) == 1
+            let permitted = (flags & 1u8) == 1u8 && match action {
+                1 => (flags & 2u8) == 2u8,
+                2 => (flags & 4u8) == 4u8,
+                3 => true,
+                _ => (flags & 10u8) == 10u8,
+            }
+            assert (admit(action, 12, 12, flags) == 2) == permitted
+        }
+    }
+    assert admit(5, 4, 4, 15) == 0
+    assert admit(1, 4, 4, 16) == 0
+}
+
+test "overview keeps usage and active missions above long pending questions" {
+    let out: [u64; 32] = [0u64; 32]
+    let code: Vec<u8> = []
+    let n = reader(18, 2, 2, code[..], mut out[..])
+    assert n == 13
+    assert out[0] == block(7, 0, 10, 0)
+    assert out[2] == block(12, 1, 12, 0)
+    assert out[3] == block(13, 2, 5, 0)
+    assert out[7] == block(15, 3, 6, 1)
+    assert out[8] == block(16, 2, 5, 0)
+    assert out[12] == block(18, 1, 10, 1)
+    assert reader(12, 0, 0, code[..], mut out[..]) == 3
+    assert out[1] == block(8, 2, 8, 0) && out[2] == block(9, 1, 8, 0)
+}
+
+test "reader keeps prose proportional and reserves fixed width for code and paths" {
+    let out: [u64; 16] = [0u64; 16]
+    let code: Vec<u8> = [0, 1]
+    assert reader(3, 0, 0, code[..], mut out[..]) == 8
+    assert out[2] == block(3, 4, 12, 0)
+    assert out[5] == block(6, 1, 14, 0)
+    assert out[7] == block(6, 4, 14, 1)
+    assert reader(3, 0, 0, code[..], mut out[0..7]) == 0
+    assert reader(3, 0, 0, [2u8][..], mut out[..]) == 0
+}

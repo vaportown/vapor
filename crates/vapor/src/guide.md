@@ -51,7 +51,7 @@ If the person requests another scheduler, use it and verify that its worker can 
 
 Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
 
-The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
+The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. F6 expands a focused request. In a Rex session, F6 at the client opens that pane’s summary and mission details. The person can hide the summary with `vapor settings session-details off`. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 
 Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. While Codex works, Vapor shows the queued questions when it can match them to the count above the editor. Otherwise it shows the count. Choose **Show question** to open the answer controls. **Expand question** asks Codex to redraw a clipped question in a larger view. **Close history search** and **Back to choices** return to the options. **Clear draft to cursor** removes text up to the cursor on the current line. Each step waits for a separate answer. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
 
@@ -103,6 +103,8 @@ In the project, `vapor work stats 7` shows the person open work, review and rece
 ## Read session activity
 
 A brief light under the selected title means the client reported fresh output. The sign beside it shows the session state even with motion off. Run `VAPOR_REDUCE_MOTION=1 vapor --here` to keep the screen still. The desktop window also follows the system motion setting.
+
+Use `vapor desktop --protocol` to check the installed program without opening a window. It prints `1` for a native overview or `0` for the terminal view alone. The overview and `vapor --here` share the same Home screen. A person can select text in the reader, paste into the prompt, and choose **Review in terminal** to continue with that draft. Return in the native prompt adds a line.
 
 ## Check what changed in Vapor
 

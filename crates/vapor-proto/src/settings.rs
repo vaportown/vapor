@@ -47,6 +47,7 @@ pub enum Setting {
     RenewSignIns,
     FocusNeeds,
     SessionQuestions,
+    SessionDetails,
     QuestionHints,
     LocalSummaries,
     /// Default Shepherd health and session-sweep mission.
@@ -59,7 +60,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -73,6 +74,7 @@ impl Setting {
         Self::Shepherd,
         Self::QuestionHints,
         Self::CloseFinished,
+        Self::SessionDetails,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
@@ -112,6 +114,7 @@ impl Setting {
             Self::RenewSignIns => "renew-sign-ins",
             Self::FocusNeeds => "focus-needs",
             Self::SessionQuestions => "session-questions",
+            Self::SessionDetails => "session-details",
             Self::QuestionHints => "question-hints",
             Self::LocalSummaries => "local-summaries",
             Self::Shepherd => "shepherd",
@@ -137,6 +140,7 @@ impl Setting {
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
             Self::SessionQuestions => "Questions below their session",
+            Self::SessionDetails => "Session details in Rex",
             Self::QuestionHints => "Local question hints",
             Self::LocalSummaries => "Local session summaries",
             Self::Shepherd => "Run Vapor Shepherd",
@@ -163,6 +167,7 @@ impl Setting {
             }
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
             Self::SessionQuestions => "You can answer there or in Needs you.",
+            Self::SessionDetails => "F6 opens the summary and brief.",
             Self::QuestionHints => {
                 "Send question lines to local Ollama. Uses Muse Glimmer 1.5 or your chosen local model."
             }
@@ -351,6 +356,8 @@ pub struct Saved {
     pub focus_needs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_questions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_details: Option<bool>,
     /// An explicit choice takes precedence over the service's launch default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_hints: Option<bool>,
@@ -401,6 +408,7 @@ impl Saved {
             renew_sign_ins: Some(false),
             focus_needs: Some(false),
             session_questions: Some(false),
+            session_details: Some(false),
             close_finished: Some(false),
             ..Self::default()
         }
@@ -431,6 +439,7 @@ impl Saved {
             Setting::RenewSignIns => self.renew_sign_ins,
             Setting::FocusNeeds => self.focus_needs,
             Setting::SessionQuestions => self.session_questions,
+            Setting::SessionDetails => self.session_details,
             Setting::QuestionHints => self.question_hints,
             Setting::CloseFinished => self.close_finished,
             Setting::LocalSummaries => self.local_summaries,
@@ -457,6 +466,7 @@ impl Saved {
             Setting::RenewSignIns => &mut self.renew_sign_ins,
             Setting::FocusNeeds => &mut self.focus_needs,
             Setting::SessionQuestions => &mut self.session_questions,
+            Setting::SessionDetails => &mut self.session_details,
             Setting::QuestionHints => &mut self.question_hints,
             Setting::LocalSummaries => &mut self.local_summaries,
             Setting::CloseFinished => &mut self.close_finished,
@@ -609,6 +619,22 @@ mod tests {
                 Some(false)
             );
         }
+    }
+
+    // [sessions.live] The two switches can change independently in open panes.
+    #[test]
+    fn turning_off_details_leaves_questions_alone() {
+        let mut saved = Saved::default();
+        assert_eq!(
+            Setting::named("session-details"),
+            Some(Setting::SessionDetails)
+        );
+        assert_eq!(saved.is_on(Setting::SessionDetails), Some(true));
+        assert!(saved.set(Setting::SessionDetails, false));
+        let text = serde_json::to_string(&saved).unwrap();
+        let saved = Saved::read(Some(&text)).unwrap();
+        assert_eq!(saved.is_on(Setting::SessionDetails), Some(false));
+        assert_eq!(saved.is_on(Setting::SessionQuestions), Some(true));
     }
 
     #[test]

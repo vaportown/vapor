@@ -106,7 +106,7 @@ jobs:
         env:
           VAPOR_OFFICIAL_BUILD: ${{ github.event_name == 'push' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
         run: |
-          cargo build --release --locked --target "$TARGET" --features vapor-core/blood --bin vapor-runtime --bin vapor-plugin-host --bin vapor-field
+          cargo build --release --locked --target "$TARGET" --features vapor-home/desktop --bin vapor-runtime --bin vapor-plugin-host --bin vapor-field
           mode=standard
           if [[ "$VAPOR_OFFICIAL_BUILD" == 1 ]]; then mode=official; fi
           echo "VAPOR_SIZE_MODE=$mode" >> "$GITHUB_ENV"
@@ -176,7 +176,7 @@ jobs:
             approval_menu_ms_p95 approval_fast_allow_ms_p95 \
             event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
-      - name: Test work handoffs with the packaged programs
+      - name: Test work handoffs and session panes with the packaged programs
         if: ${{ !cancelled() && steps.archive.outcome == 'success' }}
         env:
           TAG: ${{ steps.tag.outputs.value }}
@@ -193,6 +193,15 @@ jobs:
             python3 -B scripts/trial/test_run.py
             python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
               --out "$RUNNER_TEMP/work" --require work.transfer work.round-trip
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git diff --quiet HEAD^1 HEAD -- \
+            scripts/trial/journeys/{answers,missions}.py scripts/trial/rex.py 'crates/*/src/*below*' \
+            crates/vapor/src/swap/direct.rs crates/vapor-os/src/client_pty.rs crates/vapord/src/home/pane.rs; then
+            python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
+              --out "$RUNNER_TEMP/pane" --require answers.session-details answers.session-details-classic \
+              answers.below-its-client answers.below-its-client-classic \
+              answers.beside-the-work answers.beside-the-work-classic answers.two-below missions.read-an-edit
           fi
 
       # Also after a slow measurement, so one run shows both. Nothing is kept or published then.
@@ -213,7 +222,7 @@ jobs:
           VAPOR_OFFICIAL_BUILD: "1"
           VAPOR_SIZE_MODE: official
         run: |
-          cargo build --release --locked --target "$TARGET" --features vapor-core/blood --bin vapor-runtime --bin vapor-plugin-host
+          cargo build --release --locked --target "$TARGET" --features vapor-home/desktop --bin vapor-runtime --bin vapor-plugin-host
           stage="$RUNNER_TEMP/official-size"
           sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
           cp "dist/vapor-$TAG-$TARGET"/vapor-trail-* "$stage/"

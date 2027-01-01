@@ -7,15 +7,15 @@
 use crate::view::{Cx, Line, Piece, Tone};
 use vapor_core::missions::{grouped, weekday};
 use vapor_core::usage_outlook::clock;
-use vapor_proto::home::{FuelEvent, FuelHistory, Home, Secs};
+use vapor_proto::home::{FuelEvent, FuelHistory, Secs};
 use vapor_proto::work::Subject;
 
 pub(crate) const PRICE: &str = "One fuel is one US cent at API prices.";
 const SCALE: u128 = 1_000_000;
 const HEIGHT: usize = 3;
 
-pub(crate) fn session<'a>(home: &'a Home, id: &str) -> Option<&'a FuelHistory> {
-    home.fuel
+pub(crate) fn session<'a>(histories: &'a [FuelHistory], id: &str) -> Option<&'a FuelHistory> {
+    histories
         .iter()
         .find(|h| matches!(&h.subject, Subject::Session(s) if s == id))
 }
@@ -40,7 +40,7 @@ fn interval(step: Secs) -> String {
     } else {
         (1, "s")
     };
-    format!("{} {unit} per bar", step / size)
+    format!("{} {unit}", step / size)
 }
 
 #[derive(Default)]
@@ -117,13 +117,51 @@ pub(crate) fn lines(h: &FuelHistory, width: usize, cx: &Cx) -> Vec<Line> {
     let mut lines = Vec::new();
     let gutter = whole(total).len().max(2) + 1;
     let room = width.saturating_sub(gutter).min(72);
-    let (bars, step) = bars(h, (room / 3).max(1));
+    let narrow = room < 21;
+    let (bars, step) = bars(h, if narrow { 7 } else { room / 3 });
     if !daily {
         let least = if h.partial { "At least " } else { "" };
-        let caption = format!("{least}{} fuel · {}", whole(total), interval(step));
+        let unit = if narrow { "row" } else { "bar" };
+        let caption = format!(
+            "{least}{} fuel · {} per {unit}",
+            whole(total),
+            interval(step)
+        );
         lines.extend(Line::flow("", Tone::Text, &caption, width));
     }
-    if room < 21 {
+    if narrow {
+        // Seven bars and their event markers need at least 21 cells.
+        // Stack the intervals instead. Keep fractional readings so
+        // rounding each one up cannot overstate the total.
+        for (i, bar) in bars.iter().enumerate() {
+            let at = h.start.saturating_add(step.saturating_mul(i as u64));
+            let label = if daily {
+                weekday(at, cx.now, cx.utc_offset)
+            } else {
+                clock(at, cx.now, cx.utc_offset)
+            };
+            let value = format!("{}.{:06}", bar.amount / SCALE, bar.amount % SCALE);
+            let value = if bar.amount == 0 && h.partial {
+                "—"
+            } else {
+                value.trim_end_matches('0').trim_end_matches('.')
+            };
+            lines.extend(Line::flow(
+                "",
+                Tone::Text,
+                &format!("{label}  {value}"),
+                width,
+            ));
+            if bar.switched {
+                lines.extend(Line::flow("", Tone::Live, "│ Switched login", width));
+            }
+            if bar.asked {
+                lines.extend(Line::flow("", Tone::Caution, "┊ Needs you", width));
+            }
+        }
+        if !daily {
+            lines.extend(Line::flow("", Tone::Dim, PRICE, width));
+        }
         return lines;
     }
     let peak = bars.iter().map(|b| b.amount).max().unwrap_or(1);
@@ -264,6 +302,21 @@ mod tests {
             assert!(!draw(&h).contains("Needs you"));
             h.events.push((NOW, FuelEvent::NeedsYou));
             let text = draw(&h);
+            if width < 24 {
+                let mut small = history();
+                small.microfuel = vec![125_000, 2_120_000, 0];
+                small.partial = true;
+                let small = draw(&small);
+                assert!(
+                    small.contains("0.125") && small.contains("2.12") && small.contains("—"),
+                    "{small}"
+                );
+                assert!(!text.contains("per bar"));
+                assert!(
+                    text.contains("Switched") && text.contains("Needs you"),
+                    "{text}"
+                );
+            }
             if width >= 29 {
                 assert!(
                     text.contains("│ Switched login") && text.contains("┊ Needs you"),

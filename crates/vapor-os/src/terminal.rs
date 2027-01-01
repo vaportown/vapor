@@ -10,6 +10,8 @@
 pub use device::{Deaf, Ear, Stop, Terminal, end_with};
 #[cfg(feature = "terminal")]
 mod motion;
+#[cfg(all(feature = "terminal", unix))]
+pub use motion::desktop_channel;
 #[cfg(feature = "terminal")]
 pub use motion::{desktop_reduces_motion, pass_desktop_pipes};
 

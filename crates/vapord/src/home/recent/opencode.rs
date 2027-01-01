@@ -21,6 +21,15 @@ pub(super) enum Source {
 }
 
 pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Moment>> {
+    exchanges(selected(home, place)?, &place.id, detail, detail)
+}
+
+/// The pane needs only this turn, even when the answer is expanded.
+pub(super) fn latest(home: &Path, place: &Place, expanded: bool) -> Option<Moment> {
+    exchanges(selected(home, place)?, &place.id, false, expanded)?.pop()
+}
+
+fn selected(home: &Path, place: &Place) -> Option<SqliteConn> {
     let home = home.canonicalize().ok()?;
     let source = place.opencode?;
     let folder = Path::new(&place.folder).canonicalize().ok();
@@ -63,7 +72,7 @@ pub(super) fn read(home: &Path, place: &Place, detail: bool) -> Option<Vec<Momen
         }
         found = Some(db);
     }
-    exchanges(found?, &place.id, detail)
+    found
 }
 
 // Read the last request and result even when hundreds of tool calls stand
@@ -80,7 +89,7 @@ const EVENTS: &str = "
     WHERE e.session_id=?1 AND e.type IN ('user','idle')
     ORDER BY e.seq DESC LIMIT ?2";
 
-fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
+fn exchanges(db: SqliteConn, id: &str, history: bool, detail: bool) -> Option<Vec<Moment>> {
     let db = db.into_companion_connection();
     let mut events = db.prepare(EVENTS).ok()?;
     let mut parts = db
@@ -118,7 +127,7 @@ fn exchanges(db: SqliteConn, id: &str, detail: bool) -> Option<Vec<Moment>> {
             words.push((at, MomentKind::Asked, text.to_owned()));
             // Rows and previews need only the current turn. History opens
             // the selected session with the full window.
-            if !detail {
+            if !history {
                 break;
             }
             continue;
