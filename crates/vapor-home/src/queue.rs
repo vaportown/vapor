@@ -1237,15 +1237,19 @@ impl Queue {
         // that same button must never submit the draft.
         if !self.below
             && matches!(need.reply, Reply::One { .. })
-            && !self.hears(need)
             && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
-            && self
+        {
+            // Return to Other even while dictation finishes. Wait for
+            // the last words before offering Send.
+            let hears = self.hears(need);
+            let written = self
                 .written
                 .get(&version(need))
-                .is_some_and(|field| !field.text().trim().is_empty())
-        {
-            shown.choices.insert(i + 1, Choice::Send);
-            resume = true;
+                .is_some_and(|field| !field.text().trim().is_empty());
+            resume |= hears || written;
+            if written && !hears {
+                shown.choices.insert(i + 1, Choice::Send);
+            }
         }
         let mut needs_choice = need.care || need.unchecked;
         if self.page.is_none() {

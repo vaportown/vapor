@@ -5201,6 +5201,25 @@ fn speaking_to(home: &Home, answers: usize) -> (Queue, Voice) {
     (queue, voice)
 }
 
+// [queue.next] [queue.person-answers] A draft can have the highlight
+// before its last words arrive and Send becomes available.
+#[test]
+fn returning_to_other_while_dictation_finishes_opens_the_draft() {
+    let home = home([store(), keys()]);
+    let (mut queue, voice) = speaking_to(&home, 2);
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert_eq!(tap(&mut queue, &home, "Add rate limits"), Did::Done);
+    assert_eq!(voice.now().state, State::Finishing);
+    assert!(!draw(&queue, &home, WIDE).contains("Send"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::Text("Settings and themes.".into()))
+    );
+}
+
 /// Someone who speaks and then moves to another answer means that one, also while the last words
 /// are on their way.
 // [queue.person-answers]
