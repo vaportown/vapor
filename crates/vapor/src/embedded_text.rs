@@ -80,6 +80,13 @@ pub(crate) fn desktop() -> Result<String, String> {
     )
 }
 
+pub(crate) fn desktop_entry() -> Result<String, String> {
+    decode(
+        include_bytes!(concat!(env!("OUT_DIR"), "/desktop_entry.z")),
+        include!(concat!(env!("OUT_DIR"), "/desktop_entry.len")),
+    )
+}
+
 pub(crate) fn completion(shell: Shell) -> Result<String, String> {
     match shell {
         Shell::Bash => generated_text!("bash"),
