@@ -9,6 +9,9 @@ cargo test --locked -p vapor-core --features blood --lib
 cargo test --locked -p vapor-home --features desktop --lib
 python3 -IB scripts/test-desktop-pipes.py "$(python3 -IB scripts/desktop-fixture.py --desktop)"
 cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::
+cargo test --locked -p vapor-notify --features blood --lib
+cargo test --locked -p vapor-store --features blood --lib notifications::tests
+cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api notifications::
 ```
 
 The default Rust build needs no Blood compiler. The `blood` feature links one static library with a private runtime prefix. The build checks the generated C declarations against [the Rust adapter](../crates/vapor-core/src/blood.rs). Release builders check the compiler archive against the digest in [setup-blood.sh](../scripts/setup-blood.sh).
@@ -25,8 +28,10 @@ The search adapter supplies normalized Unicode scalars and the original byte pos
 
 Blood advances the Home loop after each operation. Rust reads input, supplies clock samples, performs requests, saves drafts, and writes terminal output. Blood orders those operations, defers restarts during paste, and decides which changed cells need repainting. A terminal draw while the window is switching views earns no exposure.
 
+The notification store asks [the lifecycle](../crates/vapor-notify/src/machine.rs) to apply a new report or a command and choose the next timer. Blood uses state flags and timestamps to decide whether a transition can go ahead. It sees no user text. Rust validates the chosen answer against the actual request. The store commits the record, its events, and any delivery together. A failed call on the write path refuses the command. Only the next-timer query can recompute a result using its two original timestamps.
+
 ## What the tests establish
 
-[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds for each of four cases. In separate temporary copies it changes the timing boundary, permits a restart during paste, counts a hidden frame as visible, and accepts a skipped part of a review. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
+[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds for each of five cases. In separate temporary copies it changes the timing boundary, permits a restart during paste, counts a hidden frame as visible, accepts a skipped part of a review, and allows an answer to a stale question. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
 
-The watch model checks the production decision on each transition. A three-page reader model compares the production disclosure and control checks on 81 transitions. A host that accepts an old control must fail conformance. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.
+The watch model checks the production decision on each transition. A three-page reader model compares the production disclosure and control checks on 81 transitions. A host that accepts an old control must fail conformance. The inbox model checks 45 transitions. The linked Rust tests compare the notification decisions at zero, an ordinary timestamp, and the latest representable instant. Store tests cover concurrent clients, lost replies, restart, and retention. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.

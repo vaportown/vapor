@@ -14,15 +14,20 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
-    ("presented boundary", "policy.blood", "at - first >= 400u64", "at - first > 400u64"),
-    ("replay interrupted restart", "turn.blood", "if flags != 1 { return CHECKPOINT }",
+    ("[screen.guard] presented boundary", "policy.blood", "at - first >= 400u64", "at - first > 400u64"),
+    ("[screen.guard] replay interrupted restart", "turn.blood", "if flags != 1 { return CHECKPOINT }",
      "if (flags & 1u8) == 0 { return CHECKPOINT }"),
-    ("replay hidden paint", "turn.blood", "if yes { RECEIPT } else { PUBLISH }", "RECEIPT"),
-    ("replay skipped disclosure", "navigation.blood", "top <= seen && bottom > seen", "bottom > seen"),
+    ("[screen.guard] replay hidden paint", "turn.blood", "if yes { RECEIPT } else { PUBLISH }", "RECEIPT"),
+    ("[screen.guard] replay skipped disclosure", "navigation.blood", "top <= seen && bottom > seen", "bottom > seen"),
+    ("[queue.changed] replay a stale answer", "notice.blood", "versioned && arg != updated",
+     "versioned && arg == updated"),
 )
-TAPES = {"vaporpolicy.[screen.guard] " + title for title, *_ in FAULTS}
+TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[queue.changed] every notification edge matches the inbox model",
+    "vaporpolicy.[queue.answer-once] a later action cannot reopen the first resolution",
+    "vaporpolicy.the first timer wins and expiry takes precedence over a reminder",
     "vaporpolicy.[screen.guard] real disclosure and control checks follow every reader edge",
     "vaporpolicy.[screen.guard] only steady views can extend the uninterrupted review",
     "vaporpolicy.[screen.select] an interrupted paste starts a separate undo step",
@@ -105,7 +110,7 @@ def fault(path, name, *args):
 
 def exercise_faults(directory):
     for index, (title, filename, before, after) in enumerate(FAULTS):
-        name = "vaporpolicy.[screen.guard] " + title
+        name = "vaporpolicy." + title
         bad = directory / f"broken-{index}"
         shutil.copytree(POLICY, bad)
         src = bad / filename
@@ -137,7 +142,7 @@ def main():
             "update TESTS when the suite changes")
     suite(TESTS - {DISK}, "--engine", "vm", "--skip-tag", "crash")
     for title, *_ in FAULTS:
-        name = "vaporpolicy.[screen.guard] " + title
+        name = "vaporpolicy." + title
         seeds = suite({name}, "--engine", "vm", "-k", title, "--seeds", "0:128")
         require(seeds["choices"][0]["observation"]["ran"] == 128, "missing seeds for " + name)
     for options in ([], ["--release"], ["--guard"]):
