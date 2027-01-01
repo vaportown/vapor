@@ -35,29 +35,29 @@ fn the_sessions_show_what_is_waiting_then_what_finished_then_what_is_running() {
     let list = draw(&Sessions::default(), &home, 40);
     assert_eq!(
         list,
-        ">! Rotate the signing keys  Vapor Cdx·coa Sol high      4m
+        ">! Rotate the signing keys  Vapor Cdx   4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ? Add rate limits to the public API  Vapor Cld·clb Opus high     3m
+ ? Add rate limits to the public API  Vapor Cld   3m
    Which store should hold the counters?
- ? Name the new settings page  Vapor Cld·clb Sonnet high   2m
+ ? Name the new settings page  Vapor Cld   2m
    What should the page be called?
- ◇ Compare the two map libraries  Vapor Agy·ant Neon high     1m
+ ◇ Compare the two map libraries  Vapor Agy   1m
    Signed out. Sign in to continue.
- ○ Fix the pricing table on phones  site  Cld·clb Sonnet high   2h
+ ○ Fix the pricing table on phones  site  Cld   2h
    The columns wrap below 400 pixels.
- ○ Trim the install script  Vapor Cdx·coa Terra low     1h
+ ○ Trim the install script  Vapor Cdx   1h
    Removed two checks that the package does itself.
- ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high  14m
+ ○ Draft the 2.4 release notes  Vapor Cld  14m
    PR #402 merged · Lists the new upload lock and nine fixes.
- ● Cut the cold start time  api   Cdx·coa Sol xhigh     6m
+ ● Cut the cold start time  api   Cdx   6m
    PR #421 checks passed · Measuring a cold start · main
- ● Port the search filters  api   Cdx·coa Astra high    5m
+ ● Port the search filters  api   Cdx   5m
    main
- ● Write the billing migration  api   Cld·clb Opus xhigh    3m
+ ● Write the billing migration  api   Cld   3m
    Compacting its conversation
- ● Split billing into its own service  api   Cld·clb Fable ultra   1m
+ ● Split billing into its own service  api   Cld   1m
    split-billing 11/40 · review 1/3 · main  4 in the background
- ● Fix the flaky upload test  Vapor Cld·clb Opus high     2m
+ ● Fix the flaky upload test  Vapor Cld   2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
@@ -103,11 +103,11 @@ fn the_words_at_the_right_get_the_cells_that_no_title_needs() {
         rows.iter().find(|row| row.key == "s0").unwrap().text()
     };
     home.sessions.truncate(1);
-    // One cell too few for the level, which the last row has as well.
-    let whole = "● Fix the flaky upload test  Cld·clb Opus   2m";
+    // A smaller title leaves the same project and client beside it.
+    let whole = "● Fix the flaky upload test  Vapor Cld   2m";
     assert_eq!(first(&home), whole);
     home.sessions[0].title = "Fix the upload test".into();
-    let level = "● Fix the upload test  Cld·clb Opus high   2m";
+    let level = "● Fix the upload test  Vapor Cld   2m";
     assert_eq!(first(&home), level);
 }
 

@@ -23,8 +23,8 @@ const FIVE_HOURS: u64 = 5 * HOUR;
 /// The speed is the average over this long. Try other lengths again once the readings hold
 /// about twenty separate run-outs to compare them on.
 pub const USUAL: u64 = 48 * HOUR;
-/// The next five hours go at the speed of the last three. An average over two days can't
-/// say when a five-hour limit fills.
+/// The next five hours use the last three. A change in the number of agents
+/// can give the newest hour more weight.
 pub const RECENT: u64 = 3 * HOUR;
 /// A shorter history than this gives no forecast.
 pub const ENOUGH: u64 = 3 * HOUR;
@@ -50,6 +50,14 @@ const STEP: u64 = 15 * 60;
 /// Less than this is a rounding error.
 const NOTHING: f64 = 1e-9;
 
+/// Minutes of work over the three hours of readings. Four agents at work
+/// for one minute contribute four minutes. A missing minute invalidates the sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentMinutes {
+    pub last_hour: u64,
+    pub previous_two: u64,
+}
+
 /// What the forecast knows about one login.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meter {
@@ -59,6 +67,8 @@ pub struct Meter {
     pub usable: bool,
     /// Oldest first.
     pub readings: Vec<UsageReading>,
+    /// Activity on this login when all three hours have been observed.
+    pub agents: Option<AgentMinutes>,
     /// How much a full week holds compared with the other logins.
     pub size: f64,
     /// An unused week starts at its first use, as Codex's does.
@@ -257,24 +267,85 @@ pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
     }
 }
 
+/// Keep the two weighted contributions separate until each client gets
+/// its share of the work measured over each interval.
+struct Recent {
+    three_hours: f64,
+    last_hour: f64,
+}
+
+impl Recent {
+    fn measured(rate: f64) -> Self {
+        Self {
+            three_hours: rate,
+            last_hour: 0.0,
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.three_hours + self.last_hour
+    }
+}
+
 /// Points a second over the last hours and over the last days, or nothing while the history is
 /// too short.
-fn speeds<'a>(meters: impl IntoIterator<Item = &'a Meter> + Clone, now: u64) -> Option<(f64, f64)> {
+fn speeds<'a>(
+    meters: impl IntoIterator<Item = &'a Meter> + Clone,
+    now: u64,
+) -> Option<(Recent, f64)> {
     let (used, open) = used_and_open(meters.clone(), now, USUAL);
     if open < ENOUGH {
         return None;
     }
     let usual = used / open as f64;
-    let (used, open) = used_and_open(meters, now, RECENT);
+    let (used, open) = used_and_open(meters.clone(), now, RECENT);
     if open == 0 {
         return None;
     }
     let recent = if open >= HOUR {
-        used / open as f64
+        recent_rate(meters, now, used, open)
     } else {
-        usual
+        Recent::measured(usual)
     };
     Some((recent, usual))
+}
+
+/// [usage.forecast] The meter already includes subagents. When the number
+/// working and the measured rate change together, give the last hour weight
+/// in proportion to the shift in workload. Doubling the average gives the
+/// two rates equal weight. Never project outside the two measured rates.
+fn recent_rate<'a>(
+    meters: impl IntoIterator<Item = &'a Meter> + Clone,
+    now: Secs,
+    used: f64,
+    open: Secs,
+) -> Recent {
+    let rate = used / open.max(HOUR) as f64;
+    if open < RECENT {
+        return Recent::measured(rate);
+    }
+    let (mut hour, mut earlier) = (0.0, 0.0);
+    for meter in meters.clone() {
+        let Some(minutes) = meter.agents else {
+            return Recent::measured(rate);
+        };
+        hour += minutes.last_hour as f64;
+        earlier += minutes.previous_two as f64;
+    }
+    let mean = (hour + earlier) / 3.0;
+    if hour == mean {
+        return Recent::measured(rate);
+    }
+    let (latest, elapsed) = used_and_open(meters, now, HOUR);
+    let latest = latest / HOUR as f64;
+    if elapsed < HOUR || (latest - rate) * (hour - mean) <= 0.0 {
+        return Recent::measured(rate);
+    }
+    let weight = (hour - mean).abs() / hour.max(mean);
+    Recent {
+        three_hours: rate * (1.0 - weight),
+        last_hour: latest * weight,
+    }
 }
 
 /// The work of the sessions that one client has now, in points a second.
@@ -310,13 +381,20 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
     let mut work = Vec::new();
     if let Some((recent, usual)) = speeds(shared(), now) {
         let of_days = shares(USUAL).unwrap_or_else(|| vec![0.0; clients.len()]);
-        let of_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
-        let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
-        work.extend(each.map(|(client, (of_hours, of_days))| Demand {
+        let of_three_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
+        // Only the group can change the weight of the last hour.
+        // Each client keeps its measured share of each interval.
+        let of_last_hour = if recent.last_hour > 0.0 {
+            shares(HOUR)
+        } else {
+            None
+        };
+        let of_last_hour = of_last_hour.as_deref().unwrap_or(&of_three_hours);
+        work.extend(clients.iter().enumerate().map(|(i, client)| Demand {
             client: *client,
             stays: false,
-            recent: recent * of_hours,
-            usual: usual * of_days,
+            recent: recent.three_hours * of_three_hours[i] + recent.last_hour * of_last_hour[i],
+            usual: usual * of_days[i],
         }));
     }
     for client in separate {
@@ -326,7 +404,7 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
         work.push(Demand {
             client,
             stays: true,
-            recent,
+            recent: recent.total(),
             usual,
         });
     }
@@ -336,15 +414,23 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
 /// Percent of this login's week that went in an hour, while it had room, over the last
 /// `look` seconds or what is known of them. `None` while that is too little to measure.
 pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
+    hourly(meter, now, look, false)
+}
+
+fn hourly(meter: &Meter, now: Secs, look: Secs, projected: bool) -> Option<f64> {
     let first = meter.readings.first()?;
     if first.from_secs + ENOUGH > now {
         return None;
     }
-    let (used, open) = used_and_open(std::slice::from_ref(meter), now, look);
+    let meters = std::slice::from_ref(meter);
+    let (used, open) = used_and_open(meters, now, look);
     if open == 0 {
         return None;
     }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
+    if projected && look == RECENT {
+        return Some(recent_rate(meters, now, used, open).total() * HOUR as f64 / meter.size);
+    }
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
 

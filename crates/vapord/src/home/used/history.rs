@@ -1,0 +1,778 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! [sessions.live] [missions.fuel] A mission already has daily totals. A
+//! session's token counts share one meter with every other session, so read
+//! its own timings only while the person has it open. These cursors live in
+//! memory and never advance the cursors that account for usage or limits.
+
+use super::*;
+use vapor_proto::home::{self as wire, FuelEvent, FuelHistory};
+use vapor_proto::missions::mission_of;
+use vapor_proto::work::Subject;
+use vapor_store::used::FuelMark;
+
+const WEEK: Secs = 7 * DAY;
+const MAX_ANSWERS: usize = 65_536;
+const MAX_MODELS: usize = 32;
+
+/// Preserve the meter's total across the reduction in precision. Rounding
+/// each bar up independently can add a whole fuel to the displayed sum.
+fn microfuel(costs: impl Iterator<Item = u128>) -> Vec<u64> {
+    let scale = FUEL / 1_000_000;
+    let mut total = 0u128;
+    costs
+        .map(|cost| {
+            let before = total.div_ceil(scale);
+            total = total.saturating_add(cost);
+            u64::try_from(total.div_ceil(scale) - before).unwrap_or(u64::MAX)
+        })
+        .collect()
+}
+
+pub(super) fn mission(id: &str, week: &Week, now: Secs) -> FuelHistory {
+    let today = day(now, week.utc_offset);
+    let midnight = (today - 6) * DAY as i64 - i64::from(week.utc_offset);
+    FuelHistory {
+        subject: Subject::Mission(id.into()),
+        start: midnight.max(0) as u64,
+        step: DAY,
+        microfuel: microfuel(week.days.iter().rev().map(|&(used, _)| used)),
+        partial: week.at_least || week.unsure,
+        events: Vec::new(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    files: HashMap<PathBuf, Cursor>,
+    past: Option<Past>,
+    answers: HashMap<u64, UsedAnswer>,
+    partial: bool,
+    truncated: bool,
+}
+
+/// The token meter only follows recent Codex rollouts. An older session
+/// can still show the week leading up to its last prompt. Search just that
+/// week, keeping the extra files private to the open reader.
+#[derive(Default)]
+struct Past {
+    sources: Sources,
+    files: Vec<Followed>,
+}
+
+impl Past {
+    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, since: Secs, through: Secs) {
+        self.sources.watch(task, at, &mut self.files);
+        self.sources.rollouts(self.files.iter(), through, since);
+        let mut next = 0;
+        while next < self.files.len() {
+            self.sources.follow_helpers(&mut self.files, next);
+            next += 1;
+        }
+    }
+}
+
+struct Cursor {
+    reader: Reader,
+    done: Option<(u64, Option<SystemTime>)>,
+}
+
+impl Session {
+    /// Stop at the same byte budget as the background meter. A second copy
+    /// can finish an answer, but never moves it to a later time.
+    pub(super) fn read(
+        &mut self,
+        files: &[Followed],
+        task: &TaskRecord,
+        window: std::ops::RangeInclusive<Secs>,
+        budget: &mut u64,
+    ) -> bool {
+        let since = task.created_at_secs.max(*window.start());
+        let now = *window.end();
+        self.answers.retain(|_, a| a.at >= since);
+        self.partial = self.truncated;
+        // A reopened session can use the original conversation's files.
+        // Match the native id and login, then restrict answers to this run.
+        let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+        let mut roots = HashSet::new();
+        for native in task
+            .facets
+            .get(NATIVE_SESSION_FACET)
+            .into_iter()
+            .chain(earlier.into_iter().flatten())
+        {
+            let login = native["account_id"]
+                .as_str()
+                .or_else(|| task.account_id.as_ref().map(|id| id.0.as_str()));
+            if let Some(key) = native["id"].as_str().zip(login) {
+                roots.insert(key);
+            } else {
+                self.partial = true;
+            }
+        }
+        let mut missing = roots.clone();
+        let older = self.past.iter().flat_map(|p| &p.files);
+        for file in files.iter().chain(older) {
+            let Some(owner) = &file.owner else { continue };
+            let key = (owner.root.as_str(), owner.login.0.as_str());
+            if !roots.contains(&key) {
+                continue;
+            }
+            if owner.root == file.reader.own {
+                missing.remove(&key);
+            }
+            let Some(meta) = file.path.metadata().ok().filter(|m| m.is_file()) else {
+                self.partial = true;
+                continue;
+            };
+            let stamp = Some((meta.len(), meta.modified().ok()));
+            let cursor = self
+                .files
+                .entry(file.path.clone())
+                .or_insert_with(|| Cursor {
+                    reader: Reader::new(file.reader.writer, &file.reader.own),
+                    done: None,
+                });
+            if stamp == cursor.done {
+                continue;
+            }
+            let reader = &mut cursor.reader;
+            loop {
+                if *budget == 0 {
+                    self.partial = true;
+                    return true;
+                }
+                let before = reader.at();
+                let Ok((answers, more)) = reader.read(&file.path, PART.min(*budget)) else {
+                    self.partial = true;
+                    break;
+                };
+                let bytes = reader
+                    .at()
+                    .checked_sub(before)
+                    .unwrap_or(reader.at())
+                    .max(1);
+                *budget = budget.saturating_sub(bytes);
+                // A client can append while we read. Keep it for the next
+                // chart if its timestamp has just passed the scan time.
+                for mut answer in answers
+                    .into_iter()
+                    .filter(|a| (since..=now.saturating_add(60)).contains(&a.at))
+                {
+                    if answer.model.len() > 128 {
+                        answer.model = String::new();
+                    }
+                    let tokens = answer.tokens.as_ref().map(numbers);
+                    if let Some(old) = self.answers.get_mut(&answer.id) {
+                        if let Some(tokens) = tokens {
+                            let previous = old.tokens.unwrap_or_default();
+                            old.tokens = Some(std::array::from_fn(|i| previous[i].max(tokens[i])));
+                            if old.model.is_empty() {
+                                old.model = answer.model;
+                            }
+                        }
+                    } else if self.answers.len() < MAX_ANSWERS {
+                        self.answers.insert(
+                            answer.id,
+                            UsedAnswer {
+                                id: answer.id,
+                                at: answer.at,
+                                day: 0,
+                                client: reader.writer.client(),
+                                model: answer.model,
+                                tokens,
+                            },
+                        );
+                    } else {
+                        self.truncated = true;
+                        self.partial = true;
+                    }
+                }
+                if !more {
+                    cursor.done = stamp;
+                    break;
+                }
+            }
+        }
+        self.partial |= !missing.is_empty();
+        false
+    }
+
+    pub(super) fn chart(
+        &self,
+        id: &str,
+        began: Secs,
+        now: Secs,
+        mut price: impl FnMut(&UsedDay) -> Price,
+    ) -> Option<FuelHistory> {
+        if self.answers.is_empty() {
+            return None;
+        }
+        let span = now.saturating_sub(began).min(WEEK);
+        let step = [60, 300, 900, 1_800, 3_600, 10_800]
+            .into_iter()
+            .find(|s| span / s < 64)
+            .unwrap_or(21_600);
+        // Keep the boundaries steady as an older session moves through the week.
+        let start = if span == WEEK {
+            (now - span).div_ceil(step) * step
+        } else {
+            now - span
+        };
+        let mut bins = vec![0_u128; ((now - start) / step + 1) as usize];
+        let mut partial = self.partial;
+        let mut sums = std::collections::BTreeMap::new();
+        for answer in self
+            .answers
+            .values()
+            .filter(|a| (start..=now).contains(&a.at))
+        {
+            let Some(tokens) = answer.tokens else {
+                partial = true;
+                continue;
+            };
+            let key = (answer.client, answer.model.as_str());
+            if sums.len() == MAX_MODELS && !sums.contains_key(&key) {
+                partial = true;
+                continue;
+            }
+            let (longest, readings) = sums
+                .entry(key)
+                .or_insert_with(|| (0, vec![[0u64; 5]; bins.len()]));
+            let largest = tokens[..4].iter().copied().fold(0, u64::saturating_add);
+            *longest = largest.max(*longest);
+            let bin = &mut readings[((answer.at - start) / step) as usize];
+            for (sum, n) in bin.iter_mut().zip(tokens) {
+                *sum = sum.saturating_add(n);
+            }
+        }
+        for ((client, model), (largest, readings)) in sums {
+            let mut row = UsedDay {
+                client: client.to_owned(),
+                model: model.to_owned(),
+                largest,
+                ..UsedDay::default()
+            };
+            let rates = price(&row);
+            for (bin, tokens) in bins.iter_mut().zip(readings) {
+                row.tokens = tokens;
+                let (cost, gap) = amount(&row, &rates);
+                partial |= gap || rates.silent;
+                *bin = bin.saturating_add(cost);
+            }
+        }
+        Some(FuelHistory {
+            subject: Subject::Session(id.into()),
+            start,
+            step,
+            partial,
+            microfuel: microfuel(bins.into_iter()),
+            events: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Charts {
+    pub(super) missions: HashMap<String, FuelHistory>,
+    sessions: HashMap<String, FuelHistory>,
+}
+
+impl Board {
+    pub(in crate::home) fn charts(
+        &self,
+        missions: &[wire::Mission],
+        sessions: &[wire::Session],
+    ) -> Vec<FuelHistory> {
+        if self.fails() {
+            // The meter has also withdrawn the week's totals. Do not keep
+            // showing the last good chart as if we could still read it.
+            return Vec::new();
+        }
+        let charts = self.charts.lock().unwrap_or_else(|e| e.into_inner());
+        let missions = missions.iter().filter_map(|m| charts.missions.get(&m.id));
+        let sessions = sessions.iter().filter_map(|s| charts.sessions.get(&s.id));
+        missions.chain(sessions).cloned().collect()
+    }
+}
+
+impl Books {
+    pub(super) fn charts(
+        &mut self,
+        state: &DaemonState,
+        db: &VaporStore,
+        at: &At<'_>,
+        ask: &mut Ask<'_>,
+    ) -> bool {
+        let mut charts = Charts::default();
+        for (id, shown) in &self.shown {
+            if let Some(week) = &shown.week
+                && week.fuel() > 0
+            {
+                charts
+                    .missions
+                    .insert(id.clone(), mission(id, week, at.now));
+            }
+        }
+        let readers = state.home_signal().looks.readers();
+        self.readers.retain(|id, _| readers.contains(id));
+        if readers.is_empty() {
+            self.chart_prices.clear();
+        }
+        let mut budget = MOST;
+        let mut more = false;
+        let mut prices = true;
+        for id in readers {
+            let Some(task) = state
+                .get_task(&id)
+                .filter(|t| super::super::sessions::is_here(state, t) && !t.uses_connection())
+            else {
+                continue;
+            };
+            let mission = mission_of(&task);
+            let files = match mission {
+                Some((mission, _)) => self
+                    .files
+                    .get(mission)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                None => &self.sessions,
+            };
+            let mut reader = self.readers.remove(&id).unwrap_or_default();
+            let state = super::super::sessions::state_of(&task);
+            let last = task.updated_at_secs.max(task.created_at_secs).min(at.now);
+            let closed = state == wire::SessionState::Closed
+                || super::super::finish::receipt(&task).is_some();
+            let through = if closed { last } else { at.now };
+            // An idle prompt also says Done. A helper can still be working.
+            // Read the week before the prompt as well as anything the helper
+            // added since. Only then do we know when the chart should end.
+            let idle = !closed && state == wire::SessionState::Done;
+            let since = if idle { last } else { through }
+                .saturating_sub(WEEK)
+                .max(task.created_at_secs);
+            let cutoff = at.now.saturating_sub(vapor_store::token_rates::HISTORY);
+            if mission.is_none() && since < cutoff {
+                reader.past.get_or_insert_with(Past::default).watch(
+                    &task,
+                    at,
+                    since,
+                    last.min(cutoff),
+                );
+            } else {
+                reader.past = None;
+            }
+            more |= reader.read(files, &task, since..=through, &mut budget);
+            let end = if idle {
+                reader
+                    .answers
+                    .values()
+                    .fold(last, |last, answer| last.max(answer.at))
+                    .min(at.now)
+            } else {
+                through
+            };
+            let chart = reader.chart(&id, task.created_at_secs, end, |row| {
+                Price::lookup(
+                    &mut self.chart_prices,
+                    Some(&self.prices),
+                    row,
+                    at.now,
+                    &mut prices,
+                    ask,
+                )
+            });
+            if let Some(chart) = chart {
+                charts.sessions.insert(id.clone(), chart);
+            }
+            self.readers.insert(id, reader);
+        }
+        for (since, through) in charts.windows(at.now) {
+            let _ = db.fuel_events(since, through, |marks| {
+                // A mission bar is a local day. Its marks follow the
+                // answers onto that day even when the clocks changed.
+                let today = i64::from((at.offset)(at.now));
+                charts.mark(state, marks, |time| {
+                    time.saturating_add_signed(i64::from((at.offset)(time)) - today)
+                });
+            });
+        }
+        let mut old = state
+            .used()
+            .charts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *old != charts {
+            *old = charts;
+            drop(old);
+            super::super::touch(state);
+        }
+        more
+    }
+}
+
+impl Charts {
+    /// Read only the visible weeks. Don't scan the months between a long
+    /// finished session and today. Allow for a change of clock at the first
+    /// local midnight of a mission.
+    fn windows(&self, now: Secs) -> Vec<(Secs, Secs)> {
+        let missions = self
+            .missions
+            .values()
+            .map(|h| h.start)
+            .min()
+            .map(|start| (start.saturating_sub(DAY), now));
+        let mut spans = self
+            .sessions
+            .values()
+            .map(|h| {
+                let width = h.step * h.microfuel.len() as u64;
+                (
+                    h.start,
+                    h.start.saturating_add(width.saturating_sub(1)).min(now),
+                )
+            })
+            .chain(missions)
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut windows = Vec::<(Secs, Secs)>::new();
+        for (start, end) in spans {
+            if let Some((_, until)) = windows.last_mut()
+                && start <= until.saturating_add(1)
+            {
+                *until = end.max(*until);
+            } else {
+                windows.push((start, end));
+            }
+        }
+        windows
+    }
+
+    fn mark(&mut self, state: &DaemonState, marks: Vec<FuelMark>, local: impl Fn(Secs) -> Secs) {
+        if marks.is_empty() {
+            return;
+        }
+        let mut wrappers = HashMap::new();
+        let mut jobs = HashMap::new();
+        state.with_tasks(|tasks| {
+            for task in tasks.records() {
+                if let Some((mission, _)) =
+                    mission_of(task).filter(|(id, _)| self.missions.contains_key(*id))
+                {
+                    jobs.insert(task.id.clone(), mission.to_owned());
+                } else if !self.sessions.contains_key(&task.id) {
+                    continue;
+                }
+                if let Some(wrapper) = &task.session_id {
+                    wrappers.insert(wrapper.0.clone(), task.id.clone());
+                }
+            }
+        });
+        for mark in marks {
+            let (task, mission, kind, at) = match mark {
+                FuelMark::TaskSwitch { task, at } => (Some(task), None, FuelEvent::Switched, at),
+                FuelMark::Switch { wrapper, at } => (
+                    wrappers
+                        .get(&wrapper)
+                        .cloned()
+                        .or_else(|| state.event_log().session_record(&wrapper)),
+                    None,
+                    FuelEvent::Switched,
+                    at,
+                ),
+                FuelMark::Request { task, mission, at } => (task, mission, FuelEvent::NeedsYou, at),
+            };
+            let task = task.as_deref();
+            let mission = mission
+                .as_ref()
+                .or_else(|| task.and_then(|id| jobs.get(id)));
+            let session = task
+                .and_then(|id| self.sessions.get_mut(id))
+                .map(|h| (h, at));
+            let job = mission
+                .and_then(|id| self.missions.get_mut(id))
+                .map(|h| (h, local(at)));
+            for (chart, at) in session.into_iter().chain(job) {
+                if at >= chart.start
+                    && (at - chart.start) / chart.step < chart.microfuel.len() as u64
+                {
+                    chart.events.push((at, kind));
+                }
+            }
+        }
+        for chart in self.sessions.values_mut().chain(self.missions.values_mut()) {
+            // Each interval can show both events. One busy run of switches
+            // mustn't crowd a request or an earlier day out of the history.
+            chart.events.sort_by_key(|e| e.0);
+            let mut seen = HashSet::new();
+            chart.events.retain(|(at, kind)| {
+                seen.insert((
+                    (at - chart.start) / chart.step,
+                    *kind == FuelEvent::Switched,
+                ))
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::missions::{FACET, facet};
+
+    // [sessions.live] A transcript can be replaced after discovery. Never
+    // try to read a directory or a pipe on the shared meter thread.
+    #[test]
+    fn a_non_file_cannot_open_a_chart_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = crate::missions::bench::task("worker");
+        task.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            serde_json::json!({
+                "id": "root", "account_id": "login"
+            }),
+        );
+        let file = Followed {
+            path: dir.path().into(),
+            owner: Some(Owner {
+                login: AccountId("login".into()),
+                root: "root".into(),
+            }),
+            since: 0,
+            reader: Reader::new(Writer::Codex, "root"),
+            done: None,
+        };
+        let mut budget = MOST;
+        let mut reader = Session::default();
+        assert!(!reader.read(&[file], &task, 0..=DAY, &mut budget));
+        assert!(reader.partial);
+        assert!(reader.files.is_empty());
+        assert_eq!(budget, MOST);
+    }
+
+    // [missions.fuel] [sessions.live] The total must agree with the meter
+    // when fractions in adjacent bars add up to exactly one fuel.
+    #[test]
+    fn two_partial_bars_never_round_one_fuel_up_to_two() {
+        let mut week = Week {
+            days: [(0, 0); 7],
+            at_least: false,
+            unsure: false,
+            utc_offset: 0,
+        };
+        week.days[0].0 = FUEL / 2 + 1;
+        week.days[1].0 = FUEL / 2 - 1;
+        let chart = mission("job", &week, 10 * DAY);
+        assert_eq!(week.fuel(), 1);
+        assert_eq!(chart.microfuel.iter().sum::<u64>(), 1_000_000);
+    }
+
+    // [missions.fuel] A second pass can be needed to finish a backlog.
+    // Withdraw changed bars until they agree with the new total.
+    #[test]
+    fn a_new_weekly_total_withdraws_the_old_chart() {
+        let board = Board::default();
+        let now = 20 * DAY;
+        let week = Week {
+            days: [(FUEL, 0); 7],
+            at_least: false,
+            unsure: false,
+            utc_offset: 0,
+        };
+        let mut shown = HashMap::new();
+        for id in ["updated", "unchanged"] {
+            shown.insert(
+                id.into(),
+                Shown {
+                    week: Some(week),
+                    ..Shown::default()
+                },
+            );
+        }
+        board.put(&shown);
+        for id in ["updated", "unchanged"] {
+            board
+                .charts
+                .lock()
+                .unwrap()
+                .missions
+                .insert(id.into(), mission(id, &week, now));
+        }
+        shown
+            .get_mut("updated")
+            .unwrap()
+            .week
+            .as_mut()
+            .unwrap()
+            .days[0]
+            .0 += FUEL;
+        assert!(board.put(&shown));
+        let charts = board.charts.lock().unwrap();
+        assert!(!charts.missions.contains_key("updated"));
+        assert!(charts.missions.contains_key("unchanged"));
+    }
+
+    // [missions.fuel] [sessions.live] Reopening a worker gives it a new
+    // wrapper. A trusted commitment still names the original task.
+    #[test]
+    fn a_switch_before_reopening_survives_on_both_charts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vapor.db");
+        drop(VaporStore::open(&path, "host").unwrap());
+        let start = 20 * DAY;
+        {
+            let db = vapor_store::sqlite_ffi::open_raw_for_tests(&path).unwrap();
+            for (source, trust, seconds) in [
+                ("daemon", "internal", 60),
+                ("client", "internal", 120),
+                ("daemon", "legacy", 180),
+            ] {
+                let at = (start + seconds) * 1000;
+                db.execute_batch(&format!(
+                    "INSERT INTO events(source,type,class,time,received,host,subject,session,trust,data)
+                     VALUES ('{source}','session.switch.committed','fact',{at},{at},'host',
+                       'session/worker','worker','{trust}','{{\"wrapper_session\":\"old\"}}')"
+                )).unwrap();
+            }
+        }
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut worker = crate::missions::bench::task("worker");
+        worker.session_id = Some(vapor_proto::SessionId("new".into()));
+        worker
+            .facets
+            .insert(FACET.into(), facet("job", wire::Role::Worker));
+        state.hold_tasks().upsert(worker);
+        let mut charts = Charts::default();
+        let mut h = FuelHistory {
+            subject: Subject::Mission("job".into()),
+            start,
+            step: DAY,
+            microfuel: vec![1; 7],
+            partial: false,
+            events: Vec::new(),
+        };
+        charts.missions.insert("job".into(), h.clone());
+        h.subject = Subject::Session("worker".into());
+        h.step = 60;
+        charts.sessions.insert("worker".into(), h);
+        let db = VaporStore::open(&path, "host").unwrap();
+        db.fuel_events(start, start + 240, |page| {
+            charts.mark(&state, page, |at| at)
+        })
+        .unwrap();
+        for chart in [&charts.sessions["worker"], &charts.missions["job"]] {
+            assert_eq!(chart.events, [(start + 60, FuelEvent::Switched)]);
+        }
+    }
+
+    // [missions.fuel] [sessions.live]
+    #[test]
+    fn switches_and_requests_belong_to_the_worker_and_its_mission() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut worker = crate::missions::bench::task("worker");
+        worker.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+        worker
+            .facets
+            .insert(FACET.into(), facet("job", wire::Role::Worker));
+        state.hold_tasks().upsert(worker);
+        let mut charts = Charts::default();
+        let start = 20 * DAY;
+        let week = Week {
+            days: [(0, 0); 7],
+            at_least: false,
+            unsure: false,
+            utc_offset: 0,
+        };
+        let mut h = mission("job", &week, start + 6 * DAY);
+        charts.missions.insert("job".into(), h.clone());
+        h.subject = Subject::Session("worker".into());
+        h.step = 60;
+        charts.sessions.insert("worker".into(), h);
+        let switched = |at| FuelMark::Switch {
+            wrapper: "wrapper".into(),
+            at,
+        };
+        let mut marks = (0..100).map(|i| switched(start + i)).collect::<Vec<_>>();
+        marks.extend([
+            switched(start - 1),
+            FuelMark::Request {
+                task: Some("unrelated".into()),
+                mission: None,
+                at: start + 20,
+            },
+            FuelMark::Request {
+                task: Some("worker".into()),
+                mission: None,
+                at: start + 30,
+            },
+            FuelMark::Request {
+                task: None,
+                mission: Some("job".into()),
+                at: start + DAY,
+            },
+        ]);
+        charts.mark(&state, marks, |at| at);
+        let switch = (start, FuelEvent::Switched);
+        let request = (start + 30, FuelEvent::NeedsYou);
+        assert_eq!(
+            charts.sessions["worker"].events,
+            [switch, request, (start + 60, FuelEvent::Switched)]
+        );
+        assert_eq!(
+            charts.missions["job"].events,
+            [switch, request, (start + DAY, FuelEvent::NeedsYou)]
+        );
+        charts.mark(&state, vec![switched(start + 2 * DAY - 900)], |at| {
+            at + 3600
+        });
+        assert_eq!(
+            charts.missions["job"].events.last(),
+            Some(&(start + 2 * DAY + 2700, FuelEvent::Switched))
+        );
+        let now = start + 6 * DAY;
+        assert_eq!(charts.windows(now), [(start - DAY, now)]);
+        let old = start - 5 * DAY;
+        charts.sessions.get_mut("worker").unwrap().start = old;
+        assert_eq!(
+            charts.windows(now),
+            [(old, old + 7 * 60 - 1), (start - DAY, now)]
+        );
+    }
+
+    // [sessions.live] Use the longest input on the model for the price
+    // check even when a shorter answer came first. Don't invent a rate.
+    #[test]
+    fn one_price_per_model_and_unpriced_work_is_a_gap() {
+        let mut reader = Session::default();
+        let start = 8 * DAY;
+        for (id, size) in [1, 300_000, 2].into_iter().enumerate() {
+            reader.answers.insert(
+                id as u64,
+                UsedAnswer {
+                    id: id as u64,
+                    at: start + 60 * id as u64,
+                    day: 8,
+                    client: "codex",
+                    model: "model".into(),
+                    tokens: Some([size, 0, 0, 0, 1]),
+                },
+            );
+        }
+        let mut calls = 0;
+        let h = reader
+            .chart("s", start, start + 120, |row| {
+                assert_eq!(row.largest, 300_000);
+                calls += 1;
+                Price {
+                    usual: 300_000,
+                    rates: [Some(PROBE), None, None, None, None],
+                    ..Price::default()
+                }
+            })
+            .unwrap();
+        assert!(h.partial);
+        assert_eq!(h.microfuel, [1, 300_000, 2]);
+        assert_eq!(calls, 1);
+    }
+}

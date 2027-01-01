@@ -215,17 +215,17 @@ The Vapor screen lists your missions. First comes what needs you, then what work
 
 ```text
 ❖ MISSIONS · 3 active                        8 archived
-  ● Tutorial                                    working
-    gde ━━━━━━━━ 118f · The first example runs again.
-  ○ New issues each day                          Thu 9a
-    api ━━━─────  46f · Six answered today, none left.
-  ○ Package updates                              Mon 9a
-    api ━━━━━━──  92f · Eleven updates merged.
+  ● Tutorial                          guide Cld working
+    The first example runs again.          check in 20m
+  ○ New issues each day                  api Cdx Thu 9a
+    Six answered today, none left.
+  ○ Package updates                      api Agy Mon 9a
+    Eleven updates merged.
 ```
 
-Scroll **Missions** to see more missions without moving **Sessions**. Each card shows what the mission does or when Vapor checks it next. The second row shows the latest update and fuel use.
+Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line.
 
-The three letters name the repository. The bar compares [what your active missions used](#see-what-a-mission-used) in the last seven days, and the one that used the most fills it. `118f` stands for 118 fuel. A single active mission has nothing to compare with, so its row shows the number alone. From 80% of [its limit](#see-what-a-mission-used) on, the row says how much of the limit the mission has used.
+The project name sits beside the client icon. In a text terminal, you’ll see `Cld`, `Cdx`, or `Agy` for Claude Code, Codex, or Antigravity. Vapor shows the client the open workers share, or the chat’s client when no workers are open. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 
 Tap a mission or select it with the arrow keys and press Enter to read its brief, workers, and latest log entries. The details fill the pane below 92 columns, replace the grids at 92 through 218 columns, and open in the middle from 219 columns. Choose **Open chat** to talk to the manager. You can also choose **Pause**, **Check now**, or **Archive**. Press Esc to return to the list.
 
@@ -367,7 +367,9 @@ An archived mission closes its tabs. After a restart of Rex, the manager reopens
 
 ## See what a mission used
 
-Press Enter on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
+Press Enter on a mission to see how much fuel it used in the last seven days and in all. Each bar shows one day, with today on the right. Lines mark switches and requests that needed you. Open a worker’s session to see its use over shorter intervals.
+
+One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
 
 The details say “at least” when Vapor can’t read or price a part of the work, or hasn’t been able to count for two minutes. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 

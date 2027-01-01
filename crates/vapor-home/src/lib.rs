@@ -58,6 +58,7 @@ pub mod queue;
 
 pub mod doing;
 pub mod find;
+mod fuel;
 pub mod sessions;
 pub mod tiles;
 

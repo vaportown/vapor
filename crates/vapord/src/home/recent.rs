@@ -112,6 +112,20 @@ pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Dur
 }
 
 impl Looks {
+    /// Only a session opened in the reader needs a fuel history.
+    pub(super) fn readers(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|look| look.view.borrow().selected().cloned())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// [sessions.open] An empty Rex prompt says nothing about a second editor.
     pub(super) fn working_in(&self, session: &str) -> bool {
         self.any_view(|view| {
@@ -150,35 +164,38 @@ impl Looks {
     }
 
     /// A retry has the same number. Neither it nor a late request can undo a newer look.
+    /// Say whether this screen started or stopped reading a session.
     pub(super) fn update(
         &self,
         screen: Option<Peer>,
         mut view: View,
         header: Option<&axum::http::HeaderValue>,
-    ) {
+    ) -> bool {
         let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(look) = looks.iter_mut().find(|look| look.screen == screen) else {
-            return;
+            return false;
         };
         if let Some(header) = header {
             let Some((feed, number)) = header.to_str().ok().and_then(|s| s.split_once('.')) else {
-                return;
+                return false;
             };
             let Ok(number) = number.parse::<u64>() else {
-                return;
+                return false;
             };
             if feed != look.feed || look.last.is_some_and(|last| number <= last) {
-                return;
+                return false;
             }
             look.last = Some(number);
         } else if look.last.is_some() {
             // Earlier screens send no number.
-            return;
+            return false;
         }
+        let changed = look.view.borrow().selected() != view.selected();
         look.view.send_modify(|last| {
             view.count = last.count + 1;
             *last = view;
         });
+        changed
     }
 }
 

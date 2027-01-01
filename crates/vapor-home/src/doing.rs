@@ -64,11 +64,16 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
             (left, Vec::new())
         }
     };
-    let left = if left.is_empty() {
-        tiles::identity(session, home, cx)
-    } else {
-        left
-    };
+    if left.is_empty() {
+        let summary = tiles::summary(session, home);
+        let fallback = match session.state {
+            SessionState::Working if !summary.is_empty() => words(&tiles::plain(&summary)),
+            SessionState::Working => words("Working"),
+            SessionState::Closed => words("Closed"),
+            _ => words("Done"),
+        };
+        return fit::line(vec![fallback], right, width);
+    }
     fit::line(left, right, width)
 }
 
