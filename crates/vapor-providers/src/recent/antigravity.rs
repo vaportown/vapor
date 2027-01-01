@@ -5,7 +5,7 @@
 
 use super::{Shelf, came_back, doing, edited, failed_tool, printed, stopped, unsuccessful, whole};
 use crate::antigravity::parse_rfc3339_to_unix_secs;
-use crate::completed_turn::{agy_step_text, agy_written};
+use crate::completed_turn::{agy_finished, agy_step_text, agy_written};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, Live, Moment, MomentKind, Secs};
 
@@ -27,6 +27,7 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
                 agy_written(row).unwrap_or_default()
             };
             shelf.words(MomentKind::Said, words);
+            shelf.answered &= agy_finished(row);
             // The agent has the results of all calls that it made before.
             shelf.calls.stop();
             let calls = row["tool_calls"].as_array().into_iter().flatten();

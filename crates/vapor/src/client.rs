@@ -2095,7 +2095,7 @@ impl VaporClient {
         merge_summary: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
         let mut path = inbox_claim_path(session, readiness, supports_btw);
-        path.push_str("&peer_batch=true");
+        path.push_str("&peer_batch=true&peer_backlog=true");
         if merge_summary {
             path.push_str("&merge_summary=true");
         }
@@ -5230,7 +5230,7 @@ exit 1
         );
         assert_eq!(
             seen[1].0,
-            "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true&peer_batch=true HTTP/1.1"
+            "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true&peer_batch=true&peer_backlog=true HTTP/1.1"
         );
         assert_eq!(
             seen[2],
@@ -5340,7 +5340,7 @@ exit 1
         assert_eq!(seen[..5], ["DELETE /v1/sessions/wrap-1/inbox HTTP/1.1"; 5]);
         assert_eq!(
             seen[5],
-            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&peer_batch=true&merge_summary=true HTTP/1.1"
+            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&peer_batch=true&peer_backlog=true&merge_summary=true HTTP/1.1"
         );
     }
 

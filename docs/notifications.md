@@ -39,9 +39,11 @@ vapor settings session-questions off
 In a session you opened with Vapor, press F6 while the client has the keyboard. If the client uses the mouse, you can also click **Details**.
 
 ```text
-── ● Working · Review the overnight build and release schedule ─── F6 Details ──
+── ● Working · Review the overnight build ────── app Cdx 3m · F6 Details ──
      Reproduced the previous failure and checked the remaining startup paths.
 ```
+
+The rows below the client show the latest work with the same project badge and client icon or abbreviation as Home. When an idle pane has a saved answer for the current turn, it previews that answer. **Turn done** means the pane is open for your next request. Home counts the session as **Done** only after Vapor verifies the result and closes the pane.
 
 The reader shows this session’s summary, model, folder, branch, and activity. When available, it also shows quota left, how many agents are working on this login, and the session’s fuel use. In a narrow split, each row gives the time and the amount of fuel used during that interval. You can read the available chapters and work requests. In a mission chat, the reader starts with the mission, its brief, and its weekly fuel use. A worker starts with its own session and assignment. Look under **Workers** for the other sessions, their assignments, and all waiting work. Open **Log** to read the mission history.
 
