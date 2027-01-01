@@ -144,11 +144,10 @@ impl Screen {
             && !self.elsewhere
             && self.connected()
             && self.live_needs != LiveNeeds::Waiting
-            && !self.reviewing()
             && !self.searching
             && !self.is_busy()
             && self.help.is_none()
-            && self.panel.is_none()
+            && self.links.is_none()
         {
             let row = self.frame.rows.iter().find(|row| {
                 row.marked

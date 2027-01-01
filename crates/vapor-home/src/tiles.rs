@@ -96,7 +96,7 @@ pub(crate) fn in_group(
     });
     let mut rows = if height == 2 && needs && cx.width >= 50 && !separate_group {
         // The request takes the second row. Keep the login and model in the
-        // title when they fit, including the optional slot for a PR count.
+        // title when they fit.
         let sign = Token::of(sign(session, home)).cells(1);
         let title = Token::title(tone, &*session.title, session.title.width().min(30)).gap(" ");
         let project = labels.project.map_or_else(Token::none, |name| {
@@ -104,10 +104,7 @@ pub(crate) fn in_group(
             Token::new(tone, labels.group.unwrap_or(&name)).or(7, "")
         });
         let [client, login] = login(session, home, cx);
-        let mut model = model_word(session, home);
-        if ultra(session).is_none() {
-            model = model.optional();
-        }
+        let model = model_word(session, home);
         let (tone, age) = updated(session, home.live(&session.id), cx);
         let right = vec![
             project,
@@ -186,9 +183,6 @@ pub(crate) fn label(
     let next = if wrap { under(cx) } else { 0 };
     let (first, rest) = name.title(tone, width, next);
     top.left.extend(first);
-    if !ends::apart(session.effort, session.ultra).1 {
-        top.metadata = view::Metadata::Gap;
-    }
     let mut rows = vec![top];
     rows.extend(rest.map(|(rest, join)| row(rest).joined(join)));
     rows

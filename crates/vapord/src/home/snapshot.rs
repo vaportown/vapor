@@ -15,11 +15,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vapor_proto::{
-    home::{HomeReply, MomentKind, Role, SessionInput, SessionState},
-    missions::{Status as MissionStatus, mission_of},
-    views::{Layout, Subject, View},
-};
+use vapor_proto::home::{HomeReply, MomentKind, SessionInput, SessionState};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,63 +137,10 @@ fn project(state: &DaemonState, id: Option<&str>) -> Option<(Value, Option<Ident
             MomentKind::Asked | MomentKind::Said | MomentKind::Update
         )
     });
-    let mut result = json!({
+    let result = json!({
         "host": state.host_id().0, "sessions": rows, "chapters": chapters, "moments": moments
     });
-    if let (Some(id), Some(identity)) = (id, original.as_ref())
-        && let Some(views) = attached(state, id, identity.created)
-    {
-        result["views"] = views;
-    }
     Some((result, original))
-}
-
-/// Only accepted results attached to the open conversation can leave with
-/// its snapshot. The phone can change its display without a new grant to edit.
-pub(super) fn attached(state: &DaemonState, id: &str, started: u64) -> Option<Value> {
-    let db = state.vapor_store().ok()?;
-    let mut panels = Vec::new();
-    if let Ok(view) = db.view(&Subject::Session(id.to_owned()))
-        && let Some(result) = panel("session", &view)
-    {
-        panels.push(result);
-    }
-    if let Some(task) = state.get_task(id)
-        && let Some((mission, Role::Chat)) = mission_of(&task)
-        && let Ok(Some(record)) = db.mission_record(mission)
-        && record.status != MissionStatus::Archived
-        && record.chat.as_deref() == Some(id)
-        && let Ok(view) = db.view(&Subject::Mission(mission.into()))
-        && let Some(result) = panel("mission", &view)
-    {
-        panels.push(result);
-    }
-    (!panels.is_empty()).then(|| {
-        json!({
-            "version": 1, "session": id, "started": started, "panels": panels,
-        })
-    })
-}
-
-fn panel(scope: &str, view: &View) -> Option<Value> {
-    let publication = view.active.as_ref()?;
-    let doc = &publication.document;
-    let unit = match &doc.layout {
-        Layout::Compare { unit, .. } => Some(unit),
-        Layout::Choices => None,
-    };
-    // Project once in saved order. The iPhone can turn the filter off locally.
-    let mut prefs = view.prefs.clone();
-    prefs.filtered = false;
-    let projected = doc.project(&prefs);
-    Some(json!({
-        "scope": scope, "revision": view.revision, "title": doc.title,
-        "result": doc.result, "pinned": view.pinned, "at": publication.at,
-        "finding": projected.finding(doc, &prefs), "unit": unit,
-        "above": prefs.above, "filtered": view.prefs.filtered,
-        "bars": unit.is_some() && !prefs.hide_bars, "kept": prefs.kept,
-        "rows": projected.rows,
-    }))
 }
 
 #[cfg(test)]
@@ -205,52 +148,23 @@ mod tests {
     use super::*;
     use vapor_proto::{AccountId, HostId, NATIVE_SESSION_FACET, TaskState};
 
-    // [sessions.open] The Swift reader decodes this same envelope in PhoneViewTests.
+    // [sessions.open] The phone reads the list and the selected conversation separately.
     #[tokio::test]
-    async fn a_phone_reads_only_the_open_sessions_accepted_results() {
-        use vapor_proto::views::{Edit, Submission};
+    async fn phone_snapshots_omit_view_attachments() {
         let bed = recent::tests::Bed::new().await;
-        let state = &bed.state;
-        let db = state.vapor_store().unwrap();
-        let subject = Subject::Session("a".into());
-        let input = include_str!("../../../vapor-proto/fixtures/view-compare-v1.json");
-        let mut submission = Submission {
-            base: 0,
-            publish: false,
-            document: serde_json::from_str(input).unwrap(),
-        };
-        db.change_view(&subject, |view| {
-            view.submit("writer", submission.clone(), 42)
-        })
-        .unwrap();
-        assert!(attached(state, "a", 7).is_none());
-        db.change_view(&subject, |view| view.edit(1, Edit::Accept))
-            .unwrap();
-        db.change_view(&subject, |view| view.edit(2, Edit::Pin(true)))
-            .unwrap();
-        let expected: Value = serde_json::from_str(include_str!(
-            "../../../vapor-proto/fixtures/phone-view-v1.json"
-        ))
-        .unwrap();
-        assert_eq!(attached(state, "a", 7), Some(expected));
-        assert!(attached(state, "b", 7).is_none());
-        // As in read(), lookup can wait for the session's ledger entry.
-        let snapshot = |id: Option<&'static str>| {
-            let local = state.clone();
-            crate::blocking::run(move || project(&local, id).unwrap().0)
-        };
-        assert!(snapshot(None).await.unwrap().get("views").is_none());
-        submission.base = 3;
-        submission.document.title = "Unreviewed".into();
-        db.change_view(&subject, |v| v.submit("writer", submission, 50))
-            .unwrap();
-        let detail = snapshot(Some("a")).await.unwrap();
-        assert_eq!(detail["views"]["panels"][0]["title"], "Page weight");
-        assert_eq!(detail["views"]["started"], detail["sessions"][0]["started"]);
-        assert!(!detail["views"].to_string().contains("Unreviewed"));
-        db.change_view(&subject, |view| view.edit(4, Edit::Remove))
-            .unwrap();
-        assert!(snapshot(Some("a")).await.unwrap().get("views").is_none());
+        for id in [None, Some("a")] {
+            let local = bed.state.clone();
+            let reply = crate::blocking::run(move || project(&local, id).unwrap().0)
+                .await
+                .unwrap();
+            assert!(reply.get("views").is_none());
+            if let Some(id) = id {
+                assert_eq!(reply["sessions"].as_array().unwrap().len(), 1);
+                assert_eq!(reply["sessions"][0]["id"], id);
+            } else {
+                assert_eq!(reply["moments"], json!([]));
+            }
+        }
     }
 
     // [sessions.open] An in-place handoff can change the native conversation

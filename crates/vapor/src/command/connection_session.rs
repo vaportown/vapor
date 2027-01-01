@@ -497,7 +497,6 @@ fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below
         members: vec![],
         work: vec![],
         work_unavailable: false,
-        views: vec![],
     }
 }
 

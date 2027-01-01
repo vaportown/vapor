@@ -44,8 +44,7 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     use crate::home::pane::project;
     use vapor_proto::{
         home::{Chapter, WorkStatus},
-        views::{Card, Subject},
-        work,
+        work::{self, Subject},
     };
 
     let (_home, state) = state();
@@ -70,36 +69,12 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     {
         home.work.push(work::Card {
             id: n as u64,
-            owner: subject.clone(),
+            owner: subject,
             title: n.to_string(),
             status: String::new(),
             next: String::new(),
         });
-        home.views.push(Card {
-            subject,
-            revision: 1,
-            pinned: false,
-            offer: false,
-            active: true,
-            title: n.to_string(),
-            result: String::new(),
-            at: 1,
-            finding: String::new(),
-            rows: vec![],
-            selected: vec![],
-            unit: None,
-            above: None,
-            max: 0,
-            order: Default::default(),
-            filtered: false,
-            bars: false,
-            remaining: 0,
-        });
     }
-    let mut proposal = home.views[0].clone();
-    proposal.active = false;
-    proposal.offer = true;
-    home.views.push(proposal);
     for (n, session) in [&worker, &other, &worker, &chat].into_iter().enumerate() {
         home.chapters.push(Chapter {
             session: session.clone(),
@@ -120,13 +95,6 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     assert_eq!(full.members.len(), 1);
     assert!(full.members[0].chat);
     assert_eq!(full.work.iter().map(|c| c.id).collect::<Vec<_>>(), [0, 1]);
-    assert_eq!(
-        full.views
-            .iter()
-            .map(|v| v.title.as_str())
-            .collect::<Vec<_>>(),
-        ["0", "1"]
-    );
 
     home.missions
         .iter_mut()
@@ -137,7 +105,6 @@ async fn a_pane_gets_its_chapters_and_only_its_current_missions_records() {
     let detached = project(&home, &worker, true).unwrap();
     assert!(detached.mission.is_none() && detached.members.is_empty());
     assert_eq!(detached.work.len(), 1);
-    assert_eq!(detached.views.len(), 1);
     assert_eq!(detached.chapters.len(), 2);
 }
 

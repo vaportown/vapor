@@ -704,7 +704,6 @@ pub(crate) fn details() -> Details {
         members: vec![],
         work: vec![],
         work_unavailable: false,
-        views: vec![],
     }
 }
 

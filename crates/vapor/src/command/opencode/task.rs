@@ -81,7 +81,11 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
             return Err(why);
         }
     };
-    let prompted = conversation.prompt.is_some();
+    let first_turn = if conversation.prompt.is_some() {
+        FirstTurn::Prompt
+    } else {
+        FirstTurn::Idle
+    };
     let native = conversation.id.clone();
     let report = || Reports::new(Some(id), &home, task.cwd.clone(), client.clone());
     let ((reports, sender), started) = if opening.reviewed() {
@@ -116,7 +120,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         };
         ((reports, sender), started)
     };
-    let result = run_client(started, prompted, &reports, client, native, Some(&task)).await;
+    let result = run_client(started, first_turn, &reports, client, native, Some(&task)).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -138,7 +142,14 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
         return Ok(0);
     };
     let folder = folder.to_string_lossy().into_owned();
-    follow_personal(&home, folder, client, native, running, false).await
+    follow_personal(&home, folder, client, native, running, FirstTurn::Idle).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FirstTurn<'a> {
+    Idle,
+    Prompt,
+    Handoff(&'a Path),
 }
 
 pub(super) async fn follow_personal(
@@ -147,10 +158,18 @@ pub(super) async fn follow_personal(
     client: VaporClient,
     native: String,
     running: super::Running,
-    prompted: bool,
+    first_turn: FirstTurn<'_>,
 ) -> Result<i32, String> {
     let (reports, sender) = Reports::new(None, home, folder, client.clone());
-    let result = run_client(Ok(Some(running)), prompted, &reports, client, native, None).await;
+    let result = run_client(
+        Ok(Some(running)),
+        first_turn,
+        &reports,
+        client,
+        native,
+        None,
+    )
+    .await;
     reports.ended(&result, sender).await;
     result
 }
@@ -278,7 +297,7 @@ impl<'a> Reports<'a> {
         let _ = self.says.send(ToDaemon::Register(registration));
     }
 
-    fn status(&self, activity: SessionActivity, attention: Option<(AttentionKind, &'static str)>) {
+    fn status(&self, activity: SessionActivity, attention: Option<(AttentionKind, &str)>) {
         self.event(PoolEvent::SessionStatus {
             session_id: self.request.session_id.clone(),
             activity,
@@ -340,7 +359,7 @@ fn capture_work(task: Option<&TaskRecord>, local_daemon: bool) -> bool {
 
 async fn run_client(
     started: Result<Option<super::Running>, String>,
-    prompted: bool,
+    first_turn: FirstTurn<'_>,
     reports: &Reports<'_>,
     client: VaporClient,
     native: String,
@@ -383,7 +402,7 @@ async fn run_client(
         tokio::select! {result=&mut client=>result,()=updates=>client.await}
     };
     let follow = async {
-        tokio::join!(changes, follow(works, prompted, reports));
+        tokio::join!(changes, follow(works, first_turn, reports));
     };
     tokio::pin!(finished);
     tokio::select! {
@@ -395,24 +414,50 @@ async fn run_client(
 
 /// A resumed conversation waits for input. With an initial prompt, OpenCode needs a moment
 /// to send it and already counts as working.
-async fn follow(mut works: watch::Receiver<Activity>, prompted: bool, reports: &Reports<'_>) {
-    let initial = if prompted {
-        SessionActivity::Working
-    } else {
-        SessionActivity::Idle
+async fn follow(
+    mut works: watch::Receiver<Activity>,
+    first_turn: FirstTurn<'_>,
+    reports: &Reports<'_>,
+) {
+    let initial = match first_turn {
+        FirstTurn::Idle => SessionActivity::Idle,
+        FirstTurn::Prompt | FirstTurn::Handoff(_) => SessionActivity::Working,
+    };
+    // Only a request reaching the broker can end the initial handoff wait.
+    // Never send a second paid request to discover what happened to the first.
+    let handoff = match first_turn {
+        FirstTurn::Handoff(path) => Some((
+            tokio::time::Instant::now() + crate::shared::HANDOFF_DEADLINE,
+            format!(
+                "{} OpenCode hasn't sent the request. Check the last turn before asking for a recap of {}",
+                vapor_proto::HANDOFF_TIMEOUT,
+                crate::shared::handoff_label(path)
+            ),
+        )),
+        FirstTurn::Idle | FirstTurn::Prompt => None,
     };
     reports.status(initial, None);
     let mut reported = (initial, None);
     loop {
         // A watch can coalesce an entire request. Its outcome stands on its own.
         let current = *works.borrow_and_update();
-        let mut retry_deadline = None;
+        let mut deadline = None;
         let next = match current {
-            Activity::Starting => reported,
+            Activity::Starting => match &handoff {
+                Some((until, notice)) if *until <= tokio::time::Instant::now() => (
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Error, notice.as_str())),
+                ),
+                Some((until, _)) => {
+                    deadline = Some(*until);
+                    reported
+                }
+                None => reported,
+            },
             Activity::Working => (SessionActivity::Working, None),
             Activity::Idle => (SessionActivity::Idle, None),
             Activity::Retrying { until, .. } if until > tokio::time::Instant::now() => {
-                retry_deadline = Some(until);
+                deadline = Some(until);
                 (SessionActivity::Working, None)
             }
             Activity::Failed(reason) | Activity::Retrying { reason, .. } => (
@@ -433,7 +478,7 @@ async fn follow(mut works: watch::Receiver<Activity>, prompted: bool, reports: &
         }
         // OpenCode can stop before it sends the retry. At the deadline, read
         // the latest state again so a new request supersedes the old error.
-        let changed = match retry_deadline {
+        let changed = match deadline {
             Some(until) => match timeout_at(until, works.changed()).await {
                 Ok(changed) => changed,
                 Err(_) => continue,
@@ -622,7 +667,7 @@ mod tests {
         assert_eq!(
             run_client(
                 Ok(None),
-                true,
+                FirstTurn::Prompt,
                 &reports,
                 client.clone(),
                 "unused".into(),
@@ -635,7 +680,7 @@ mod tests {
         assert_eq!(
             run_client(
                 Err(error.clone()),
-                true,
+                FirstTurn::Prompt,
                 &reports,
                 client,
                 "unused".into(),
@@ -678,10 +723,49 @@ mod tests {
             sleep(REST * 2).await;
             drop(works);
         };
-        tokio::join!(follow(changes, true, &reports), played);
+        tokio::join!(follow(changes, FirstTurn::Prompt, &reports), played);
         assert_eq!(activity(&mut messages), SessionActivity::Working);
         assert_eq!(activity(&mut messages), SessionActivity::Idle);
         assert!(messages.is_empty());
+    }
+
+    // [limit.other-client] A prepared handoff can reach the TUI without
+    // OpenCode ever making a request. A late request clears the warning.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_missing_first_handoff_request_times_out() {
+        let file = Path::new("/work/handoffs/opencode-test.json");
+        for start in [FirstTurn::Idle, FirstTurn::Prompt, FirstTurn::Handoff(file)] {
+            let (works, changes) = watch::channel(Activity::Starting);
+            let (reports, mut messages) = reports(None);
+            let played = async move {
+                sleep(Duration::from_secs(590)).await;
+                works.send_replace(Activity::Starting);
+                sleep(Duration::from_secs(20)).await;
+                works.send_replace(Activity::Working);
+                sleep(Duration::from_secs(610)).await;
+                works.send_replace(Activity::Idle);
+                sleep(REST * 2).await;
+            };
+            tokio::join!(follow(changes, start, &reports), played);
+            let initial = activity(&mut messages);
+            if matches!(start, FirstTurn::Handoff(_)) {
+                assert_eq!(initial, SessionActivity::Working);
+                let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
+                    panic!("expected a handoff timeout");
+                };
+                assert!(matches!(*event, PoolEvent::SessionStatus {
+                    activity: SessionActivity::NeedsYou,
+                    attention: Some(TaskAttention { kind: AttentionKind::Error, ref message, .. }),
+                    ..
+                } if message.starts_with(vapor_proto::HANDOFF_TIMEOUT)
+                    && message.contains("opencode-test.json")));
+                assert_eq!(activity(&mut messages), SessionActivity::Working);
+            } else if initial == SessionActivity::Idle {
+                assert_eq!(activity(&mut messages), SessionActivity::Working);
+            }
+            assert_eq!(activity(&mut messages), SessionActivity::Idle);
+            assert!(messages.is_empty());
+        }
     }
 
     // [sessions.live] [queue.unsure]
@@ -689,7 +773,7 @@ mod tests {
     async fn a_fast_failure_waits_for_the_person_until_the_next_turn() {
         use vapor_providers::opencode::allowance::PENDING;
 
-        for prompted in [false, true] {
+        for start in [FirstTurn::Idle, FirstTurn::Prompt] {
             let (works, changes) = watch::channel(Activity::Starting);
             let (reports, mut messages) = reports(Some("task"));
             let played = async move {
@@ -703,8 +787,8 @@ mod tests {
                 works.send_replace(Activity::Idle);
                 sleep(REST * 2).await;
             };
-            tokio::join!(follow(changes, prompted, &reports), played);
-            let initial = if prompted {
+            tokio::join!(follow(changes, start, &reports), played);
+            let initial = if matches!(start, FirstTurn::Prompt) {
                 SessionActivity::Working
             } else {
                 SessionActivity::Idle
@@ -750,7 +834,7 @@ mod tests {
                 works.send_replace(Activity::Idle);
                 sleep(REST * 2).await;
             };
-            tokio::join!(follow(changes, false, &reports), played);
+            tokio::join!(follow(changes, FirstTurn::Idle, &reports), played);
             assert_eq!(activity(&mut messages), SessionActivity::Idle);
             assert_eq!(activity(&mut messages), SessionActivity::Working);
             if !retries {
@@ -779,7 +863,7 @@ mod tests {
             works.send_replace(Activity::Failed("Stopped"));
             sleep(REST * 2).await;
         };
-        tokio::join!(follow(changes, true, &reports), played);
+        tokio::join!(follow(changes, FirstTurn::Prompt, &reports), played);
         assert_eq!(activity(&mut messages), SessionActivity::Working);
         assert_eq!(activity(&mut messages), SessionActivity::NeedsYou);
         assert!(messages.is_empty());
@@ -789,7 +873,7 @@ mod tests {
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
         let works = watch::Sender::new(Activity::Starting);
         let (reports, mut messages) = reports(Some("task"));
-        let followed = follow(works.subscribe(), true, &reports);
+        let followed = follow(works.subscribe(), FirstTurn::Prompt, &reports);
         let played = async move {
             sleep(REST * 2).await;
             for rest in [REST / 2, REST * 2, REST / 2] {
@@ -952,7 +1036,7 @@ mod tests {
         let (reports, mut messages) = reports(Some("task"));
         let (works, working) = watch::channel(Activity::Starting);
         drop(works);
-        follow(working, false, &reports).await;
+        follow(working, FirstTurn::Idle, &reports).await;
         assert_eq!(activity(&mut messages), SessionActivity::Idle);
         assert!(messages.is_empty());
     }

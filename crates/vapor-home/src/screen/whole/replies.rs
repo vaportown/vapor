@@ -837,57 +837,43 @@ fn notification_context_keeps_checking_a_pending_reply() {
     );
 }
 
-// [screen.guard] Closing a result does not approve the draft behind it.
+// [screen.guard] A close and Enter can arrive together before the reply is visible.
 #[test]
-fn leaving_views_needs_a_fresh_enter_after_the_restored_draft_is_visible() {
-    for reply in [false, true] {
-        for escape in [true, false] {
-            let mut screen = if reply {
-                pinned(true, 40)
-            } else {
-                opened(sample::quiet(), true, 40, 23)
-            };
-            screen.frame();
-            screen.input(Input::Paste("keep this".into()), 1_000);
-            screen.frame();
-            control(&mut screen, 't', 2_000);
-            assert!(screen.panel.is_some());
-            let close = if escape {
-                Key::plain(Code::Esc)
-            } else {
-                Key {
-                    ctrl: true,
-                    ..Key::plain(Code::Char('t'))
-                }
-            };
-            screen.input(Input::Key(close), 3_000);
-            assert!(screen.panel.is_none());
-            let sends = |events: Vec<Effect>| {
-                events
-                    .iter()
-                    .filter(|e| {
-                        matches!(
-                            e,
-                            Effect::Ask(
-                                _,
-                                HomeRequest::Start { .. }
-                                    | HomeRequest::Input {
-                                        action: SessionInput::Send { .. }
-                                    }
-                            )
-                        )
-                    })
-                    .count()
-            };
-            // Both keys can arrive before the next paint.
-            screen.input(Input::Key(Key::plain(Code::Enter)), 3_000);
-            assert_eq!(sends(screen.effects()), 0, "reply={reply} escape={escape}");
-            screen.frame();
-            assert!(text(&mut screen).contains("keep this"));
-            assert_eq!(sends(press(&mut screen, Code::Enter, 3_000 + HOLD - 1)), 0);
-            assert_eq!(sends(press(&mut screen, Code::Enter, 4_000)), 1);
-        }
-    }
+fn leaving_a_link_needs_a_fresh_enter_after_the_restored_reply_is_visible() {
+    let mut screen = pinned(true, 40);
+    screen.home.recent.clone_from(
+        &finished_with(40, "[Report](https://example.org)")
+            .home
+            .recent,
+    );
+    screen.input(Input::Paste("keep this".into()), 1_000);
+    control(&mut screen, 'p', 2_000);
+    assert!(screen.links.is_some());
+    screen.frame();
+    screen.input(Input::Key(Key::plain(Code::Esc)), 3_000);
+    assert!(screen.links.is_none());
+    let sends = |events: Vec<Effect>| {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::Ask(
+                        _,
+                        HomeRequest::Start { .. }
+                            | HomeRequest::Input {
+                                action: SessionInput::Send { .. }
+                            }
+                    )
+                )
+            })
+            .count()
+    };
+    screen.input(Input::Key(Key::plain(Code::Enter)), 3_000);
+    assert_eq!(sends(screen.effects()), 0);
+    assert!(text(&mut screen).contains("keep this"));
+    assert_eq!(sends(press(&mut screen, Code::Enter, 3_000 + HOLD - 1)), 0);
+    assert_eq!(sends(press(&mut screen, Code::Enter, 4_000)), 1);
 }
 
 // [sessions.open] [screen.tap]

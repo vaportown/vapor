@@ -45,10 +45,7 @@ use to_daemon::{Registration, ToDaemon};
 pub(crate) use usage::asks_for_help;
 use vapor_providers::session_options::Saved;
 
-// Screen commands can launch a window or inspect a sample before connecting to vapord.
 mod desktop;
-mod layout;
-mod views;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -76,8 +73,6 @@ enum Command {
     ApproveHook(Vec<String>),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
-    Layout(Vec<String>),
-    View(Vec<String>),
     Desktop(Vec<String>),
     Bug {
         json: bool,
@@ -206,7 +201,6 @@ impl Command {
             | Self::Guidance(_)
             | Self::Grid(_)
             | Self::Desktop(_)
-            | Self::Layout(_)
             | Self::Bug { .. }
             | Self::AskClient { .. }
             | Self::ApproveHook(_)
@@ -227,7 +221,6 @@ impl Command {
             Self::Msg(_) => "msg",
             Self::Prs(_) => "prs",
             Self::Guide => "guide",
-            Self::View(_) => "view",
             Self::Settings(_) => "settings",
             Self::Mission(_) => "mission",
             Self::Field(args) if args.first().is_some_and(|a| a == "find") => "field find",
@@ -374,8 +367,6 @@ where
             Some("-h" | "--help") => Ok(Command::Help),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor guide`")),
         },
-        "view" => Ok(Command::View(iter.collect())),
-        "layout" => Ok(Command::Layout(iter.collect())),
         "desktop" => Ok(Command::Desktop(iter.collect())),
         "settings" => Ok(Command::Settings(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
@@ -1129,14 +1120,12 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
 
 fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
     asks_for_help(args)
-        || matches!(parsed, Ok(Command::View(a)) if views::offline(a))
         || matches!(
             parsed,
             Ok(Command::Help
                 | Command::Version
                 | Command::Grid(_)
                 | Command::Desktop(_)
-                | Command::Layout(_)
                 | Command::Bug { .. }
                 | Command::AskClient { .. }
                 | Command::Local(local::Action::Help)
@@ -1602,8 +1591,6 @@ https://vapor.town/docs/grid#host
             crate::bug::print(json);
             Ok(0)
         }
-        Command::Layout(args) => layout::run(&args),
-        Command::View(args) => views::run(&args).await,
         Command::Desktop(args) => desktop::run(&args),
         Command::Settings(args) => settings::run(&args).await,
         Command::Guidance(args) => crate::guidance::run(&args).await,
@@ -5551,6 +5538,9 @@ mod tests {
         assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
+        assert!(guide.contains("vapor sessions input snapshot --stdin"));
+        assert!(!guide.contains("accepted session view"));
+        assert!(!guide.contains("accepted mission view"));
         assert!(guide.contains("vapor --version"));
         assert!(guide.contains("https://github.com/vaportown/vapor/blob/main/CHANGELOG.md"));
         assert!(guide.contains("vapor bug --json"));

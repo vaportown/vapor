@@ -328,7 +328,6 @@ fn details() -> Details {
         members: vec![],
         work: vec![],
         work_unavailable: false,
-        views: vec![],
     }
 }
 
@@ -578,32 +577,20 @@ fn an_older_log_page_replaces_only_its_own_text_and_can_go_back() {
 
 // [sessions.live]
 #[test]
-fn work_and_views_wrap_and_leave_the_reader_when_removed() {
-    use vapor_proto::{views, work};
+fn work_wraps_and_leaves_the_reader_when_removed() {
+    use vapor_proto::work;
     for cols in [40, 60, 80] {
         let mut pane = Pane::new(cols, 20, vec![]);
         let mut data = details();
         data.chapters.clear();
-        let owner = views::Subject::Session(data.session.id.clone());
+        let owner = work::Subject::Session(data.session.id.clone());
         data.work.push(work::Card {
             id: 1,
-            owner: owner.clone(),
+            owner,
             title: "Compare the two builds".into(),
             status: "Ready for review".into(),
             next: format!("{} last step", "Compare the outputs. ".repeat(80)),
         });
-        let mut view = crate::views::proposal(owner);
-        view.active = true;
-        view.offer = false;
-        view.unit = Some("ms".into());
-        view.rows.push(views::Row {
-            id: "time".into(),
-            label: "Elapsed time".into(),
-            note: format!("{} last note", "Repeat the experiment. ".repeat(80)),
-            previous: Some(40),
-            current: Some(0),
-        });
-        data.views.push(view);
         pane.below.details(Some(data.clone()), pane.ms);
         pane.types(F6);
         assert!(pane.types(RIGHT).is_empty());
@@ -614,20 +601,12 @@ fn work_and_views_wrap_and_leave_the_reader_when_removed() {
             "{}",
             pane.text()
         );
-        pane.types("\t");
-        assert!(pane.text().contains("40 → 0 ms"), "{}", pane.text());
-        pane.types("\x1b[F");
-        assert!(
-            flat(&pane.text().replace('▕', " ")).contains("last note"),
-            "{}",
-            pane.text()
-        );
-        data.views.clear();
         data.work.clear();
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(pane.text().contains("Prepared the checklist"));
+        assert!(!pane.text().contains("last step"));
         data.work_unavailable = true;
         pane.below.details(Some(data), pane.ms);
-        assert!(pane.text().contains("Prepared the checklist"));
-        assert!(!pane.text().contains("experiment"));
         pane.types(LEFT);
         assert!(pane.text().contains("Work unavailable"));
         assert!(pane.types("\r").is_empty());

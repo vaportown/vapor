@@ -20,7 +20,7 @@ use vapor_proto::{
     below::{Details, HOLD_SECS, Limit, Member, Pane, PaneRead},
     home::{Client, Home, Role, SessionState, WorkStatus},
     settings::Setting,
-    views::Subject,
+    work::Subject,
 };
 
 const PACE: Duration = Duration::from_secs(1);
@@ -141,41 +141,20 @@ fn current(state: &DaemonState, wrapper: &str, pid: u32, data: &Details) -> bool
         .unwrap_or(false)
 }
 
-/// Home limits the size of every mission and view because it sends all
-/// of them together. Look up just the opened records by their validated
-/// owner and revision. Never join an old preview to a new brief.
+/// Home limits the size of each mission in its shared feed. Read the
+/// complete brief for this pane only, at the same revision as the preview.
 fn whole(state: &DaemonState, data: &mut Details, log_through: Option<u64>, home: &Home) {
-    if data.mission.is_none() && data.views.is_empty() {
-        return;
-    }
+    let Some(m) = &mut data.mission else { return };
     let Ok(db) = state.vapor_store() else { return };
-    if let Some(m) = &mut data.mission {
-        data.log = super::missions::complete(&db, m, log_through, home, |id, brief| {
-            // Use only assignments whose sessions Home associated with
-            // this mission in both directions. Names need not be unique.
-            if id == data.session.id && data.session.role == Some(Role::Worker) {
-                data.assignment = Some(brief.to_owned());
-            } else if let Some(member) = data.members.iter_mut().find(|s| !s.chat && s.id == id) {
-                member.assignment = Some(brief.to_owned());
-            }
-        });
-    }
-    for card in &mut data.views {
-        if let Ok(view) = db.view(&card.subject)
-            && view.revision == card.revision
-            && let Some(active) = view.active
-        {
-            let doc = active.document;
-            let projection = doc.project(&view.prefs);
-            card.selected = projection
-                .rows
-                .iter()
-                .map(|r| view.prefs.kept.contains(&r.id))
-                .collect();
-            card.rows = projection.rows.into_iter().cloned().collect();
-            card.remaining = 0;
+    data.log = super::missions::complete(&db, m, log_through, home, |id, brief| {
+        // Use only assignments whose sessions Home associated with
+        // this mission in both directions. Names need not be unique.
+        if id == data.session.id && data.session.role == Some(Role::Worker) {
+            data.assignment = Some(brief.to_owned());
+        } else if let Some(member) = data.members.iter_mut().find(|s| !s.chat && s.id == id) {
+            member.assignment = Some(brief.to_owned());
         }
-    }
+    });
 }
 
 pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> {
@@ -253,12 +232,6 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         .filter(|c| !work_unavailable && own(&c.owner))
         .cloned()
         .collect();
-    let views = home
-        .views
-        .iter()
-        .filter(|v| v.active && own(&v.subject))
-        .cloned()
-        .collect();
     Some(Details {
         session,
         login_code,
@@ -272,6 +245,5 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         members,
         work,
         work_unavailable,
-        views,
     })
 }

@@ -86,7 +86,6 @@ enum Row {
 enum Action {
     #[default]
     Open,
-    View,
     Set(MissionAct),
 }
 
@@ -94,7 +93,6 @@ impl Action {
     const fn word(self) -> &'static str {
         match self {
             Self::Open => " Open chat ",
-            Self::View => " View ",
             Self::Set(MissionAct::Pause) => " Pause ",
             // Opening an archived mission brings it back paused, and this one lets it go on.
             Self::Set(MissionAct::Resume | MissionAct::Reopen) => " Resume ",
@@ -108,7 +106,6 @@ impl Action {
     fn key(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Open => "open",
-            Self::View => "view",
             Self::Set(MissionAct::Pause) => "pause",
             Self::Set(MissionAct::Resume) => "resume",
             Self::Set(MissionAct::ResumeAfterReport { revision }) => {
@@ -148,9 +145,6 @@ impl Action {
     }
 
     fn available(mission: &Mission, home: &Home, now: Secs) -> impl Iterator<Item = Self> {
-        let view = home.views.iter().any(
-            |c| matches!(&c.subject,vapor_proto::views::Subject::Mission(id) if id==&mission.id),
-        );
         let restricted = crate::picker::restricted(home);
         let report = report_pause(mission, now);
         Self::of(mission)
@@ -170,7 +164,6 @@ impl Action {
                 }
                 _ => Some(action),
             })
-            .chain(view.then_some(Self::View))
     }
 
     /// Where the highlight is once the mission has this state. Pausing and resuming are one
@@ -1119,7 +1112,6 @@ impl Missions {
 fn carry_out(id: &str, action: Action) -> Did {
     match action {
         Action::Open => open_session(id),
-        Action::View => Did::And(Then::View(vapor_proto::views::Subject::Mission(id.into()))),
         Action::Set(act) => Did::And(Then::Ask(HomeRequest::Mission { id: id.into(), act })),
     }
 }

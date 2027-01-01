@@ -92,24 +92,6 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
-    # Exercise the compressed fixture through the installed multicall binary.
-    # Keep the 144-column case, where two cards share the right column.
-    # The desktop guide uses 218 columns to show the count beside the title.
-    preview = json.loads(subprocess.check_output([
-        executables[0], "layout", "preview", "checks", "--json",
-        "--size", "60x30", "--size", "92x30", "--size", "144x40", "--size", "218x60",
-    ], timeout=10))
-    assert preview["version"] == 1 and preview["ok"] and not preview["applied"]
-    assert preview["source"] == "sample" and all(s["behavior_unchanged"] for s in preview["samples"])
-    narrow, split, grid, wide = preview["samples"]
-    assert narrow["models_replaced"] == 1, narrow
-    for frame in (split, grid):
-        assert frame["hidden"] == 1 and not frame["changes"], frame
-    for frame, before in ((narrow, "Opus"), (wide, None)):
-        assert len(frame["changes"]) == 1, frame
-        change = frame["changes"][0]
-        assert change["session"] == change["tap_session"] == "s2"
-        assert change["before"] == before and change["after"] == "2/7"
     subprocess.run([sys.executable, "scripts/test-install-managed.py", executables[0], tag[1:]],
                    check=True, timeout=45)
     if target == "x86_64-unknown-linux-gnu":

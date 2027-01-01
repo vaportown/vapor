@@ -12,7 +12,7 @@
 //! earlier daemon answers 404.
 
 use crate::home::{Chapter, Client, HomeRequest, Live, Mission, Need, Secs, Session, SessionState};
-use crate::{views, work};
+use crate::work;
 use serde::{Deserialize, Serialize};
 
 /// Takes a [`Read`] and answers with [`Asks`].
@@ -68,7 +68,6 @@ pub struct Details {
     pub members: Vec<Member>,
     pub work: Vec<work::Card>,
     pub work_unavailable: bool,
-    pub views: Vec<views::Card>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

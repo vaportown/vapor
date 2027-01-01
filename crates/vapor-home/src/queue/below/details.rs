@@ -42,7 +42,6 @@ enum Page {
     Team,
     Log,
     Work,
-    Views,
 }
 
 impl Page {
@@ -54,7 +53,6 @@ impl Page {
             Self::Team => "Workers",
             Self::Log => "Log",
             Self::Work => "Work",
-            Self::Views => "Views",
         }
     }
 }
@@ -78,9 +76,6 @@ fn pages(data: &Details) -> Vec<Page> {
     }
     if !data.work.is_empty() || data.work_unavailable {
         pages.push(Page::Work);
-    }
-    if !data.views.is_empty() {
-        pages.push(Page::Views);
     }
     pages
 }
@@ -719,27 +714,6 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
             }
             for (tone, text, join) in work::details(&data.work, width) {
                 lines.push(Line::new("work", vec![Piece::new(tone, text)]).joined(join));
-            }
-        }
-        Page::Views => {
-            for card in &data.views {
-                add(&mut lines, Tone::Title, &card.title);
-                add(&mut lines, Tone::Dim, &card.result);
-                add(&mut lines, Tone::Text, &card.finding);
-                for (i, row) in card.rows.iter().enumerate() {
-                    let value =
-                        |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-                    let reading = match &card.unit {
-                        Some(unit) => {
-                            format!("{} → {} {unit}", value(row.previous), value(row.current))
-                        }
-                        None if card.selected.get(i) == Some(&true) => "Selected".into(),
-                        None => String::new(),
-                    };
-                    add(&mut lines, Tone::Text, &format!("{}  {reading}", row.label));
-                    add(&mut lines, Tone::Dim, &row.note);
-                }
-                add(&mut lines, Tone::Dim, "Open the view in Home to change it.");
             }
         }
     }

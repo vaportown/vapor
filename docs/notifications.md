@@ -41,7 +41,7 @@ In a session you opened with Vapor, press F6 while the client has the keyboard. 
      Reproduced the previous failure and checked the remaining startup paths.
 ```
 
-The reader shows this session’s summary, model, folder, branch, and activity. You can read the available chapters, work requests, and views. In a mission chat, the reader starts with the mission and its brief. A worker starts with its own session and assignment. Look under **Workers** for the other sessions, their assignments, and all waiting work. Open **Log** to read the mission history.
+The reader shows this session’s summary, model, folder, branch, and activity. You can read the available chapters and work requests. In a mission chat, the reader starts with the mission and its brief. A worker starts with its own session and assignment. Look under **Workers** for the other sessions, their assignments, and all waiting work. Open **Log** to read the mission history.
 
 - Press Tab or Shift+Tab to move between sections. Left and Right work too.
 - Use Up, Down, Page Up, Page Down, Home, End, or the wheel to read. Press Esc or F6 to return to the client.

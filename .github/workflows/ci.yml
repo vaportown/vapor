@@ -134,7 +134,7 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           HOME="$(mktemp -d)" target/debug/vapor-field --as ci replay mission.worker.wait -- \
             cargo test --locked -p vapor-core --lib missions::stop::tests::auto_stop_waits_for_ -- --format pretty
-      - name: Preview and apply session rows in a Linux window
+      - name: Find a session and keep the draft through a Linux window resize
         if: ${{ !cancelled() }}
         run: |
           sudo apt-get update -qq
