@@ -4,6 +4,7 @@
 //! One made-up mission, in files of the shape that Claude Code 2.1.357, Codex 0.180.0, and
 //! Antigravity 1.6.3 write.
 
+use super::Meter::{CatchingUp, Current};
 use super::*;
 use crate::missions::bench::task;
 use crate::tasks::note_conversation;
@@ -93,6 +94,14 @@ fn prices(provider: &str, model: &str) -> Option<(Tokens, u64)> {
     }
 }
 
+fn quote(provider: &str, model: &str, tokens: Tokens) -> Option<u64> {
+    let (prices, most) = prices(provider, model)?;
+    let read: u64 = tokens[..4].iter().sum();
+    let priced = (0..5).all(|kind| tokens[kind] == 0 || prices[kind] > 0);
+    let cost: u64 = tokens.iter().zip(prices).map(|(n, p)| n * p * 10).sum();
+    (read <= most && priced).then_some(cost)
+}
+
 struct Bed {
     dir: tempfile::TempDir,
     books: Books,
@@ -132,6 +141,18 @@ impl Bed {
         VaporStore::open(&self.dir.path().join("vapor.db"), "host").unwrap()
     }
 
+    /// Reuse the worker's files for a session outside the mission.
+    fn personal_codex(&self, db: &VaporStore) -> TaskRecord {
+        let mut task = db
+            .mission_sessions(&self.mission.id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "w1")
+            .unwrap();
+        task.facets.remove(FACET);
+        task
+    }
+
     fn session(&self, name: &str, provider: ProviderKind, login: &str, conversation: &str) {
         let mut session = task(name);
         session.provider = provider;
@@ -162,6 +183,16 @@ impl Bed {
         for row in rows {
             writeln!(file, "{row}").unwrap();
         }
+    }
+
+    /// A sparse, malformed record that spans a whole meter batch.
+    fn large_record(&self, path: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.path(path))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() + MOST).unwrap();
+        writeln!(file).unwrap();
     }
 
     fn look(&mut self) -> bool {
@@ -199,13 +230,7 @@ impl Bed {
             if silent {
                 return Err(());
             }
-            let Some((prices, most)) = prices(provider, model) else {
-                return Ok(None);
-            };
-            let read: u64 = tokens[..4].iter().sum();
-            let priced = (0..5).all(|kind| tokens[kind] == 0 || prices[kind] > 0);
-            let cost: u64 = tokens.iter().zip(prices).map(|(n, p)| n * p * 10).sum();
-            Ok((read <= most && priced).then_some(cost))
+            Ok(quote(provider, model, tokens))
         };
         let db = VaporStore::open(&self.dir.path().join("vapor.db"), "host").unwrap();
         let home = self.dir.path().to_owned();
@@ -322,10 +347,10 @@ fn session_charts_include_helpers_but_only_once() {
     let files = &bed.books.files[&bed.mission.id];
     let mut reader = history::Session::default();
     let mut budget = 1;
-    assert!(reader.read(files, &chat, NOON..=bed.now, &mut budget));
+    assert!(reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
     for _ in 0..2 {
         budget = MOST;
-        assert!(!reader.read(files, &chat, NOON..=bed.now, &mut budget));
+        assert!(!reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
         let chart = reader
             .chart("chat", NOON, bed.now, |row| {
                 let key = listed(&row.client, &row.model).unwrap();
@@ -338,6 +363,108 @@ fn session_charts_include_helpers_but_only_once() {
         assert_eq!(chart.microfuel.last(), Some(&0));
     }
     assert_eq!(bed.fuel(), exactly(ALL));
+}
+
+// [sessions.live] [missions.fuel] A chart can span more than a meter scan.
+// Open it during the first count and again with only a saved meter cursor.
+#[tokio::test(start_paused = true)]
+async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let path = chat("one");
+    bed.write(&path, &[claude("first", NOON, WORK)]);
+    bed.large_record(&path);
+    bed.write(&path, &[claude("last", bed.now, HELP)]);
+    bed.write(&helper("one", "x"), &[claude("helper", NOON + HOUR, HELP)]);
+
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    state
+        .hold_tasks()
+        .upsert(db.mission_sessions(&bed.mission.id).unwrap().remove(0));
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    let open = || {
+        looks.update(
+            None,
+            View {
+                detail: true,
+                tiles: vec!["chat".into()],
+                ..View::default()
+            },
+            None,
+        )
+    };
+    assert!(open());
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let check = || {
+        let charts = state.used().charts(&[], &[shown("chat")]);
+        assert_eq!(charts.len(), 1);
+        let chart = &charts[0];
+        assert_eq!(chart.microfuel.first(), Some(&20_000_000));
+        assert_eq!(chart.microfuel.last(), Some(&10_000_000));
+        assert_eq!(chart.microfuel.iter().sum::<u64>(), 40_000_000);
+        assert!(!chart.partial);
+    };
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    // At the end of a time slice, save the position without pricing a prefix.
+    let mut interrupted = Books::default();
+    let mut no_quote = |_: &str, _: &str, _: Tokens| panic!("unfinished chart");
+    assert!(interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut no_quote));
+    assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
+    assert_eq!(interrupted.readers.len(), 1);
+    assert!(!interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut price));
+    check();
+    // A new scan keeps the last finished chart until it can replace it.
+    interrupted.readers.clear();
+    assert!(interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut no_quote));
+    check();
+    // Stop at the next batch if the reader closed during a scan.
+    let close = || {
+        looks.update(None, View::default(), None);
+        true
+    };
+    let mut cancelled = Books::default();
+    assert!(!cancelled.charts(&state, &db, &at, CatchingUp, close, &mut no_quote));
+    assert!(cancelled.readers.is_empty());
+    assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
+
+    assert!(open());
+    assert!(bed.books.refresh(&state, &db, &at, &mut price).unwrap());
+    // Seeing the full chart cannot authorize a mission on a partial count.
+    assert!(state.used().of(&bed.mission.id).week.is_none());
+    check();
+    assert!(!bed.books.refresh(&state, &db, &at, &mut price).unwrap());
+    check();
+    assert_eq!(state.used().of(&bed.mission.id).fuel, Some(exactly(40)));
+    let missions = || state.used().charts.lock().unwrap().missions.clone();
+    let complete = missions();
+    assert!(complete.contains_key(&bed.mission.id));
+    assert!(
+        !bed.books
+            .charts(&state, &db, &at, CatchingUp, || true, &mut no_quote)
+    );
+    assert_eq!(missions(), complete);
+
+    let mut restarted = Books::default();
+    let fresh = DaemonState::new(Default::default(), None, None);
+    fresh.hold_tasks().upsert(state.get_task("chat").unwrap());
+    let _pane = fresh.used().pane_reader("chat");
+    assert!(!restarted.refresh(&fresh, &db, &at, &mut price).unwrap());
+    assert_eq!(
+        fresh.used().charts(&[], &[shown("chat")]),
+        state.used().charts(&[], &[shown("chat")])
+    );
+    assert_eq!(bed.fuel(), exactly(40));
 }
 
 // [sessions.live] One native conversation can resume in a second session.
@@ -359,7 +486,7 @@ fn a_reopened_conversation_counts_only_the_new_answers_in_the_new_session() {
     let mut reader = history::Session::default();
     let mut budget = MOST;
     let files = &bed.books.files[&bed.mission.id];
-    assert!(!reader.read(files, &reopened, NOON..=bed.now, &mut budget));
+    assert!(!reader.read(files, &reopened, NOON..=bed.now, &mut budget, || false));
     let chart = reader
         .chart("reopened", began, bed.now, |row| {
             let key = listed(&row.client, &row.model).unwrap();
@@ -405,9 +532,11 @@ fn the_session_chart_follows_the_selected_reader_only() {
             ..View::default()
         };
         looks.update(None, view, None);
-        assert!(!books.charts(&state, &db, &at, &mut |_, _, _| panic!(
-            "price already known"
-        )));
+        assert!(
+            !books.charts(&state, &db, &at, Current, || true, &mut |_, _, _| panic!(
+                "price already known"
+            ))
+        );
         assert_eq!(books.readers.len(), usize::from(detail));
         state.used().charts(&[], &[shown("chat"), shown("w1")])
     };
@@ -455,10 +584,14 @@ fn the_session_chart_follows_the_selected_reader_only() {
         now: now + 9 * DAY,
         ..at
     };
-    assert!(
-        !bed.books
-            .charts(&state, &db, &later, &mut |_, _, _| Err(()))
-    );
+    assert!(!bed.books.charts(
+        &state,
+        &db,
+        &later,
+        Current,
+        || true,
+        &mut |_, _, _| Err(())
+    ));
     let older = state.used().charts(&[], &[shown("chat")]);
     assert_eq!(older[0].start, NOON);
     assert_eq!(older[0].microfuel.iter().sum::<u64>(), 60_000_000);
@@ -474,27 +607,17 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
     let mut bed = Bed::whole();
     assert_eq!(bed.fuel(), exactly(ALL));
     let db = bed.db();
-    let mut task = db
-        .mission_sessions(&bed.mission.id)
-        .unwrap()
-        .into_iter()
-        .find(|t| t.id == "w1")
-        .unwrap();
-    task.facets.remove(FACET);
+    let mut task = bed.personal_codex(&db);
     task.state = vapor_proto::TaskState::Idle;
     let state = DaemonState::new(Default::default(), None, None);
     state.hold_tasks().upsert(task.clone());
     let looks = &state.home_signal().looks;
     let _feed = looks.open(None, "test".into());
-    looks.update(
-        None,
-        View {
-            detail: true,
-            tiles: vec![task.id.clone()],
-            ..View::default()
-        },
-        None,
-    );
+    let detail = View {
+        detail: true,
+        tiles: vec![task.id.clone()],
+        ..View::default()
+    };
     let logins = bed.logins();
     let now = bed.now + 17 * DAY;
     let at = At {
@@ -510,15 +633,19 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
     let file = bed.path(&rollout(4));
     let helper = || db.token_reader(&file.to_string_lossy()).unwrap();
     assert!(helper().is_none());
-    for _ in 0..2 {
-        assert!(
-            !books.charts(&state, &db, &at, &mut |provider, model, tokens| {
-                let (rates, _) = prices(provider, model).unwrap();
-                Ok(Some(
-                    tokens.iter().zip(rates).map(|(n, p)| n * p * 10).sum(),
-                ))
-            })
-        );
+    // Keep only the rates across two visits. Ask Trail again when they expire.
+    for (elapsed, reprice) in [(0, true), (1, false), (DAY + 1, true)] {
+        let at = At {
+            now: now + elapsed,
+            ..at
+        };
+        looks.update(None, detail.clone(), None);
+        let mut asked = false;
+        let mut price = |p: &str, m: &str, tokens| {
+            asked = true;
+            Ok(quote(p, m, tokens))
+        };
+        assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
         let charts = state.used().charts(&[], &[shown("w1")]);
         assert_eq!(charts.len(), 1);
         assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
@@ -526,10 +653,132 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
         assert!(books.prices.is_empty());
         assert_eq!(books.sessions.len(), 1);
         assert!(helper().is_none());
+        looks.update(None, View::default(), None);
+        assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+        assert_eq!(asked, reprice);
+        assert!(books.readers.is_empty());
     }
-    looks.update(None, View::default(), None);
-    assert!(!books.charts(&state, &db, &at, &mut |_, _, _| unreachable!()));
-    assert!(books.readers.is_empty());
+}
+
+// [sessions.live] The meter may be busy with another session when a helper
+// starts days after its parent's last prompt.
+#[test]
+fn an_idle_reader_finds_later_helpers_during_catch_up() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let mut task = bed.personal_codex(&db);
+    task.state = vapor_proto::TaskState::Idle;
+    db.upsert_task(&task).unwrap();
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task);
+    let _pane = state.used().pane_reader("w1");
+    let now = NOON + 3 * DAY;
+    bed.write(
+        &rollout(5).replace("/12/20/", "/12/23/"),
+        &[
+            codex_head(&id(5), Some(&id(2))),
+            codex(&id(5), "late", now, "gpt-6.3-astra", OTHER),
+        ],
+    );
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 48_000_000);
+    assert!(books.sessions.is_empty());
+
+    // A first open on the last catch-up pass needs discovery too.
+    // The meter doesn't list new sessions until the following pass.
+    let mut finishing = Books {
+        catching_up: true,
+        ..Books::default()
+    };
+    assert!(!finishing.refresh(&state, &db, &at, &mut price).unwrap());
+    assert_eq!(state.used().charts(&[], &[shown("w1")]), charts);
+}
+
+// [sessions.live] A helper can write today's answer to a rollout it
+// opened before the chart's week began.
+#[test]
+fn the_first_chart_finds_an_older_helpers_new_answer() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let mut task = bed.personal_codex(&db);
+    task.state = vapor_proto::TaskState::Working;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let _pane = state.used().pane_reader("w1");
+    let now = NOON + 9 * DAY;
+    for n in [2, 4] {
+        bed.write(
+            &rollout(n),
+            &[codex(
+                &id(n),
+                &format!("new-{n}"),
+                now,
+                "gpt-6.3-astra",
+                OTHER,
+            )],
+        );
+    }
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
+    let first = state.used().charts(&[], &[shown("w1")]);
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+    assert_eq!(first[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert_eq!(first, state.used().charts(&[], &[shown("w1")]));
+}
+
+// [sessions.live] The meter can finish its backlog before it looks for
+// new helpers again. The chart must finish the helper it already found.
+#[test]
+fn a_chart_keeps_its_helper_across_the_last_meter_batch() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let task = bed.personal_codex(&db);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let _pane = state.used().pane_reader("w1");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    let file = rollout(5);
+    let answer = |name| codex(&id(5), name, bed.now, "gpt-6.3-astra", OTHER);
+    bed.write(&file, &[codex_head(&id(5), Some(&id(2))), answer("first")]);
+    bed.large_record(&file);
+    bed.write(&file, &[answer("last")]);
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(books.charts(&state, &db, &at, CatchingUp, || false, &mut price));
+    assert!(state.used().charts(&[], &[shown("w1")]).is_empty());
+    assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 64_000_000);
+    assert!(!charts[0].partial);
 }
 
 // [missions.fuel] A chart can encounter a new model before its price is
@@ -539,13 +788,7 @@ fn a_missing_chart_price_never_delays_a_mission_price() {
     use crate::home::recent::View;
     let mut bed = Bed::whole();
     let db = bed.db();
-    let mut task = db
-        .mission_sessions(&bed.mission.id)
-        .unwrap()
-        .into_iter()
-        .find(|t| t.id == "w1")
-        .unwrap();
-    task.facets.remove(FACET);
+    let task = bed.personal_codex(&db);
     let state = DaemonState::new(Default::default(), None, None);
     state.hold_tasks().upsert(task.clone());
     let looks = &state.home_signal().looks;
@@ -571,12 +814,22 @@ fn a_missing_chart_price_never_delays_a_mission_price() {
     assert!(!bed.books.count_sessions(&db, &at, &[task]).unwrap());
     let mut asked = 0;
     for _ in 0..2 {
-        assert!(!bed.books.charts(&state, &db, &at, &mut |_, _, _| {
-            asked += 1;
-            Ok(None)
-        }));
+        assert!(
+            !bed.books
+                .charts(&state, &db, &at, Current, || true, &mut |_, _, _| {
+                    asked += 1;
+                    Ok(None)
+                })
+        );
     }
     assert_eq!(asked, 5);
+    looks.update(None, View::default(), None);
+    let mut no_quote = |_: &str, _: &str, _: Tokens| unreachable!();
+    assert!(
+        !bed.books
+            .charts(&state, &db, &at, Current, || true, &mut no_quote)
+    );
+    assert!(bed.books.chart_prices.is_empty());
     assert_eq!(bed.fuel(), exactly(ALL));
 }
 
@@ -1167,6 +1420,76 @@ fn a_broken_task_does_not_freeze_other_readers() {
     let charts = state.used().charts(&[], &[shown("chat")]);
     assert_eq!(charts.len(), 1);
     assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 50_000_000);
+}
+
+// [sessions.live] [missions.fuel] A warning from one mission can arrive
+// on the same pass that runs out of room before another session's helper.
+#[test]
+fn a_mission_warning_cannot_hide_a_session_backlog() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let mut first = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "chat")
+        .unwrap();
+    first.facets.remove(FACET);
+    let mut books = Books::default();
+    assert!(
+        !books
+            .count_sessions(&db, &at, std::slice::from_ref(&first))
+            .unwrap()
+    );
+    state.hold_tasks().upsert(first);
+    state.hold_tasks().upsert(bed.personal_codex(&db));
+    let _pane = state.used().pane_reader("w1");
+    bed.large_record(&chat("one"));
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w2'");
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(books.refresh(&state, &db, &at, &mut price).is_err());
+    assert!(books.whole && books.catching_up);
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert!(!charts[0].partial);
+}
+
+// [sessions.live] If the rate store is unavailable, the open reader
+// can find the files without a persisted cursor.
+#[test]
+fn a_rate_store_error_cannot_hide_a_readable_session() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(bed.personal_codex(&db));
+    let _pane = state.used().pane_reader("w1");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    bed.sql("ALTER TABLE token_files RENAME TO unavailable");
+    let mut books = Books::default();
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(!books.refresh(&state, &db, &at, &mut price).unwrap());
+    assert!(state.used().rates().is_none());
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts.len(), 1);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert!(!charts[0].partial);
+    assert_eq!(state.used().of(&bed.mission.id).fuel, Some(exactly(ALL)));
 }
 
 // [missions.fuel]
