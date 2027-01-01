@@ -75,8 +75,15 @@ if [[ $app_only == 0 && -z "$runtime" ]]; then
     cd "$repo_root"
     sh scripts/build-voice.sh "$stage_dir/vapor-voice"
     sh scripts/build-guide.sh "$stage_dir/vapor-guide"
+    # A signed distribution must include the same Home as the Linux and
+    # Mac archives. Allow a terminal-only source build without the compiler.
+    features=()
+    if [[ -n "${VAPOR_MAC_BUILD:-}" || "${VAPOR_BLOOD_DESKTOP:-0}" == 1 ]]; then
+      features=(--features vapor-home/desktop)
+    fi
     VAPOR_VOICE="$stage_dir/vapor-voice" VAPOR_GUIDE="$stage_dir/vapor-guide" \
-      cargo build --locked --release --target aarch64-apple-darwin --bin vapor-runtime --bin vapor-plugin-host
+      cargo build --locked --release --target aarch64-apple-darwin \
+        ${features[@]+"${features[@]}"} --bin vapor-runtime --bin vapor-plugin-host
     sh scripts/stage-runtime.sh "${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release" "$runtime"
     sh scripts/stage-trail.sh "$runtime" aarch64-apple-darwin
   )

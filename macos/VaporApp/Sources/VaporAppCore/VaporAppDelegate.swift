@@ -226,6 +226,19 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         }
     }
 
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let view = statusBarController?.popoverController.desktopView,
+              view.model.unsaved || view.hasComposition else { return .terminateNow }
+        let warning = NSAlert()
+        warning.messageText = "Your draft has unsaved changes."
+        warning.informativeText = "Wait for Vapor to save the draft or copy it before quitting."
+        warning.addButton(withTitle: "Return to draft")
+        warning.addButton(withTitle: "Quit anyway")
+        if warning.runModal() == .alertSecondButtonReturn { return .terminateNow }
+        showVaporWindow(nil)
+        return .terminateCancel
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
         stopUpdateTimer()
         setup.stop()

@@ -371,6 +371,108 @@ def reopen(binary):
     )
 
 
+
+def native(binary):
+    """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
+    os.environ["VAPOR_REDUCE_MOTION"] = "1"
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "busy"
+    os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
+    Gtk = host["Gtk"]
+    Gdk = host["Gdk"]
+    snippet = "draft 123 👩🏽‍💻\ncafé 更新"
+
+    def focus(app):
+        # Xvfb alone has no window manager to focus a newly mapped surface.
+        import gi
+        gi.require_version("GdkX11", "4.0")
+        from gi.repository import GdkX11
+        surface = app.window.get_surface()
+        x11 = CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = c_void_p
+        x11.XSetInputFocus.argtypes = c_void_p, c_ulong, c_ulong, c_ulong
+        x11.XCloseDisplay.argtypes = [c_void_p]
+        display = x11.XOpenDisplay(None)
+        x11.XSetInputFocus(display, GdkX11.X11Surface.get_xid(surface), 2, 0)
+        x11.XCloseDisplay(display)
+
+    def paste_text(app):
+        buf = app.home.editor.get_buffer()
+        app.window.get_clipboard().set(snippet)
+        buf.paste_clipboard(app.window.get_clipboard(), None, True)
+
+    def has_text(text):
+        def received(app, _):
+            return (app.home.view and app.home.view["draft"]["text"] == text
+                    and host["text_of"](app.home.editor.get_buffer()) == text
+                    and not app.home.editing())
+        return received
+
+    def history(app, redo):
+        app.home.editor.grab_focus()
+        key = Gdk.KEY_y if redo else Gdk.KEY_z
+        assert app.home.shortcut(None, key, 0, Gdk.ModifierType.CONTROL_MASK)
+
+    def select_result(app):
+        row = app.home.row_widgets[0][0]
+        app.home.list.select_row(row)
+
+    def copy_title(app):
+        buf = app.home.reader.get_buffer()
+        title = app.home.rows[0]["title"]
+        assert title == "Fix the flaky upload test"
+        buf.select_range(buf.get_start_iter(), buf.get_iter_at_offset(len(title)))
+        assert buf.get_selection_bounds()
+        buf.copy_clipboard(app.window.get_clipboard())
+
+    def pick_emoji(app):
+        buf = app.home.editor.get_buffer()
+        start = snippet.index("👩")
+        buf.select_range(buf.get_iter_at_offset(start), buf.get_iter_at_offset(snippet.index("\n")))
+        buf.copy_clipboard(app.window.get_clipboard())
+
+    def verify_zoom(app):
+        assert app.home.reader.get_buffer().get_selection_bounds()
+        app.home.refresh()
+        bounds = app.home.editor.get_buffer().get_selection_bounds()
+        assert tuple(p.get_offset() for p in bounds) == (snippet.index("👩"), snippet.index("\n"))
+        assert app.home.receipt is not None
+        app.home.review.emit("clicked")
+
+    def verify_selection(app):
+        draft = app.home.view["draft"]
+        assert (draft["anchor"], draft["caret"]) == (0, 1), draft
+        buf = app.home.editor.get_buffer()
+        assert buf.get_iter_at_mark(buf.get_selection_bound()).get_offset() == 0
+        assert buf.get_iter_at_mark(buf.get_insert()).get_offset() == 1
+        app.home.resume.emit("clicked")
+
+    journey(
+        [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+        [
+            (lambda app, _: app.window.get_mapped(), focus),
+            (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_text),
+            (has_text(snippet), lambda app: history(app, False)),
+            (has_text(""), lambda app: history(app, True)),
+            (has_text(snippet), lambda app: app.home.find.set_text("flaky")),
+            (lambda app, _: app.home.view["query"] == "flaky" and app.home.rows, select_result),
+            (lambda app, _: app.home.view["selected"] is not None, copy_title),
+            (copied("Fix the flaky upload test"), lambda app: app.home.scale(10)),
+            (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),
+            (copied("👩🏽‍💻"), verify_zoom),
+            # Change only the range. The unchanged text cannot distinguish the two selections.
+            ("draft 123", lambda app: app.send(b"\x1b[1;5H\x1b[1;2C"), 200),
+            ("draft 123", lambda app: app.overview.emit("clicked"), 200),
+            (has_text(snippet), verify_selection),
+            # The first Ctrl+C copies the returned selection. The next
+            # clears the prompt. Only an empty prompt offers to quit.
+            (lambda app, text: app.home.view is None and "draft 123" in text,
+             lambda app: app.send(b"\x03"), 200),
+            (copied("d"), lambda app: app.send(b"\x03\x03")),
+            ("again to quit", lambda app: app.send(b"\x03")),
+        ],
+    )
+
+
 if __name__ == "__main__":
     parts = {"--reopen": reopen, "--long-request": long_request, "--paste": paste, "--manager": slow_manager}
     if sys.argv[1:] and sys.argv[1] in parts:
@@ -378,7 +480,9 @@ if __name__ == "__main__":
         sys.exit(0)
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home
-        if len(sys.argv) > 1:
+        if sys.argv[1:2] == ["--native"]:
+            native(str(Path(sys.argv[2]).resolve()))
+        elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))
         else:
             check_host()

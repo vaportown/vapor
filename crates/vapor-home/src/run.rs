@@ -57,6 +57,10 @@ impl Exit {
     }
 }
 
+/// Zero denotes a terminal-only source build. A desktop can inspect this
+/// without starting a service or opening a window.
+pub const DESKTOP_PROTOCOL: u8 = if cfg!(feature = "desktop") { 1 } else { 0 };
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
@@ -143,6 +147,8 @@ impl Options {
 /// What reaches the loop.
 #[derive(Debug)]
 pub enum Event {
+    #[cfg(feature = "desktop")]
+    Desktop(Box<screen::desktop::Message>),
     /// What the person typed, and what the terminal answered.
     Bytes(Instant, Vec<u8>),
     Resized,
@@ -264,6 +270,12 @@ impl Event {
 
 /// What shows the screen: a terminal, a Rex block, or a test.
 pub trait Host {
+    /// An ordinary terminal and a Rex block have no desktop channel.
+    #[cfg(feature = "desktop")]
+    fn desktop(&self) -> Option<(std::fs::File, std::fs::File)> {
+        None
+    }
+
     /// Starts to send input and sizes to the loop, on another thread.
     fn listen(&mut self, into: Sender<Event>);
     fn size(&self) -> io::Result<Size>;
@@ -521,12 +533,22 @@ fn drive_loop<'a>(
     let mut rows = resize(host, &mut screen, &mut painter)?;
     tell_time(&mut screen);
     // Input can arrive while even the first write waits for the terminal.
+    #[cfg(feature = "desktop")]
+    let mut desktop = screen::desktop::Desktop::new(host.desktop(), into.clone());
     host.listen(into.clone());
     // The first frame comes from the last run, before anything can answer.
     if let Err(e) = host.write(painter.draw(screen.prepare(), rows, 0).as_bytes()) {
         return gone(e);
     }
-    screen.shown(clock.ms());
+    #[cfg(feature = "desktop")]
+    desktop.update(&mut screen);
+    #[cfg(feature = "desktop")]
+    let shown = desktop.shown();
+    #[cfg(not(feature = "desktop"))]
+    let shown = true;
+    if shown {
+        screen.shown(clock.ms());
+    }
 
     host.write(ASK_COLORS.as_bytes())?;
     if options.pictures {
@@ -566,6 +588,8 @@ fn drive_loop<'a>(
         // Until then, only the signs of what works go on.
         let mut event = loop {
             let wake = painter.wake_at().map_or(due, |step| step.min(due));
+            #[cfg(feature = "desktop")]
+            let wake = if desktop.shown() { wake } else { due };
             let Ok(event) = clock.wait(&events, wake) else {
                 break 'ended Ended::HungUp;
             };
@@ -584,6 +608,16 @@ fn drive_loop<'a>(
             let ms = clock.ms();
             let mut first = None;
             match heard {
+                #[cfg(feature = "desktop")]
+                Event::Desktop(message) => {
+                    let before = keeper.as_ref().map(|_| screen.saved_parts());
+                    let at = desktop.handle(&mut screen, *message, ms);
+                    if let Some(before) = before
+                        && edits.note(before, &screen, at)
+                    {
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                    }
+                }
                 Event::Bytes(at, bytes) => {
                     read_at = at;
                     arrived = clock.arrived(at);
@@ -636,6 +670,8 @@ fn drive_loop<'a>(
                     Input::Paper(color) => own.paper = Some(color),
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
                     Input::Pictures => own.pictures = options.pictures,
+                    #[cfg(feature = "desktop")]
+                    _ if !desktop.shown() => {}
                     input => {
                         // Where the pointer or the person is doesn't matter for the next start.
                         if !matches!(
@@ -670,6 +706,10 @@ fn drive_loop<'a>(
             screen.more_comes(parser.waiting());
             let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
+                #[cfg(feature = "desktop")]
+                if !desktop.shown() {
+                    continue;
+                }
                 keep_due = keep_due.or(Some(ms + KEEP));
                 // A separate Escape has already cancelled the paste. After silence
                 // alone, its next line could still arrive as a key.
@@ -686,7 +726,10 @@ fn drive_loop<'a>(
         screen.settle(ms);
         let (mut started, mut flash, mut copied) = (false, None, None);
         loop {
-            // What is on screen can call for something, too.
+            // Only the active presentation can choose what to watch.
+            #[cfg(feature = "desktop")]
+            desktop.prepare(&mut screen);
+            #[cfg(not(feature = "desktop"))]
             screen.prepare();
             let effects = screen.effects();
             if effects.is_empty() {
@@ -779,20 +822,32 @@ fn drive_loop<'a>(
                 let _ = into.send(edits.save(screen.save(own.look(options)), None));
             }
         }
-        painter.elsewhere = screen.elsewhere();
-        painter.theme.motion = motion && screen.connected();
-        let mut bytes = screen.paint(&mut painter, rows, ms);
-        if started {
-            bytes += &painter.ripple(ms);
-        } else if let Some((from, cells)) = flash {
-            bytes += &painter.flash(from, cells, ms);
+        #[cfg(feature = "desktop")]
+        desktop.update(&mut screen);
+        #[cfg(feature = "desktop")]
+        let paint = desktop.terminal();
+        #[cfg(not(feature = "desktop"))]
+        let paint = true;
+        if paint {
+            painter.elsewhere = screen.elsewhere();
+            painter.theme.motion = motion && screen.connected();
+            let mut bytes = screen.paint(&mut painter, rows, ms);
+            if started {
+                bytes += &painter.ripple(ms);
+            } else if let Some((from, cells)) = flash {
+                bytes += &painter.flash(from, cells, ms);
+            }
+            if !bytes.is_empty()
+                && let Err(e) = host.write(bytes.as_bytes())
+            {
+                break gone(e)?;
+            }
+            #[cfg(feature = "desktop")]
+            let shown = desktop.shown();
+            if shown {
+                screen.shown(clock.ms());
+            }
         }
-        if !bytes.is_empty()
-            && let Err(e) = host.write(bytes.as_bytes())
-        {
-            break gone(e)?;
-        }
-        screen.shown(clock.ms());
         feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
         if let Some(text) = copied

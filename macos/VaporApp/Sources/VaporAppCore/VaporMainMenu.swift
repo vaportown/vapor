@@ -26,9 +26,26 @@ struct VaporMainMenu {
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
-        for menu in [app, Self.edit(), window] {
+        for menu in [app, Self.edit(), Self.reading(), window] {
             main.addItem(withTitle: menu.title, action: nil, keyEquivalent: "").submenu = menu
         }
+    }
+
+    /// Target the window's responder chain, including its editor and search field.
+    static func reading() -> NSMenu {
+        let view = NSMenu(title: "View")
+        view.addItem(withTitle: "Find Sessions…", action: #selector(DesktopView.findSessions(_:)), keyEquivalent: "f")
+        view.addItem(withTitle: "Show Summary", action: #selector(DesktopView.showSummary(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Focus Prompt", action: #selector(DesktopView.focusPrompt(_:)), keyEquivalent: "l")
+        view.addItem(.separator())
+        view.addItem(withTitle: "Larger Text", action: #selector(DesktopView.enlargeText(_:)), keyEquivalent: "+")
+        view.addItem(withTitle: "Smaller Text", action: #selector(DesktopView.shrinkText(_:)), keyEquivalent: "-")
+        view.addItem(withTitle: "Actual Size", action: #selector(DesktopView.actualSize(_:)), keyEquivalent: "0")
+            .keyEquivalentModifierMask = [.command, .option]
+        view.addItem(withTitle: "Compact Rows", action: #selector(DesktopView.changeDensity(_:)), keyEquivalent: "")
+        view.addItem(.separator())
+        view.addItem(withTitle: "Show Terminal", action: #selector(DesktopView.showTerminal(_:)), keyEquivalent: "")
+        return view
     }
 
     /// Leave the target unset so a text field in another window handles its own edits.

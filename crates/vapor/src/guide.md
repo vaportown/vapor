@@ -104,6 +104,8 @@ In the project, `vapor work stats 7` shows the person open work, review and rece
 
 A brief light under the selected title means the client reported fresh output. The sign beside it shows the session state even with motion off. Run `VAPOR_REDUCE_MOTION=1 vapor --here` to keep the screen still. The desktop window also follows the system motion setting.
 
+Use `vapor desktop --protocol` to check the installed program without opening a window. It prints `1` for a native overview or `0` for the terminal view alone. The overview and `vapor --here` share the same Home screen. A person can select text in the reader, paste into the prompt, and choose **Review in terminal** to continue with that draft. Return in the native prompt adds a line.
+
 ## Check what changed in Vapor
 
 Run `vapor --version` and find that version in the [changelog](https://github.com/vaportown/vapor/blob/main/CHANGELOG.md). If an entry is missing, check [GitHub Releases](https://github.com/vaportown/vapor/releases). When a later release fixes a problem, name the version with the fix.
