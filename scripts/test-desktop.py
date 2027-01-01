@@ -425,6 +425,22 @@ def native(binary, reviewing=False):
         first.metrics("overview")
         assert sizing == [dict(op="overview", width=1104, zoom=100, compact=True)], sizing
         assert first.window_size() == (1104, 740)
+        # A later acknowledgement changes the view while a terminal
+        # request is queued. Only a draft handoff follows the new frame.
+        for route in ("requests", "session", "prompt"):
+            pending = host["Overview"](SimpleNamespace(window=window))
+            pending.packet = {"frame": 9, "revision": 1}
+            pending.view = {"draft": {"text": ""}}
+            pending.editor = Gtk.TextView()
+            sent = []
+            pending.write = lambda _, intent: sent.append(intent)
+            pending.waiting = {"op": "visible"}
+            pending.terminal(route)
+            assert not sent
+            pending.packet["frame"] = 10
+            pending.waiting = None
+            pending.advance()
+            assert sent[0]["frame"] == (10 if route == "prompt" else 9)
         button = Gtk.MenuButton()
         window.set_child(button)
         popover = Gtk.Popover()
@@ -708,6 +724,16 @@ def native(binary, reviewing=False):
             assert app.home.switching()
             app.home.navigate("prompt")
             assert sum(i["op"] == "review" for i in [app.home.waiting, *app.home.queue] if i) == 1
+            # The review can arrive while a different picker covers it.
+            assert app.home.shortcut(None, Gdk.KEY_k, 0, Gdk.ModifierType.CONTROL_MASK)
+
+        def uncover_review(app):
+            home = app.home
+            picker = home.go.get_popover().get_child()
+            assert picker.expired and picker.get_mapped()
+            assert home.review_area() is None and home.exposure == (home.packet["frame"], None)
+            assert home.view["review"]["through"] == 0 and not home.review.get_sensitive()
+            picker.field.emit("stop-search")
 
         def expire_answers(app):
             # Deliver a disappearing question in one dispatch, before the next
@@ -777,6 +803,7 @@ def native(binary, reviewing=False):
                 (lambda app, _: app.window.get_mapped(), focus),
                 (ready_to_type, paste_long),
                 (has_text(draft), open_review),
+                (lambda app, _: app.home.review_key and app.home.exposure, uncover_review, 150),
                 (lambda app, _: app.home.review_key and app.home.review_area(), expire_answers, 140),
                 (lambda app, _: app.home.review_key and app.home.review_area(), jump, 140),
                 (lambda app, _: app.home.unread.get_sensitive(), missing, 550),

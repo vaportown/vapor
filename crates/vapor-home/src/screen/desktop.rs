@@ -667,7 +667,7 @@ impl Screen {
             draft.reply.is_some(),
             conversation.enter,
             !workers.is_empty(),
-            !requests.is_empty(),
+            requests.len() > 1,
             !balances.is_empty(),
         ])?;
         Some(Overview {
@@ -2316,6 +2316,28 @@ mod tests {
                 .into_iter()
                 .all(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { .. })))
         );
+    }
+
+    // [queue.answer-once] [screen.guard]
+    #[test]
+    fn a_single_replaced_approval_invalidates_a_terminal_handoff_too() {
+        let (mut screen, mut state) = open();
+        screen.home.needs.truncate(1);
+        state.page = 3;
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.requests.len(), 1);
+        assert!(!view.layout.reading.picker);
+        let handoff = Intent::Terminal {
+            frame: state.frame,
+            revision: state.revision,
+            anchor: 0,
+            caret: 0,
+            route: Route::Requests,
+        };
+        screen.home.needs[0].seen.push('x');
+        assert_eq!(state.handle(&mut screen, handoff), Err("stale"));
+        assert_eq!(screen.focus, Which::Prompt);
     }
 
     // [queue.answer-once] [screen.guard] [screen.select]

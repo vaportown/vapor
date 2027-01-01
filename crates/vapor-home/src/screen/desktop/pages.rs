@@ -216,10 +216,12 @@ impl Screen {
             3 => {
                 let inbox =
                     self.parts[Which::Queue as usize].desktop_inbox(home, &self.cx(Which::Queue));
-                let choose = connected && inbox.can_select && inbox.items.len() > 1;
+                // Even a lone request needs its version in the checked frame.
+                // A replacement can have exactly the same visible wording.
+                let selectable = connected && inbox.can_select;
                 for (index, item) in inbox.items.iter().enumerate() {
                     let selected = inbox.selected == index;
-                    if choose {
+                    if selectable {
                         let first = item
                             .text
                             .lines()
@@ -248,7 +250,7 @@ impl Screen {
                 }
                 if entries.is_empty() {
                     "You're caught up."
-                } else if choose {
+                } else if requests.len() > 1 {
                     entries[..=inbox.selected].rotate_right(1);
                     "Use Requests to switch. Review the selected request before answering. Open Terminal for approvals."
                 } else {

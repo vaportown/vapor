@@ -664,7 +664,7 @@ class Overview:
                 return
             intent["revision"] = self.packet["revision"]
         if intent["op"] == "terminal":
-            intent["frame"] = self.packet["frame"]
+            intent.setdefault("frame", self.packet["frame"])
         self.next += 1
         self.waiting = intent
         self.write(self.next, intent)
@@ -894,7 +894,6 @@ class Overview:
         self.answers = Gtk.MenuButton(label="Choose an answer")
         answers = Gtk.Popover()
         answers.connect("show", self.show_answers)
-        answers.connect("closed", self.schedule_report)
         self.answers.set_popover(answers)
         self.root.append(self.answers)
         foot = Gtk.Box(spacing=6)
@@ -913,7 +912,9 @@ class Overview:
         self.destinations = Gtk.Popover()
         self.destinations.connect("show", self.show_destinations)
         self.destination.set_popover(self.destinations)
-        for popover in (answers, choices, self.destinations, items):
+        self.popovers = (answers, choices, self.destinations, items, sections)
+        for popover in self.popovers:
+            popover.connect("notify::visible", self.schedule_report)
             popover.connect("closed", self.choices_closed)
         foot.append(self.destination)
         self.info = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
@@ -1344,17 +1345,24 @@ class Overview:
         def offset(mark):
             return len(before[:buffer.get_iter_at_mark(mark).get_offset()].encode())
 
-        self.enqueue({"op": "terminal", "before": before, "route": route,
-                      "anchor": offset(buffer.get_selection_bound()), "caret": offset(buffer.get_insert())})
+        intent = {"op": "terminal", "before": before, "route": route,
+                  "anchor": offset(buffer.get_selection_bound()), "caret": offset(buffer.get_insert())}
+        # Home must check the target seen at the click, even if an earlier
+        # edit or resize is still waiting for its acknowledgement.
+        if route in ("requests", "session"):
+            intent["frame"] = self.packet["frame"]
+        self.enqueue(intent)
 
     def finish_edit(self):
         if self.commit_source is not None:
             GLib.source_remove(self.commit_source)
             self.commit()
 
+    def covered(self):
+        return self.picker is not None or any(menu.get_visible() for menu in self.popovers)
+
     def shortcut(self, controller, key, code, state):
-        if self.root and any(menu.get_popover() and menu.get_popover().get_visible()
-                             for menu in (self.go, self.destination, self.filter, self.item_picker, self.answers)):
+        if self.root and self.covered():
             return False
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
@@ -1760,7 +1768,7 @@ class Overview:
                 self.editor.grab_focus()
 
     def review_area(self):
-        if self.answers.get_popover().get_visible():
+        if self.covered():
             return None
         if not self.visible or not self.reader.get_mapped() or not self.app.window.is_active():
             return None
@@ -1952,8 +1960,8 @@ class Overview:
                                       and panel["ready"] and not self.waiting)
             self.unread.set_sensitive(area is not None and
                                       not area["top"] <= panel["through"] < area["bottom"])
-            if self.answers.get_popover().get_visible():
-                message = "Choose an answer to review"
+            if self.covered():
+                message = "Close the menu to review"
             elif area is None:
                 message = "Enlarge the window or use Terminal"
             elif panel["complete"]:
@@ -1966,7 +1974,7 @@ class Overview:
                 self.exposure = (frame, area)
                 self.write(0, {"op": "exposed", "frame": frame, "key": panel["key"], "area": area})
         seen = []
-        if not panel and self.sidebar.get_mapped():
+        if not panel and not self.covered() and self.sidebar.get_mapped():
             scroll = self.sidebar.get_vadjustment()
             lo = scroll.get_value()
             hi = lo + scroll.get_page_size()
@@ -1976,7 +1984,7 @@ class Overview:
                     break
                 if area.y + area.height > lo:
                     seen.append(data["id"])
-        reader = self.reading_session() if self.transcript.get_mapped() else None
+        reader = self.reading_session() if not self.covered() and self.transcript.get_mapped() else None
         receipt = (self.packet["frame"], seen, reader)
         if self.receipt != receipt:
             self.receipt = receipt

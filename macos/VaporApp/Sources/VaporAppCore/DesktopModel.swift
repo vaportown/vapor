@@ -244,7 +244,7 @@ final class DesktopModel {
         case intent(Intent)
         case replace(before: String, after: String, typing: Bool)
         case history(redo: Bool)
-        case terminal(route: String, text: String, anchor: Int, caret: Int)
+        case terminal(route: String, targetFrame: UInt64?, text: String, anchor: Int, caret: Int)
 
         var operation: String? {
             if case let .intent(intent) = self { return intent["op"] as? String }
@@ -372,7 +372,11 @@ final class DesktopModel {
 
     func terminal(route: String, text: String, selection: NSRange) {
         guard !switching, !refused, let range = Range(selection, in: text) else { return }
-        enqueue(.terminal(route: route, text: text, anchor: text[..<range.lowerBound].utf8.count,
+        // Draft edits can advance the revision. Never rebind a selected
+        // request or session to a replacement during that wait.
+        let target = route == "requests" || route == "session" ? packet?.frame : nil
+        enqueue(.terminal(route: route, targetFrame: target, text: text,
+                          anchor: text[..<range.lowerBound].utf8.count,
                           caret: text[..<range.upperBound].utf8.count))
     }
 
@@ -512,9 +516,9 @@ final class DesktopModel {
                        "caret": delta.caret, "insert": delta.insert, "typing": typing]
         case let .history(redo):
             payload = ["op": "undo", "revision": packet.revision, "redo": redo]
-        case let .terminal(route, text, anchor, caret):
+        case let .terminal(route, targetFrame, text, anchor, caret):
             guard let draft = packet.overview?.draft, draft.text.utf8.elementsEqual(text.utf8) else { refuse(); return }
-            payload = ["op": "terminal", "revision": packet.revision, "frame": packet.frame,
+            payload = ["op": "terminal", "revision": packet.revision, "frame": targetFrame ?? packet.frame,
                        "route": route, "anchor": anchor, "caret": caret]
         }
         next += 1

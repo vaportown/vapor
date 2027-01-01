@@ -157,6 +157,8 @@ final class DesktopOverviewTests: XCTestCase {
         window.contentView = view
         model.receive(try packet("text"))
         view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["resize"])
+        intents.removeAll()
         XCTAssertTrue(window.makeFirstResponder(view.editor))
         let selection = NSRange(location: 0, length: 4)
         view.editor.setSelectedRange(selection)
@@ -181,25 +183,25 @@ final class DesktopOverviewTests: XCTestCase {
         view.choosePage(nil)
         let old = try XCTUnwrap(view.palette.source)
         let option = try XCTUnwrap(view.palette.visible.last)
-        model.receive(try packet("text", frame: 2))
+        model.receive(try packet("text", ack: 1, frame: 2))
         try typeAfterRefresh()
         view.palette.picked?(old, option)
         XCTAssertTrue(intents.isEmpty)
         var offer: [String: Any] = ["key": "a", "options": ["Alpha", "Beta"], "confirm": "Send",
                                     "ready": false, "complete": false, "through": 0]
-        model.receive(try packet("text", frame: 3, review: offer))
+        model.receive(try packet("text", ack: 1, frame: 3, review: offer))
         view.chooseAnswer()
         let source = try XCTUnwrap(view.palette.source)
         let second = try XCTUnwrap(view.palette.visible.last)
         offer["key"] = "b"
-        model.receive(try packet("text", frame: 4, review: offer))
+        model.receive(try packet("text", ack: 1, frame: 4, review: offer))
         try typeAfterRefresh()
         view.palette.picked?(source, second)
         XCTAssertTrue(intents.isEmpty)
         view.chooseAnswer()
-        model.receive(try packet("text", frame: 5))
+        model.receive(try packet("text", ack: 1, frame: 5))
         try typeAfterRefresh()
-        model.receive(try packet("text", frame: 6, review: offer))
+        model.receive(try packet("text", ack: 1, frame: 6, review: offer))
         view.chooseAnswer()
         view.palette.search.stringValue = "Beta"
         view.palette.filter()
@@ -568,6 +570,26 @@ final class DesktopOverviewTests: XCTestCase {
         model.receive(try packet("a", ack: 3, revision: 4, frame: 5))
         XCTAssertTrue(model.canRefreshEditor)
         XCTAssertEqual(model.packet?.overview?.draft.text, "a")
+    }
+
+    // [screen.guard] [queue.answer-once]
+    func testQueuedTerminalHandoffDoesNotFollowAChangedRequestOrSession() throws {
+        for route in ["requests", "session", "prompt"] {
+            let model = DesktopModel()
+            var sent: [Data] = []
+            model.send = { sent.append($0) }
+            model.receive(try packet("ab", frame: 9))
+            model.request(["op": "visible", "active": true])
+            model.terminal(route: route, text: "ab", selection: NSRange(location: 1, length: 1))
+            XCTAssertEqual(sent.count, 1)
+            model.receive(try packet("ab", ack: 1, frame: 10))
+            XCTAssertEqual(sent.count, 2)
+            let last = try XCTUnwrap(sent.last)
+            let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: last) as? [String: Any])
+            let intent = try XCTUnwrap(envelope["intent"] as? [String: Any])
+            XCTAssertEqual(intent["route"] as? String, route)
+            XCTAssertEqual(intent["frame"] as? Int, route == "prompt" ? 10 : 9)
+        }
     }
 
     // [screen.guard]
