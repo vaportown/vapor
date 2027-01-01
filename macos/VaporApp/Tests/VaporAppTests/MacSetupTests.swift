@@ -78,9 +78,11 @@ final class MacSetupTests: XCTestCase {
         XCTAssertEqual(counts, [0, 0, 0])
         setup.start()
         XCTAssertTrue(setup.inProgress)
+        XCTAssertTrue(setup.shouldShow(hasScreen: true))
         let first = setup.work
         setup.stop()
         XCTAssertFalse(setup.inProgress)
+        XCTAssertTrue(setup.shouldShow(hasScreen: false))
         await first?.value
         XCTAssertEqual(setup.phase, .idle)
         XCTAssertEqual(events, [])
@@ -91,6 +93,7 @@ final class MacSetupTests: XCTestCase {
         await setup.work?.value
         XCTAssertEqual(counts, [1, 1, 1])
         XCTAssertFalse(setup.inProgress)
+        XCTAssertFalse(setup.shouldShow(hasScreen: false))
         XCTAssertEqual(events, [.rexInstallStarted, .rexInstalled, .rexReady])
     }
 

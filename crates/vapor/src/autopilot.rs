@@ -297,6 +297,9 @@ pub struct TermModes {
     mouse_rxvt: bool,
     mouse_pixels: bool,
     pub bracketed_paste: bool,
+    /// A replacement that enabled paste during startup must finish
+    /// preparing the draft even if it turns the mode off for a redraw.
+    pub(crate) enabled_paste: bool,
     pub cursor_hidden: bool,
     alternate_scroll: Option<bool>,
     color_events: bool,
@@ -407,7 +410,10 @@ impl TermModes {
                     b"1007" => self.alternate_scroll = Some(on),
                     b"1015" => self.mouse_rxvt = on,
                     b"1016" => self.mouse_pixels = on,
-                    b"2004" => self.bracketed_paste = on,
+                    b"2004" => {
+                        self.bracketed_paste = on;
+                        self.enabled_paste |= on;
+                    }
                     b"2026" => self.synchronized_output = on,
                     b"2031" => self.color_events = on,
                     _ => {}

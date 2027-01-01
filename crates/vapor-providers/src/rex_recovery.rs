@@ -198,11 +198,10 @@ pub fn eligible(task: &TaskRecord, item: &Checkpoint) -> bool {
     item.matches(task)
         && task.state != TaskState::Exited
         && (task.state != TaskState::Failed || task.facets.contains_key(LOST_FACET))
-        && task.facets.get(NATIVE_SESSION_FACET).is_none_or(|id| {
-            id["id"] == item.conversation
-                && id["account_id"] == item.account.0
-                && id["provider"] == item.provider.as_str()
-        })
+        && task
+            .facets
+            .get(NATIVE_SESSION_FACET)
+            .is_none_or(|id| item.names(id))
 }
 
 pub fn competing(other: &TaskRecord, item: &Checkpoint, owner: &str) -> bool {
@@ -217,7 +216,8 @@ pub fn competing(other: &TaskRecord, item: &Checkpoint, owner: &str) -> bool {
             .get(RESUME_FACET)
             .is_some_and(|r| r["from"] == owner)
         || (live
-            && other.provider == item.provider
+            && (other.provider == item.provider
+                || other.conversation_provider() == Some(item.provider))
             && other
                 .facets
                 .get(NATIVE_SESSION_FACET)
@@ -245,13 +245,36 @@ impl Checkpoint {
         block == self.block && self.server.as_ref().is_none_or(same_host)
     }
 
+    fn names(&self, native: &serde_json::Value) -> bool {
+        native["id"] == self.conversation
+            && native["account_id"] == self.account.0
+            && native["provider"] == self.provider.as_str()
+    }
+
+    // The wrapper can already be on a new login. Only a checkpoint
+    // for the exact saved conversation with automatic actions off
+    // may bring back a different login.
+    fn previous_login(&self, task: &TaskRecord) -> bool {
+        task.account_id.is_some()
+            && !self.working
+            && matches!(self.options.permissions.as_str(), "off" | "no-copy:off")
+            && !self.options.native_review
+            && !self.options.launch_questions
+            && !self.options.retries
+            && !self.options.followup
+            && task
+                .facets
+                .get(NATIVE_SESSION_FACET)
+                .is_some_and(|id| self.names(id))
+    }
+
     pub fn matches(&self, task: &TaskRecord) -> bool {
         task.session_id.as_ref() == Some(&self.session)
             && task.host_id.as_ref() == Some(&self.host)
             && task.pid == Some(self.wrapper)
             && task.rex_block.as_ref() == Some(&self.block)
-            && task.account_id.as_ref() == Some(&self.account)
-            && task.provider == self.provider
+            && ((task.account_id.as_ref() == Some(&self.account) && task.provider == self.provider)
+                || self.previous_login(task))
             && task.cwd == self.cwd
             && !task.facets.contains_key("vapor.trigger")
             && !task.facets.contains_key("vapor.mission")
@@ -727,6 +750,43 @@ mod tests {
         assert!(eligible(&task, &item));
         task.account_id = Some(AccountId("unrelated".into()));
         assert!(!eligible(&task, &item));
+        let mut saved = item.clone();
+        saved.working = false;
+        saved.options.turn_off_approvals();
+        let mut switched = task.clone();
+        switched.provider = ProviderKind::Codex;
+        switched.account_id = Some(AccountId("codex:b".into()));
+        assert!(!eligible(&switched, &saved));
+        switched.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            serde_json::json!({"id":item.conversation,"provider":item.provider,"account_id":item.account}),
+        );
+        assert!(eligible(&switched, &saved));
+        assert!(!eligible(&switched, &item));
+        let mut other = switched.clone();
+        other.state = TaskState::Working;
+        other.rex_block = Some("elsewhere".into());
+        assert!(competing(&other, &saved, "another"));
+        for field in ["id", "provider", "account_id"] {
+            let mut wrong = switched.clone();
+            wrong.facets.get_mut(NATIVE_SESSION_FACET).unwrap()[field] = "another".into();
+            assert!(!eligible(&wrong, &saved));
+        }
+        let mut wrong = saved.clone();
+        wrong.options.retries = true;
+        assert!(!eligible(&switched, &wrong));
+        for field in ["host", "wrapper", "block", "cwd", "session"] {
+            let mut wrong = serde_json::to_value(&saved).unwrap();
+            wrong[field] = if field == "wrapper" {
+                33.into()
+            } else {
+                "other".into()
+            };
+            assert!(!eligible(
+                &switched,
+                &serde_json::from_value(wrong).unwrap()
+            ));
+        }
         task.id = "different".into();
         task.state = TaskState::Working;
         assert!(competing(&task, &item, "original"));

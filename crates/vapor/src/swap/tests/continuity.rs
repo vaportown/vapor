@@ -5,6 +5,75 @@
 
 use super::*;
 
+// [sessions.reopen] An ID can arrive before a turn. Codex can also
+// close its verified writer before the background sampler reports the ID.
+#[test]
+fn a_fresh_client_has_to_save_its_own_turn_before_reopening() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+    let cwd = "/work";
+    for (provider, path, request) in [
+        (
+            Claude,
+            format!("projects/-work/{id}.jsonl"),
+            r#"{"type":"user","message":{"role":"user","content":"Finish the export."}}"#,
+        ),
+        (
+            Codex,
+            format!("sessions/2026/12/22/rollout-2026-12-22T00-00-00-{id}.jsonl"),
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Finish the export."}}"#,
+        ),
+        (
+            Antigravity,
+            format!("brain/{id}/.system_generated/logs/transcript_full.jsonl"),
+            r#"{"type":"USER_INPUT","status":"DONE","source":"USER","created_at":"2026-01-02T10:00:00Z","content":"Finish the export."}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().canonicalize().unwrap();
+        let file = profile.join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"source":"cli"}});
+        std::fs::write(&file, format!("{header}\n")).unwrap();
+        let (mut active, _tx, _, _) = idle_handoff_client();
+        active.provider = provider;
+        active.account.provider = provider;
+        active.native_id = (provider != Codex).then(|| id.to_owned());
+        active.waiting_for_record = true;
+        let mut reader = FailureReader::new(&active, cwd);
+        reader.config_dir = Some(profile.clone());
+        reader.agy_brain = Some(profile.join("brain"));
+        if provider == Codex {
+            reader.last_verified_codex = Some(file.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(provider, cwd),
+            LocalPoolStore::in_memory(),
+        )
+        .with_spawn_callback(move |_, _, _, native| tx.send(native.unwrap().to_owned()).unwrap());
+        runner.register_saved_turn(&mut active, &reader);
+        assert!(active.saved_id().is_none());
+        assert!(rx.try_recv().is_err());
+        if provider == Codex {
+            // The heartbeat first names the writer between the header
+            // and the final write. The client exits without another scan.
+            active.native_id = Some(id.to_owned());
+            reader.set_native_id(Some(id));
+            assert_eq!(reader.closed_codex_path().as_ref(), Some(&file));
+        }
+        std::fs::write(&file, format!("{header}\n{request}\n")).unwrap();
+        runner.register_saved_turn(&mut active, &reader);
+        runner.register_saved_turn(&mut active, &reader);
+        assert_eq!(active.saved_id(), Some(id), "{provider:?}");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [id]);
+        if provider == Codex {
+            reader.set_native_id(Some("1f8e6c1a-bbbb-4bbb-8ccc-0123456789ab"));
+            assert!(reader.closed_codex_path().is_none());
+        }
+    }
+}
+
 #[test]
 #[ignore = "waits for the editor to settle before each of 12 pastes (scripts/long-tests.sh)"]
 fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
@@ -613,24 +682,50 @@ fn the_private_codex_editor_never_gets_enter_or_an_unbracketed_line() {
 // handoff even names the file. Check both the paste and the last look.
 #[test]
 fn a_private_handoff_needs_more_than_a_prefix_at_the_right_edge() {
+    for provider in [
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+        ProviderKind::Codex,
+    ] {
+        check_private_echo(provider);
+    }
+}
+
+fn check_private_echo(provider: ProviderKind) {
+    use vapor_vt::samples::{ANTIGRAVITY_IDLE, CLAUDE_IDLE, CODEX_IDLE};
     let prefix = "You are continuing an active coding se";
     let line = format!("{prefix}ssion. Read /work/handoff.json.");
     let wrapped = format!("{prefix}\r\n  ssion. Read /work/handoff.json.");
     let long = long_text();
-    let folded = format!("[Pasted Content {} chars]", long.chars().count());
+    let count = long.chars().count();
+    let (idle, placeholder, mark, folded) = match provider {
+        ProviderKind::Codex => (
+            CODEX_IDLE,
+            "› Ask Codex to do anything",
+            "›",
+            format!("[Pasted Content {count} chars]"),
+        ),
+        ProviderKind::Claude => (CLAUDE_IDLE, "❯ ", "❯", "[Pasted text #1]".to_owned()),
+        ProviderKind::Antigravity => (
+            // At 40 columns the shortcuts fit but the model doesn't.
+            ANTIGRAVITY_IDLE.split_once("       auto").unwrap().0,
+            ">",
+            ">",
+            format!("[Pasted text #1 {count} chars]"),
+        ),
+    };
     for (text, echo, expected) in [
         (&line, prefix, false),
         (&line, wrapped.as_str(), true),
         (&long, folded.as_str(), true),
     ] {
         let (mut pty, tx, written, pace) = idle_handoff_client();
-        pty.provider = ProviderKind::Codex;
+        pty.provider = provider;
         pty.screen = VtScreen::new(24, 40, SCREEN_SCROLLBACK);
         pty.modes.bracketed_paste = true;
-        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
-        let frame = |draft: &str| {
-            format!("\x1b[2J\x1b[H› {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
-        };
+        pty.draw(idle.as_bytes());
+        assert!(pty.ready_for_swap().unwrap(), "{provider:?} at 40 columns");
+        let frame = |draft: &str| idle.replace(placeholder, &format!("{mark} {draft}"));
         let sent = Cell::new(false);
         let ready = pty
             .prepare_handoff(text, &pace, || {
@@ -640,14 +735,36 @@ fn a_private_handoff_needs_more_than_a_prefix_at_the_right_edge() {
                 false
             })
             .unwrap();
-        assert_eq!(written.text(), format!("\x1b[200~{text}\x1b[201~"));
+        assert_eq!(
+            written.text(),
+            format!("\x1b[200~{text}\x1b[201~"),
+            "{provider:?} {echo}"
+        );
         if !expected {
             assert_eq!(
                 vapor_vt::prompt_echo(to_vt_provider(pty.provider), &pty.screen, text),
                 Some(vapor_vt::PromptEcho::AtEdge),
             );
+            // A plain terminal can wait until after the switch to echo.
+            // Once it does, the same prefix can't authorize Enter there.
+            let (mut plain, output, keys, pace) = idle_handoff_client();
+            plain.provider = provider;
+            plain.screen = VtScreen::new(24, 40, SCREEN_SCROLLBACK);
+            plain.draw(idle.as_bytes());
+            let sent = Cell::new(false);
+            plain
+                .deliver_prompt(text, &mut io::sink(), &pace, false, || {
+                    if !keys.text().is_empty() && !sent.replace(true) {
+                        output
+                            .send(PtyEvent::Output(frame(echo).into_bytes()))
+                            .unwrap();
+                    }
+                    false
+                })
+                .unwrap();
+            assert_eq!(keys.text(), *text, "{provider:?} sent Enter for a prefix");
         }
-        assert_eq!(ready, expected, "{echo}");
+        assert_eq!(ready, expected, "{provider:?} {echo}");
         pty.keeper = Some(Box::new(keeper::Keeper::handoff(
             text,
             None,
@@ -1165,6 +1282,13 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
 // [limit.wait] No retries during a menu or an incomplete synchronized redraw.
 #[test]
 fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
+    check_waiting_draft(keeper::Kind::Own, crate::autopilot::TEXT_WAITS);
+    check_waiting_draft(keeper::Kind::Handoff, vapor_proto::HANDOFF_WAITING);
+}
+
+// [shepherd.disk] A handoff that remains visible never reaches the
+// missing-text deadline. Distinguish it from an ordinary waiting message.
+fn check_waiting_draft(kind: keeper::Kind, waits: &str) {
     use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_IDLE};
     let (mut pty, _tx, written, pace) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
@@ -1172,7 +1296,7 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     let mut config = RunnerConfig::new(pty.provider, "/work");
     config.pace = pace;
     let now = Instant::now();
-    let mut keep = keeper::Keeper::new(keeper::Kind::Own, CONTINUE_PROMPT, 0, now);
+    let mut keep = keeper::Keeper::new(kind, CONTINUE_PROMPT, 0, now);
     keep.wrote(Some(pty.last_change), false, now);
     keep.rest = [waiting_message()].into();
     pty.keeper = Some(Box::new(keep));
@@ -1216,7 +1340,6 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         assert_eq!(written.text(), "\r".repeat(count), "at {at}");
         // After a minute in the editor the session asks for the person, and Vapor goes on.
         let asks = pty.blocked_handoff.as_ref().map(|it| it.message.as_str());
-        let waits = crate::autopilot::TEXT_WAITS;
         assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
     pty.draw(CLAUDE_FOLDER_QUESTION.as_bytes());
@@ -1604,7 +1727,7 @@ fn a_silent_client_gets_no_second_paste_before_or_after_the_deadline() {
 // [limit.other-client] The replacement can stay on its welcome screen without creating
 // a conversation. A blank prompt tells the person nothing about the missing handoff.
 #[test]
-fn a_blank_codex_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
+fn a_blank_client_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
     let rule = "─".repeat(164);
     let welcome = format!(
         "\x1b[?1049h\x1b[2J\x1b[H  >_ OpenAI Codex (v0.180.0)\r\n     ~/work\r\n\
@@ -1613,18 +1736,28 @@ fn a_blank_codex_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
          {rule}\r\n› Ask Codex to do anything\r\n{rule}\r\n  GPT-6.3 Astra max · ~/work\r\n  \
          ← for agents · ? for shortcuts     ⚠ 7 warnings · f2 to view\x1b[45;3H"
     );
-    let small = format!("\x1b[?1049h{}", vapor_vt::samples::CODEX_IDLE);
-    for (cols, pasted, entered) in [
-        (40, false, false),
-        (60, true, false),
-        (80, true, true),
-        (164, false, false),
-        (164, true, false),
-        (164, true, true),
+    use ProviderKind::{Antigravity, Claude, Codex};
+    for (provider, cols, pasted, entered) in [
+        (Codex, 40, false, false),
+        (Codex, 60, true, false),
+        (Codex, 80, true, true),
+        (Codex, 164, false, false),
+        (Codex, 164, true, false),
+        (Codex, 164, true, true),
+        (Claude, 80, true, true),
+        (Antigravity, 80, true, false),
     ] {
+        let small = format!(
+            "\x1b[?1049h{}",
+            match provider {
+                Claude => vapor_vt::samples::CLAUDE_IDLE,
+                Codex => vapor_vt::samples::CODEX_IDLE,
+                Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE,
+            }
+        );
         let welcome = if cols == 164 { &welcome } else { &small };
         let (mut pty, _tx, written, _) = idle_handoff_client();
-        pty.provider = ProviderKind::Codex;
+        pty.provider = provider;
         pty.screen = VtScreen::new(48, cols, SCREEN_SCROLLBACK);
         pty.draw(welcome.as_bytes());
         assert!(ScreenView::read(&pty).at_empty_prompt);
@@ -1696,8 +1829,13 @@ fn a_blank_codex_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
         assert!(tick(&mut pty, 1) == keeper::Update::Waiting);
         show(&pty, &mut host);
         assert!(host.is_empty(), "a stable pane shouldn't redraw");
-        let draft =
-            vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft");
+        let draft = match provider {
+            Codex => {
+                vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft")
+            }
+            Claude => vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ My own draft"),
+            Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE.replace(">", "> My own draft"),
+        };
         pty.draw(draft.as_bytes());
         tick(&mut pty, 2);
         show(&pty, &mut host);
