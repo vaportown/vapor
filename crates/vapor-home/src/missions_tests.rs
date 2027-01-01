@@ -2601,6 +2601,56 @@ fn mission_summary_tracks_the_latest_report_in_both_layouts() {
     assert!(!Action::of(&home.missions[0]).contains(&Action::Set(MissionAct::CheckNow)));
 }
 
+// [missions.list] [missions.stop] The activity is only a hint between
+// turns. It cannot hide a pause, a request, or the end of the schedule.
+#[test]
+fn mission_summary_in_session_details_keeps_the_actual_state() {
+    let cx = cx(80);
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.next_check = Some(NOW + 600);
+    for (activity, label) in [
+        (None, "resting"),
+        (Some(MissionActivity::Scheduled), "scheduled"),
+        (Some(MissionActivity::ManagerReview), "manager follow-up"),
+        (Some(MissionActivity::Landing), "landing"),
+    ] {
+        row.summary.activity = activity;
+        assert_eq!(
+            session_status(&row, &home, &cx),
+            format!("{label} · check in 10m")
+        );
+    }
+    row.state = MissionState::Working;
+    assert!(session_status(&row, &home, &cx).starts_with("working"));
+    row.state = MissionState::NeedsYou;
+    assert!(session_status(&row, &home, &cx).starts_with("active, needs you"));
+    row.state = MissionState::Done;
+    assert_eq!(
+        session_status(&row, &home, &cx),
+        "done, still checking · check in 10m"
+    );
+    row.next_check = None;
+    assert_eq!(session_status(&row, &home, &cx), "brief complete");
+    row.state = MissionState::Paused;
+    row.report_pause = Some(ReportPause::Resume { revision: 9 });
+    assert_eq!(session_status(&row, &home, &cx), "paused at report time");
+    row.report_pause = Some(ReportPause::Limited);
+    assert_eq!(
+        session_status(&row, &home, &cx),
+        "paused at report, stop limit reached"
+    );
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.mission = Some(row.id.clone());
+    need.kind = NeedKind::Question;
+    home.needs.push(need);
+    assert!(session_status(&row, &home, &cx).ends_with("needs you"));
+    row.failed = true;
+    assert_eq!(session_status(&row, &home, &cx), "failed, needs you");
+    row.state = MissionState::Archived;
+    assert_eq!(session_status(&row, &home, &cx), "archived");
+}
+
 // [missions.list] [missions.any-client] [missions.recover]
 // A new result must leave an operational warning visible on the row.
 #[test]

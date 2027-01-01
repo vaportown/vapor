@@ -16,7 +16,7 @@ use crate::{
 use vapor_core::usage_outlook::when;
 use vapor_proto::{
     below::Details,
-    home::{Live, LogKind, Mission, Role, Session, SessionState},
+    home::{Live, LogKind, Role, Session, SessionState},
 };
 
 const OPEN: &str = "details.open";
@@ -381,16 +381,6 @@ fn status(session: &Session) -> &'static str {
     state(session.state).2
 }
 
-fn mission_status(mission: &Mission, cx: &Cx) -> String {
-    let state = missions::doing(mission.state, mission.workers.len(), cx.now, cx.utc_offset)
-        .unwrap_or_else(|| "resting".into());
-    let check = missions::check(mission, cx);
-    std::iter::once(state)
-        .chain(check)
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     let s = &data.session;
     let (tone, sign, _) = state(s.state);
@@ -434,12 +424,12 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
             .mission
             .as_ref()
             .filter(|_| s.role == Some(Role::Chat))
-            .map(|m| m.status.as_str());
+            .map(|m| missions::list_status(m, cx));
         let waiting = matches!(s.state, SessionState::WaitingForUsage { .. })
             .then(|| tiles::doing(s, home, cx));
         let words = [
             waiting.as_deref(),
-            progress,
+            progress.as_deref(),
             Some(s.summary.as_str()),
             latest,
             doing,
@@ -468,7 +458,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     if rows >= 24
         && let Some(m) = &data.mission
     {
-        let status = mission_status(m, cx);
+        let status = missions::session_status(m, home, cx);
         let words = if s.role == Some(Role::Chat) {
             format!("Mission chat · {status}")
         } else {
@@ -647,11 +637,16 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &format!(
                         "{} · {} · Updated {}",
                         m.id,
-                        mission_status(m, cx),
+                        missions::session_status(m, home, cx),
                         time(m.updated)
                     ),
                 );
-                add(&mut lines, Tone::Changed, &m.status);
+                lines.extend(missions::status_lines(
+                    m,
+                    &m.status,
+                    width.saturating_sub(2),
+                    cx.now,
+                ));
                 for line in &m.findings {
                     add(&mut lines, Tone::Text, &line.text);
                 }

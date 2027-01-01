@@ -549,6 +549,80 @@ fn a_chat_opens_its_mission_and_a_worker_opens_its_assignment() {
     }
 }
 
+// [sessions.live] [missions.list] The chat previews new reports. A worker
+// keeps its own summary, with the same mission available one tab away.
+#[test]
+fn mission_summary_in_session_details_keeps_both_reports_and_the_next_step() {
+    use vapor_proto::home::Role;
+
+    let check = |client, role, cols| {
+        let mut pane = Pane::new(cols, 96, vec![]);
+        let mut data = details();
+        data.session.client = client;
+        data.session.family = None;
+        let mut missions = crate::sample::busy().missions;
+        let mut mission = missions.remove(2);
+        mission.summary.objectives = missions[0].summary.objectives.take();
+        data.session.mission = Some(mission.id.clone());
+        data.session.role = Some(role);
+        data.mission = Some(mission.clone());
+        pane.below.details(Some(data.clone()), pane.ms);
+        let preview = flat(&pane.text());
+        if role == Role::Chat {
+            assert!(preview.contains("w1"), "{preview}");
+            assert!(!preview.contains("Six issues need"), "{preview}");
+        } else {
+            assert!(preview.contains("Prepared"), "{preview}");
+            assert!(!preview.contains("w1"), "{preview}");
+        }
+        assert!(pane.types(F6).is_empty());
+        if role == Role::Worker {
+            assert!(pane.types(RIGHT).is_empty());
+        }
+        let text = flat(&pane.text());
+        let mut remaining = text.as_str();
+        for words in [
+            "scheduled",
+            "w1 result #4",
+            "Six answered today",
+            "w1 problem #3",
+            "See log entry 3.",
+            "Status without these reports",
+            "Six issues need",
+            "Next for screen",
+        ] {
+            remaining = remaining
+                .split_once(words)
+                .unwrap_or_else(|| panic!("{words} in {text}"))
+                .1;
+        }
+
+        mission.status = "Manager capacity warning".into();
+        mission.summary.status_first = true;
+        data.mission = Some(mission.clone());
+        pane.below.details(Some(data.clone()), pane.ms);
+        let warning = flat(&pane.text());
+        let (_, reports) = warning.split_once("Manager capacity warning").unwrap();
+        assert!(reports.contains("w1 result #4") && reports.contains("w1 problem #3"));
+        assert!(!warning.contains("Status without"));
+
+        mission.summary = Default::default();
+        mission.summary.incomplete = true;
+        data.mission = Some(mission);
+        pane.below.details(Some(data), pane.ms);
+        let after = flat(&pane.text());
+        assert!(after.contains("History incomplete"), "{after}");
+        assert!(!after.contains("w1 result") && !after.contains("Next for screen"));
+    };
+    for client in Client::ALL {
+        for role in [Role::Chat, Role::Worker] {
+            for cols in [22, 40, 80, 160] {
+                check(client, role, cols);
+            }
+        }
+    }
+}
+
 // [sessions.live] A title is only a preview of the manager's assignment.
 #[test]
 fn a_worker_can_read_its_whole_assignment_and_the_other_workers() {

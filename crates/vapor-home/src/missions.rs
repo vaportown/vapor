@@ -265,7 +265,7 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
 }
 
 /// When Vapor looks at it again. A mission that waits for usage goes on when there is some.
-pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
@@ -348,6 +348,48 @@ pub fn activity_label(activity: MissionActivity) -> &'static str {
     }
 }
 
+fn completion(mission: &Mission) -> &'static str {
+    if active(mission) {
+        "done, still checking"
+    } else {
+        "brief complete"
+    }
+}
+
+fn pause(mission: &Mission, now: Secs) -> &'static str {
+    if mission.failed {
+        "failed"
+    } else if report_pause(mission, now) == Some(ReportPause::Limited) {
+        "paused at report, stop limit reached"
+    } else if mission.report_pause.is_some() {
+        "paused at report time"
+    } else {
+        "paused"
+    }
+}
+
+/// The session reader has room for both the state and the next check.
+pub(crate) fn session_status(mission: &Mission, home: &Home, cx: &Cx) -> String {
+    let state = match mission.state {
+        MissionState::Resting => mission
+            .summary
+            .activity
+            .map_or("resting", activity_label)
+            .into(),
+        MissionState::Done => completion(mission).into(),
+        MissionState::NeedsYou => request_status(active(mission)).into(),
+        MissionState::Paused if request(mission, home).is_some() => {
+            format!("{}, needs you", pause(mission, cx.now))
+        }
+        MissionState::Paused => pause(mission, cx.now).into(),
+        state => doing(state, mission.workers.len(), cx.now, cx.utc_offset).unwrap_or_default(),
+    };
+    match check(mission, cx) {
+        Some(next) => format!("{state} · {next}"),
+        None => state,
+    }
+}
+
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
 fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
     let time = |at| match at <= cx.now {
@@ -375,25 +417,32 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
                 asking()
             }
         }
-        (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
+        (MissionState::Paused, _) if mission.failed => {
+            Token::new(Tone::NeedsYou, pause(mission, cx.now))
+        }
         (MissionState::Paused, _) if mission.report_pause.is_some() => {
+            let words = dim(pause(mission, cx.now).into());
             if report_pause(mission, cx.now) == Some(ReportPause::Limited) {
-                dim("paused at report, stop limit reached".into()).or(5, "stop limit")
+                words.or(5, "stop limit")
             } else {
-                dim("paused at report time".into()).or(5, "report pause")
+                words.or(5, "report pause")
             }
         }
-        (MissionState::Paused, _) => dim("paused".into()),
+        (MissionState::Paused, _) => dim(pause(mission, cx.now).into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
             let words = Token::new(Tone::Caution, format!("{used}% of its limit"));
             words.or(5, format!("{used}% limit"))
         }
         (MissionState::Working, _) => Token::new(Tone::Working, "working"),
-        (MissionState::Done, _) if !active(mission) => {
-            dim("brief complete".into()).or(5, "complete")
-        }
-        (MissionState::Done, _) => dim("done, still checking".into()).or(5, "checking"),
+        (MissionState::Done, _) => dim(completion(mission).into()).or(
+            5,
+            if active(mission) {
+                "checking"
+            } else {
+                "complete"
+            },
+        ),
         (MissionState::Resting, _) => {
             let Some(at) = mission.next_check.map(time) else {
                 return Token::none();
@@ -785,7 +834,7 @@ pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
     lines
 }
 
-fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
+pub(crate) fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
     let mut lines = Vec::new();
     if mission.summary.status_first {
         lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
@@ -804,10 +853,10 @@ fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec
     }
     if !mission.summary.status_first {
         if mission.summary.latest.is_some() && !mission.status.is_empty() {
-            lines.push(under(vec![Piece::new(
+            lines.extend(words_in(
                 Tone::Dim,
-                status_heading(&mission.summary),
-            )]));
+                flow(status_heading(&mission.summary), width, 0),
+            ));
         }
         lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
     }
@@ -819,7 +868,7 @@ fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec
 
 /// [missions.stop] A receiving mission can verify a repair after the
 /// manager's final line. Keep the dated report in the details.
-fn list_status(mission: &Mission, cx: &Cx) -> String {
+pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
     if mission.summary.incomplete {
         return "History incomplete. Check the log.".into();
     }
