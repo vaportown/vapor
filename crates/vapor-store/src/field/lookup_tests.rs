@@ -120,6 +120,46 @@ fn large_scans_use_a_separate_lazy_read_only_connection() {
     assert_eq!(db.field_read("app", &scan, 2).unwrap().entries.len(), 1);
 }
 
+// [field.project] A newly opened scan must not switch a running reader
+// to a replacement database while file queries use the original one.
+#[test]
+fn a_scan_cannot_join_a_replacement_store_at_the_same_path() {
+    let dir = crate::TestDir::new("field-replaced");
+    let folder = dir.join("active");
+    let open = |text: &str| {
+        std::fs::create_dir(&folder).unwrap();
+        let db = VaporStore::open(&folder.join("board.db"), "host").unwrap();
+        let decision = Draft {
+            topic: "index".into(),
+            text: text.into(),
+            file: Some("src/a".into()),
+            kind: Kind::Decision,
+            source: None,
+            replaces: None,
+        };
+        db.field_write("app", Author::Person, &decision, || 1)
+            .unwrap();
+        db
+    };
+    let old = open("Old index.");
+    let file = Query::find(String::new(), Some("src/a".into()));
+    assert_eq!(old.field_read("app", &file, 2).unwrap().entries.len(), 1);
+    std::fs::rename(&folder, dir.join("prior")).unwrap();
+    let replacement = open("New index.");
+    for scan in [
+        Query::find("index".into(), None),
+        Query::ask("index".into(), None).unwrap(),
+    ] {
+        assert!(old.field_read("app", &scan, 2).is_err());
+        assert_eq!(
+            replacement.field_read("app", &scan, 2).unwrap().entries[0]
+                .draft
+                .text,
+            "New index."
+        );
+    }
+}
+
 // [field.project] Current text search merges by id, not by record kind.
 // Thousands of past reservations must not be lowercased on each miss.
 #[test]

@@ -9,11 +9,31 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
 };
-use vapor_proto::field::{Match, MatchReason, valid_topic};
+use vapor_proto::field::{Match, MatchReason};
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
+}
+
+// [field.project] Check the same boundaries for a decision and a quoted
+// note. Try every start so a rejected occurrence cannot hide an overlapping
+// match. Keep literal matching for scripts that do not separate words.
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    if !phrase.is_ascii() {
+        return text.contains(phrase);
+    }
+    let Some(first) = phrase.chars().next() else {
+        return false;
+    };
+    let right = phrase.ends_with(char::is_alphanumeric);
+    text.match_indices(first).any(|(i, _)| {
+        let (before, rest) = text.split_at(i);
+        (!first.is_alphanumeric() || !before.ends_with(char::is_alphanumeric))
+            && rest
+                .strip_prefix(phrase)
+                .is_some_and(|after| !right || !after.starts_with(char::is_alphanumeric))
+    })
 }
 
 // [field.project] Keep a small mask per candidate so document frequency can
@@ -38,15 +58,6 @@ pub(super) fn suggestions(
     terms.dedup();
     if terms.len() > u64::BITS as usize {
         return Err("Use up to 64 different words in a Field question.".into());
-    }
-    if terms.is_empty() && !valid_topic(&question) {
-        return Ok(FieldPage {
-            entries: Vec::new(),
-            more: false,
-            sources: Default::default(),
-            request_impact: Vec::new(),
-            matches: Vec::new(),
-        });
     }
     // [field.project] A question can mention the right subject but ask
     // about an unrelated detail. Keep the same threshold without a final
@@ -91,11 +102,17 @@ pub(super) fn suggestions(
         for row in &rows {
             count += 1;
             last_id = row.get_u64(0);
-            // An exact topic can itself be a stop word.
-            if terms.is_empty() && row.text(1) != question {
+            let body = row.text(2).to_lowercase();
+            let title = body.split_once(['?', '？']).map(|(title, _)| title);
+            let direct = row.text(1) == question || row.text(3) == path;
+            let verbatim = body == question
+                || title
+                    .is_some_and(|s| !s.is_empty() && s == question.trim_end_matches(['?', '？']));
+            // A path, topic, complete decision, or question can consist
+            // entirely of common words. Never infer a match from zero terms.
+            if terms.is_empty() && !direct && !verbatim {
                 continue;
             }
-            let body = row.text(2).to_lowercase();
             let mut mask = 0u64;
             for word in words(row.text(1)).chain(words(&body)) {
                 if let Ok(i) = terms.binary_search(&word) {
@@ -106,14 +123,9 @@ pub(super) fn suggestions(
                     }
                 }
             }
-            let title = body.split_once(['?', '？']).map(|(title, _)| title);
             let matched = mask.count_ones() as usize;
-            let direct = row.text(1) == question || row.text(3) == path;
-            let verbatim =
-                body == question || title == Some(question.trim_end_matches(['?', '？']));
-            // Scripts without spaces can match a literal within a word.
-            let literal =
-                (matched == terms.len() || !question.is_ascii()) && body.contains(&question);
+            let literal = (matched == terms.len() || !question.is_ascii())
+                && contains_phrase(&body, &question);
             if !direct && !verbatim && !literal && matched < minimum {
                 continue;
             }
@@ -266,7 +278,7 @@ fn related_decision(
         let rows = db.query_cached(&sql, &args)?;
         for row in &rows {
             last = row.get_u64(0).saturating_sub(1);
-            if !folded.is_ascii() && !row.text(2).to_lowercase().contains(&folded) {
+            if !contains_phrase(&row.text(2).to_lowercase(), &folded) {
                 continue;
             }
             match &topic {

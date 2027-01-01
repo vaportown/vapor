@@ -221,19 +221,23 @@ impl VaporStore {
 
     pub fn field_open(path: &std::path::Path) -> Result<Self, String> {
         let conn = SqliteConn::open_durable(path)?;
-        if conn
+        // Check the status origin and prepare the other tables and indexes
+        // without scanning them. An earlier schema can lack sequence zero.
+        let ready = conn
             .query(
-                "SELECT number FROM field_attempts INDEXED BY field_attempt_order
-                 UNION ALL SELECT seq FROM field_renewals
-                 UNION ALL SELECT seq FROM field_edits
-                 UNION ALL SELECT seq FROM field_edit_ids
-                 UNION ALL SELECT day FROM field_stats
-                 UNION ALL SELECT id FROM field_entries INDEXED BY field_active
-                 WHERE kind='work' AND ended IS NULL LIMIT 0",
+                "SELECT seq FROM field_edit_ids WHERE seq=0
+                 UNION ALL SELECT * FROM (
+                     SELECT number FROM field_attempts INDEXED BY field_attempt_order
+                     UNION ALL SELECT seq FROM field_renewals
+                     UNION ALL SELECT seq FROM field_edits
+                     UNION ALL SELECT day FROM field_stats
+                     UNION ALL SELECT id FROM field_entries INDEXED BY field_active
+                     WHERE kind='work' AND ended IS NULL LIMIT 0
+                 )",
                 &[],
             )
-            .is_err()
-        {
+            .is_ok_and(|rows| !rows.is_empty());
+        if !ready {
             conn.with_tx(|c| {
                 c.exec_batch(include!("field/schema.rs"))?;
                 c.exec_batch(include_str!("verification.sql"))

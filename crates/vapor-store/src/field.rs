@@ -379,7 +379,13 @@ impl VaporStore {
         };
         let mut slot = self.field_scans.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(SqliteConn::open_read_only(path)?);
+            let scan = SqliteConn::open_read_only(path)?;
+            // [field.project] The path can have changed since this store
+            // opened. Never mix a replacement with the primary reader.
+            if !self.read(SqliteConn::file_current)? || !scan.file_current()? {
+                return Err("The Field database moved. Reopen it before searching.".into());
+            }
+            *slot = Some(scan);
         }
         read(slot.as_ref().expect("Field scan reader initialized"))
     }

@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS field_edit_ids (
     seq INTEGER PRIMARY KEY,
     event BLOB NOT NULL
 );
+-- Before the trigger existed, a release could leave the last write unchanged.
+-- Use sequence zero to distinguish backups upgraded independently. Copies
+-- made after installation inherit this identity together with their history.
+INSERT OR IGNORE INTO field_edit_ids(seq,event) VALUES(0,randomblob(16));
 CREATE TABLE IF NOT EXISTS field_edits (
     entry INTEGER PRIMARY KEY REFERENCES field_entries(id),
     project TEXT NOT NULL,

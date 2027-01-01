@@ -307,6 +307,83 @@ fn scope_and_store_identity_are_bound_to_the_cursor_and_bad_input_fails_closed()
 }
 
 #[test]
+fn standalone_installs_a_missing_history_identity_once() {
+    let dir = crate::TestDir::new("field-origin");
+    let path = dir.join("board.db");
+    let open = || VaporStore::field_open(&path).unwrap();
+    let scope = Status::default();
+    let db = open();
+    put(&db, Work, "a", "Build.", None, 1);
+    let before = follow(&scope, &read(&db, &scope, 1));
+    // Simulate the development schema with edit tracking but no origin.
+    db.lock()
+        .conn
+        .exec_batch("DELETE FROM field_edit_ids WHERE seq=0")
+        .unwrap();
+    drop(db);
+    let db = open();
+    assert!(status(&db, "app", &before, 1).is_err());
+    let fresh = follow(&scope, &read(&db, &scope, 1));
+    drop(db);
+    let db = open();
+    assert!(read(&db, &fresh, 1).entries.is_empty());
+    assert_eq!(ids(&read(&db, &scope, 1)), [1]);
+}
+
+#[test]
+fn independently_upgraded_backups_cannot_share_pages_or_deltas() {
+    // [field.project] Before edit tracking, a release changed the board
+    // without changing the last write. The earlier copy lacks that release.
+    let upgrade = |released: bool| {
+        let conn = SqliteConn::open_in_memory().unwrap();
+        conn.exec_batch(include_str!("../../field.sql")).unwrap();
+        conn.exec_batch(
+            "INSERT INTO field_entries(project,kind,topic,file,body,at,expires)
+             VALUES ('app','work','build','a','Build.',1,3601);
+             UPDATE field_changes SET event='shared-write';",
+        )
+        .unwrap();
+        if released {
+            conn.exec_batch(
+                "UPDATE field_entries SET ended=2 WHERE id=1;
+                 INSERT INTO field_changes(entry,op,at) VALUES(1,'done',2);",
+            )
+            .unwrap();
+        }
+        conn.exec_batch(include!("../schema.rs")).unwrap();
+        VaporStore::with_conn(conn, "host")
+    };
+    let open = upgrade(false);
+    let closed = upgrade(true);
+    let scope = Status::default();
+    assert_eq!(ids(&read(&open, &scope, 3)), [1]);
+    assert!(read(&closed, &scope, 3).entries.is_empty());
+    for (a, b) in [(&open, &closed), (&closed, &open)] {
+        let after = follow(&scope, &read(a, &scope, 3));
+        a.lock()
+            .conn
+            .exec_batch(include_str!("../status.sql"))
+            .unwrap();
+        assert!(read(a, &after, 3).entries.is_empty());
+        assert!(status(b, "app", &after, 3).is_err());
+    }
+    for db in [&open, &closed] {
+        for i in 0..=PAGE {
+            put(db, Work, &format!("p{i}"), "Pair.", None, 3);
+        }
+        db.lock()
+            .conn
+            .exec_batch("UPDATE field_changes SET event=printf('%032x',entry) WHERE op='write'")
+            .unwrap();
+    }
+    for (a, b) in [(&open, &closed), (&closed, &open)] {
+        let next = follow(&scope, &read(a, &scope, 3));
+        assert!(next.next.is_some());
+        assert!(status(b, "app", &next, 3).is_err());
+    }
+}
+
+#[test]
 fn divergent_releases_or_renewals_after_a_restore_cannot_reuse_a_cursor() {
     for release in [true, false] {
         let a = VaporStore::open_in_memory("host").unwrap();
@@ -314,11 +391,12 @@ fn divergent_releases_or_renewals_after_a_restore_cannot_reuse_a_cursor() {
         for db in [&a, &b] {
             put(db, Work, "a", "One.", None, 10);
             put(db, Work, "b", "Two.", None, 10);
-            // Model two copies of the same backup, including both write IDs.
+            // Model two copies of a backup taken after the upgrade.
             db.lock()
                 .conn
                 .exec_batch(
-                    "UPDATE field_changes SET event=printf('%032x', entry) WHERE op='write'",
+                    "UPDATE field_edit_ids SET event=zeroblob(16) WHERE seq=0;
+                     UPDATE field_changes SET event=printf('%032x', entry) WHERE op='write'",
                 )
                 .unwrap();
         }

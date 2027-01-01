@@ -115,7 +115,7 @@ vapor-field ask "Where do uploads resume?" --file src/upload.rs
 In a Vapor session, ask the same question with `vapor field ask "Where do uploads resume?" --json`. Read the suggestions in `entries`. Field searches on this computer. An agent can send questions and matches to its model.
 
 - `ask` suggests up to three current decisions. If several have identical text, the best match takes one spot. Use `find` to see every copy. An exact topic, path, decision, or opening question takes priority. Field also checks the words in the opening question, literal phrases, and shared words. Rare matches count more. Use `--file` to limit the search to one path. In JSON, `matches` gives the reason for each suggested entry ID.
-- Use up to 512 bytes and 64 distinct search words. Field ignores common English words. A question ending in `?` or `？` needs more than half the distinct search words for a word match. The same rule applies to common English openings such as “how”, “which”, and “can” without a question mark. Other searches need two shared words, or one if you supplied only one. Exact topics can match even a common word. A literal phrase with non-ASCII characters can also match inside a word. When equally good matches repeat the same text, less common text ranks higher.
+- Use up to 512 bytes and 64 distinct search words. Field ignores common English words when scoring shared words. A question ending in `?` or `？` needs more than half the distinct search words for a word match. The same rule applies to common English openings such as “how”, “which”, and “can” without a question mark. Other searches need two shared words, or one if you supplied only one. An exact topic, path, decision, or opening question can consist entirely of common words. An ASCII phrase needs word boundaries at its first and last letters or digits. For example, `log index` does not match `catalog indexes`. A phrase with non-ASCII characters can match inside a word. When equally good matches repeat the same text, less common text ranks higher.
 - With `ask "retry immediately" --related`, Field also looks for the phrase in notes if all the suggestions are partial word matches or the list is empty. When the phrase has at least two search words and matches notes on only one topic, Field can suggest that topic's current decision. The reason is `related_note`. Check the quote in context with `find`. A note can describe an approach the team rejected.
 - If the results leave your question open, use `find` to check literal text, notes, and chapters. A record can mention an upload without specifying a retry limit.
 
@@ -175,7 +175,9 @@ Status lists active reservations, current decisions, and up to five recent notes
 1. Read up to 25 items per page. Repeat the filters with `--next TOKEN` from `status.next` until you get `status.cursor`. Keep that cursor with the complete view.
 2. Repeat the filters with `--after TOKEN` using the saved cursor. Follow any `--next` pages. Apply `entries` by ID and discard IDs in `status.removed`. A note can leave the preview while remaining in history.
 3. Check again by `status.next_expiry`, a Unix timestamp when a reservation can expire without a write. Recheck a path before acting. New entries during a read appear on the next refresh.
-4. If an edit or expiry interrupts paging, discard the incomplete pages and repeat from the last complete cursor. If Field rejects the cursor or you change the filters, start a fresh view. A cursor from a different history can also fail after restoring a backup.
+4. If an edit or expiry interrupts paging, discard the incomplete pages and repeat from the last complete cursor. If Field rejects the cursor or you change the filters, start a fresh view. After restoring a backup, start a fresh view. Two copies upgraded separately can have different cursors even if they share the same record numbers.
+
+The cursor tracks Field entries. The `request_impact` counts describe open requests for the decisions on that page at the time of the read. Opening or closing a request alone leaves the entries unchanged. Refresh a count with `vapor field find --topic upload.retry` before replacing that decision.
 
 ### Inspect local use
 
@@ -316,7 +318,7 @@ vapor field find --topic upload.retry --since 2026-12-26 --history --json
 
 The first command shows the board immediately before the cutoff. It omits current request counts. The second includes earlier versions and ended reservations written on or after that UTC day. A date on its own means midnight UTC. Use RFC 3339 times to narrow the window. Time filters have one-second precision. Use the replacement number to order changes within a second.
 
-If your computer’s clock moves backward, Field uses the time of the last change on this board until the clock catches up. A superseded decision stays superseded. This can delay the expiry of a reservation. Use `done` to finish it early.
+If the clock moves behind the last saved change on this board, Field uses the time of that change until the clock catches up. Reading an expired reservation leaves its deadline intact. Moving the clock back across that deadline can make the reservation active again unless someone released it or saved a later change after expiry. Use `done` to record a release. A superseded decision stays superseded.
 
 | Filter | What you get |
 | --- | --- |
@@ -332,7 +334,7 @@ Without `find`, Vapor reads records alone. The default order puts active reserva
 
 The default file is `~/.local/share/vapor/vapor.db`. It contains local SQLite state for other parts of Vapor too. Keep it private. Field stores what you write, including references, and looks up chapters locally when you search. It does not copy raw conversations into the board or send records to a sync service. Agents can pass what they read to their model providers.
 
-Each new record commits with a change ID. A renewal records the revision and deadline with the change to the reservation. A replacement and the end of its predecessor happen in the same transaction. Reservation expiry follows the saved deadline, even across restarts. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
+Each new record commits with a change ID. A renewal records the revision and deadline with the change to the reservation. A replacement and the end of its predecessor happen in the same transaction. Reservation expiry follows the saved deadline, even across restarts. Restore a backup only while the daemon and standalone writers are stopped. Keep the database on a local disk. [SQLite's write-ahead log](https://sqlite.org/wal.html) requires processes on one computer.
 
 ## Browse a private copy
 

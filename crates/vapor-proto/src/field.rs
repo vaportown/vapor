@@ -173,6 +173,8 @@ pub struct Board {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub searched_chapters: bool,
     pub more: bool,
+    /// On status pages these counts describe only the decisions returned
+    /// on this page. Changes to requests alone do not advance the cursor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_impact: Vec<RequestImpact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

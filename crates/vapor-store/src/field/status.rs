@@ -86,8 +86,8 @@ pub(super) fn status(
 
 impl View<'_> {
     // Bind the cursor to the latest insert and edit in this database, even
-    // when two restores have the same row and sequence numbers. An empty
-    // board has no event yet. Its delta is a complete inventory.
+    // when two restores have the same row and sequence numbers. Sequence
+    // zero identifies the history at installation, before the first edit.
     // The checksum detects a mistyped cursor. The caller supplies the project.
     fn token(&self, numbers: &[u64]) -> Result<String, String> {
         let event = if numbers[0] == 0 {
@@ -103,18 +103,15 @@ impl View<'_> {
                 .ok_or(INVALID)?
                 .get_string(0)
         };
-        let edit = if numbers[1] == 0 {
-            String::new()
-        } else {
-            self.conn
-                .query_cached(
-                    "SELECT hex(event) FROM field_edit_ids WHERE seq=?1",
-                    &[numbers[1].into()],
-                )?
-                .first()
-                .ok_or(INVALID)?
-                .get_string(0)
-        };
+        let edit = self
+            .conn
+            .query_cached(
+                "SELECT hex(event) FROM field_edit_ids WHERE seq=?1",
+                &[numbers[1].into()],
+            )?
+            .first()
+            .ok_or(INVALID)?
+            .get_string(0);
         let scope = serde_json::to_vec(&(
             "field.status.1",
             self.project,

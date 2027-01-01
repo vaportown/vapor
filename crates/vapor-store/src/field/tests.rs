@@ -29,6 +29,18 @@ fn an_open_request_counts_once_per_topic_and_only_in_its_own_project() {
         )
         .unwrap();
     assert_eq!(first.id, 1);
+    // [field.project] A cursor follows Field entries. Request counts describe
+    // the decision rows returned on this page, at the time of the read.
+    let status = |after| {
+        let action = Action::Status(vapor_proto::field::Status {
+            after,
+            ..Default::default()
+        });
+        db.field_action("app", Author::Person, &action, || 10)
+            .unwrap()
+    };
+    let before = status(None);
+    assert!(before.request_impact.is_empty());
     db.lock().conn.exec_batch(r#"
         INSERT INTO work_records(origin,start_key,initial_next,owner,open,state) VALUES
           ('s','a','','s',1,'{"project":"app","title":"Private title","dependencies":[{"topic":"parser.retries","number":1}],"checks":[{"id":"parser.retries"}]}'),
@@ -53,6 +65,10 @@ fn an_open_request_counts_once_per_topic_and_only_in_its_own_project() {
     for q in [&topic, &file, &ask] {
         assert_eq!(impact(q), from_ref(&expected));
     }
+    let cursor = before.status.unwrap().cursor.unwrap();
+    let delta = status(Some(cursor));
+    assert!(delta.entries.is_empty() && delta.request_impact.is_empty());
+    assert_eq!(status(None).request_impact, from_ref(&expected));
     let mut replacement = draft(Decision, "Wait for the lock.");
     replacement.replaces = Some(first.id);
     let reply = db
@@ -792,6 +808,83 @@ fn repeated_examples_and_incidental_topics_do_not_answer_a_question() {
     assert_eq!(ask("where.clause unfinished runs")[0], rule);
     assert!(ask("run").is_empty());
     assert_eq!(ask("it")[0], short);
+}
+
+// [field.project] Common words count as part of exact paths, decisions,
+// and opening questions. They give no evidence for a partial match.
+#[test]
+fn exact_matches_survive_an_empty_set_of_search_terms() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let mut choice = draft(Decision, "Can I? Ask the owner.");
+    choice.file = Some("how.to".into());
+    let rule = db
+        .field_write("app", Author::Person, &choice, || 10)
+        .unwrap();
+    let mut extra = draft(Decision, "It is.");
+    extra.topic = "other".into();
+    extra.file = Some("a".into());
+    let other = db
+        .field_write("app", Author::Person, &extra, || 10)
+        .unwrap();
+    let ask = |text: &str| {
+        let q = Query::ask(text.into(), None).unwrap();
+        db.field_read("app", &q, 10).unwrap().entries
+    };
+    for text in ["how.to", "Can I?", "can i", "Can I？"] {
+        assert_eq!(ask(text), from_ref(&rule), "{text}");
+    }
+    for text in ["a", "it is."] {
+        assert_eq!(ask(text), from_ref(&other), "{text}");
+    }
+    for text in ["HOW.TO", "can", "the", "is", "it is"] {
+        assert!(ask(text).is_empty(), "{text}");
+    }
+}
+
+// [field.project] Do not promote an incidental substring or let it hide a
+// quote from another topic. A later occurrence can be the complete phrase.
+#[test]
+fn related_notes_require_word_boundaries_before_counting_topics() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let add = |d: &Draft| db.field_write("app", Author::Person, d, || 10).unwrap();
+    let wrong = add(&draft(Decision, "Install the new package."));
+    for text in [
+        "Check the catalog indexes.",
+        "Catalog index.",
+        "Log indexes.",
+        "élog index.",
+    ] {
+        add(&draft(Note, text));
+    }
+    let related = |text: &str| {
+        let mut q = Query::ask(text.into(), None).unwrap();
+        q.related = true;
+        db.field_read("app", &q, 10).unwrap().entries
+    };
+    assert!(related("log index").is_empty());
+    let mut d = draft(Decision, "Keep the journal.");
+    d.topic = "storage".into();
+    let policy = add(&d);
+    let mut note = draft(
+        Note,
+        "Catalog index, then “LOG INDEX”. Check backlog index log index log.",
+    );
+    note.topic = "storage".into();
+    add(&note);
+    assert_eq!(related("log index"), from_ref(&policy));
+    assert_eq!(related("log index log"), from_ref(&policy));
+    add(&draft(Note, "The log index belongs here too."));
+    assert!(related("log index").is_empty());
+    assert_eq!(related("new package"), [wrong]);
+    let mut incidental = draft(Decision, "Check the catalog indexes.");
+    incidental.topic = "log.index".into();
+    add(&incidental);
+    let query = Query::ask("log index".into(), None).unwrap();
+    let page = db.field_read("app", &query, 10).unwrap();
+    assert_eq!(
+        page.matches[0].reason,
+        vapor_proto::field::MatchReason::Words
+    );
 }
 
 // [field.project] An explicit quote on a single topic is more informative
