@@ -294,6 +294,7 @@ impl Screen {
         self.known
             && self.block.is_none()
             && !self.starting()
+            && self.help.is_none()
             && self.paste_notice.is_none()
             && !self.more_comes
             && !self.is_busy()
@@ -694,7 +695,9 @@ impl State {
             self.view = next;
             self.changed = true;
         }
-        if self.view.is_some() {
+        if self.view.is_some() || !self.visible {
+            // leave_surface invalidates the layout on return. Don't leave
+            // a missed frame or expired word deadline spinning while away.
             screen.stale = false;
             screen.ticked = false;
             screen.words_due.take_if(|at| *at <= screen.ms);
@@ -755,7 +758,11 @@ impl Desktop {
     }
 
     pub(crate) fn prepare(&self, screen: &mut Screen) {
-        self.state.prepare(screen);
+        if self.writer.is_none() || self.state.visible {
+            self.state.prepare(screen);
+        } else {
+            screen.watch_desktop(Vec::new(), None);
+        }
     }
 
     pub(crate) fn update(&mut self, screen: &mut Screen) {
@@ -768,11 +775,11 @@ impl Desktop {
     }
 
     pub(crate) fn terminal(&self) -> bool {
-        self.state.view.is_none()
+        self.writer.is_none() || self.state.visible && self.state.view.is_none()
     }
 
     pub(crate) fn shown(&self) -> bool {
-        self.writer.is_none() || self.terminal() && self.state.visible && self.state.acknowledged
+        self.writer.is_none() || self.terminal() && self.state.acknowledged
     }
 }
 
@@ -1049,6 +1056,63 @@ mod tests {
         assert!(state.acknowledged);
         assert!(!state.requested);
         assert!(state.view.is_none());
+    }
+
+    // [screen.fast] [sessions.open] A terminal reader releases its watch
+    // on focus loss and lays out the same session when it is visible again.
+    #[test]
+    fn hidden_terminal_does_not_reclaim_the_reader() {
+        let (mut screen, mut state) = open();
+        let id = state.view.take().unwrap().rows[0].id.clone();
+        state.requested = false;
+        state.acknowledged = true;
+        screen.read_session(id.clone());
+        let (wake, _rx) = mpsc::sync_channel(1);
+        let mut desktop = Desktop {
+            writer: Some(Writer {
+                next: Arc::new(Mutex::new(None)),
+                wake,
+            }),
+            state,
+        };
+        desktop.prepare(&mut screen);
+        assert_eq!(screen.look.wanted.selected(), Some(id.as_str()));
+        screen.effects();
+        for active in [false, true] {
+            desktop
+                .state
+                .handle(&mut screen, Intent::Visible { active })
+                .unwrap();
+            for ms in [2_000, 3_000] {
+                screen.settle(ms);
+                desktop.prepare(&mut screen);
+                desktop.update(&mut screen);
+                assert_eq!(desktop.terminal(), active);
+                assert_eq!(desktop.shown(), active);
+                assert_eq!(screen.look.wanted.selected(), active.then_some(id.as_str()));
+            }
+        }
+    }
+
+    // [screen.guard] Returning to a draft must never put Enter on a help action.
+    #[test]
+    fn help_and_its_bug_preview_keep_the_terminal_in_charge() {
+        let (mut screen, mut state) = open();
+        state.view = None;
+        state.requested = false;
+        screen.help = Some(Default::default());
+        let overview = || Intent::Overview {
+            width: 1164,
+            zoom: 100,
+            compact: false,
+        };
+        assert_eq!(state.handle(&mut screen, overview()), Err("busy"));
+        assert!(!state.requested);
+        assert!(screen.help.is_some());
+        screen.hide_help();
+        state.handle(&mut screen, overview()).unwrap();
+        state.update(&mut screen);
+        assert!(state.view.unwrap().draft.editable);
     }
 
     #[test]

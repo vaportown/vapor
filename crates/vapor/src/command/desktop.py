@@ -404,7 +404,7 @@ class Overview:
         if self.view is not None:
             if self.root is None:
                 self.build()
-            self.refresh()
+            self.refresh(restore_selection=fresh or previous is None)
             if previous is None:
                 self.app.stack.set_visible_child(self.root)
                 self.editor.grab_focus() if self.editor.get_editable() else self.find.grab_focus()
@@ -708,7 +708,7 @@ class Overview:
         self.reader.set_buffer(buffer)
         scroll.set_value(offset)
 
-    def refresh(self):
+    def refresh(self, *, restore_selection=False):
         view = self.view
         if view is None:
             return
@@ -756,9 +756,12 @@ class Overview:
                 if self.previous != text or text_of(buffer) != text:
                     self.previous = text
                     buffer.set_text(text)
+                    restore_selection = True
+                if restore_selection:
                     def point(key):
                         return buffer.get_iter_at_offset(len(text.encode()[:draft[key]].decode()))
                     buffer.select_range(point("caret"), point("anchor"))
+                    self.editor.scroll_mark_onscreen(buffer.get_insert())
         finally:
             self.refreshing = False
         self.schedule_report()

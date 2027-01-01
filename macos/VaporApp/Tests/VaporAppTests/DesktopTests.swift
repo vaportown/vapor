@@ -710,6 +710,14 @@ final class DesktopTests: XCTestCase {
         guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_NATIVE_TERMINAL"] ?? "").isEmpty else {
             return
         }
+        let application = NSApplication.shared
+        if application.activationPolicy() != .prohibited {
+            application.setActivationPolicy(.prohibited)
+        }
+        guard application.activationPolicy() == .prohibited, !application.isActive else {
+            XCTFail("The offscreen test host must stay inactive (policy \(application.activationPolicy().rawValue))")
+            return
+        }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -755,6 +763,43 @@ final class DesktopTests: XCTestCase {
         XCTAssertFalse(desktop.isHidden)
         XCTAssertTrue(owner.terminalView.isHidden)
         host.showWindow()
+        let window = try XCTUnwrap(host.window)
+        func checkpoint(_ name: String) throws {
+            XCTAssertFalse(window.isVisible)
+            XCTAssertFalse(window.isKeyWindow)
+            XCTAssertFalse(desktop.isHidden)
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let output = ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_SNAPSHOTS"] else { return }
+            let bounds = desktop.bounds
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width),
+                pixelsHigh: Int(bounds.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            desktop.effectiveAppearance.performAsCurrentDrawingAppearance {
+                desktop.cacheDisplay(in: bounds, to: bitmap)
+            }
+            let image = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try image.write(to: URL(fileURLWithPath: output, isDirectory: true)
+                .appendingPathComponent(name + ".png"), options: .withoutOverwriting)
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        window.setContentSize(NSSize(width: 1164, height: 726))
+        window.contentView?.layoutSubtreeIfNeeded()
+        try wait("wide overview") { (model.packet?.overview?.style[6] ?? 0) > 0 }
+        try checkpoint("overview")
+        XCTAssertEqual(desktop.table.numberOfRows, 13)
+        XCTAssertTrue(desktop.table.visibleRect.contains(desktop.table.rect(ofRow: 12)))
+        for row in 0..<desktop.table.numberOfRows {
+            let cell = try XCTUnwrap(desktop.table.view(atColumn: 0, row: row, makeIfNecessary: true))
+            cell.layoutSubtreeIfNeeded()
+            let labels = cell.subviews.compactMap { $0 as? NSTextField }
+            XCTAssertEqual(labels.count, 2)
+            for label in labels {
+                let text = ceil(label.attributedStringValue.size().width)
+                XCTAssertGreaterThanOrEqual(label.visibleRect.width, text, label.stringValue)
+                let field = try XCTUnwrap(label.cell)
+                XCTAssertGreaterThanOrEqual(field.drawingRect(forBounds: label.bounds).width, text, label.stringValue)
+            }
+        }
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
@@ -780,6 +825,27 @@ final class DesktopTests: XCTestCase {
         desktop.setZoom(130)
         try wait("zoom") { (model.packet?.overview?.style[1] ?? 0) > 15 }
         XCTAssertEqual(desktop.reader.selectedRange(), selection)
+        try checkpoint("reader")
+        XCTAssertTrue(window.makeFirstResponder(desktop.reader))
+        owner.restoreScreenFocus(in: window)
+        XCTAssertTrue(window.firstResponder === desktop.reader)
+        window.makeFirstResponder(nil)
+        owner.restoreScreenFocus(in: window)
+        XCTAssertTrue(window.firstResponder === desktop.editor)
+
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.setContentSize(NSSize(width: max(480, window.contentMinSize.width), height: 320))
+        window.contentView?.layoutSubtreeIfNeeded()
+        try wait("compact reader") { model.packet?.overview?.style[6] == 0 }
+        desktop.showList()
+        XCTAssertEqual(desktop.table.selectedRow, -1)
+        XCTAssertFalse(desktop.table.isHiddenOrHasHiddenAncestor)
+        try checkpoint("compact-list")
+        desktop.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        XCTAssertFalse(desktop.reader.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(desktop.reader.selectedRange(), selection)
+        XCTAssertTrue(desktop.reader.string.hasPrefix(title))
+        try checkpoint("compact-reader")
         let emoji = (phrase as NSString).range(of: "👩🏽‍💻")
         desktop.editor.setSelectedRange(emoji)
         desktop.review()

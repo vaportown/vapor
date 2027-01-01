@@ -377,7 +377,7 @@ public final class VaporPopoverController: NSViewController {
             return
         }
         startTerminal()
-        view.window?.makeFirstResponder(terminalView)
+        if !desktopView.hasComposition { view.window?.makeFirstResponder(screenResponder) }
     }
 
     public func teardownTerminalNow(waitForExit: Bool = false) {
@@ -586,8 +586,18 @@ public final class VaporPopoverController: NSViewController {
         let menu = buildContextMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
         if isOpen, let window = view.window, window.isKeyWindow {
-            window.makeFirstResponder(terminalView)
+            restoreScreenFocus(in: window)
         }
+    }
+
+    func restoreScreenFocus(in window: NSWindow) {
+        guard !desktopView.hasComposition else { return }
+        if !desktopView.isHidden, let focused = window.firstResponder as? NSView,
+           !focused.isHiddenOrHasHiddenAncestor,
+           focused.isDescendant(of: desktopView) || focused === desktopView.search.currentEditor() {
+            return
+        }
+        window.makeFirstResponder(screenResponder)
     }
 
     public func buildContextMenu() -> NSMenu {

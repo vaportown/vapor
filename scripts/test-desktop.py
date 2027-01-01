@@ -432,8 +432,19 @@ def native(binary):
 
     def verify_zoom(app):
         assert app.home.reader.get_buffer().get_selection_bounds()
+        app.home.refresh()
+        bounds = app.home.editor.get_buffer().get_selection_bounds()
+        assert tuple(p.get_offset() for p in bounds) == (snippet.index("👩"), snippet.index("\n"))
         assert app.home.receipt is not None
         app.home.review.emit("clicked")
+
+    def verify_selection(app):
+        draft = app.home.view["draft"]
+        assert (draft["anchor"], draft["caret"]) == (0, 1), draft
+        buf = app.home.editor.get_buffer()
+        assert buf.get_iter_at_mark(buf.get_selection_bound()).get_offset() == 0
+        assert buf.get_iter_at_mark(buf.get_insert()).get_offset() == 1
+        app.home.resume.emit("clicked")
 
     journey(
         [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
@@ -448,10 +459,15 @@ def native(binary):
             (copied("Fix the flaky upload test"), lambda app: app.home.scale(10)),
             (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),
             (copied("👩🏽‍💻"), verify_zoom),
-            ("draft 123", lambda app: app.overview.emit("clicked")),
-            (has_text(snippet), lambda app: app.home.resume.emit("clicked")),
+            # Change only the range. The unchanged text cannot distinguish the two selections.
+            ("draft 123", lambda app: app.send(b"\x1b[1;5H\x1b[1;2C"), 200),
+            ("draft 123", lambda app: app.overview.emit("clicked"), 200),
+            (has_text(snippet), verify_selection),
+            # The first Ctrl+C copies the returned selection. The next
+            # clears the prompt. Only an empty prompt offers to quit.
             (lambda app, text: app.home.view is None and "draft 123" in text,
-             lambda app: app.send(b"\x03\x03"), 200),
+             lambda app: app.send(b"\x03"), 200),
+            (copied("d"), lambda app: app.send(b"\x03\x03")),
             ("again to quit", lambda app: app.send(b"\x03")),
         ],
     )

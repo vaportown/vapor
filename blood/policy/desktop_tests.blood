@@ -20,6 +20,7 @@ test "density preserves text size and zoom protects the reader width" {
     assert style(780, 100, 1, mut b[..]) == 1
     assert a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4]
     assert a[5] > b[5] && a[7] > b[7] && a[6] == 315
+    assert style(1164, 100, 1, mut a[..]) == 1 && a[6] == 376
     assert style(1164, 200, 0, mut a[..]) == 1
     assert a[6] == 0 && a[1] == 30 && a[3] == 24
     assert style(1560, 200, 0, mut a[..]) == 1

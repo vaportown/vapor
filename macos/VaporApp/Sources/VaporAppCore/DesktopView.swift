@@ -11,8 +11,24 @@ final class DesktopEditor: NSTextView {
     private var pasting = false
     var pasteSource: NSPasteboard = .general
 
+    var hint = "Describe a new task…" {
+        didSet { if hint != oldValue { needsDisplay = true } }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard isEditable, string.isEmpty, !hasMarkedText(), let font else { return }
+        let x = textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 0) + 1
+        let line = NSRect(x: x, y: textContainerOrigin.y, width: max(0, bounds.width - 2*x),
+                          height: ceil(font.ascender - font.descender + font.leading + 2))
+        (hint as NSString).draw(in: line, withAttributes: [
+            .font: font, .foregroundColor: NSColor.placeholderTextColor
+        ])
+    }
+
     override func didChangeText() {
         super.didChangeText()
+        needsDisplay = true
         if !hasMarkedText() { onCommit?(!pasting) }
     }
 
@@ -78,15 +94,17 @@ private final class SessionCell: NSTableCellView {
         super.layout()
         let line = ceil(title.intrinsicContentSize.height)
         let second = ceil(detail.intrinsicContentSize.height)
-        let width = max(0, bounds.width - 12)
+        let width = max(0, bounds.width - 24)
         if dense {
-            let tail = min(width * 0.42, detail.intrinsicContentSize.width)
-            detail.frame = NSRect(x: 6 + width - tail, y: (bounds.height-second)/2, width: tail, height: second)
-            title.frame = NSRect(x: 6, y: (bounds.height-line)/2, width: max(0, width-tail-8), height: line)
+            let tail = min(width * 0.42, ceil(detail.attributedStringValue.size().width) + 20)
+            detail.alignment = .right
+            detail.frame = NSRect(x: 12 + width - tail, y: (bounds.height-second)/2, width: tail, height: second)
+            title.frame = NSRect(x: 12, y: (bounds.height-line)/2, width: max(0, width-tail-8), height: line)
         } else {
+            detail.alignment = .natural
             let pad = max(0, (bounds.height-line-second)/2)
-            title.frame = NSRect(x: 6, y: pad+second, width: width, height: line)
-            detail.frame = NSRect(x: 6, y: pad, width: width, height: second)
+            title.frame = NSRect(x: 12, y: pad+second, width: width, height: line)
+            detail.frame = NSRect(x: 12, y: pad, width: width, height: second)
         }
     }
 }
@@ -115,6 +133,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var rows: [DesktopPacket.Row] = []
     private var updating = false
     private var narrowReader = false
+    private var editorEpoch: String?
     private var previousReader: String?
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
@@ -127,6 +146,23 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     var onPresentation: ((Bool) -> Void)?
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+        if !transcript.isHidden {
+            NSColor.textBackgroundColor.setFill()
+            transcript.frame.fill()
+        }
+        NSColor.separatorColor.setFill()
+        NSRect(x: 0, y: sidebar.frame.minY - 1, width: bounds.width, height: 1).fill()
+        if !sidebar.isHidden && !transcript.isHidden {
+            NSRect(x: sidebar.frame.maxX - 1, y: sidebar.frame.minY,
+                   width: 1, height: sidebar.frame.height).fill()
+        }
+    }
+
     var hasComposition: Bool { editor.hasMarkedText() || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
     var preferredResponder: NSResponder { editor.isEditable ? editor : search }
 
@@ -146,7 +182,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
         table.headerView = nil
-        table.style = .sourceList
+        table.style = .fullWidth
         table.allowsMultipleSelection = false
         table.allowsEmptySelection = true
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
@@ -170,7 +206,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             text.textContainer?.widthTracksTextView = true
             text.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
             text.drawsBackground = false
-            text.textContainerInset = NSSize(width: 10, height: 8)
+            text.textContainerInset = text === reader ?
+                NSSize(width: 15, height: 16) : NSSize(width: 10, height: 8)
             scroll.hasVerticalScroller = true
             scroll.autohidesScrollers = true
             scroll.documentView = text
@@ -350,8 +387,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         handOff(routes[chosen])
     }
 
-    @objc private func showList() {
+    @objc func showList() {
         narrowReader = false
+        if style[6] == 0 { table.deselectAll(nil) }
         needsLayout = true
         layoutSubtreeIfNeeded()
         window?.makeFirstResponder(table)
@@ -397,6 +435,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     func focusSearch() {
         guard !hasComposition else { return }
         narrowReader = false
+        if style[6] == 0 { table.deselectAll(nil) }
         needsLayout = true
         layoutSubtreeIfNeeded()
         window?.makeFirstResponder(search)
@@ -448,12 +487,16 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         status.frame = NSRect(x: origin+14, y: 11, width: max(0, w-origin-288), height: 23)
         sidebar.frame = NSRect(x: 0, y: top, width: split ? side : w,
                               height: max(1, h-top-(split ? 0 : footer)))
-        table.tableColumns.first?.width = max(1, sidebar.contentSize.width)
+        if table.tableColumns.first?.width != sidebar.contentSize.width, sidebar.contentSize.width > 0 {
+            table.sizeLastColumnToFit()
+        }
         transcript.frame = NSRect(x: origin, y: top, width: contentWidth, height: max(1,h-top-footer))
         compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: max(1,contentWidth-2*pad), height: footer-44)
         section.frame = NSRect(x: origin+pad, y: h-36, width: 85, height: 30)
         action.frame = NSRect(x: w-165, y: h-36, width: 158, height: 30)
         info.frame = NSRect(x: origin+pad+88, y: h-31, width: max(1,contentWidth-pad-262), height: 25)
+        editor.textContainerInset = NSSize(width: 10, height: h < 430 ? 3 : 8)
+        needsDisplay = true
         if Int(w.rounded()) != lastWidth { requestMetrics() }
         DispatchQueue.main.async { [weak self] in self?.reportVisible() }
     }
@@ -503,6 +546,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard !updating, !hasComposition, let packet = model.packet, rows.indices.contains(table.selectedRow) else { return }
         let selected = rows[table.selectedRow].id
         narrowReader = true
+        if packet.overview?.selected == selected {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+            if style[6] == 0 { window?.makeFirstResponder(reader) }
+            return
+        }
         model.request(["op": "read", "frame": packet.frame, "session": selected])
     }
 
@@ -538,7 +587,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 sidebar.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: at).minY+offset))
             }
         }
-        if let id = view.selected, let index = rows.firstIndex(where: { $0.id == id }) {
+        if style[6] > 0 || narrowReader, let id = view.selected,
+           let index = rows.firstIndex(where: { $0.id == id }) {
             if table.selectedRow != index { table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
         } else {
             table.deselectAll(nil)
@@ -568,7 +618,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
         editor.isEditable = draft.editable && !model.refused
         if !editor.hasMarkedText() {
-            if model.canRefreshEditor && (changed || !editor.string.utf8.elementsEqual(draft.text.utf8)) {
+            let restore = changed || editorEpoch != packet.epoch
+            if model.canRefreshEditor && (restore || !editor.string.utf8.elementsEqual(draft.text.utf8)) {
+                editorEpoch = packet.epoch
                 editor.string = draft.text
                 if let range = draft.selection {
                     editor.setSelectedRange(range)

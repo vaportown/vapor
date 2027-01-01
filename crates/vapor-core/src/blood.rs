@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(replace("", 0, 0, "x", 32).as_deref(), Some("x"));
         assert_eq!(
             style(1164, 100, false),
-            Some([21, 15, 14, 12, 13, 9, 315, 42])
+            Some([21, 15, 14, 12, 13, 9, 376, 42])
         );
         assert_eq!(style(480, 200, true), Some([42, 30, 28, 24, 26, 4, 0, 60]));
         assert_eq!(style(480, 201, true), None);
