@@ -5545,6 +5545,10 @@ mod tests {
         let guide = crate::embedded_text::guide().unwrap();
         assert!(guide.starts_with("# Working in a Vapor session"));
         assert!(guide.contains("vapor land --no-merge"));
+        // [land.commit] A public destination alone never warrants asking
+        // again about an authorized project workflow.
+        assert!(guide.contains("public repository") && guide.contains("without asking again"));
+        assert!(guide.contains("independent review and passing checks"));
         assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));

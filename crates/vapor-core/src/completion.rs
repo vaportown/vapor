@@ -26,6 +26,8 @@ pub fn candidate(request: &str, response: &str, reviewed: bool) -> Option<Comple
         asked.as_str(),
         "can i close this"
             | "can i close this session"
+            | "i can close this session right"
+            | "i can close this session, right"
             | "can i close this tab"
             | "is this safe to close"
             | "is it safe to close this"
@@ -43,6 +45,7 @@ pub fn candidate(request: &str, response: &str, reviewed: bool) -> Option<Comple
         "yes, it is safe to close this session",
         "yes, it's safe to close this session",
         "yes, you can close this session",
+        "yes, you can safely close this session",
         "you can safely close this session",
         "it is safe to close this session",
         "yes, you can close this tab",
@@ -190,6 +193,34 @@ pub fn safe_reply(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [sessions.open] A direct question can end in a request for confirmation.
+    // The answer must cover the whole request, including any later caveat.
+    #[test]
+    fn asking_if_the_session_can_close_accepts_a_clear_confirmation() {
+        for request in [
+            "I can close this session, right?",
+            "i can close this session right",
+        ] {
+            let yes = "Yes, you can safely close this session. All changes merged.";
+            assert!(candidate(request, yes, true).is_some());
+            for caveat in [
+                "The release is on hold.",
+                "Approval is pending.",
+                "Keep the tab open.",
+            ] {
+                assert!(candidate(request, &format!("{yes} {caveat}"), true).is_none());
+            }
+            assert!(
+                candidate(
+                    request,
+                    "Yes, you can safely close this session later.",
+                    true
+                )
+                .is_none()
+            );
+        }
+    }
 
     // [sessions.open]
     #[test]

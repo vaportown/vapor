@@ -33,12 +33,12 @@ pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{
-    ForgeKind, MAX_PEER_BATCH, MessageBatch, MessageDelivery, MessageDeliveryMode,
-    MessageResolution, MessageStatus, MessageUntil, PrFollowupObligation, RegisterTrackedPrRequest,
-    ReplySessionMessageRequest, RevivalPacket, ScopedMessage, SendSessionMessageRequest,
-    SendSessionMessageResponse, SessionDeliveryState, SweepTrackedPrsRequest,
-    SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord, valid_correlation_id,
-    valid_peer_message_id,
+    ForgeKind, MAX_PEER_BACKLOG, MAX_PEER_BATCH, MessageBatch, MessageDelivery,
+    MessageDeliveryMode, MessageResolution, MessageStatus, MessageUntil, PrFollowupObligation,
+    RegisterTrackedPrRequest, ReplySessionMessageRequest, RevivalPacket, ScopedMessage,
+    SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState,
+    SweepTrackedPrsRequest, SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind,
+    TrackedPrRecord, valid_correlation_id, valid_peer_message_id,
 };
 pub use pool_governor::{
     EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, HEALTH_FACET, HarnessHealthEvent,

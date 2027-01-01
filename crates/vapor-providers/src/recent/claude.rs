@@ -4,12 +4,37 @@
 //! Claude Code writes a row for each block of a message, and one for each result.
 
 use super::{Shelf, came_back, doing, edited, signed, stopped, unsuccessful, whole};
-use crate::claude::{extract_text_content, main_record, parse_claude_turn, recent_turn};
+use crate::claude::{
+    blocks_answer, extract_text_content, final_message, main_record, parse_claude_turn,
+    recent_turn, same_answer,
+};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
 /// Rows that look like the person's words and aren't begin like this.
 const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
+
+/// A saved fragment can end in a later, empty row. Remember only
+/// whether the matching message supplied text and could be an answer.
+#[derive(Default)]
+pub(super) struct Reply {
+    id: Option<String>,
+    blocked: bool,
+    said: bool,
+}
+
+impl Reply {
+    fn observe(&mut self, row: &Value, said: bool) -> bool {
+        if !same_answer(self.id.as_deref(), row) {
+            self.id = row["message"]["id"].as_str().map(str::to_owned);
+            self.blocked = false;
+            self.said = false;
+        }
+        self.blocked |= blocks_answer(row);
+        self.said |= said;
+        self.said && !self.blocked && final_message(row)
+    }
+}
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     shelf.told.row(row);
@@ -21,11 +46,13 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     } else {
         recent_turn
     };
+    let mut said = false;
     if let Some(turn) = parse(row) {
         if turn.role == "assistant" && row["message"]["stop_reason"] == "tool_use" {
             shelf.words(MomentKind::Update, &turn.text);
         } else if turn.role == "assistant" {
             shelf.words(MomentKind::Said, &turn.text);
+            said = shelf.answered;
         } else if by_person(row) {
             asked(shelf, &turn.text);
         }
@@ -36,9 +63,16 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
         Some("assistant") => {
             let id = row["message"]["id"].as_str();
             shelf.calls.message(id.unwrap_or_default());
+            shelf.answered = shelf.claude_reply.observe(row, said);
         }
         // A request or an interruption. What is typed while a call runs has another type.
-        Some("user") if !blocks().any(is_result) => shelf.calls.stop(),
+        Some("user") if !blocks().any(is_result) => {
+            shelf.clear_reply();
+            shelf.calls.stop();
+        }
+        Some("attachment") if row["attachment"]["type"] == "queued_command" => {
+            shelf.clear_reply();
+        }
         _ => {}
     }
     for block in blocks() {

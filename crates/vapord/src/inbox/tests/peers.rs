@@ -121,7 +121,11 @@ impl Peers {
     }
 
     async fn next(&self, name: &str, batch: bool) -> Option<InboxMessage> {
-        let req = Request::get(format!("/v1/sessions/{name}/inbox?peer_batch={batch}"))
+        self.poll(name, &format!("peer_batch={batch}")).await
+    }
+
+    async fn poll(&self, name: &str, query: &str) -> Option<InboxMessage> {
+        let req = Request::get(format!("/v1/sessions/{name}/inbox?{query}"))
             .header("authorization", "Bearer person")
             .body(Body::empty())
             .unwrap();
@@ -182,6 +186,127 @@ impl Peers {
                 now
             )
             .unwrap()
+        );
+    }
+}
+
+// [sessions.open] A long turn can leave hours of coordination waiting.
+// The recipient needs the original addresses without a turn for each update.
+#[tokio::test]
+async fn delayed_session_messages_share_one_notice_before_the_next_request() {
+    let p = Peers::new().await;
+    let db = p.state.vapor_store().unwrap();
+    let (session, wrapper) = p.state.resolve_live_session("editor").unwrap();
+    let now = DaemonState::now_secs();
+    let mut expected = vec![];
+    for n in 0..23 {
+        let id = format!("msg/change-{n}/{n}");
+        let expects_reply = matches!(n, 0 | 1 | 8 | 21);
+        let address = if expects_reply {
+            format!(" | reply: vapor msg reply change-{n} \"<answer>\"")
+        } else {
+            String::new()
+        };
+        let line = format!("[from author{address}] Update {n} {}", "a".repeat(320));
+        db.inbox_put_peer(
+            &InboxPut {
+                id: &id,
+                session: &session,
+                wrapper_session: &wrapper,
+                text: &line,
+                source: "msg",
+            },
+            &InboxMessageMeta {
+                from_session: Some("author".into()),
+                correlation_id: Some(format!("change-{n}")),
+                expects_reply,
+                ..Default::default()
+            },
+            None,
+            now - (32 - n) * 3600,
+        )
+        .unwrap();
+        expected.push(line);
+    }
+    let fresh = p
+        .post(&p.other, SEND, json!({"text":"Review this now."}))
+        .await;
+    p.post("person", SEND, json!({"text":"Next request"})).await;
+    let query = "readiness=idle_prompt&supports_btw=true&peer_batch=true&peer_backlog=true";
+    let notice = p.poll("editor", query).await.unwrap();
+    assert!(notice.read_batch);
+    assert_eq!(notice.peer_ids.len(), expected.len() - 1);
+    assert!(notice.text.contains("23") && notice.text.contains("vapor msg read "));
+    assert!(!notice.text.contains("Update"));
+    p.settle("editor", &notice);
+    let last = json!({"id":"msg/change-22/22"});
+    assert_eq!(
+        p.post(&p.author, STATUS, last.clone()).await["delivery"],
+        "notified"
+    );
+    let read = p.post(&p.editor, READ, json!({"id":notice.id})).await;
+    assert_eq!(read["lines"], json!(expected));
+    assert_eq!(
+        p.post(&p.author, STATUS, last).await["delivery"],
+        "delivered"
+    );
+    let next = p.poll("editor", query).await.unwrap();
+    assert_eq!(next.id, fresh["id"]);
+    assert!(next.text.contains("Review this now.") && next.peer_ids.is_empty());
+    p.settle("editor", &next);
+    let next = p.poll("editor", query).await.unwrap();
+    assert!(next.text.contains("Next request") && next.peer_ids.is_empty());
+    p.settle("editor", &next);
+    assert!(p.poll("editor", query).await.is_none());
+}
+
+// [sessions.open] New wrappers keep ordinary batches small. Old ones
+// must not receive more IDs than they remember across a switch.
+#[tokio::test]
+async fn only_delayed_messages_on_a_capable_wrapper_use_the_larger_notice() {
+    use vapor_proto::{MAX_PEER_BACKLOG, MAX_PEER_BATCH};
+    for (age, options, expected) in [
+        (0, "peer_batch=true&peer_backlog=true", MAX_PEER_BATCH),
+        (3600, "peer_batch=true", MAX_PEER_BATCH),
+        (3600, "peer_backlog=true", 1),
+        (3600, "peer_batch=true&peer_backlog=true", MAX_PEER_BACKLOG),
+    ] {
+        let p = Peers::new().await;
+        let db = p.state.vapor_store().unwrap();
+        let (session, wrapper) = p.state.resolve_live_session("editor").unwrap();
+        let then = DaemonState::now_secs() - age;
+        for i in 0..=MAX_PEER_BACKLOG {
+            db.inbox_put_peer(
+                &InboxPut {
+                    id: &format!("msg/change/{i}"),
+                    session: &session,
+                    wrapper_session: &wrapper,
+                    text: "Review this change.",
+                    source: "msg",
+                },
+                &InboxMessageMeta {
+                    from_session: Some("author".into()),
+                    ..Default::default()
+                },
+                None,
+                then,
+            )
+            .unwrap();
+        }
+        for state in ["actively_working", "human_active"] {
+            assert!(
+                p.poll("editor", &format!("readiness={state}&{options}"))
+                    .await
+                    .is_none()
+            );
+        }
+        let m = p.poll("editor", options).await.unwrap();
+        assert_eq!(m.peer_ids.len() + 1, expected, "{age} {options}");
+        assert_eq!(m.read_batch, expected == MAX_PEER_BACKLOG);
+        p.settle("editor", &m);
+        assert_eq!(
+            p.poll("editor", options).await.unwrap().id,
+            format!("msg/change/{expected}")
         );
     }
 }

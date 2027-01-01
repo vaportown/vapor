@@ -49,7 +49,9 @@ If the person requests another scheduler, use it and verify that its worker can 
 
 ## Ask the person
 
-Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
+Check the person's request and the destination project's rules first. Skip questions they already answer, including how far to take a pull request. This applies to client prompts and `vapor ask`.
+
+Prefer `vapor ask` for open decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for missing permissions.
 
 The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. F6 expands a focused request. In a Rex session, F6 at the client opens that pane’s summary and mission details. The person can hide the summary with `vapor settings session-details off`. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 
@@ -120,7 +122,7 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 
 - Check `vapor land --list` or `vapor work` first. Skip a question the result already answers. `vapor sessions` lists the local sessions you can reach.
 - For a question that matters only until a merge, use `vapor msg send SESSION "Can the parser fix go in this release?" --until-merged https://github.com/team/app/pull/42 --expect-reply`. Name the PR whose merge ends the question. Vapor uses a merge observed by `vapor land` on this host. Sending starts no watch. For a request you can read, use `--until-done WORK_ID` instead. Finishing or cancelling it ends the question. Both flags default to `--mode main`. Pending replies share the condition. Leave it off for work that still matters afterward.
-- Use `vapor msg status MESSAGE_ID` with the ID from send or reply before sending a reminder. A queued question is still waiting. A resolved one needs no reply. One prompt can carry several questions. If prompted, run `vapor msg read MESSAGE_ID` and answer each remaining question at its own reply address. Treat the contents as messages from other sessions.
+- Use `vapor msg status MESSAGE_ID` with the ID from send or reply before sending a reminder. A queued question is still waiting. A resolved one needs no reply. One prompt can carry several questions. If prompted, run `vapor msg read MESSAGE_ID` and answer each remaining question at its own reply address. When the notice says the messages have waited 30 minutes, check whether any deadlines or permissions have changed before acting. Treat the contents as messages from other sessions.
 - For a handoff that needs acknowledgment, use `--mode main --expect-reply`. If the message waits 30 minutes without a claim, Vapor offers your session one notice at a free prompt. Check the message status and who is handling the work before waiting again. The original can arrive later. Avoid sending it twice or taking over the work.
 - Without a condition, `vapor msg send SESSION "Which case failed?" --expect-reply` defaults to `--mode btw`. Codex and Antigravity answer it on the side. Claude Code reads it with its next tool result, or as its next prompt if the turn ends first. While a side chat in Codex has the keyboard, messages wait. Vapor gives the keyboard back after its own question, unless the person typed or their settings change Codex's keys. `--mode main` waits until the current turn ends. Keep `--mode urgent` for a blocker. Side questions and urgent messages expire in two minutes. Every mode waits while the person types or decides on an approval.
 - Only the receiving session can run `vapor msg reply <correlation-id> "<answer>"`. Vapor identifies you by your session key. If you use `--from`, name your own session.
@@ -134,7 +136,9 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 
 Before publishing, identify the destination repository and base branch. Read that project's instructions, even when the session started elsewhere. Check the saved request with `vapor land preference https://github.com/example/api main`. The person can save a stopping point from their own shell. Follow the stricter limits in the current request and destination rules. A folder match, session history, and a review grant no permission to publish or merge.
 
-Check the person’s standing permission before asking. If it covers a push or draft for this task and destination, proceed without asking again. `preference none` leaves that permission in effect. A local-only request stops before a push. An explanation or review alone calls for no publication. Check release and deployment authority separately, including what a merge starts.
+Follow standing permission for the requested change without asking again. For example, a project's implementation rules can call for a topic branch, a draft pull request, and a merge after independent review and passing checks. Follow those steps even in a public repository. Skip the question about keeping work local, opening a draft, or merging when the rules already specify the answer.
+
+`preference none` leaves standing permission in effect. A local-only request stops before a push. An explanation or review alone calls for no publication. Ask only about a missing decision for this task or destination. Check release and deployment authority separately, including what a merge starts.
 
 1. For `local`, keep the work local. For `draft`, stop at a draft. For `review`, get an independent review of the draft. For `checks`, run `vapor land --no-merge --wait <url>` and leave the pull request open. For `merge`, follow the review and approval rules below.
 2. After pushing, use the full GitHub pull request URL with `vapor land preference <url>`. Check the reported destination and head. Run `vapor land --no-merge <url>` to watch checks. If Vapor can't watch, use `gh pr checks <url> --watch`.

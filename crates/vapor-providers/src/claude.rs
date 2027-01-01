@@ -1472,9 +1472,7 @@ pub(crate) struct AssistantMessage {
 
 impl AssistantMessage {
     pub fn append(&mut self, row: &Value) {
-        let message = &row["message"];
-        self.blocked |=
-            row["isApiErrorMessage"] == true || message["model"] == "<synthetic>" || uses_tool(row);
+        self.blocked |= blocks_answer(row);
         self.complete = !self.blocked && final_message(row);
         if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
             if !self.text.is_empty() {
@@ -1502,6 +1500,10 @@ impl AssistantMessage {
             turns.close();
         }
     }
+}
+
+pub(crate) fn blocks_answer(row: &Value) -> bool {
+    row["isApiErrorMessage"] == true || row["message"]["model"] == "<synthetic>" || uses_tool(row)
 }
 
 fn uses_tool(row: &Value) -> bool {
