@@ -180,6 +180,14 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         view = self.packet["overview"]
         assert len(view["rows"]) == 13 and not view["style"][6]
+        assert sum(f["count"] for f in view["filters"][1:]) == len(view["rows"])
+        first = self.packet["frame"]
+        for choice in view["filters"][1:]:
+            shown = self.ask("filter", frame=self.packet["frame"], section=choice["index"])
+            assert shown["rows"] == [r for r in view["rows"] if r["status"] == choice["label"]]
+            assert shown["filter"] == choice["index"] and len(shown["rows"]) == choice["count"]
+        self.ask("filter", frame=first, section=0, error="stale")
+        assert self.ask("filter", frame=self.packet["frame"], section=0)["rows"] == view["rows"]
         old_frame = self.packet["frame"]
         # Lose the middle snapshots. The latest reply still carries the entire view.
         self.send("search", query="fl")

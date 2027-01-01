@@ -1,0 +1,5 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Only the headless tests link both renderers.
+namespace surfaces

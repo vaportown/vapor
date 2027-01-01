@@ -14,7 +14,7 @@ try:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
     gi.require_version("Vte", "3.91")
-    from gi.repository import Gdk, GLib, Gtk, Pango, Vte
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
 except (ImportError, ValueError):
     sys.exit(
         "Vapor needs GTK 4, PyGObject, and VTE for GTK 4. "
@@ -237,6 +237,17 @@ def text_of(buffer):
     return buffer.get_text(*buffer.get_bounds(), True)
 
 
+def reader_block(paragraphs, start, end):
+    """GTK offsets count Unicode scalars. Omit only the added paragraph separator."""
+    at = 0
+    for paragraph in paragraphs:
+        text = paragraph["text"]
+        if at <= start < end <= at + len(text):
+            return text
+        at += len(text) + 1
+    return None
+
+
 def splice(before, after):
     """A GTK cursor position is a grapheme boundary. Home checks it again."""
     start = 0
@@ -288,6 +299,7 @@ class Overview:
         self.rows = []
         self.row_widgets = []
         self.list_query = ""
+        self.list_filter = 0
         self.unfiltered_position = None
         self.previous = ""
         self.marked = False
@@ -302,6 +314,7 @@ class Overview:
         self.commit_source = self.report_source = None
         self.root = None
         self.reader_key = self.reader_id = None
+        self.reader_version = 0
         self.review_key = self.exposure = self.pressed = None
         self.document = None
         self.path_panel = None
@@ -404,6 +417,7 @@ class Overview:
         self.refused = True
         self.info.set_text("Unsaved. Copy the draft before restoring.")
         self.find.set_sensitive(False)
+        self.filter.set_sensitive(False)
         self.resume.set_sensitive(False)
         self.go.set_sensitive(False)
         self.destination.set_sensitive(False)
@@ -494,7 +508,15 @@ class Overview:
         self.find.set_property("placeholder-text", "Find sessions")
         self.find.set_hexpand(True)
         self.find.connect("changed", self.search)
+        self.find.connect("activate", self.first_result)
+        self.find.connect("next-match", self.first_result)
+        self.find.set_tooltip_text("Return opens the first result")
         bar.append(self.find)
+        self.filter = Gtk.MenuButton(icon_name="view-filter-symbolic")
+        sections = Gtk.Popover()
+        sections.connect("show", self.show_filters)
+        self.filter.set_popover(sections)
+        bar.append(self.filter)
         self.back = button(bar, "Sessions", self.sessions)
         self.home = button(bar, "Summary", self.summary)
         self.respond = button(bar, "Reply…", lambda: self.change_document(True), "Reply to this session")
@@ -512,6 +534,11 @@ class Overview:
         self.root.append(self.panes)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.list.add_css_class("navigation-sidebar")
+        empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=16, halign=Gtk.Align.CENTER)
+        self.empty_list = Gtk.Label()
+        empty.append(self.empty_list)
+        self.clear_button = button(empty, "Clear search", self.clear_results)
+        self.list.set_placeholder(empty)
         self.list.connect("row-activated", self.read_row)
         self.list.connect("row-selected", self.read_row)
 
@@ -539,6 +566,13 @@ class Overview:
 
         self.reader = text_view("Session reader")
         self.reader.set_editable(False)
+        actions = Gio.SimpleActionGroup()
+        self.copy_block = Gio.SimpleAction.new("block", GLib.VariantType.new("t"))
+        self.copy_block.connect("activate", lambda _, version: self.copy_selected_block(version.unpack()))
+        actions.add_action(self.copy_block)
+        self.reader.insert_action_group("reader", actions)
+        self.reader.update_property([Gtk.AccessibleProperty.DESCRIPTION],
+                                    ["Select part of a block and press Ctrl Alt C to copy the entire block."])
         self.reading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
         self.panes.set_end_child(self.reading)
         self.balances = Gtk.Box(spacing=16, homogeneous=True)
@@ -617,6 +651,42 @@ class Overview:
         return (self.view is not None and not self.switching() and not self.refused and not self.marked
                 and not self.replying() and not self.review_key and not pending
                 and self.find.get_text() == self.view["query"])
+
+    def first_result(self, *_):
+        if not self.current_results() or not self.rows:
+            return
+        self.read_row(None, self.row_widgets[0][0])
+        if self.reading.get_visible():
+            self.reader.grab_focus()
+
+    def clear_results(self):
+        if not self.current_results() or self.rows:
+            return
+        if self.list_filter:
+            self.pick_filter(None, self.packet["epoch"], self.packet["frame"], 0)
+        elif self.view["query"]:
+            self.find.set_text("")
+
+    def show_filters(self, popover):
+        options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        popover.set_child(options)
+        if not self.current_results():
+            self.filter.popdown()
+            return
+        for entry in self.view.get("filters", []):
+            here = self.view["filter"] == entry["index"]
+            label = f'{entry["label"]} ({entry["count"]})'
+            option = Gtk.Button(label=("✓ " if here else "") + label)
+            option.connect("clicked", self.pick_filter, self.packet["epoch"], self.packet["frame"], entry["index"])
+            options.append(option)
+
+    def pick_filter(self, _button, epoch, frame, section):
+        self.filter.popdown()
+        if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
+                or not any(f["index"] == section for f in self.view.get("filters", []))):
+            self.info.set_text("Reopen the filter to see the latest counts.")
+            return
+        self.enqueue({"op": "filter", "section": section, "frame": frame})
 
     def toggle_sidebar(self):
         if (not self.view or not self.view["style"][6] or self.marked
@@ -947,6 +1017,9 @@ class Overview:
         if key == Gdk.KEY_Escape and not mods and self.review_key and not self.marked:
             self.cancel_review()
             return True
+        if (mods == ctrl | Gdk.ModifierType.ALT_MASK and key == Gdk.KEY_c
+                and self.reader.has_focus() and not self.marked):
+            return self.copy_selected_block(self.reader_version)
         if self.marked or mods not in (ctrl, ctrl | shift):
             return False
         if key in (Gdk.KEY_z, Gdk.KEY_Z, Gdk.KEY_y) and self.editor.has_focus():
@@ -971,6 +1044,9 @@ class Overview:
             self.change_document(False)
         elif mods == ctrl | shift and key in (Gdk.KEY_s, Gdk.KEY_S):
             self.toggle_sidebar()
+        elif mods == ctrl | shift and key in (Gdk.KEY_f, Gdk.KEY_F) and self.current_results() and self.view.get("filters"):
+            self.sessions()
+            self.filter.popup()
         elif key == Gdk.KEY_f and not self.review_key and not self.replying() and self.view:
             self.sessions()
         elif key == Gdk.KEY_l and self.editor.get_editable():
@@ -991,12 +1067,28 @@ class Overview:
             option = Gtk.Button(label=("✓ " if here else "") + entry["label"])
             option.connect("clicked", self.browse, frame, entry["page"])
             options.append(option)
+        if not self.view["style"][6]:
+            options.append(Gtk.Separator())
+            for label, change, enabled in (
+                    ("Larger text", 10, self.zoom < 200), ("Smaller text", -10, self.zoom > 100),
+                    ("Roomier rows" if self.compact else "Compact rows", 0, True)):
+                button = Gtk.Button(label=label, sensitive=enabled)
+                button.connect("clicked", self.change_reading, change)
+                options.append(button)
         if self.insertion():
             options.append(Gtk.Separator())
             for folder, label in enumerate(("Insert file paths…", "Insert folder paths…")):
                 button = Gtk.Button(label=label)
                 button.connect("clicked", self.pick_paths, bool(folder))
                 options.append(button)
+
+    def change_reading(self, _, change):
+        self.go.popdown()
+        if self.view:
+            if change:
+                self.scale(change)
+            else:
+                self.density()
 
     def browse(self, _, frame, page):
         self.go.popdown()
@@ -1030,7 +1122,10 @@ class Overview:
         self.new_prompt.set_visible(replying and not reviewing)
         self.collapse.set_visible(split)
         self.find.set_visible(not detail)
-        self.spacing.set_visible(browsing and not can_reply)
+        self.filter.set_visible(not detail and bool(self.view.get("filters")))
+        self.spacing.set_visible(browsing and not can_reply and not narrow)
+        self.smaller.set_visible(not narrow)
+        self.larger.set_visible(not narrow)
         self.compose.set_visible(not reviewing)
         self.go.set_visible(browsing)
         self.destination.set_visible(not reviewing and bool(self.view.get("destinations")))
@@ -1090,19 +1185,21 @@ class Overview:
     def render_rows(self):
         rows = self.view["rows"]
         query = self.view["query"]
-        if self.rows != rows or self.list_query != query:
+        section = self.view.get("filter", 0)
+        filtering = self.list_query != query or self.list_filter != section
+        if self.rows != rows or filtering:
             adjustment = self.sidebar.get_vadjustment()
             top = self.list.get_row_at_y(int(adjustment.get_value()))
             position = None
             if top and 0 <= top.get_index() < len(self.rows):
                 position = (self.rows[top.get_index()]["id"], adjustment.get_value() - top.get_allocation().y)
-            filtering = self.list_query != query
             if filtering:
-                if not self.list_query:
+                if not self.list_query and not self.list_filter:
                     self.unfiltered_position = position
                 self.list_query = query
-                position = None if query else self.unfiltered_position
-                if not query:
+                self.list_filter = section
+                position = None if query or section else self.unfiltered_position
+                if not query and not section:
                     self.unfiltered_position = None
                 adjustment.set_value(0)
             self.rows = rows
@@ -1152,6 +1249,27 @@ class Overview:
         row = next((w[0] for w, d in zip(self.row_widgets, rows) if d["id"] == selected), None)
         self.list.select_row(row)
 
+    def selected_block(self):
+        if not self.view:
+            return None
+        bounds = self.reader.get_buffer().get_selection_bounds()
+        if not bounds:
+            return None
+        return reader_block(self.view["reader"], bounds[0].get_offset(), bounds[1].get_offset())
+
+    def copy_selected_block(self, version):
+        if version != self.reader_version or not self.reader.get_mapped():
+            return False
+        text = self.selected_block()
+        if not text:
+            return False
+        self.reader.get_clipboard().set(text)
+        return True
+
+    def block_changed(self, buffer, *_):
+        if buffer == self.reader.get_buffer():
+            self.copy_block.set_enabled(self.selected_block() is not None)
+
     def render_reader(self):
         view = self.view
         section = view.get("controls", {}).get("page")
@@ -1190,6 +1308,14 @@ class Overview:
             if start >= 0:
                 buffer.select_range(buffer.get_iter_at_offset(start + len(part)), buffer.get_iter_at_offset(start))
         self.reader.set_buffer(buffer)
+        self.reader_version += 1
+        menu = Gio.Menu()
+        copy = Gio.MenuItem.new("Copy Text Block", None)
+        copy.set_action_and_target_value("reader.block", GLib.Variant("t", self.reader_version))
+        menu.append_item(copy)
+        self.reader.set_extra_menu(menu)
+        buffer.connect("mark-set", self.block_changed)
+        self.block_changed(buffer)
         scroll.set_value(offset)
 
     def review_panel(self, panel):
@@ -1300,6 +1426,27 @@ class Overview:
             n = len(self.rows)
             unit = ("match" if n == 1 else "matches") if view["query"] else ("session" if n == 1 else "sessions")
             count = f"{n} {unit}"
+            if view["query"]:
+                count += f' in {view["total"]} ' + ("session" if view["total"] == 1 else "sessions")
+            elif self.list_filter:
+                count = f'{n} of {view["total"]} sessions'
+            current = next((f["label"] for f in view.get("filters", []) if f["index"] == self.list_filter), "All")
+            if self.list_filter:
+                count += " · " + current
+                self.filter.add_css_class("suggested-action")
+            else:
+                self.filter.remove_css_class("suggested-action")
+            limited = bool(self.list_filter or view["query"])
+            self.empty_list.set_text("Searching history…" if view.get("waiting") else
+                                     "No matching sessions" if limited else "No sessions yet")
+            self.clear_button.set_visible(limited)
+            self.clear_button.set_label("All statuses" if self.list_filter else "Clear search")
+            self.clear_button.set_sensitive(not self.refused)
+            label = f"Filter sessions by status. Showing {current}, {n}"
+            self.filter.update_property([Gtk.AccessibleProperty.LABEL], [label])
+            self.filter.set_tooltip_text(label + " (Ctrl Shift F)")
+            self.find.set_property("placeholder-text", "Search these sessions" if self.list_filter else "Find sessions")
+            self.filter.set_sensitive(not self.refused and not self.review_key and not self.replying())
             if view.get("waiting"):
                 count += " · Searching history…"
             status = count if view["connected"] else "Offline · Saved view"

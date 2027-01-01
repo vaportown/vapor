@@ -6,7 +6,7 @@
 #[cfg(feature = "blood")]
 pub use crate::blood::{
     Availability, Control, Navigation, Paragraph, Reader, correspond, navigation, paint, read_to,
-    replace, style,
+    replace, sections, style,
 };
 
 pub const HOLD_MS: u64 = 400;
@@ -86,6 +86,60 @@ mod tests {
                                 source_group(facts, start, added, next, removed)
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A new search prefers its first session. A background event keeps the
+/// old position if the selected item disappeared, including an empty list.
+pub fn session_focus(
+    by_key: bool,
+    here: Option<usize>,
+    first: Option<usize>,
+    last: usize,
+    count: usize,
+) -> usize {
+    #[cfg(feature = "blood")]
+    if let Some(index) = crate::blood::focus(by_key, here, first, last, count) {
+        return index;
+    }
+    here.unwrap_or_else(|| {
+        if by_key {
+            first.unwrap_or_default()
+        } else {
+            last
+        }
+    })
+    .min(count.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    // [sessions.search]
+    #[test]
+    fn session_focus_never_leaves_the_current_list() {
+        for len in 0usize..18 {
+            for keyed in [false, true] {
+                for old in [0, len / 2, len, usize::MAX] {
+                    let first = len.checked_sub(1);
+                    let normal = if keyed {
+                        first.unwrap_or(0)
+                    } else {
+                        old.min(len.saturating_sub(1))
+                    };
+                    assert_eq!(session_focus(keyed, None, first, old, len), normal);
+                    for index in 0..len {
+                        assert_eq!(session_focus(keyed, Some(index), first, old, len), index);
+                        #[cfg(feature = "blood")]
+                        assert_eq!(
+                            crate::blood::focus(keyed, Some(index), first, old, len),
+                            Some(index)
+                        );
                     }
                 }
             }

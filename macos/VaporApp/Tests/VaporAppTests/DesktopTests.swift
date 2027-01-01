@@ -452,12 +452,18 @@ final class DesktopTests: XCTestCase {
         let menus = VaporMainMenu(delegate: delegate)
         let edit = try XCTUnwrap(menus.main.item(withTitle: "Edit")?.submenu)
         let commands = edit.items.filter { !$0.isSeparatorItem }
-        XCTAssertEqual(commands.map(\.keyEquivalent), ["z", "z", "x", "c", "v", "a"])
+        XCTAssertEqual(commands.map(\.keyEquivalent), ["z", "z", "x", "c", "c", "v", "a"])
         XCTAssertEqual(commands.map { $0.action.map(NSStringFromSelector) },
-                       ["undo:", "redo:", "cut:", "copy:", "paste:", "selectAll:"])
+                       ["undo:", "redo:", "cut:", "copy:", "copyTextBlock:", "paste:", "selectAll:"])
         for item in commands {
             XCTAssertNil(item.target)
-            XCTAssertEqual(item.keyEquivalentModifierMask, item.title == "Redo" ? [.command, .shift] : .command)
+            let modifiers: NSEvent.ModifierFlags
+            switch item.title {
+            case "Redo": modifiers = [.command, .shift]
+            case "Copy Text Block": modifiers = [.command, .option]
+            default: modifiers = .command
+            }
+            XCTAssertEqual(item.keyEquivalentModifierMask, modifiers)
         }
         let view = try XCTUnwrap(menus.main.item(withTitle: "View")?.submenu)
         let find = try XCTUnwrap(view.item(withTitle: "Find Sessions…"))
@@ -869,13 +875,28 @@ final class DesktopTests: XCTestCase {
         try wait("undo") { model.packet?.overview?.draft.text == "" && desktop.editor.string.isEmpty }
         desktop.editor.redo(nil)
         try wait("redo") { model.packet?.overview?.draft.text == phrase && desktop.editor.string == phrase }
+        let page = try XCTUnwrap(model.packet)
+        let choice = try XCTUnwrap(page.overview?.filters?.first(where: { $0.label == "Needs you" }))
+        XCTAssertFalse(desktop.filterButton.isHidden)
+        XCTAssertNotNil(desktop.filterButton.image)
+        XCTAssertLessThanOrEqual(desktop.search.frame.maxX, desktop.filterButton.frame.minX)
+        XCTAssertTrue(model.filter(epoch: page.epoch, frame: page.frame, section: choice.index))
+        try wait("show only sessions needing attention") { model.packet?.overview?.filter == choice.index }
+        XCTAssertEqual(desktop.table.numberOfRows, choice.count)
+        XCTAssertTrue(model.packet?.overview?.rows.allSatisfy { $0.status == choice.label } == true)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        try checkpoint("filtered")
+        let filtered = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.filter(epoch: filtered.epoch, frame: filtered.frame, section: 0))
+        try wait("restore sessions") { desktop.table.numberOfRows == 13 }
         desktop.search.stringValue = "flaky"
         desktop.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: desktop.search))
         try wait("find") { model.packet?.overview?.query == "flaky" }
         let title = "Fix the flaky upload test"
         let session = try XCTUnwrap(model.packet?.overview?.rows.first(where: { $0.title == title }))
         let index = try XCTUnwrap(model.packet?.overview?.rows.firstIndex(of: session))
-        desktop.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        XCTAssertEqual(index, 0)
+        XCTAssertTrue(desktop.control(desktop.search, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
         try wait("read") { model.packet?.overview?.selected == session.id }
         XCTAssertTrue(desktop.reader.string.hasPrefix(title))
         let selection = NSRange(location: 0, length: title.utf16.count)
@@ -888,6 +909,14 @@ final class DesktopTests: XCTestCase {
             $0.stringValue.hasPrefix("1 match") && !$0.stringValue.contains("matches") && !$0.isHidden
         })
         XCTAssertTrue(window.makeFirstResponder(desktop.reader))
+        desktop.reader.copyDestination = pasteboard
+        let copyBlock = try XCTUnwrap(VaporMainMenu.edit().item(withTitle: "Copy Text Block"))
+        desktop.reader.setSelectedRange(NSRange(location: 4, length: 3))
+        XCTAssertTrue(desktop.validateMenuItem(copyBlock))
+        desktop.copyTextBlock(copyBlock)
+        XCTAssertEqual(pasteboard.string(forType: .string), title)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        desktop.reader.setSelectedRange(selection)
         owner.restoreScreenFocus(in: window)
         XCTAssertTrue(window.firstResponder === desktop.reader)
         window.makeFirstResponder(nil)
@@ -902,6 +931,13 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(desktop.table.selectedRow, -1)
         XCTAssertFalse(desktop.table.isHiddenOrHasHiddenAncestor)
         try checkpoint("compact-list")
+        let smallDraft = try XCTUnwrap(model.packet?.overview?.draft)
+        let details = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSTextField }.first {
+            $0.stringValue.contains(smallDraft.folder) && $0.stringValue.contains(smallDraft.model)
+        })
+        XCTAssertFalse(details.isHidden)
+        XCTAssertGreaterThanOrEqual(details.frame.width, details.intrinsicContentSize.width)
+        XCTAssertGreaterThanOrEqual(details.frame.minY, try XCTUnwrap(desktop.editor.enclosingScrollView).frame.maxY)
         desktop.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         XCTAssertFalse(desktop.reader.isHiddenOrHasHiddenAncestor)
         XCTAssertEqual(desktop.reader.selectedRange(), selection)

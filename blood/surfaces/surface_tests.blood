@@ -1,0 +1,96 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace surfaces
+
+priv fn desktop(h: Home, mut v: ui.View<Intent>) {
+    v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if shown(h, .Settings) {
+            v.button_box("s3", title(.Settings), .Fill, .Fixed(40.0), ui.StyleId.none(), bind(h, .Settings))
+        }
+        if shown(h, .Maps) {
+            v.button_box("s4", title(.Maps), .Fill, .Fixed(40.0), ui.StyleId.none(), bind(h, .Maps))
+        }
+        v.text("selection", title(h.selected), ui.StyleId.none())
+    }
+}
+priv fn on_tap(mut h: Home, move message: Intent, move cmds: ui.Cmds<Intent>) -> ui.Cmds<Intent> {
+    select(mut h, message)
+    move cmds
+}
+
+priv fn cells(h: Home, mut v: tui.View<Intent>) {
+    v.col_keyed("rows", width: .Fill, height: .Fill, gap: 0) { v =>
+        if shown(h, .Settings) { v.button("s3", title(.Settings), bind(h, .Settings)) }
+        if shown(h, .Maps) { v.button("s4", title(.Maps), bind(h, .Maps)) }
+        v.text(title(h.selected))
+    }
+}
+
+priv fn exercise(cols: u16, width: f32) needs { std.test.Asserts } {
+    let h = Home {}
+    let term = tui.TestApp.new<Intent>(cols, 8u16)
+    let _ = term.draw() { v => cells(h, mut v) }
+    assert term.row(2) == title(.Settings)
+    let assert .Some(old_idx) = term.click(2, 0)
+    let assert .Some(late) = term.rt.msg_at(old_idx)
+    assert late.row == RowId.Settings
+    handoff(mut h)
+    let w = ui.Scene.open<Intent>(32, width, 160.0)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, desktop)
+    w.input_with(mut h, .Down { x: 24.0, y: 60.0 }, desktop, on_tap)
+    w.input_with(mut h, .Up { x: 24.0, y: 60.0 }, desktop, on_tap)
+    assert h.selected == RowId.Maps
+    assert h.accepted == 1
+    select(mut h, late)
+    assert h.refused == 1
+    assert h.selected == RowId.Maps
+    handoff(mut h)
+    let _ = term.draw() { v => cells(h, mut v) }
+    assert term.row(2) == title(.Maps)
+    let assert .Some(idx) = term.click(2, 0)
+    let assert .Some(tap) = term.rt.msg_at(idx)
+    assert tap.generation == 3
+    select(mut h, tap)
+    assert h.selected == RowId.Settings
+    assert h.accepted == 2 && h.refused == 1
+}
+
+test "[screen.guard] a handoff retires the previous surface and keeps one selection" {
+    let columns: Vec<u16> = [40, 60, 80]
+    let sizes: Vec<f32> = [320.0, 640.0, 1024.0]
+    for cols in columns { for width in sizes { exercise(cols, width) } }
+}
+
+test "[sessions.search] both renderers hit the first remaining session after filtering" {
+    let h = Home { filter: 2 }
+    let term = tui.TestApp.new<Intent>(40, 8)
+    let _ = term.draw() { v => cells(h, mut v) }
+    let assert .Some(index) = term.click(2, 0)
+    let assert .Some(tap) = term.rt.msg_at(index)
+    assert tap.row == RowId.Maps
+    h.active = false
+    select(mut h, tap)
+    assert h.selected == RowId.Settings && h.refused == 1
+    h.active = true
+    handoff(mut h)
+    let w = ui.Scene.open<Intent>(32, 480.0, 160.0)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, desktop)
+    w.input_with(mut h, .Down { x: 24.0, y: 20.0 }, desktop, on_tap)
+    w.input_with(mut h, .Up { x: 24.0, y: 20.0 }, desktop, on_tap)
+    assert h.selected == RowId.Maps && h.accepted == 1
+    select(mut h, tap)
+    assert h.refused == 2 && h.accepted == 1
+    handoff(mut h)
+    h.filter = 1
+    let _ = term.draw() { v => cells(h, mut v) }
+    let assert .Some(next) = term.click(2, 0)
+    let assert .Some(current) = term.rt.msg_at(next)
+    assert current.row == RowId.Settings
+    select(mut h, current)
+    assert h.selected == RowId.Settings && h.accepted == 2
+}

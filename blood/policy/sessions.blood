@@ -1,0 +1,39 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Home already ranked the sessions. Keep the order, including matches
+/// from closed chapters. A filter never starts another search.
+namespace vaporpolicy
+
+@budget(max_heap_allocs: 0)
+@export("vapor_sections_v1")
+pub fn sections(filter: u8, mut rows: [u8], mut counts: [u32]) -> u8 {
+    if filter > 6 || counts.len() != 7 || rows.len() > 4294967295u64 { return 0 }
+    for i in 0u64..7u64 { counts[i] = 0 }
+    counts[0] = rows.len().to_u32()
+    for i in 0u64..rows.len() {
+        let section = rows[i]
+        if section == 0 || section > 6 { return 0 }
+        counts[section.to_u64()] += 1
+        rows[i] = if keep_session(filter, section) { 1u8 } else { 0u8 }
+    }
+    1
+}
+
+pub fn keep_session(filter: u8, section: u8) -> bool {
+    section >= 1 && section <= 6 && (filter == 0 || filter == section)
+}
+
+/// Positions of the previous item and first session are one-based, zero
+/// means absent. After a fresh key, prefer the first result. A background
+/// update instead keeps the same position when the old row disappears.
+/// Return one plus the target index, or zero for malformed input.
+@budget(max_heap_allocs: 0)
+@export("vapor_focus_v1")
+pub fn focus(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64 {
+    if by_key > 1 || here > count || first > count { return 0 }
+    if count == 0 { return 1 }
+    if here > 0 { return here }
+    if by_key == 1 { return if first == 0 { 1u64 } else { first } }
+    if last >= count { count } else { last + 1 }
+}

@@ -369,13 +369,98 @@ final class DesktopOverviewTests: XCTestCase {
     }
 
     // [sessions.search]
+    func testSearchReturnAndMenusCannotOpenAnOlderMatch() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        var intents = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { intents.append(intent) }
+        }
+        func show(_ frame: Int, _ ack: Int, _ query: String, _ id: String, count: Int = 1) throws {
+            var response = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("draft", ack: ack, frame: frame)) as? [String: Any])
+            var page = try XCTUnwrap(response["overview"] as? [String: Any])
+            page["query"] = query
+            page["rows"] = [["id": id, "title": id, "status": "Working", "client": "Example", "folder": "", "summary": ""]]
+            page["total"] = 1
+            page["filter"] = 0
+            page["filters"] = [["index": 0, "count": 1, "label": "All"], ["index": 2, "count": count, "label": "Working"]]
+            response["overview"] = page
+            model.receive(try JSONSerialization.data(withJSONObject: response))
+        }
+        try show(1, 0, "", "old")
+        try show(2, 0, "", "invalid", count: -1)
+        XCTAssertEqual(model.packet?.frame, 1)
+        XCTAssertFalse(model.filter(epoch: "old", frame: 1, section: 2))
+        XCTAssertFalse(model.filter(epoch: "host", frame: 1, section: 1))
+        view.search.stringValue = "new"
+        let enter = #selector(NSResponder.insertNewline(_:))
+        let field = NSTextView()
+        XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
+        XCTAssertTrue(intents.isEmpty)
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: view.search))
+        XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
+        XCTAssertFalse(model.filter(epoch: "host", frame: 1, section: 2))
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["search"])
+        try show(3, 1, "new", "current")
+        XCTAssertFalse(model.filter(epoch: "host", frame: 1, section: 2))
+        XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
+        XCTAssertEqual(intents.last?["session"] as? String, "current")
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["search", "read"])
+        XCTAssertEqual(view.editor.string, "draft")
+    }
+
+    // [sessions.search]
+    func testEmptyListClearsOnlyTheChosenFilterAndLeavesTheDraftAlone() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 320)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        var intents = [[String: Any]]()
+        view.model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { intents.append(intent) }
+        }
+        func show(_ frame: Int, _ filter: Int) throws {
+            var response = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("draft", ack: frame - 1, frame: frame)) as? [String: Any])
+            var page = try XCTUnwrap(response["overview"] as? [String: Any])
+            page["style"] = [21, 15, 14, 12, 13, 4, 0, 30]
+            page["query"] = "nothing"
+            page["filter"] = filter
+            page["filters"] = [["index": 0, "count": 0, "label": "All"],
+                               ["index": 2, "count": 0, "label": "Working"]]
+            response["overview"] = page
+            view.model.receive(try JSONSerialization.data(withJSONObject: response))
+            view.layoutSubtreeIfNeeded()
+        }
+        try show(1, 2)
+        XCTAssertEqual(intents.last?["op"] as? String, "resize")
+        try show(2, 2)
+        XCTAssertFalse(view.emptyList.isHidden)
+        XCTAssertFalse(view.clearButton.isHidden)
+        XCTAssertEqual(view.clearButton.title, "All statuses")
+        view.clearResults()
+        XCTAssertEqual(intents.last?["section"] as? Int, 0)
+        XCTAssertEqual(view.search.stringValue, "nothing")
+        try show(3, 0)
+        XCTAssertEqual(view.clearButton.title, "Clear search")
+        view.clearResults()
+        XCTAssertEqual(intents.last?["query"] as? String, "")
+        XCTAssertEqual(view.editor.string, "draft")
+    }
+
+    // [sessions.search]
     func testClearingAFilterReturnsToTheSameRowAndOffsetAfterAnInsertion() throws {
         _ = NSApplication.shared
         let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
         view.frame = NSRect(x: 0, y: 0, width: 1000, height: 480)
         view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
         view.model.onConnect = nil
-        func show(_ frame: Int, _ ids: Range<Int>, query: String = "") throws {
+        func show(_ frame: Int, _ ids: Range<Int>, query: String = "", filter: Int = 0) throws {
             var packet = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("", frame: frame)) as? [String: Any])
             var page = try XCTUnwrap(packet["overview"] as? [String: Any])
             page["query"] = query
@@ -384,6 +469,9 @@ final class DesktopOverviewTests: XCTestCase {
                  "client": "Example", "folder": "Project", "summary": ""]
             }
             page["total"] = ids.count
+            page["filter"] = filter
+            page["filters"] = [["index": 0, "count": ids.count, "label": "All"],
+                               ["index": 3, "count": ids.count, "label": "Idle"]]
             packet["overview"] = page
             view.model.receive(try JSONSerialization.data(withJSONObject: packet))
             view.layoutSubtreeIfNeeded()
@@ -395,7 +483,10 @@ final class DesktopOverviewTests: XCTestCase {
         try show(2, 60..<62, query: "session 6")
         XCTAssertEqual(view.table.rows(in: view.table.visibleRect).location, 0)
         XCTAssertTrue(view.table.visibleRect.contains(view.table.rect(ofRow: 0)))
-        try show(3, 0..<100)
+        try show(3, 60..<62, query: "session 6", filter: 3)
+        try show(4, 60..<70, filter: 3)
+        XCTAssertEqual(view.table.rows(in: view.table.visibleRect).location, 0)
+        try show(5, 0..<100)
         XCTAssertEqual(view.table.visibleRect.minY, view.table.rect(ofRow: 21).minY + 7, accuracy: 1)
     }
 
@@ -426,6 +517,43 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertFalse(view.search.isHidden)
         XCTAssertEqual(view.editor.selectedRange(), NSRange(location: 1, length: 2))
         XCTAssertFalse(view.model.unsaved)
+    }
+
+    // [screen.select]
+    func testCopyingAnEntireReaderBlockKeepsItsSpacingAndRejectsAnOldMenu() throws {
+        _ = NSApplication.shared
+        let reader = DesktopReader()
+        reader.isEditable = false
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        reader.copyDestination = board
+        board.setString("unchanged", forType: .string)
+        let path = "/src/👩🏽‍💻"
+        let command = "  printf '%s'\n\tcafé  "
+        let body = NSAttributedString(string: path + "\n" + command + "\n")
+        let start = path.utf16.count + 1
+        let ranges = [NSRange(location: 0, length: start - 1), NSRange(location: start, length: command.utf16.count)]
+        reader.display(body, blocks: ranges)
+        let selection = NSRange(location: start + 3, length: 5)
+        reader.setSelectedRange(selection)
+        XCTAssertNil(reader.block(containing: NSRange(location: 0, length: start + 2)))
+        XCTAssertNil(reader.block(containing: NSRange(location: NSNotFound, length: 0)))
+        let chosen = try XCTUnwrap(reader.block(containing: selection))
+        XCTAssertEqual(board.string(forType: .string), "unchanged")
+        XCTAssertTrue(reader.copyBlock(chosen))
+        XCTAssertEqual(board.string(forType: .string), command)
+        XCTAssertEqual(reader.selectedRange(), selection)
+        let folder = try XCTUnwrap(reader.block(containing: NSRange(location: 0, length: 0)))
+        XCTAssertTrue(reader.copyBlock(folder))
+        XCTAssertEqual(board.string(forType: .string), path)
+        let changes = board.changeCount
+        reader.display(NSAttributedString(string: "Another session\n"), blocks: [NSRange(location: 0, length: 15)])
+        XCTAssertFalse(reader.copyBlock(chosen))
+        XCTAssertEqual(board.changeCount, changes)
+        reader.isHidden = true
+        let hidden = try XCTUnwrap(reader.block(containing: NSRange(location: 0, length: 0)))
+        XCTAssertFalse(reader.copyBlock(hidden))
+        XCTAssertEqual(board.string(forType: .string), path)
     }
 
     // [screen.select]

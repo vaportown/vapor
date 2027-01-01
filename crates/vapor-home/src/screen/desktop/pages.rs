@@ -278,7 +278,11 @@ impl Screen {
                 entries.extend([
                     (
                         "Find sessions".into(),
-                        "Command F on Mac, Ctrl F on Linux".into(),
+                        "Command F on Mac, Ctrl F on Linux. Return opens the first result.".into(),
+                    ),
+                    (
+                        "Filter sessions by status".into(),
+                        "Option Command F on Mac, Ctrl Shift F on Linux. Choose All to remove the filter.".into(),
                     ),
                     (
                         "Focus the prompt".into(),
@@ -293,6 +297,7 @@ impl Screen {
                         "Command Z and Shift Command Z on Mac, Ctrl Z and Shift Ctrl Z on Linux"
                             .into(),
                     ),
+                    ("Copy a text block".into(), "Select text in the reader, then press Option Command C on Mac or Ctrl Alt C on Linux.".into()),
                     ("Show or hide the sidebar".into(), "Control Command S on Mac, Ctrl Shift S on Linux".into()),
                     ("Go to a section".into(), "Command K on Mac, Ctrl K on Linux".into()),
                     ("Reply to the selected session".into(), "Command R on Mac, Ctrl R on Linux".into()),
