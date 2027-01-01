@@ -51,7 +51,7 @@ const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
-     [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
+     [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -152,6 +152,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The name, the state, what to tap, the keys, and where the pointer is.
     let small = [
         ("busy", "busy", "", "", ""),
+        ("session-fuel", "fuel", "Fix", "", ""),
+        ("mission-fuel", "fuel", "Move", "", ""),
+        ("packed", "packed", "", "", ""),
         ("activity", "activity", "", "", ""),
         ("markdown", "markdown", "Release", "", ""),
         ("landing", "landing", "", "", ""),
@@ -194,6 +197,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     ];
     let large = [
         ("busy", "busy", "", "", ""),
+        ("session-fuel", "fuel", "Fix", "", ""),
+        ("mission-fuel", "fuel", "Move", "", ""),
         ("activity", "activity", "", "", ""),
         ("markdown", "markdown", "Release", "", ""),
         ("landing", "landing", "", "", ""),
@@ -594,6 +599,8 @@ impl Shot {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "team" => (team(), ""),
             "activity" => (activity(), ""),
+            "fuel" => (fuel(), ""),
+            "packed" => (sample::packed(), ""),
             "markdown" => (sample::markdown(), ""),
             "landing" => (landing(), ""),
             "projects" => (projects(), ""),
@@ -973,6 +980,41 @@ fn projects() -> Home {
         s.folder = "/src/desk".into();
         s.title = title.into();
     }
+    home
+}
+
+/// Activity in a single session and a week of work on a mission.
+fn fuel() -> Home {
+    use vapor_proto::home::{FuelEvent::*, FuelHistory};
+    use vapor_proto::work::Subject;
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.sessions
+        .retain(|s| s.id == "s0" || s.mission.as_deref() == Some("m1"));
+    home.missions.retain(|m| m.id == "m1");
+    let now = sample::NOW;
+    let start = now - 15 * 300;
+    let week = now / 86_400 * 86_400 - 6 * 86_400;
+    home.fuel = vec![
+        FuelHistory {
+            subject: Subject::Session("s0".into()),
+            start,
+            step: 300,
+            microfuel: [3, 6, 5, 22, 12, 0, 0, 3, 5, 12, 14, 7, 0, 2, 7, 1]
+                .map(|n| n * 1_000_000)
+                .to_vec(),
+            partial: false,
+            events: vec![(start + 1500, NeedsYou), (start + 3450, Switched)],
+        },
+        FuelHistory {
+            subject: Subject::Mission("m1".into()),
+            start: week,
+            step: 86_400,
+            microfuel: [0, 5, 26, 18, 41, 16, 12].map(|n| n * 1_000_000).to_vec(),
+            partial: false,
+            events: vec![(week + 230_000, Switched), (now - 86_400, NeedsYou)],
+        },
+    ];
     home
 }
 

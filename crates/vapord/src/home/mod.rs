@@ -89,7 +89,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
     let missions = missions::read(state, &sessions, &needs);
     needs::with_missions(&mut needs, &missions);
     let now = DaemonState::now_secs();
-    let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
+    let (usage, models, choices) = usage::screen(state, now, state.logins_now(now), &sessions);
     let update = state.home_signal().update.lock().unwrap().clone();
     let (work, work_status) = match crate::work::cards(state) {
         Some(cards) => (cards, WorkStatus::Current),
@@ -99,6 +99,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         version: 0,
         rex: crate::rex_link::status(state),
         groups,
+        fuel: state.used().charts(&missions, &sessions),
         sessions,
         chapters,
         closed,
@@ -224,7 +225,9 @@ async fn act(
             count: 0,
         };
         let looks = &state.home_signal().looks;
-        looks.update(screen, view, headers.get("x-vapor-look"));
+        if looks.update(screen, view, headers.get("x-vapor-look")) {
+            state.used().wake.notify_one();
+        }
     }
     Json(carry_out(&state, request).await).into_response()
 }

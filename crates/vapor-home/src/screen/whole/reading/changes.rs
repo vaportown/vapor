@@ -362,7 +362,7 @@ fn ctrl_c_after_a_minute_does_not_clear_the_draft() {
         let mut screen = opened(sample::busy(), true, cols, 48);
         let screen = &mut screen;
         screen.input(Input::Paste("Draft".into()), 1_000);
-        let words = cells(screen, Region::Tiles, "upload test");
+        let words = cells(screen, Region::Tiles, TITLE);
         select(screen, words, 20_000);
         copied(screen);
         a_minute(screen, 22_000);
@@ -742,7 +742,7 @@ fn a_drag_that_rests_keeps_its_words() {
 fn a_quick_click_finds_its_row_after_two_frames() {
     let mut screen = opened(sample::busy(), true, 80, 48);
     let screen = &mut screen;
-    let (at, _) = cells(screen, Region::Tiles, "Port the search filters");
+    let (at, _) = cells(screen, Region::Tiles, TITLE);
     screen.shown(1_000);
     let mut day = sample::busy();
     day.version = screen.home.version + 1;
@@ -751,7 +751,7 @@ fn a_quick_click_finds_its_row_after_two_frames() {
     screen.settle(5_000);
     screen.prepare();
     screen.shown(5_030);
-    let (now, _) = cells(screen, Region::Tiles, "Port the search filters");
+    let (now, _) = cells(screen, Region::Tiles, TITLE);
     assert_ne!(at, now);
     let (col, row) = at;
     screen.input_at(Input::Press { col, row }, 5_031, 5_020);
@@ -761,7 +761,7 @@ fn a_quick_click_finds_its_row_after_two_frames() {
     screen.shown(5_045);
     screen.input_at(Input::Release { col, row }, 5_100, 5_100);
     let shown = text(screen);
-    assert_eq!(screen.reading_session(), Some("s9"), "{shown}");
+    assert_eq!(screen.reading_session(), Some(SESSION), "{shown}");
 }
 
 // ---- A release that never comes ----
