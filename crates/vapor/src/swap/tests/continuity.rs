@@ -774,6 +774,31 @@ fn the_recap_needs_an_untouched_handoff_waiting_for_its_first_enter() {
     }
 }
 
+// [limit.safe] After an update, the inherited client keeps control of its
+// own card. A later login switch launches a fresh client in that wrapper.
+#[test]
+fn the_recap_of_a_new_login_after_a_wrapper_update_can_be_dismissed() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let line = "Continue the previous request";
+    pty.draw(
+        vapor_vt::samples::CODEX_RECAP_CARD
+            .replace("Ask Codex to do anything", line)
+            .as_bytes(),
+    );
+    let adopted = true;
+    assert!(!pty.owns_recap(true, adopted, router.typing()));
+    assert!(!pty.owns_recap(false, adopted, router.typing()));
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::handoff(line, None, 0, now);
+    keep.wrote(Some(pty.last_change), false, now);
+    pty.keeper = Some(Box::new(keep));
+    assert!(pty.owns_recap(false, adopted, router.typing()));
+    router.forward(b"\r");
+    assert!(!pty.owns_recap(false, adopted, router.typing()));
+}
+
 // [limit.safe] A visible draft can have an unreadable footer. A lost
 // resize can also leave the reader waiting for a frame that never comes.
 #[test]

@@ -2340,6 +2340,20 @@ impl LivePty {
             && is_limit_state(self.editor_state()).is_none()
     }
 
+    fn owns_recap(&self, first_client: bool, adopted: bool, typing: MenuSelection<'_>) -> bool {
+        if first_client {
+            // An update inherits the open client. A later switch
+            // starts a new one with its own handoff.
+            !adopted && typing.generation == 0 && typing.router.enters() == 0
+        } else {
+            !typing.router.has_draft()
+                && self
+                    .keeper
+                    .as_ref()
+                    .is_some_and(|keep| keep.recap_over_draft(self, typing.generation))
+        }
+    }
+
     fn native_activity(&self) -> SessionActivity {
         self.reported
             .as_ref()
@@ -6502,7 +6516,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && selection.generation == 0;
             let first_client = handoff_receipts.is_empty();
             let wants_recap = self.config.auto_approve_folder
-                && !adopted
                 && view.recap_card
                 && recap_escapes < admission::MAX_RECAP_ESCAPES
                 && now.duration_since(active.started) <= crate::autopilot::STARTUP_WINDOW
@@ -6510,15 +6523,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && selection.current()
                 && typing.current()
                 && active.enters_written.get() == 0
-                && if first_client {
-                    typing.generation == 0 && router.enters() == 0
-                } else {
-                    !router.has_draft()
-                        && active
-                            .keeper
-                            .as_ref()
-                            .is_some_and(|keep| keep.recap_over_draft(&active, typing.generation))
-                };
+                && active.owns_recap(first_client, adopted, typing);
             if wants_resume || wants_imports || wants_recap {
                 let allowed = match active.allows(&mut pending_output, |s| {
                     s.approve_folder && (first_client || !wants_recap || s.handoff)

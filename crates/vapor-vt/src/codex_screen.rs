@@ -1571,6 +1571,23 @@ fn dialog_above(lines: &[String], editor: usize) -> bool {
             .filter(|line| !is_decorative(line))
             .take(6)
     };
+    // The recap's two choices own Enter even while the hints are
+    // incomplete. A wrapped hint need not have indentation.
+    let mut below = "";
+    for line in lines[..editor]
+        .iter()
+        .rev()
+        .filter(|line| !is_blank(line) && !is_decorative(line))
+        .take(RECAP_HINT_ROWS + 2)
+    {
+        if line.trim_start().starts_with('•') {
+            break;
+        }
+        if recap_choices(line, below).is_some() {
+            return true;
+        }
+        below = line;
+    }
     // Wrapped choices can push the pointer beyond six rows and the
     // heading off screen. Walk only the adjacent block of answers and
     // their indented continuations. Stop at the next conversation turn.
@@ -1652,18 +1669,29 @@ pub fn codex_recap_card_lines(lines: &[String]) -> bool {
     recap_rows(lines).is_some()
 }
 
+const RECAP_HINT_ROWS: usize = 4;
+
+/// Year on the two choices and whether exactly one has the pointer.
+fn recap_choices<'a>(watch: &str, skip: &'a str) -> Option<(&'a str, bool)> {
+    fn pointed(row: &str) -> (bool, &str) {
+        let row = row.trim();
+        row.strip_prefix(POINTER.trim_end())
+            .map_or((false, row), |rest| (true, rest.trim_start()))
+    }
+    let (skip_pointed, skip) = pointed(skip);
+    let year = strip_prefix_norm(skip, "Don't ask again for ")?.trim();
+    let (watch_pointed, watch) = pointed(watch);
+    (eq_norm_words(watch, "Watch now")
+        && year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit()))
+    .then_some((year, skip_pointed != watch_pointed))
+}
+
 fn recap_rows(lines: &[String]) -> Option<std::ops::Range<usize>> {
-    let keys = lines.iter().rposition(|line| {
-        hint_eq_clauses(
-            line.trim(),
-            &[
-                "↑↓ choose",
-                "enter select",
-                "esc dismiss",
-                "type to continue",
-            ],
-        )
-    })?;
+    const KEYS: &str = "↑↓ choose · enter select · esc dismiss · type to continue";
+    let keys = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("↑↓"))?;
     let mut rows = lines[..keys]
         .iter()
         .enumerate()
@@ -1671,27 +1699,18 @@ fn recap_rows(lines: &[String]) -> Option<std::ops::Range<usize>> {
         .filter(|(_, line)| !is_blank(line));
     let (_, skip) = rows.next()?;
     let (_, watch) = rows.next()?;
+    let (year, pointed) = recap_choices(watch, skip)?;
     let (top, heading) = rows.next()?;
-    fn pointed(row: &str) -> (bool, &str) {
-        let row = row.trim_start();
-        row.strip_prefix(POINTER.trim_end())
-            .map_or((false, row), |rest| (true, rest.trim_start()))
+    let (asked, title) = strip_prefix_norm(heading.trim(), "Your ")?.split_once(' ')?;
+    if !pointed || asked != year || !eq_norm_words(title, "Codex Recap") {
+        return None;
     }
-    let (skip_pointed, skip) = pointed(skip.trim_end());
-    let (watch_pointed, watch) = pointed(watch.trim_end());
-    let year = |text: &str| {
-        (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_owned())
-    };
-    let skip_year = strip_prefix_norm(skip, "Don't ask again for ").and_then(|y| year(y.trim()));
-    let heading_year = strip_prefix_norm(heading.trim(), "Your ")
-        .and_then(|rest| rest.split_once(' '))
-        .filter(|(_, title)| eq_norm_words(title, "Codex Recap"))
-        .and_then(|(y, _)| year(y));
-    (skip_pointed != watch_pointed
-        && eq_norm_words(watch, "Watch now")
-        && skip_year.is_some()
-        && skip_year == heading_year)
-        .then_some(top..keys + 1)
+    // Narrow panes can split a clause or even a word. Match every
+    // character of the four clauses over adjacent, nonempty rows.
+    let count = (1..=RECAP_HINT_ROWS.min(lines.len() - keys))
+        .take_while(|n| !is_blank(&lines[keys + n - 1]))
+        .find(|n| crate::rows::eq_norm_hint_rows(&lines[keys..keys + n], KEYS))?;
+    Some(top..keys + count)
 }
 
 /// For Escape only. Require the card immediately above the focused editor,

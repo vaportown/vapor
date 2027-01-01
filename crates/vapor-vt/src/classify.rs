@@ -998,6 +998,54 @@ mod tests {
         }
     }
 
+    // [limit.safe] The key hint can span several rows in a narrow
+    // terminal. A partial card cannot own Escape or expose the editor.
+    #[test]
+    fn wrapped_recap_hints_block_enter_and_only_complete_cards_allow_escape() {
+        let hint = "↑↓ choose · enter select · esc dismiss · type to continue";
+        let line = "Continue the guide";
+        let card = crate::samples::CODEX_RECAP_CARD.replace("Ask Codex to do anything", line);
+        for (width, keys) in [
+            (
+                30,
+                "↑↓ choose · enter select ·\r\n  esc dismiss · type to\r\n  continue",
+            ),
+            (
+                30,
+                "↑↓ choose · enter select ·\r\nesc dismiss · type to\r\ncontinue",
+            ),
+            (
+                40,
+                "↑↓ choose · enter select\r\n  · esc dismiss · type to continue",
+            ),
+            (40, hint),
+        ] {
+            let wrapped = card.replace(hint, keys);
+            let screen = feed_screen(24, width, &wrapped);
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &screen, line),
+                None,
+                "{width}"
+            );
+            assert!(codex_recap_over_editor(&screen, Some(line)), "{width}");
+            for bad in [
+                wrapped.replace("continue", "cont"),
+                wrapped.replace("esc dismiss", "esc back"),
+                wrapped.replace("Your 2026", "Your 2025"),
+                wrapped.replace("› Watch now", "  Watch now"),
+                card.replace(hint, ""),
+            ] {
+                let screen = feed_screen(24, width, &bad);
+                assert!(!codex_recap_over_editor(&screen, Some(line)));
+                assert_eq!(
+                    prompt_echo(ProviderKind::Codex, &screen, line),
+                    None,
+                    "{bad}"
+                );
+            }
+        }
+    }
+
     proptest::proptest! {
         // [limit.safe] A broken status row can prompt a repaint but
         // cannot stand in for a verified editor.
@@ -1026,7 +1074,7 @@ mod tests {
         // or turn a different paste count into our draft.
         #[test]
         fn a_folded_draft_under_the_recap_needs_the_right_count(
-            count in 1_001..4_000usize, width in 60..180usize, chunk in 1..96usize,
+            count in 1_001..4_000usize, width in 30..180usize, chunk in 1..96usize,
         ) {
             let card = crate::samples::CODEX_RECAP_CARD.replace(
                 "Ask Codex to do anything", &format!("[Pasted Content {count} chars]"),
