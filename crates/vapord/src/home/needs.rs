@@ -7,7 +7,7 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
-mod below;
+pub(super) mod below;
 pub(crate) use below::{act as act_below, open, read as read_below};
 mod held;
 pub(crate) mod lost;
@@ -335,6 +335,11 @@ fn need(
             .map(|at| at.millis() / 1000),
         seen: row.life.updated.millis().to_string(),
     };
+    // Keep the original title and edit intact. Only the person reading
+    // the request gets context, never the notification or its receipt.
+    if content.origin.signal == "mission_edit" && need.kind == NeedKind::Permission {
+        need.detail = db.and_then(|db| super::missions::title_context(db, &row.id));
+    }
     // [missions.stop] A result can survive an upgrade. Leave the saved
     // notification, its version, and the manager's own words intact.
     if need.kind == NeedKind::MissionResult

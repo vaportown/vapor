@@ -3123,6 +3123,7 @@ fn the_settings_take_the_place_of_the_logins() {
    [✓] Also switch to another client
  [✓] Focus Needs you when idle
  [✓] Questions below their session
+ [✓] Session details in Rex
  [✓] Run Vapor Shepherd
      Removes merged worktrees after 7 days.
  [ ] Local question hints
@@ -3159,7 +3160,7 @@ fn the_settings_take_the_place_of_the_logins() {
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 35, ..alone };
+    let more = Cx { rows: 37, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -3316,7 +3317,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 14]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 15]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -3387,7 +3388,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the shortcuts, one under the words above the switches, and one between them.
-    let (all, close, short) = ((48, 14), (35, 1), (27, 1));
+    let (all, close, short) = ((51, 15), (37, 1), (28, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -3396,19 +3397,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(48), all),
-        (low(47), close),
-        (low(35), close),
-        (low(34), short),
+        (low(51), all),
+        (low(50), close),
+        (low(37), close),
+        (low(36), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 48), all),
-        (tall(48, 47), close),
+        (tall(48, 51), all),
+        (tall(48, 50), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each shortcut has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 16);
+    assert_eq!(rows(&alone(20, 37)).1, 17);
 }
 
 #[test]

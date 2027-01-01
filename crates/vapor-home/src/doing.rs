@@ -161,7 +161,7 @@ pub(crate) fn pull_label(repo: Option<&str>, number: u64) -> String {
 }
 
 /// One of the things that go on, as the nth word of the row. The first one stays longest.
-fn told(live: &Live, nth: usize) -> Option<Token> {
+pub(crate) fn told(live: &Live, nth: usize) -> Option<Token> {
     let gone = if nth == 0 { 9 } else { 5 };
     match live {
         Live::Steps { name, done, of } => {

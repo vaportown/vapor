@@ -4,28 +4,56 @@ An agent can ask you something with `vapor ask` and wait for your answer. You ca
 
 ## Answer in the session that asks
 
-The question stands in the last rows of the pane, below Claude Code, Codex, or Antigravity. This also works outside Rex and over SSH.
+Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. OpenCode can show Vapor questions below its client in Rex.
 
 ```text
-── ? Question ───────────────────────────────────────────────── Ctrl+Q answer ──
+── ? Question ──────────────────────────────────────── Expand · Ctrl+Q answer ──
      What should the settings page be called?
      Settings    Preferences    Options    Other…    Later
 ```
 
-1. Press Ctrl+Q. Until then, everything you type goes to the client.
+1. Press Ctrl+Q to turn to the question. Until then, you can keep typing in the client.
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
-If the question has a **Show all** button, open it to read the full request. Press Up on the first page to reach the choices above the text. You can also press Down on the last page. Vapor waits until every line has been on screen before it sends an answer.
+You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
-You can click an answer instead if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
+Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. If you see **Show all**, that also opens the full request. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**.
+
+The answers move above the text. To reach them, press Up on the first page or Down on the last. If you skip part of a long request, Vapor takes you to the first unread line before it accepts an answer. Esc folds the request. Press Esc again to return to the client.
+
+A mission edit starts with no answer selected. The arrow beside a row of answers shows where the keyboard is. Press Left or Right to choose, then Enter to send. If you came up from the text and the answers wrap, Down returns you to the same page before you choose.
+
+When you review a mission rename, compare the saved title with the proposed title. An older saved title can end in an ellipsis. If the current brief still starts with those words, Vapor shows the full first line separately.
 
 In Vapor, **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
 
-These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. OpenCode always shows its own questions. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
+These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A named connection keeps its prompts in the client. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
 
 ```sh
 vapor settings session-questions off
+```
+
+## Read details in a Rex pane
+
+In a session you opened with Vapor, press F6 while the client has the keyboard. If the client uses the mouse, you can also click **Details**.
+
+```text
+── ● Working · Review the overnight build and release schedule ─── F6 Details ──
+     Reproduced the previous failure and checked the remaining startup paths.
+```
+
+The reader shows this session’s summary, model, folder, branch, and activity. When available, it also shows quota left, how many agents are working on this login, and the session’s fuel use. In a narrow split, each row gives the time and the amount of fuel used during that interval. You can read the available chapters and work requests. In a mission chat, the reader starts with the mission, its brief, and its weekly fuel use. A worker starts with its own session and assignment. Look under **Workers** for the other sessions, their assignments, and all waiting work. Open **Log** to read the mission history.
+
+- Press Tab or Shift+Tab to move between sections. Left and Right work too.
+- Use Up, Down, Page Up, Page Down, Home, End, or the wheel to read. Press Esc or F6 to return to the client.
+- At the bottom of the log, press Page Down or click **Older** for the previous entries. At the top, press Page Up or click **Newer** to return. Each page shows up to 12 complete entries.
+- If a question arrives, press Ctrl+Q to turn to it. Enter in the session reader sends nothing.
+
+Vapor shows details in interactive Rex panes at least 22 columns wide and eight rows tall. In a named connection, you can check the model, configured payer, and folder. Opening the reader starts no new summary. To give the rows back to the client and keep questions available, run this command.
+
+```sh
+vapor settings session-details off
 ```
 
 ## Answer from another terminal

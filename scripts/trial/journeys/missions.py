@@ -4,9 +4,79 @@
 """Missions: from a brief to the archive, with a manager of one client and a worker of another."""
 import json, re, sqlite3, time
 
-from home import choice, comes, until
+from home import Miss, choice, comes, until
 from journeys import journey
 from rex import TERMINAL
+
+
+@journey("missions.chat", "sessions.live", "queue.person-answers", limit=210, new=True)
+def read_an_edit(home):
+    """Read an assignment in both panes, then inspect a rename in the independent session asking for permission."""
+    home.login("claude")
+    home.begin()
+    home.screen()
+    home.wait_for_logins(1)
+    topic = "Compare the nightly builds"
+    first = topic + ". " + "Measure startup and record the cold run. " * 7 + "Include the last target."
+    brief = first + "\nOnly publish a report after the closing review."
+    worker = "Compare the parser"
+    assignment = worker + " on all targets. " + "Read every startup report. " * 5 + "Include the skipped job."
+    start = {"do": "start", "client": "claude", "model": "opus", "effort": None, "brief": assignment}
+    home.set("manager", [{"when": topic, "status": "Comparing startup times.", "next_check": 3600, "done": False, "actions": [start]}])
+    chat, task = "You are the chat of a Vapor mission", "Suggest a clearer title"
+    home.plan(**{chat: [["say", "I can see the nightly builds."]], task: [["work", 900]], worker: [["work", 900]]})
+    mission = json.loads(home.vapor("mission", "create", brief, "--json"))["id"]
+    home.act(do="open", session=mission)
+    home.client(chat, 90)
+    home.front("Mission chat", "F6 Details", picture="chat-summary")
+    home.app.key("f6")
+    home.front("BRIEF", "Include the last target.", "after the closing review.", "Esc close", picture="whole-brief")
+    # Ask for the first check while the person reads. The manager may already have started it.
+    try:
+        home.act(do="mission", id=mission, act="check_now")
+    except Miss as miss:
+        if "A check is already running" not in str(miss):
+            raise
+    hired = home.client(worker, 90)
+    home.front("BRIEF", "Workers")
+    home.app.key("tab")
+    home.front("Include the skipped job.", "Esc close", picture="others-assignment")
+    home.app.key("esc")
+    home.front("Mission chat", "F6 Details")
+    home.act(do="open", session=hired["task"])
+    home.front("Worker ·", "F6 Details")
+    home.app.key("f6")
+    home.front("ASSIGNMENT", "Include the skipped job.", "Esc close", picture="own-assignment")
+    home.app.key("esc")
+    home.front("Worker ·", "F6 Details")
+
+    session = home.start_session(task, "opus")
+    home.client(task)
+    home.act(do="open", session=session)
+    home.front("F6 Details")
+    home.app.type("Keep my draft")
+    home.front("Keep my draft")
+    command = f"vapor mission edit {mission} --title 'Nightly build comparisons'"
+    home.tell(task, "steps", steps=[["shell", command], ["say", "I proposed a title."]])
+    home.front("Apply this mission edit?", "Ctrl+Q answer", picture="review")
+    home.app.key("q", "ctrl")
+    home.front("Esc back")
+    home.app.key("f6")
+    home.front("F6 fold", "←→ choose", "Saved title", "Nightly build comparisons", "Include the last target.", "Reject", picture="whole-edit")
+    # Moving between the edit and its choices must leave Allow once unselected.
+    home.app.key("down")
+    home.front("F6 fold", "↑↓")
+    home.app.key("up")
+    home.front("F6 fold", "←→ choose")
+    time.sleep(0.5)  # Let the guard for newly drawn answers expire.
+    home.app.key("enter")
+    home.front("F6 fold", "choose an answer first.", picture="no-default-answer")
+    home.app.key("esc")
+    home.front("F6 expand")
+    home.app.key("esc")
+    home.front("Keep my draft", "Ctrl+Q answer")
+    shown = json.loads(home.vapor("mission", "show", mission, "--json"))
+    home.check(shown["title"].startswith(topic), "reading or folding the edit approved it")
 
 
 @journey("missions.list", "missions.wait", "missions.any-client", "missions.stop", limit=330)
