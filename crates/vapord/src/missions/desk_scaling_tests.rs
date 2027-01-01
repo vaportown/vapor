@@ -456,7 +456,7 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
     let (bed, id) = waiting();
     let pending = reserve(&bed, &id);
     let key = pending.key();
-    bed.run();
+    let receipt = bed.desk.carry_out(&pending, bed.clock());
     let state = &bed.stand.state;
     let runtime = &bed.stand.tokio;
     let setting = |on| {
@@ -473,7 +473,7 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
         t.session_id = None;
         t.state = TaskState::Launching;
     });
-    let request = |id: &str| runtime.block_on(closed_to(state, &wrapper, Some(id)));
+    let request = |id: &str| runtime.block_on(closed_to(state, &wrapper, Some(id), bed.now()));
     assert!(state.task_id_for_session(&wrapper.0).is_none());
     setting(true);
     let WorkerLogins::One(pass, _) = request(&key) else {
@@ -482,6 +482,8 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
     assert_eq!(pass.login.0, LOGIN);
     assert_eq!(pass.family, Family::Opus);
     assert!(matches!(request("missing"), WorkerLogins::None));
+    bed.desk.hear(receipt, bed.clock());
+    assert!(matches!(request(&key), WorkerLogins::One(..)));
     setting(false);
     assert!(matches!(request(&key), WorkerLogins::None));
     setting(true);
@@ -492,11 +494,11 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
     assert!(matches!(request(&key), WorkerLogins::One(..)));
     let other = SessionId("unrelated".into());
     assert!(matches!(
-        runtime.block_on(closed_to(state, &other, Some(&key))),
+        runtime.block_on(closed_to(state, &other, Some(&key), bed.now())),
         WorkerLogins::None
     ));
     assert!(matches!(
-        runtime.block_on(closed_to(state, &wrapper, None)),
+        runtime.block_on(closed_to(state, &wrapper, None, bed.now())),
         WorkerLogins::One(..)
     ));
     bed.stand.change(&key, |t| {
@@ -505,7 +507,7 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
     });
     assert!(matches!(request(&key), WorkerLogins::None));
     assert!(matches!(
-        runtime.block_on(closed_to(state, &wrapper, None)),
+        runtime.block_on(closed_to(state, &wrapper, None, bed.now())),
         WorkerLogins::None
     ));
 }
@@ -634,4 +636,116 @@ fn only_a_confirmed_single_window_can_fund_a_weekly_only_start() {
     assert_eq!(bed.panes().len(), 1);
     assert_eq!(bed.worker(&id).stage, Stage::Open);
     assert_eq!(bed.mission(&id).0.check_at, Some(T0 + DAY));
+}
+
+// [missions.reserve] The display can show another pool when the first-party
+// reading is missing. That fallback never authorizes a worker.
+#[test]
+fn antigravity_needs_the_gemini_limits_on_the_current_meter() {
+    let bed = Bed::new();
+    let now = bed.now();
+    let notes = bed.stand.state.usage_notes();
+    let mut a = allowed(&bed).1;
+    a.provider = ProviderKind::Antigravity;
+    let mut buckets = vec![
+        json!({"id":"3p-5h","remaining_fraction":0.9,"reset_time":now+HOUR}),
+        json!({"id":"3p-weekly","remaining_fraction":0.8,"reset_time":now+DAY}),
+    ];
+    let mut check = |buckets: &[serde_json::Value], expected| {
+        let report = json!({"buckets":buckets}).to_string();
+        a.usage = Some(vapor_providers::antigravity::parse_agy_usage_json(&report, now).unwrap());
+        notes.note_mission_meter(&a, true, None);
+        assert_eq!(notes.mission_meter(&a), expected);
+        if let Some(windows) = expected {
+            assert!(
+                capacity(
+                    &spare(Client::Antigravity, now),
+                    &a,
+                    Family::Neon,
+                    windows,
+                    now
+                )
+                .is_some()
+            );
+        }
+    };
+    check(&buckets, None);
+    buckets.push(json!({"id":"gemini-weekly","remaining_fraction":0.7,"reset_time":now+DAY}));
+    check(&buckets, None);
+    buckets.push(json!({"id":"gemini-5h","remaining_fraction":0.8,"reset_time":now+HOUR}));
+    check(&buckets, Some(Windows::SessionAndWeek));
+    check(&buckets[..2], None);
+}
+
+// [missions.reserve] A task exists before its wrapper has a login. Simulate
+// edits before and after Rex acknowledges opening that task.
+#[test]
+fn mission_edits_can_withdraw_a_pending_lease() {
+    use crate::missions::WorkerLogins;
+    use vapor_proto::missions::{Edit, Limit, Schedule};
+    use vapor_proto::settings::Setting;
+    for acknowledged in [false, true] {
+        for change in 0..3 {
+            let (bed, id) = waiting();
+            let pending = reserve(&bed, &id);
+            let key = pending.key();
+            let receipt = bed.desk.carry_out(&pending, bed.clock());
+            bed.stand.change(&key, |t| {
+                t.session_id = None;
+                t.state = TaskState::Launching;
+            });
+            if acknowledged {
+                bed.desk.hear(receipt, bed.clock());
+            }
+            let state = &bed.stand.state;
+            bed.stand
+                .tokio
+                .block_on(crate::settings::set(
+                    state,
+                    [(Setting::MissionScaling, true)].into(),
+                    true,
+                ))
+                .unwrap();
+            let wrapper = SessionId("unregistered".into());
+            let request = || {
+                bed.stand
+                    .tokio
+                    .block_on(closed_to(state, &wrapper, Some(&key), bed.now()))
+            };
+            assert!(
+                matches!(request(), WorkerLogins::One(..)),
+                "before edit {change} receipt {acknowledged}"
+            );
+            let before = bed.mission(&id).0;
+            let edit = match change {
+                0 => {
+                    bed.uses(&id, 512);
+                    Edit {
+                        limit: Some(Limit::Fuel(500)),
+                        ..Default::default()
+                    }
+                }
+                1 => Edit {
+                    schedule: Some(Schedule::Every {
+                        secs: DAY,
+                        next: bed.now() + 60,
+                    }),
+                    ..Default::default()
+                },
+                _ => Edit {
+                    max_workers: Some(if before.max_workers > 1 { 1 } else { 2 }),
+                    ..Default::default()
+                },
+            };
+            bed.db()
+                .edit_mission(&id, &edit, Author::Person, None, bed.now())
+                .unwrap();
+            let after = bed.mission(&id).0;
+            assert_eq!(before.brief_revision, after.brief_revision);
+            assert!(
+                matches!(request(), WorkerLogins::None),
+                "after edit {change} receipt {acknowledged}"
+            );
+        }
+    }
 }

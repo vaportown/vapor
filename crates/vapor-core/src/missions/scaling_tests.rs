@@ -323,6 +323,9 @@ fn a_refused_first_lease_does_not_become_an_ordinary_start() {
     assert!(worker.optional && !worker.owes);
     assert!(matches!(worker.stage, Stage::Ended { closing: false, .. }));
     assert_eq!(b.mission.status, Status::Active);
+    assert!(b.manager.turn.is_none());
+    b.look();
+    assert!(b.manager.turn.is_none());
     assert_eq!((b.mission.check_at, b.mission.run_at), clocks);
     assert_eq!(b.manager.hired, 1);
     assert!(b.view().scale("another", space()).is_none());

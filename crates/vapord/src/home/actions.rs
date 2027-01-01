@@ -1064,6 +1064,16 @@ async fn launch(
     // An older Vapor must fail on an unknown command before it can pick a login.
     // Other conversations may have moved to another client since the start.
     let client = match super::sessions::client(task) {
+        _ if task.facets.contains_key(vapor_proto::missions::SPARE) => {
+            let choice = vapor_proto::missions::SPARE_WRAPPERS
+                .into_iter()
+                .find(|(_, kind)| {
+                    vapor_providers::model_cache::client(*kind) == super::sessions::client(task)
+                });
+            choice
+                .map(|(command, _)| command)
+                .ok_or_else(|| No::new(Refusal::Failed, "Extra work needs a subscription."))?
+        }
         _ if task.uses_connection() => "connection-wrapper",
         Client::Claude => "claude",
         Client::Codex => "codex",

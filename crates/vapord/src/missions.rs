@@ -89,6 +89,7 @@ pub(crate) async fn closed_to(
     state: &DaemonState,
     session: &SessionId,
     first: Option<&str>,
+    now: u64,
 ) -> WorkerLogins {
     let registered = state.task_id_for_session(&session.0);
     let task = first
@@ -131,22 +132,32 @@ pub(crate) async fn closed_to(
         }
         let state = state.clone();
         return crate::blocking::run(move || {
-            let current = mission_of(&task)
-                .and_then(|(id, _)| state.vapor_store().ok()?.mission_record(id).ok().flatten())
-                .is_some_and(|m| {
-                    m.status == vapor_proto::missions::Status::Active
-                        && !m.done
-                        && m.max_workers > 0
-                        && m.brief_revision == pass.brief_revision
-                        && (m.models.is_empty() || m.models.contains(&pass.family))
-                });
-            if current
-                && crate::settings::is_on(&state, vapor_proto::settings::Setting::MissionScaling)
-            {
-                WorkerLogins::One(pass, Box::new(crate::home::usage::read(&state)))
-            } else {
-                WorkerLogins::None
-            }
+            let current = || {
+                let id = mission_of(&task)?.0;
+                if state.mission_memory().held()
+                    || !crate::settings::is_on(
+                        &state,
+                        vapor_proto::settings::Setting::MissionScaling,
+                    )
+                {
+                    return None;
+                }
+                let usage = crate::home::usage::read(&state);
+                let db = state.vapor_store().ok()?;
+                let managed = db.managed_mission(id).ok()??;
+                let m = &managed.mission;
+                let manager = keep::manager(&state, &managed, now).ok()?;
+                let week = state.used().of(id).week;
+                if m.brief_revision != pass.brief_revision
+                    || manager.extra_lease(m, week, now, &task.id)? != pass.login.0
+                    || !db.mission_questions(id).ok()?.is_empty()
+                    || unbound(&state, &m.folder).is_err()
+                {
+                    return None;
+                }
+                Some(WorkerLogins::One(pass, Box::new(usage)))
+            };
+            current().unwrap_or(WorkerLogins::None)
         })
         .await
         .unwrap_or(WorkerLogins::None);

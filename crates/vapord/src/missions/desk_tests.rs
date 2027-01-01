@@ -3354,7 +3354,11 @@ fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
     allow(&[Family::Opus, Family::Astra]);
     assert_eq!(moves(claude, claude), there);
     // It goes back only to a model that is allowed.
-    let closed = || match bed.stand.tokio.block_on(closed_to(&state, &wrapper, None)) {
+    let closed = || match bed
+        .stand
+        .tokio
+        .block_on(closed_to(&state, &wrapper, None, bed.now()))
+    {
         crate::missions::WorkerLogins::Except(closed) => closed,
         _ => panic!("ordinary worker"),
     };

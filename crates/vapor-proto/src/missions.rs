@@ -131,6 +131,14 @@ pub const FACET: &str = "vapor.mission";
 /// before the client has a wrapper registration.
 pub const SPARE: &str = "vapor.mission.spare";
 
+/// [missions.reserve] Older wrappers must refuse the command before
+/// choosing an ordinary login. Keep the client's usual invocation intact.
+pub const SPARE_WRAPPERS: [(&str, crate::ProviderKind); 3] = [
+    ("mission-claude", crate::ProviderKind::Claude),
+    ("mission-codex", crate::ProviderKind::Codex),
+    ("mission-agy", crate::ProviderKind::Antigravity),
+];
+
 pub fn facet(mission: &str, role: Role) -> serde_json::Value {
     facet_in(mission, role, None)
 }

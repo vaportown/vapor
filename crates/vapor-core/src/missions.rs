@@ -2517,11 +2517,18 @@ impl<'a> Work<'a> {
             };
             worker.owes = false;
             worker.failure = Some(failure_reason(why));
-            let text = format!(
-                "{} couldn't finish the extra work. Review it before another attempt.",
-                worker.name
-            );
-            self.vapor(EntryKind::Problem, i, text);
+            if worker.ran {
+                let text = format!(
+                    "{} couldn't finish the extra work. Review it before another attempt.",
+                    worker.name
+                );
+                self.vapor(EntryKind::Problem, i, text);
+            } else {
+                // A reservation is optional. Its expiry or refusal must not
+                // wake the manager or move the next scheduled review.
+                let text = format!("Skipped {}. The extra pass did not start.", worker.name);
+                self.vapor(EntryKind::Note, i, text);
+            }
             return;
         }
         let when = if self.active() {

@@ -718,7 +718,7 @@ mod tests {
     // through the screen forecast and the optional worker policy.
     #[test]
     fn a_new_burst_of_ordinary_work_removes_spare_capacity() {
-        use vapor_core::missions::scaling::capacity;
+        use vapor_core::missions::scaling::{Windows, capacity};
         let mut login = row("a", ProviderKind::Claude, 6_000, DAY);
         login.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
             window_secs: 5 * HOUR,
@@ -734,6 +734,7 @@ mod tests {
                 &facts.read(&History::new(), NOW),
                 &login,
                 vapor_proto::home::Family::Opus,
+                Windows::SessionAndWeek,
                 NOW
             )
             .is_none()
@@ -749,7 +750,13 @@ mod tests {
                 }],
             )]);
             let shown = facts.read(&history, NOW);
-            let space = capacity(&shown, &login, vapor_proto::home::Family::Opus, NOW);
+            let space = capacity(
+                &shown,
+                &login,
+                vapor_proto::home::Family::Opus,
+                Windows::SessionAndWeek,
+                NOW,
+            );
             (shown, space.map(|c| c.simultaneous))
         };
         let (quiet, plenty) = rate(150);

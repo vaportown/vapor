@@ -143,6 +143,73 @@ impl Manager {
         )
     }
 
+    /// Both sides of a pane opening check the limit and the next review.
+    /// A new reading can exhaust fuel without changing the mission revision.
+    fn reserved_for_regular_work(&self, m: &MissionRecord, week: Option<Week>, now: Secs) -> bool {
+        let soon = now.saturating_add(MARGIN);
+        !active(m, Some(&self.plan))
+            || self.blocks_assignments(now)
+            || self.turn.is_some()
+            || self.archived
+            || self.empty.is_some()
+            || self.stop.asked.is_some()
+            || self.stop.outcome.is_some()
+            || self.trouble.failed > 0
+            || self.group.is_some()
+            || self.limit.asked.is_some()
+            || self.pace.waiting
+            || self.watches.waits_quietly()
+            || self.fuel_held(m.limit, week, now)
+            || ((m.limit.is_some() || self.plan.target.is_some())
+                && week.is_none_or(|w| w.unsure || w.at_least))
+            || m.check_at.is_none_or(|at| at <= soon)
+            || [
+                m.run_at,
+                self.plan.report_at,
+                m.auto_stop.and_then(|s| s.until),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|at| at <= soon)
+    }
+
+    /// An opening has one receipt. An intervening edit or log entry takes
+    /// another revision, even if it leaves the brief unchanged. A grant
+    /// cannot migrate to a replacement task with a different opening key.
+    pub fn extra_lease(
+        &self,
+        m: &MissionRecord,
+        week: Option<Week>,
+        now: Secs,
+        key: &str,
+    ) -> Option<&str> {
+        let grant = self.scaling.last.as_ref()?;
+        let worker = self.extra_worker()?;
+        let revision = match worker.stage {
+            Stage::Opening { asked: false, .. } if worker.session.is_none() => grant.revision,
+            Stage::Opening { asked: true, .. } | Stage::Open
+                if worker.session.as_deref() == Some(key) =>
+            {
+                grant.revision.checked_add(1)?
+            }
+            _ => return None,
+        };
+        (worker.key == key
+            && worker.panes == 1
+            && worker.owes
+            && worker.tell.is_none()
+            && !worker.ran
+            && m.revision == revision
+            && m.brief_revision == grant.brief_revision
+            && (m.models.is_empty() || m.models.contains(&worker.model))
+            && grant.at <= now
+            && now < grant.until
+            && (grant.by != ScaleBy::Parallel || m.max_workers > 1)
+            && self.workers.iter().filter(|w| w.holds_place()).count() <= m.max_workers as usize
+            && !self.reserved_for_regular_work(m, week, now))
+        .then_some(grant.login.as_str())
+    }
+
     pub(super) fn extra_worker(&self) -> Option<&Worker> {
         let name = format!("w{}", self.scaling.last.as_ref()?.worker);
         self.workers.iter().find(|w| w.name == name && w.optional)
@@ -282,32 +349,8 @@ impl<'a> View<'a> {
             now,
             ..
         } = self;
-        let soon = now.saturating_add(MARGIN);
-        if !active(m, Some(&manager.plan))
-            || manager.blocks_assignments(now)
-            || manager.turn.is_some()
+        if manager.reserved_for_regular_work(m, seen.week, now)
             || seen.turn.is_some()
-            || manager.archived
-            || manager.empty.is_some()
-            || manager.stop.asked.is_some()
-            || manager.stop.outcome.is_some()
-            || manager.trouble.failed > 0
-            || manager.group.is_some()
-            || manager.limit.asked.is_some()
-            || manager.pace.waiting
-            || manager.watches.waits_quietly()
-            || manager.fuel_held(m.limit, seen.week, now)
-            || ((m.limit.is_some() || manager.plan.target.is_some())
-                && seen.week.is_none_or(|w| w.unsure || w.at_least))
-            || m.check_at.is_none_or(|at| at <= soon)
-            || [
-                m.run_at,
-                manager.plan.report_at,
-                m.auto_stop.and_then(|s| s.until),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|at| at <= soon)
             || !seen.rex
             || !matches!(seen.room, Room::Free(_))
             || seen

@@ -171,7 +171,17 @@ impl Notes {
                         claude == Some(SummaryWindows::SessionAndWeek)
                     }
                     ProviderKind::Claude => claude == Some(SummaryWindows::WeeklyOnly(reset)),
-                    ProviderKind::Antigravity => session,
+                    // The display falls back to third-party balances if the
+                    // native reading has no Gemini group. Those windows
+                    // cannot authorize an included Gemini model.
+                    ProviderKind::Antigravity => {
+                        session
+                            && usage.groups.iter().any(|g| {
+                                vapor_providers::antigravity::is_gemini_group(g)
+                                    && g.weekly == usage.weekly
+                                    && g.five_hour == usage.five_hour
+                            })
+                    }
                 }
         };
         if let Some(snapshot) = account.usage.as_ref().filter(|s| complete(s)) {

@@ -3854,7 +3854,9 @@ impl DaemonState {
                         ledger.confirm_account_quota_reset(&account.id);
                     }
                     let mut updated = (update_claude_readiness || private_sign_in || left)
-                        .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
+                        .then(|| {
+                            ledger.observe_account_readiness(&account.id, account.readiness.clone())
+                        })
                         .flatten();
                     let several = ledger
                         .accounts()
@@ -4776,14 +4778,16 @@ impl DaemonState {
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         use crate::missions::WorkerLogins;
-        let extra = match crate::missions::closed_to(self, &req.session_id, worker).await {
-            WorkerLogins::Except(closed) => {
-                req.exclude_accounts.extend(closed);
-                None
-            }
-            WorkerLogins::One(pass, usage) if !at_limit && !use_reserve => Some((pass, usage)),
-            _ => return Ok(None),
-        };
+        let extra =
+            match crate::missions::closed_to(self, &req.session_id, worker, Self::now_secs()).await
+            {
+                WorkerLogins::Except(closed) => {
+                    req.exclude_accounts.extend(closed);
+                    None
+                }
+                WorkerLogins::One(pass, usage) if !at_limit && !use_reserve => Some((pass, usage)),
+                _ => return Ok(None),
+            };
         let resting = self.resting();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
