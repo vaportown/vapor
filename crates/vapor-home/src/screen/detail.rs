@@ -12,6 +12,11 @@ use crate::voice::{State, Voice};
 use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput, SessionSection};
 use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
 
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "desktop")]
+pub(super) use desktop::{Conversation, Message};
+
 mod draw;
 mod finished;
 

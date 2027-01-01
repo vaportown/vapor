@@ -20,6 +20,9 @@ unsafe extern "C" {
         out_len: usize,
     ) -> u64;
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
+    fn vapor_correspond_v1(flags: u8) -> u8;
+    fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_reader_v1(
         flags: u8,
@@ -30,7 +33,69 @@ unsafe extern "C" {
         out: *mut u64,
         out_len: usize,
     ) -> u64;
+    fn vapor_search_v1(
+        query: *const u64,
+        query_len: usize,
+        lines: *const u32,
+        lines_len: usize,
+        hits: *mut u64,
+        hits_len: usize,
+    ) -> u64;
+    fn vapor_marks_v1(
+        query: *const u64,
+        query_len: usize,
+        line: *const u32,
+        line_len: usize,
+        flags: u8,
+        trail: *mut u64,
+        trail_len: usize,
+        marks: *mut u8,
+        marks_len: usize,
+    ) -> u8;
     fn vaporpolicy_rt_last_trap_code() -> i32;
+}
+
+/// A complete page of search results or a refusal. A failed call never
+/// contributes a partial ranking.
+pub(crate) fn search(query: &[u64], lines: &[u32], hits: &mut [u64]) -> Option<u64> {
+    // SAFETY: Slices are live, the output is exclusive, and no buffer is retained.
+    let (count, trap) = unsafe {
+        let n = vapor_search_v1(
+            query.as_ptr(),
+            query.len(),
+            lines.as_ptr(),
+            lines.len(),
+            hits.as_mut_ptr(),
+            hits.len(),
+        );
+        (n, vaporpolicy_rt_last_trap_code())
+    };
+    if trap != 0 {
+        return None;
+    }
+    count.checked_sub(1)
+}
+
+pub(crate) fn marks(query: &[u64], line: &[u32], flags: u8) -> Option<Vec<u8>> {
+    let mut trail = vec![0; line.len()];
+    let mut marks = vec![0; line.len()];
+    // SAFETY: The two scratch slices have one cell per scalar, do not overlap
+    // each other or the inputs and live until the call returns.
+    let result = unsafe {
+        let ok = vapor_marks_v1(
+            query.as_ptr(),
+            query.len(),
+            line.as_ptr(),
+            line.len(),
+            flags,
+            trail.as_mut_ptr(),
+            trail.len(),
+            marks.as_mut_ptr(),
+            marks.len(),
+        );
+        (ok, vaporpolicy_rt_last_trap_code())
+    };
+    (result == (1, 0) && marks.iter().all(|m| *m <= 1)).then_some(marks)
 }
 
 pub(crate) fn held(first: u64, at: u64) -> Option<bool> {
@@ -141,6 +206,66 @@ impl Availability {
         };
         result == (2, 0)
     }
+}
+
+/// Length of the uninterrupted prefix the person has had time to see.
+pub fn read_to(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> Option<u32> {
+    // SAFETY: Only scalar measurements cross the boundary. A trap, a
+    // refusal or an invalid result cannot grant credit for a new span.
+    let (value, trap) = unsafe {
+        let value = vapor_read_v1(seen, top, bottom, height, since, now);
+        (value, vaporpolicy_rt_last_trap_code())
+    };
+    let next = u32::try_from(value.checked_sub(1)?).ok()?;
+    (trap == 0 && (seen..=height).contains(&next)).then_some(next)
+}
+
+/// Reply controls, in order: enter, return, send, queue, steer.
+pub fn correspond(caps: [bool; 7]) -> Option<[bool; 5]> {
+    let bits = caps
+        .into_iter()
+        .rev()
+        .fold(0u8, |bits, bit| (bits << 1) | u8::from(bit));
+    // SAFETY: Only scalar flags cross the boundary. Unknown bits fail closed.
+    let (result, trap) = unsafe {
+        let result = vapor_correspond_v1(bits);
+        (result, vaporpolicy_rt_last_trap_code())
+    };
+    if result & 0xe0 != 0x80 || trap != 0 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| result & (1 << i) != 0))
+}
+
+/// A single, consistent set of routes for this frame. Display labels and
+/// the private operations they represent stay with Home.
+pub struct Navigation {
+    pub page: u8,
+    pub menu: u8,
+    pub action: u8,
+    pub terminal: u8,
+}
+
+pub fn navigation(section: u8, caps: [bool; 6]) -> Option<Navigation> {
+    let bits = caps
+        .into_iter()
+        .rev()
+        .fold(0u8, |bits, bit| (bits << 1) | u8::from(bit));
+    // SAFETY: Both arguments and the result are scalar. No OS handles cross the boundary.
+    let (result, trap) = unsafe {
+        let result = vapor_navigation_v1(section, bits);
+        (result, vaporpolicy_rt_last_trap_code())
+    };
+    let [tag, menu, action, terminal] = result.to_le_bytes();
+    if trap != 0 || !(1..=8).contains(&tag) || action > 4 || terminal > 6 {
+        return None;
+    }
+    Some(Navigation {
+        page: tag - 1,
+        menu,
+        action,
+        terminal,
+    })
 }
 
 /// Input text stays in Home. The Blood view chooses which fields appear, in

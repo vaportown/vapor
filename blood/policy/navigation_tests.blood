@@ -1,0 +1,72 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] navigation never promotes an answer or a draft on its own" {
+    for section in 0u8..8u8 {
+        for caps in 0u8..64u8 {
+            let result = navigation(section, caps)
+            let page = (result & 255u32) - 1
+            let choices = (result >> 8) & 255u32
+            let action = (result >> 16) & 255u32
+            let route = result >> 24
+            assert page < 8 && action <= 4 && route <= 6
+            if (caps & 34u8) != 2u8 { assert choices == 0 }
+            if (caps & 38u8) != 6u8 {
+                assert action == 0 && route == 0
+            }
+            if (caps & 1u8) == 0 {
+                assert page != 1 && page != 2 && (choices & 6u32) == 0
+            }
+            if action == 2 { assert (caps & 8u8) != 0 && page != 3 }
+            if action == 3 { assert (caps & 16u8) != 0 && page == 3 }
+            if route == 1 { assert (caps & 1u8) != 0 }
+        }
+    }
+    assert navigation(8, 0) == 0 && navigation(0, 64) == 0
+    assert navigation(0, 14) == 0x0002f901u32
+    assert navigation(3, 30) == 0x0203f904u32
+    assert navigation(2, 7) == 0x0101ff03u32
+    assert navigation(2, 6) == 0x0001f901u32
+}
+
+test "[sessions.open] queueing never implies steering or a new session" {
+    for flags in 0u8..128u8 {
+        let result = correspond(flags)
+        assert result >= 128
+        if (flags & 8u8) != 0 { assert result == 128 }
+        if (result & 1u8) != 0 { assert (flags & 15u8) == 6u8 }
+        if (result & 2u8) != 0 { assert (flags & 9u8) == 1u8 }
+        if (result & 28u8) != 0 { assert (flags & 31u8) == 23u8 }
+        if (result & 4u8) != 0 { assert (result & 24u8) == 0 && (flags & 32u8) == 0 }
+        if (result & 16u8) != 0 { assert (result & 8u8) != 0 && (flags & 96u8) == 96u8 }
+    }
+    assert correspond(6) == 129 && correspond(23) == 134
+    assert correspond(55) == 138 && correspond(119) == 154
+    assert correspond(128) == 0
+}
+
+test "[screen.guard] only steady views can extend the uninterrupted review" {
+    verify.property(seed: 3729, trials: 2048) { mut t =>
+        let at = t.draw<u64>()
+        let now = t.draw<u64>()
+        let seen = t.pick(65).to_u32()
+        let top = t.pick(65).to_u32()
+        let end = t.pick(65).to_u32()
+        let n = read_to(seen, top, end, 64, at, now)
+        if top >= end { n == 0 }
+        else if end <= seen || top > seen || now < at || now - at < 400 {
+            n == seen.to_u64() + 1
+        } else { n == end.to_u64() + 1 }
+    }
+    // A skipped middle, a short glance, then a complete review.
+    assert read_to(0, 80, 100, 100, 0, 5000) == 1
+    assert read_to(0, 0, 50, 100, 1, 400) == 1
+    assert read_to(0, 0, 50, 100, 1, 401) == 51
+    assert read_to(50, 51, 100, 100, 1, 402) == 51
+    assert read_to(50, 42, 100, 100, 1, 402) == 101
+    assert read_to(50, 42, 101, 100, 1, 402) == 0
+    assert read_to(101, 42, 100, 100, 1, 402) == 0
+    assert read_to(0, 0, std.u32.MAX, std.u32.MAX, 0, 400) == 4294967296u64
+}

@@ -282,7 +282,7 @@ const fn is_usable(login: &Login) -> bool {
 
 /// The age of a reading that a newer one should have replaced. Nothing changes on a login that
 /// nothing can use.
-fn late(login: &Login, now: Secs) -> Option<String> {
+pub(crate) fn late(login: &Login, now: Secs) -> Option<String> {
     let old = |read: &Secs| now.saturating_sub(*read) > LATE;
     let used = is_usable(login) || login.state == LoginState::Empty;
     let read = login.read.filter(old).filter(|_| used)?;
@@ -290,7 +290,7 @@ fn late(login: &Login, now: Secs) -> Option<String> {
 }
 
 /// Tenths of a percent in an hour. Nobody plans with more digits than this.
-fn rate(tenths: u32) -> String {
+pub(crate) fn rate(tenths: u32) -> String {
     match tenths {
         0 => "none".into(),
         1..10 => "<1%/h".into(),

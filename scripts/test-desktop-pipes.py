@@ -24,7 +24,8 @@ def identity(fd):
 
 
 class Window:
-    def __init__(self, terminal, profile, width):
+    def __init__(self, terminal, profile, width, role="busy"):
+        self.effects = Path(profile) / "saved.effects"
         intents, self.writer = os.pipe()
         self.reader, views = os.pipe()
         self.pid, self.master = pty.fork()
@@ -35,7 +36,7 @@ class Window:
                 os.dup2(intents, 60)
                 os.dup2(views, 61)
                 os.execve(terminal, [terminal, "--exact", "the_program_in_the_terminal", "--nocapture"], {
-                    "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": "busy",
+                    "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": role,
                     "VAPOR_HOME_TEST_SAVED": profile + "/saved",
                     "VAPOR_DESKTOP_INTENTS": identity(60), "VAPOR_DESKTOP_VIEWS": identity(61),
                 })
@@ -95,6 +96,82 @@ class Window:
         assert packet["error"] == error, (op, packet["error"])
         return packet["overview"]
 
+    def review(self, kind):
+        self.receive(lambda p: p["ack"] == 0)
+        self.ask("visible", active=True)
+        self.ask("overview", width=1164, zoom=100, compact=False)
+        if not self.packet["overview"]:
+            self.receive(lambda p: p["overview"] is not None)
+        replying = kind in ("reply", "queue", "steer")
+        if replying:
+            self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
+                     insert="Keep this prompt", typing=False)
+            view = self.ask("read", frame=self.packet["frame"], session="s0")
+            assert view["conversation"]["enter"]
+            view = self.ask("compose", frame=self.packet["frame"], revision=self.packet["revision"],
+                            replying=True, anchor=5, caret=9)
+            assert view["draft"]["reply"] == "s0" and not view["draft"]["text"]
+            view = self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
+                            insert="Reply for the café", typing=False)
+            button = "send" if kind == "reply" else kind
+            if not view["conversation"][button]:
+                self.receive(lambda p: p["overview"] and p["overview"]["conversation"][button])
+        elif kind == "prompt":
+            self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
+                     insert="Collect the notes\nfor the café", typing=False)
+        if not replying:
+            assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
+
+        def offer():
+            view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind="reply" if kind == "queue" else kind)
+            assert not view["review"]["ready"] and view["review"]["picked"] is None
+            return view["review"]["key"]
+
+        retired = offer()
+        self.ask("visible", active=False)
+        self.ask("visible", active=True)
+        self.ask("confirm", key=retired, frame=self.packet["frame"], error="not_ready")
+        key = offer()
+        assert key != retired
+        frame = self.packet["frame"]
+        if kind == "question":
+            panel = self.ask("choose", frame=frame, key=key, index=1)["review"]
+            assert not panel["ready"] and panel["picked"] == 1
+            frame = self.packet["frame"]
+        def show(top, bottom):
+            self.send("exposed", frame=self.packet["frame"], key=key,
+                      area={"top": top, "bottom": bottom, "height": 100, "width": 480})
+
+        show(66, 100)
+        self.ask("confirm", key=key, frame=frame, error="not_ready")
+        assert not self.effects.exists()
+        if kind == "prompt":
+            show(0, 55)
+            progress = self.receive(lambda p: p["overview"]["review"]["through"] == 55)
+            assert not progress["overview"]["review"]["ready"]
+            show(52, 100)
+        else:
+            show(0, 100)
+        self.receive(lambda p: p["overview"] and p["overview"]["review"] and p["overview"]["review"]["ready"])
+        confirmed = self.packet["frame"]
+        duplicate = self.send("confirm", key=key, frame=confirmed)
+        assert os.write(self.writer, duplicate) == len(duplicate)
+        pending = self.receive(lambda p: p["ack"] == self.number)["overview"]
+        if replying:
+            assert pending["conversation"]["status"] and not pending["draft"]["editable"]
+            assert not pending["review"] and pending["draft"]["reply"] == "s0"
+            restored = self.ask("compose", frame=self.packet["frame"], revision=self.packet["revision"],
+                                replying=False, anchor=0, caret=0)
+            assert restored["draft"]["text"] == "Keep this prompt"
+            assert (restored["draft"]["anchor"], restored["draft"]["caret"]) == (5, 9)
+        else:
+            assert pending is None
+        self.ask("confirm", frame=confirmed, key=key, error="not_ready")
+        end = time.monotonic() + 3
+        while not self.effects.exists() and time.monotonic() < end:
+            time.sleep(0.01)
+        assert self.effects.read_text().splitlines() == [kind]
+
     def exercise(self):
         self.receive(lambda p: p["ack"] == 0)
         self.ask("visible", active=True)
@@ -143,3 +220,12 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"Home passed at {columns} columns.")
+    for kind in ("question", "prompt", "reply", "queue", "steer"):
+        with tempfile.TemporaryDirectory() as profile:
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 144,
+                            "review" if kind in ("question", "prompt") else kind)
+            try:
+                window.review(kind)
+            finally:
+                window.close()
+            print(f"One {kind} reached the stand-in across focus loss and retries.")

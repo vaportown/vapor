@@ -239,3 +239,99 @@ proptest! {
         }
     }
 }
+
+// [sessions.search] A refused call may fall back. Compare the exports directly
+// too, so even a transient refusal fails this suite instead of masking a bug.
+#[cfg(feature = "blood")]
+#[test]
+fn blood_search_agrees_across_pages_and_unicode_boundaries() {
+    let long = "a".repeat(65) + "É";
+    let title = format!("x{long} {long}");
+    let names = [
+        "ab",
+        "aB",
+        "a b",
+        "SFO test",
+        "SwapFileOrder",
+        "Système État",
+        "東京 入口",
+        "Δοκιμή",
+        "a\u{301}b",
+        "🤦🏽‍♀️",
+        "重复 text",
+        "xßẞ",
+        "",
+        "Straße",
+        &title,
+    ];
+    let lines = [
+        ("Fix the race", "retry lock"),
+        ("old", "log"),
+        ("ab", &*title),
+    ];
+    let records: Vec<_> = names
+        .iter()
+        .cycle()
+        .take(55)
+        .enumerate()
+        .map(|(i, &name)| (name, &lines[..i % 4], names[(i + 4) % names.len()]))
+        .collect();
+    let repeated = "old ".repeat(40) + "ab";
+    for words in names.into_iter().chain([
+        "sfo", "ab old", "old ab", "ab ab", "log fix", "å", &repeated, &long,
+    ]) {
+        let query = Query::new(words);
+        let rows = records
+            .iter()
+            .map(|&(title, chapters, summary)| (title, chapters.iter().copied(), summary));
+        let expected: Vec<_> = rows
+            .clone()
+            .map(|(t, c, s)| query.reference(t, c, s))
+            .collect();
+        let direct = query
+            .1
+            .search(rows.clone())
+            .expect("valid search was refused");
+        assert_eq!(direct, expected, "{words}");
+        assert_eq!(query.find_many(rows), expected, "{words}");
+        for name in names {
+            for kind in [Text::Title, Text::Summary] {
+                for how in [How::Start, How::Middle, How::Apart] {
+                    let marks = query
+                        .1
+                        .marks(name, kind, how)
+                        .expect("valid marks were refused");
+                    assert_eq!(
+                        marks,
+                        query.reference_marks(name, kind, how),
+                        "{words} in {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "blood")]
+proptest! {
+    #[test]
+    fn matching_and_highlights_have_the_same_ordered_ranges(
+        words in "[a-cÉα12 -]{0,12}",
+        values in proptest::collection::vec("[a-cA-CαΑéÉ你12 -]{0,32}", 4..15)
+    ) {
+        let q = Query::new(&words);
+        let title = &values[0];
+        let summary = &values[1];
+        let chapters = values[2..].as_chunks::<2>().0.iter().map(|pair| (&*pair[0], &*pair[1]));
+        let rows = once((&**title, chapters.clone(), &**summary));
+        prop_assert_eq!(q.1.search(rows.clone()).unwrap()[0], q.reference(title, chapters, summary));
+        prop_assert_eq!(q.find_many(rows.clone()), q.1.search(rows).unwrap());
+        for text in &values {
+            for kind in [Text::Title, Text::Summary] {
+                for how in [How::Start, How::Apart] {
+                    prop_assert_eq!(q.1.marks(text, kind, how).unwrap(), q.reference_marks(text, kind, how));
+                }
+            }
+        }
+    }
+}

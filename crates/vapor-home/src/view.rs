@@ -717,8 +717,13 @@ pub enum From {
 pub trait Part {
     /// Names before fitting them to terminal cells, in this part's display order.
     #[cfg(feature = "desktop")]
-    fn desktop_sessions<'a>(&'a self, _home: &'a Home) -> Vec<&'a Session> {
-        Vec::new()
+    fn desktop_sessions<'a>(&'a self, _home: &'a Home) -> Option<crate::sessions::DesktopList<'a>> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_search(&mut self, _words: &str, _home: &Home, _cx: &Cx) -> bool {
+        false
     }
 
     /// Only the new-session field can lend its draft to the overview.
@@ -735,6 +740,62 @@ pub trait Part {
     #[cfg(feature = "desktop")]
     fn desktop_edit(&mut self, _edit: &mut dyn FnMut(&mut Field) -> bool, _home: &Home) -> bool {
         false
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_destinations(
+        &self,
+        _home: &Home,
+        _cx: &Cx,
+    ) -> Vec<crate::prompt::destinations::Destination> {
+        Vec::new()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_pick(
+        &mut self,
+        _item: &crate::prompt::destinations::Destination,
+        _home: &Home,
+        _cx: &Cx,
+    ) -> bool {
+        false
+    }
+
+    /// The same prompt and queue that respond to keys supply these offers.
+    /// A native host cannot invent destinations, answers, or operation keys.
+    #[cfg(feature = "desktop")]
+    fn desktop_start(&self, _home: &Home, _cx: &Cx) -> Option<vapor_proto::home::Choice> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_launch(
+        &mut self,
+        _home: &Home,
+        _cx: &Cx,
+        _choice: &vapor_proto::home::Choice,
+    ) -> Option<Did> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_question<'a>(
+        &self,
+        _home: &'a Home,
+        _cx: &Cx,
+    ) -> Option<&'a vapor_proto::home::Need> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_answer(
+        &mut self,
+        _home: &Home,
+        _cx: &Cx,
+        _need: &vapor_proto::home::Need,
+        _index: usize,
+    ) -> Option<Did> {
+        None
     }
 
     /// The rows to draw, or none when there is nothing to say. Runs for each frame, so it

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use vapor_core::find::{CLOSED, Found, Query};
+use vapor_core::find::{CLOSED, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
@@ -241,8 +241,14 @@ fn matching_in(
     for some in rows.chunks(16) {
         let sources = some.iter().map(|(_, source)| source);
         let stories = state.home_kept().stories(state, sources);
-        for ((session, _), story) in some.iter().zip(stories) {
-            if let Some(hit) = story.find(&query, &session.title) {
+        let chapters: Vec<_> = stories.iter().map(Story::chapters).collect();
+        let page = some.iter().zip(&stories).zip(&chapters);
+        let hits = query.find_many(page.map(|(((session, _), story), lines)| {
+            let texts = lines.iter().rev().map(|ch| (&*ch.title, &*ch.summary));
+            (&*session.title, texts, story.newest())
+        }));
+        for (((session, _), story), hit) in some.iter().zip(stories).zip(hits) {
+            if let Some(hit) = hit {
                 found.push((hit.rank(), session, story));
             }
         }
@@ -1007,7 +1013,8 @@ impl Story {
         })
     }
 
-    fn find(&self, query: &Query, title: &str) -> Option<Found> {
+    #[cfg(test)]
+    fn find(&self, query: &Query, title: &str) -> Option<vapor_core::find::Found> {
         let chapters = self.chapters();
         let chapters = chapters.iter().rev();
         let chapters = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));

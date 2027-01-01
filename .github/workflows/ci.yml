@@ -185,7 +185,7 @@ jobs:
       - run: cargo test --locked -p vapor-core --features blood --lib
       - run: cargo clippy --locked -p vapor-home --features desktop --all-targets -- -D warnings
       - run: cargo test --locked -p vapor-home --features desktop --lib
-      - run: cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::tests
+      - run: cargo test --locked -p vapord --features vapor-core/blood --lib -- home::disk::tests home::sessions::tests
       - name: Edit a draft across the native Linux and terminal views
         run: |
           sudo apt-get update -qq

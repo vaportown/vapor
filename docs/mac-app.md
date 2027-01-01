@@ -58,9 +58,23 @@ Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window ed
 
 ## Read and edit in the overview
 
-Press Command+F to find a session. Select a result to read its latest messages. Use **View** to return to the summary, change row spacing, or adjust text size. Command+Plus and Command+Minus change the size. Command+Option+0 restores the original size. A narrow window shows one pane at a time. Choose **Sessions** to see the list again.
+Press Command+F to find a session by its title or by words from its history. Select a result to read the latest answer. Press Command+K to choose **Activity**, **Needs you**, **Missions**, **Usage and connections**, **Settings**, or **Keyboard shortcuts**. Clear the search to return to your place in the list.
 
-Press Command+L to focus the new session prompt. Return inserts a line. Choose **Review in terminal** to continue with the same draft and check the destination before you send it. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
+Drag the divider to resize the sidebar. Double-click the divider to reset it. Control+Command+S hides or shows the sidebar. In a narrow window, choose **Sessions** to return to the list.
+
+Use **View** to change row spacing or adjust text size. Command+Plus and Command+Minus change the size. Command+Option+0 restores the original size.
+
+Press Command+L to focus the prompt. Return inserts a line. Choose **Model** to check the model, effort, login, and folder. Press Shift+Command+O to insert file or folder paths. Review the paths before adding them as plain text. This step leaves the files on disk.
+
+With a session selected, press Command+R to write a reply. Command+N takes you back to your new session draft. If the agent is working, **Review queue** lets you send a message for the next turn. **Steer** can change the current turn.
+
+## Review a draft or answer
+
+Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Review answer** when available. Picking an answer leaves the final confirmation to you. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
+
+If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
+
+## Select and copy text
 
 Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste over the selection. You can also right-click the prompt or use the **Edit** menu. Pasting multiple lines keeps them in your draft.
 

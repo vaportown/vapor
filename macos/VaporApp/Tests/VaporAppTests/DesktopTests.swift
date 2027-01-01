@@ -707,6 +707,11 @@ final class DesktopTests: XCTestCase {
 
     // [screen.select] [screen.guard] One Home, one pasteboard and two presentations.
     func testOneNativeDraftFollowsTheRealScreen() throws {
+        try followScreen(reviewing: false)
+        try followScreen(reviewing: true)
+    }
+
+    private func followScreen(reviewing: Bool) throws {
         guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_NATIVE_TERMINAL"] ?? "").isEmpty else {
             return
         }
@@ -727,7 +732,7 @@ final class DesktopTests: XCTestCase {
         #!/bin/sh
         set -eu
         cd "$(dirname "$0")"
-        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=busy VAPOR_HOME_TEST_SAVED="$PWD/saved"
+        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(reviewing ? "review" : "busy") VAPOR_HOME_TEST_SAVED="$PWD/saved"
         exec "$VAPOR_MAC_TEST_NATIVE_TERMINAL" --exact the_program_in_the_terminal --nocapture
         """#
         try Data(source.utf8).write(to: program)
@@ -785,6 +790,56 @@ final class DesktopTests: XCTestCase {
         window.setContentSize(NSSize(width: 1164, height: 726))
         window.contentView?.layoutSubtreeIfNeeded()
         try wait("wide overview") { (model.packet?.overview?.style[6] ?? 0) > 0 }
+        if reviewing {
+            model.request(["op": "visible", "active": true])
+            let draft = (1...75).map { "Line \($0) · Check the next item" }.joined(separator: "\n")
+            pasteboard.setString(draft, forType: .string)
+            desktop.editor.paste(nil)
+            try wait("reviewable draft") {
+                model.packet?.overview?.draft.text == draft && model.packet?.overview?.launch == true
+            }
+            desktop.previewDraft(nil)
+            try wait("review") { model.packet?.overview?.review != nil }
+            try checkpoint("review")
+            XCTAssertTrue(desktop.subviews.compactMap { $0 as? NSTextField }.contains {
+                $0.stringValue == "Review before sending" && !$0.isHidden
+            })
+            let start = try XCTUnwrap(desktop.reviewArea)
+            XCTAssertEqual(start.top, 0)
+            XCTAssertLessThan(start.bottom, start.height)
+            XCTAssertFalse(desktop.editor.isEditable)
+            desktop.reader.scrollToEndOfDocument(nil)
+            let skipped = try XCTUnwrap(desktop.reviewArea)
+            XCTAssertGreaterThan(skipped.top, start.bottom)
+            // The window stays offscreen. Present its actual measured spans
+            // explicitly and check the same Home that owns the draft.
+            model.exposeReview(skipped)
+            let afterHold = Date().addingTimeInterval(0.55)
+            try wait("hold at end") { Date() >= afterHold }
+            XCTAssertEqual(model.packet?.overview?.review?.through, 0)
+            XCTAssertFalse(model.packet?.overview?.review?.ready ?? true)
+            for _ in 0..<10 {
+                let panel = try XCTUnwrap(model.packet?.overview?.review)
+                if panel.complete { break }
+                desktop.showUnread()
+                window.contentView?.layoutSubtreeIfNeeded()
+                let span = try XCTUnwrap(desktop.reviewArea)
+                XCTAssertLessThanOrEqual(span.top, panel.through)
+                XCTAssertGreaterThan(span.bottom, panel.through)
+                model.exposeReview(span)
+                try wait("present the next section") {
+                    model.packet?.overview?.review?.through == span.bottom
+                }
+            }
+            XCTAssertTrue(model.packet?.overview?.review?.ready == true)
+            desktop.review()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("saved.effects").path))
+            model.cancelReview()
+            try wait("cancel without delivery") { model.packet?.overview?.review == nil }
+            XCTAssertEqual(desktop.editor.string, draft)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("saved.effects").path))
+            return
+        }
         try checkpoint("overview")
         XCTAssertEqual(desktop.table.numberOfRows, 13)
         XCTAssertTrue(desktop.table.visibleRect.contains(desktop.table.rect(ofRow: 12)))
@@ -793,6 +848,9 @@ final class DesktopTests: XCTestCase {
             cell.layoutSubtreeIfNeeded()
             let labels = cell.subviews.compactMap { $0 as? NSTextField }
             XCTAssertEqual(labels.count, 2)
+            let badge = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSImageView }.first)
+            XCTAssertNotNil(badge.image)
+            XCTAssertTrue(labels.allSatisfy { $0.frame.minX >= badge.frame.maxX })
             for label in labels {
                 let text = ceil(label.attributedStringValue.size().width)
                 XCTAssertGreaterThanOrEqual(label.visibleRect.width, text, label.stringValue)
@@ -826,6 +884,9 @@ final class DesktopTests: XCTestCase {
         try wait("zoom") { (model.packet?.overview?.style[1] ?? 0) > 15 }
         XCTAssertEqual(desktop.reader.selectedRange(), selection)
         try checkpoint("reader")
+        XCTAssertTrue(desktop.subviews.compactMap { $0 as? NSTextField }.contains {
+            $0.stringValue.hasPrefix("1 match") && !$0.stringValue.contains("matches") && !$0.isHidden
+        })
         XCTAssertTrue(window.makeFirstResponder(desktop.reader))
         owner.restoreScreenFocus(in: window)
         XCTAssertTrue(window.firstResponder === desktop.reader)
@@ -847,8 +908,10 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(desktop.reader.string.hasPrefix(title))
         try checkpoint("compact-reader")
         let emoji = (phrase as NSString).range(of: "👩🏽‍💻")
+        XCTAssertEqual(model.packet?.overview?.controls?.terminal, "session")
+        XCTAssertTrue(window.makeFirstResponder(desktop.editor))
         desktop.editor.setSelectedRange(emoji)
-        desktop.review()
+        desktop.showTerminal(nil)
         try wait("return to terminal") { desktop.isHidden && !owner.terminalView.isHidden }
         awaitText("draft 123", in: engine)
         desktop.showOverview()

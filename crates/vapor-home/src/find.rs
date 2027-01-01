@@ -33,11 +33,13 @@ impl<'a> Chapters<'a> {
         chapters.unwrap_or_default()
     }
 
-    /// Where a session matches, or nothing when it lacks a word.
-    pub fn find(&self, query: &Query, session: &Session) -> Option<Found> {
-        let chapters = self.get(&session.id).iter();
-        let texts = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));
-        query.find(&session.title, texts, &session.summary)
+    /// Search the same ordered chapters in both presentations.
+    pub fn find_many(&self, query: &Query, sessions: &[&Session]) -> Vec<Option<Found>> {
+        query.find_many(sessions.iter().map(|session| {
+            let chapters = self.get(&session.id).iter();
+            let texts = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));
+            (&*session.title, texts, &*session.summary)
+        }))
     }
 }
 
@@ -48,9 +50,60 @@ pub struct Marked {
     marks: Vec<Range<usize>>,
 }
 
+/// Bytes refer to complete graphemes, including when a match spans
+/// script boundaries. Hosts convert to their own text system at paint.
+#[cfg(feature = "desktop")]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Excerpt {
+    pub text: String,
+    pub ranges: Vec<[usize; 2]>,
+}
+
 impl Marked {
     pub(crate) fn width(&self) -> usize {
         self.text.width()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn excerpt(self, shorten: bool) -> Excerpt {
+        let mut start = 0;
+        let mut end = self.text.len();
+        if shorten && let Some(hit) = self.marks.first() {
+            start = self.text[..hit.start]
+                .grapheme_indices(true)
+                .rev()
+                .nth(15)
+                .map_or(0, |(at, _)| at);
+            if let Some((at, _)) = self.text[start..].grapheme_indices(true).nth(120) {
+                end = start + at;
+            }
+        }
+        let mut text = String::new();
+        if start > 0 {
+            text.push('…');
+        }
+        let pad = text.len();
+        text.push_str(&self.text[start..end]);
+        if end < self.text.len() {
+            text.push('…');
+        }
+        let mut ranges: Vec<[usize; 2]> = Vec::new();
+        for hit in self.marks {
+            let a = hit.start.max(start);
+            let b = hit.end.min(end);
+            if b <= a {
+                continue;
+            }
+            let range = [a - start + pad, b - start + pad];
+            if let Some(last) = ranges.last_mut()
+                && last[1] >= range[0]
+            {
+                last[1] = last[1].max(range[1]);
+            } else {
+                ranges.push(range);
+            }
+        }
+        Excerpt { text, ranges }
     }
 
     /// Adds words that aren't part of the search.

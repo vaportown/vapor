@@ -4,7 +4,10 @@
 //! Minimum exposure for a new or moved target, measured from its actual presentation.
 
 #[cfg(feature = "blood")]
-pub use crate::blood::{Availability, Control, Paragraph, Reader, replace, style};
+pub use crate::blood::{
+    Availability, Control, Navigation, Paragraph, Reader, correspond, navigation, read_to, replace,
+    style,
+};
 
 pub const HOLD_MS: u64 = 400;
 

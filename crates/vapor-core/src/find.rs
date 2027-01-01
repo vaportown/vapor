@@ -4,7 +4,9 @@
 //! Finds sessions by the words in their titles and chapters.
 //!
 //! The screen searches the open sessions after every key, and the daemon searches the closed
-//! ones, both by this rule. A search allocates nothing for a session.
+//! ones, both by this rule. Blood builds reuse one scratch buffer across pages.
+#[cfg(feature = "blood")]
+mod batch;
 
 use std::iter::once;
 use std::ops::Range;
@@ -18,7 +20,7 @@ const LETTERS: usize = 64;
 
 /// What the person typed. A session has to hold every word, in any order and place.
 #[derive(Debug, Clone, Default)]
-pub struct Query(Vec<Word>);
+pub struct Query(Vec<Word>, #[cfg(feature = "blood")] batch::Prepared);
 
 /// Where and how a session matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +88,13 @@ impl Query {
                 text.split_whitespace().take(WORDS).collect();
             query.extend(words.filter(|word| seen.insert(*word)).map(Word::new));
         }
-        Self(query)
+        #[cfg(feature = "blood")]
+        let compiled = batch::Prepared::new(&query);
+        Self(
+            query,
+            #[cfg(feature = "blood")]
+            compiled,
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -96,6 +104,60 @@ impl Query {
     /// Where a session matches, or nothing when it lacks a word. `chapters` gives their
     /// titles and summaries, the current one first. `summary` says what the session did last.
     pub fn find<'a>(
+        &self,
+        title: &str,
+        chapters: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+        summary: &str,
+    ) -> Option<Found> {
+        #[cfg(feature = "blood")]
+        if let Some(found) = self.1.search(once((title, chapters.clone(), summary))) {
+            return found[0];
+        }
+        self.reference(title, chapters, summary)
+    }
+
+    /// One result per input session. Consume the entire page or use the source
+    /// implementation if the foreign call refused any part of the input.
+    pub fn find_many<'a, C>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, C, &'a str)> + Clone,
+    ) -> Vec<Option<Found>>
+    where
+        C: Iterator<Item = (&'a str, &'a str)> + Clone,
+    {
+        if self.is_empty() {
+            return rows
+                .map(|_| {
+                    Some(Found {
+                        at: At::Title,
+                        how: How::Start,
+                    })
+                })
+                .collect();
+        }
+        #[cfg(feature = "blood")]
+        {
+            // If every word is together in a current field, no older chapter
+            // can improve that result. Avoid copying the archive for short queries.
+            let current = rows
+                .clone()
+                .map(|(t, chapters, s)| (t, chapters.take(1), s));
+            if let Some(hits) = self.1.search(current)
+                && hits
+                    .iter()
+                    .all(|hit| hit.is_some_and(|h| h.how != How::Apart))
+            {
+                return hits;
+            }
+            if let Some(found) = self.1.search(rows.clone()) {
+                return found;
+            }
+        }
+        rows.map(|(title, chapters, summary)| self.reference(title, chapters, summary))
+            .collect()
+    }
+
+    fn reference<'a>(
         &self,
         title: &str,
         chapters: impl Iterator<Item = (&'a str, &'a str)> + Clone,
@@ -119,6 +181,14 @@ impl Query {
     /// The bytes of a text to highlight, from left to right. Letters that stand apart are
     /// left out, unless the session matched that way.
     pub fn marks(&self, text: &str, kind: Text, how: How) -> Vec<Range<usize>> {
+        #[cfg(feature = "blood")]
+        if let Some(marks) = self.1.marks(text, kind, how) {
+            return marks;
+        }
+        self.reference_marks(text, kind, how)
+    }
+
+    fn reference_marks(&self, text: &str, kind: Text, how: How) -> Vec<Range<usize>> {
         let mut marks: Vec<_> = self
             .0
             .iter()

@@ -1751,6 +1751,76 @@ impl Queue {
 }
 
 impl Part for Queue {
+    #[cfg(feature = "desktop")]
+    fn desktop_question<'a>(&self, home: &'a Home, cx: &Cx) -> Option<&'a Need> {
+        if self.writing || self.open || self.page.is_some() || self.asks() {
+            return None;
+        }
+        let items = self.items(home, cx);
+        let need = *items.get(self.current(&items))?;
+        let Reply::One { answers } = &need.reply else {
+            return None;
+        };
+        // An approval, an opening action, an incomplete form, and any request
+        // requiring the full reader always stay in the terminal.
+        if need.kind != NeedKind::Question
+            || need.held.is_some()
+            || need.care
+            || need.unchecked
+            || need.failed
+            || need.seen.is_empty()
+            || need.text.is_empty()
+            || self.sent.iter().any(|s| is(need, &s.version))
+            || self.written.contains_key(&version(need))
+            || need.until.is_some_and(|until| until <= cx.now)
+            || !(1..=6).contains(&answers.len())
+            || answers.iter().any(|a| {
+                a.label.is_empty()
+                    || a.id.is_empty()
+                    || a.covers.is_some()
+                    || a.opens
+                    || a.id == OTHER
+                    || a.label.chars().any(char::is_control)
+                    || answers
+                        .iter()
+                        .filter(|b| b.label == a.label || b.id == a.id)
+                        .count()
+                        != 1
+            })
+        {
+            return None;
+        }
+        // Home does not lay out terminal rows behind the window. In
+        // particular cx.rows may be zero. The native review receives all
+        // lines and choices, then must report complete, unclipped exposure.
+        let detail = need.detail.as_deref().unwrap_or_default();
+        let options = choices(need, None, home, cx);
+        if need.text.lines().count() + detail.lines().count() > SHORT
+            || need.text.len() + detail.len() > 1024
+            || !(0..answers.len()).all(|i| options.contains(&Choice::Answer(i)))
+        {
+            return None;
+        }
+        Some(need)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_answer(
+        &mut self,
+        home: &Home,
+        cx: &Cx,
+        expected: &Need,
+        index: usize,
+    ) -> Option<Did> {
+        let need = self.desktop_question(home, cx)?;
+        if need != expected {
+            return None;
+        }
+        let answer = answers(need).get(index)?.id.clone();
+        let shown = self.shown(need, home, cx);
+        Some(self.send(&shown, Given::One(answer), home, cx))
+    }
+
     fn set_spare_rows(&mut self, rows: usize) {
         self.spare = rows;
     }
