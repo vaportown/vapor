@@ -38,7 +38,13 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             shelf.calls.message(id.unwrap_or_default());
         }
         // A request or an interruption. What is typed while a call runs has another type.
-        Some("user") if !blocks().any(is_result) => shelf.calls.stop(),
+        Some("user") if !blocks().any(is_result) => {
+            shelf.answered = false;
+            shelf.calls.stop();
+        }
+        Some("attachment") if row["attachment"]["type"] == "queued_command" => {
+            shelf.answered = false;
+        }
         _ => {}
     }
     for block in blocks() {

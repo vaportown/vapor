@@ -1259,6 +1259,28 @@ fn a_half_written_line_waits_for_its_end() {
     assert!(!bench.record.read(true).unwrap());
 }
 
+// [sessions.live]
+#[test]
+fn unreadable_requests_retire_the_previous_answer() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let answer = lines(&[says(json!({"type":"text","text":"Ready."}))]);
+    bench.add(&answer);
+    bench.read();
+    assert_eq!(bench.record.last_reply().unwrap().text, "Ready.");
+    bench.add(b"{");
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+    bench.add(b"bad}\n");
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+    bench.add(&answer);
+    bench.read();
+    assert!(bench.record.last_reply().is_some());
+    bench.add(&lines(&[asks(&"x".repeat(5 << 20))]));
+    bench.read();
+    assert!(bench.record.last_reply().is_none());
+}
+
 #[test]
 fn broken_and_huge_lines_are_passed_over() {
     let mut bench = Bench::new(ProviderKind::Claude);

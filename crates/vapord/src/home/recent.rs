@@ -478,9 +478,27 @@ impl Eyes {
 pub(super) struct PaneAnswer(Option<(Place, Record)>);
 
 impl PaneAnswer {
-    /// [sessions.live] Only the current conversation's last public reply can
-    /// stand in for a missing summary. Never search past an unanswered request.
-    pub(super) fn read(&mut self, state: &DaemonState, id: &str, expanded: bool) -> Option<Moment> {
+    /// [sessions.live] The last generated summary can belong to an earlier
+    /// turn. Keep the words and the label together in this pane's copy.
+    pub(super) fn summarize(
+        &mut self,
+        state: &DaemonState,
+        session: &mut Session,
+        expanded: bool,
+    ) -> bool {
+        let Some(last) = self.read(state, &session.id, expanded) else {
+            return false;
+        };
+        session.summary = if expanded {
+            last.text
+        } else {
+            vapor_core::activity::shorten_message(&last.text)
+        };
+        last.kind == vapor_proto::home::MomentKind::Said
+    }
+
+    /// Never search past an unanswered request.
+    fn read(&mut self, state: &DaemonState, id: &str, expanded: bool) -> Option<Moment> {
         use vapor_proto::home::MomentKind;
         if self
             .0
@@ -518,12 +536,8 @@ impl PaneAnswer {
         if record.doing().is_some_and(|run| run.ended.is_none()) || record.beside() > 0 {
             return None;
         }
-        let last = record.moments().pop()?;
-        (last.kind == MomentKind::Said
-            && !last.open
-            && !last.text.trim().is_empty()
-            && place.current(state, id))
-        .then_some(last)
+        let last = record.last_reply()?;
+        place.current(state, id).then_some(last)
     }
 }
 

@@ -256,6 +256,24 @@ async fn a_pane_uses_only_the_current_answer_for_its_summary() {
     };
     say();
     assert_eq!(read().as_deref(), Some("Checked the release."));
+    let mut session = Screen::open(&bed, None)
+        .await
+        .home
+        .session("a")
+        .unwrap()
+        .clone();
+    session.summary = "The release still needs a check.".into();
+    let saved = tokio::task::block_in_place(|| {
+        PaneAnswer::default().summarize(&bed.state, &mut session, false)
+    });
+    assert!(saved);
+    assert_eq!(session.summary, "Checked the release.");
+    // The transcript hides machine prompts. Their replies still belong
+    // to a new turn, even when it stops before saying anything.
+    bed.asks(TALK, "Vapor: Session messages are waiting.");
+    assert_eq!(read(), None);
+    say();
+    assert_eq!(read().as_deref(), Some("Checked the release."));
     bed.asks(TALK, "What about the next build?");
     assert_eq!(read(), None);
     say();
@@ -285,6 +303,26 @@ async fn a_pane_uses_only_the_current_answer_for_its_summary() {
         );
         assert_eq!(read().as_deref(), expected);
     }
+    let path = format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+    let append = |item| {
+        bed.append(
+            &path,
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        )
+    };
+    append(json!({"type":"UserMessage","content":[{"type":"image"}]}));
+    assert_eq!(read(), None);
+    append(json!({"type":"Plan","text":"Proposed steps"}));
+    assert_eq!(read(), None);
+    append(
+        json!({"type":"AgentMessage","phase":"final_answer","content":[{"type":"text","text":"Ready."}]}),
+    );
+    assert_eq!(read().as_deref(), Some("Ready."));
+    append(
+        json!({"type":"AgentMessage","phase":"final_answer","status":"failed",
+        "content":[{"type":"text","text":"Incomplete answer."}]}),
+    );
+    assert_eq!(read(), None);
     bed.asks_codex(OTHER, "What happens next?");
     assert_eq!(read(), None);
 }

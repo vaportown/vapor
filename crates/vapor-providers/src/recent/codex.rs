@@ -99,6 +99,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
                 &extract_text_content(content, true).unwrap_or_default(),
             );
         }
+        "UserMessage" => shelf.answered = false,
         "AgentMessage" => {
             let kind = if text("phase") == "commentary" {
                 MomentKind::Update
@@ -111,6 +112,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
                 recent_answer(content)
             };
             shelf.words(kind, &words.unwrap_or_default());
+            shelf.answered &= available(item);
         }
         "Reasoning" => {
             // Only the public summary on a completed item. The provider may
@@ -147,7 +149,10 @@ fn item(shelf: &mut Shelf, item: &Value) {
                 shelf.agent(id, name, open);
             }
         }
-        "Plan" => shelf.words(MomentKind::Said, text("text")),
+        "Plan" => {
+            shelf.words(MomentKind::Said, text("text"));
+            shelf.answered = false;
+        }
         "CommandExecution" => command(shelf, item),
         "FileChange" => files(shelf, item),
         "ImageView" => {

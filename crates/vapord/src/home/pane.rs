@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep_until};
 use vapor_proto::{
     TaskState,
     below::{Details, HOLD_SECS, Limit, Member, Pane, PaneRead},
-    home::{Home, Live, MomentKind, Role, SessionState, WorkStatus},
+    home::{Home, Live, Role, SessionState, WorkStatus},
     settings::Setting,
     work::Subject,
 };
@@ -82,20 +82,8 @@ pub(crate) async fn read(
                             .live
                             .iter()
                             .any(|item| matches!(item, Live::Changing(_)))
-                        && let Some(last) = activity.answer.read(&source, &row.id, expanded)
                     {
-                        data.answered = last.kind == MomentKind::Said;
-                        let summary = row.summary.trim();
-                        if summary.is_empty()
-                            || summary == row.title.trim()
-                            || Some(summary) == row.branch.as_deref()
-                        {
-                            row.summary = if expanded {
-                                last.text
-                            } else {
-                                vapor_core::activity::shorten_message(&last.text)
-                            };
-                        }
+                        data.answered = activity.answer.summarize(&source, row, expanded);
                     }
                     current(&source, &session, pid, &data).then_some(data)
                 });

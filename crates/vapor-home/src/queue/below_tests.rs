@@ -365,6 +365,56 @@ fn an_answered_turn_does_not_override_a_watch_or_a_question() {
     assert!(pane.text().contains("Needs you") && !pane.text().contains("Turn done"));
 }
 
+// [sessions.live] [screen.widths] A long title must not make a saved
+// reply and an unused prompt look alike.
+#[test]
+fn an_answered_turn_keeps_its_label_when_the_title_runs_long() {
+    use vapor_proto::home::{Place, SessionState};
+    for cols in [40, 60, 80, 160] {
+        let mut pane = Pane::new(cols, 24, vec![]);
+        let mut data = details();
+        data.session.place = Place::Elsewhere;
+        data.session.client = Client::Codex;
+        data.session.state = SessionState::Done;
+        data.session.turn_end = None;
+        data.session.title = "Check the nightly build ".repeat(10);
+        data.session.repository = Some("sample".into());
+        data.answered = true;
+        pane.below.details(Some(data), pane.ms);
+        let text = pane.text();
+        for words in [
+            "Turn done",
+            "Check",
+            "sample",
+            "Cdx",
+            "F6",
+            "Prepared the checklist",
+        ] {
+            assert!(text.contains(words), "{cols} {words} {text}");
+        }
+    }
+}
+
+// [sessions.live] A mission title can come from the whole first line of
+// its brief. Keep the name of the action visible above a working chat.
+#[test]
+fn a_long_mission_title_leaves_room_for_the_details_key() {
+    use vapor_proto::home::{Role, SessionState};
+    let mut pane = Pane::new(99, 60, vec![]);
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.title = "Measure startup and record the cold run. ".repeat(7);
+    data.session.repository = Some("work".into());
+    data.session.role = Some(Role::Chat);
+    data.session.state = SessionState::Working;
+    data.mission = Some(mission);
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    for word in ["Mission chat", "F6 Details", "Measure startup", "work"] {
+        assert!(text.contains(word), "{word} missing from {text}");
+    }
+}
+
 // [sessions.live] [screen.widths] An image belongs to the heading alone.
 #[test]
 fn only_the_summary_has_a_kitty_mark_and_an_indexed_terminal_keeps_its_letters() {

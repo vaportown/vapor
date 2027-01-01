@@ -27,6 +27,7 @@ const UP: &str = "details.up";
 const DOWN: &str = "details.down";
 const OLDER: &str = "details.older";
 const NEWER: &str = "details.newer";
+const TURN_DONE: &str = "Turn done";
 
 /// Even a short terminal needs a heading and somewhere to read under it.
 pub(super) const fn fits(cols: u16, rows: u16) -> bool {
@@ -377,7 +378,7 @@ fn status(data: &Details) -> &'static str {
             return end.label();
         }
         if data.answered {
-            return "Turn done";
+            return TURN_DONE;
         }
     }
     state(session.state).1
@@ -432,12 +433,25 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
     // work there, with the full title one click away.
     let compact = words.filter(|_| rows < 14).map(markdown::plain);
     let name = compact.as_deref().unwrap_or(title);
-    // Preserve more of the title as soon as the project, client and F6
-    // can stay beside it. Age and the long form of F6 give way first.
-    let minimum = usize::from(cx.width.saturating_sub(30)).max(10);
+    // A finished turn and an unused prompt have the same open circle.
+    // Give its label room ahead of a long title, even in a short split.
+    let answered = label == TURN_DONE;
+    let room = usize::from(Head::room(cx.width));
+    let minimum = if answered || data.mission.is_some() || name.width() > room.saturating_sub(25) {
+        // A title that needs shortening can also make space for the
+        // full F6 hint. A short title should stay whole.
+        room.saturating_sub(42).max(if answered { 7 } else { 10 })
+    } else {
+        name.width()
+    };
+    let gap = if answered && cx.width < 48 {
+        " "
+    } else {
+        " · "
+    };
     let left = vec![
-        Token::new(tone, label).or(4, ""),
-        Token::title(Tone::Text, name, name.width().min(minimum)),
+        Token::new(tone, label).or(if answered { 7 } else { 4 }, ""),
+        Token::title(Tone::Text, name, name.width().min(minimum)).gap(gap),
     ];
     let mut right = Vec::new();
     if let Some(project) = s.project().or_else(|| s.folder_name()) {
@@ -449,7 +463,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         let (tone, age) = tiles::updated(s, &data.live, cx);
         right.push(Token::new(tone, age).gap(" ").or(1, ""));
     }
-    right.push(Token::new(Tone::Text, "F6 Details").or(2, "F6"));
+    right.push(Token::new(Tone::Text, "F6 Details").gap(gap).or(2, "F6"));
     let mut lines = Head::about(sign, left)
         .right(right)
         .tap(OPEN)

@@ -66,6 +66,11 @@ impl Tail {
         !self.steps.as_slice().is_empty()
     }
 
+    /// A partially written line can be the next request.
+    pub(super) fn complete(&self) -> bool {
+        !self.inside && self.seen.is_some_and(|(_, len, _)| self.at == len)
+    }
+
     /// Reads the lines that came since the last time, or goes further back in a `deep` look. The
     /// first look takes one step back, and a file that isn't the same any more starts over.
     pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take, deep: bool) -> io::Result<()> {
@@ -88,6 +93,7 @@ impl Tail {
             // The screen has to hear of a look that finds nothing older, too.
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
+            shelf.answered = false;
             shelf.calls = Calls::default();
             shelf.output.clear();
             (shelf.list, shelf.tasks) = Default::default();
@@ -150,8 +156,9 @@ impl Tail {
                 return Ok(());
             }
             self.at += read;
-            if whole && !self.inside {
-                each(&line);
+            if whole {
+                // A line too long to parse could still start a new turn.
+                each(if self.inside { &[] } else { &line });
             }
             self.inside = !whole;
         }
@@ -192,6 +199,7 @@ fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
         return;
     }
     let Ok(row) = serde_json::from_slice::<Value>(line) else {
+        shelf.answered = false;
         return;
     };
     let time = row["timestamp"].as_str().or(row["created_at"].as_str());

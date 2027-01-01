@@ -263,6 +263,23 @@ impl Record {
         self.tail.more()
     }
 
+    /// [sessions.live] A filtered request still starts a turn. The last
+    /// visible words alone cannot tell a pane whether it has an answer.
+    pub fn last_reply(&self) -> Option<Moment> {
+        if !self.shelf.answered || !self.tail.complete() {
+            return None;
+        }
+        let entry = self.shelf.entries.back()?;
+        if entry.moment.kind != MomentKind::Said || entry.moment.open {
+            return None;
+        }
+        let mut reply = entry.moment.clone();
+        if !entry.public {
+            hide_secrets(&mut reply);
+        }
+        (!reply.text.trim().is_empty()).then_some(reply)
+    }
+
     /// The newest moments, oldest first. Anybody can look over the person's shoulder, so their
     /// passwords and keys are replaced, once in each text.
     pub fn moments(&mut self) -> Vec<Moment> {
@@ -303,6 +320,9 @@ struct Shelf {
     /// The last answers by ID, time, and output. Keep no words for metering.
     output: VecDeque<(u64, Secs, u64)>,
     entries: VecDeque<Entry>,
+    /// Whether the newest turn has an answer, including turns whose
+    /// opening words stay out of the list.
+    answered: bool,
     calls: Calls,
     told: Told,
     /// The agent's own list of steps, and the commands that it left in the background.
@@ -431,6 +451,7 @@ impl Shelf {
 
     /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
     fn words(&mut self, kind: MomentKind, text: &str) {
+        self.answered = kind == MomentKind::Said && !text.trim().is_empty();
         let text = if kind == MomentKind::Asked {
             self.output.clear();
             if is_vapor_automated_prompt(text) || is_question_reply(text) {
