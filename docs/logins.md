@@ -48,6 +48,10 @@ Choose **Grok 5 Beta** in Home or run `vapor grok --effort high`. You can use `l
 
 To use a second subscription, run `vapor harness login grok` again. Each login has its own `GROK_HOME`. Vapor turns off API-key sign-in for the Grok processes it starts. Reopen a saved conversation with the original login in its project folder. At a limit, a different login starts a new conversation with a handoff.
 
+If you set a Grok sandbox, limit the tools, or supply custom rules, a switch can use another Grok login. Vapor keeps those settings and leaves other clients out of the switch. If you reopen the session from Home without those settings, Grok starts in plan mode with automatic actions off. To keep the same restrictions, pass them again when you resume from the terminal.
+
+After you run `/new` or `/clear`, send a request in the new tab. Vapor waits for Grok to save it before offering that conversation for recovery.
+
 **Ask your agent** “Check whether Vapor can see Grok Build and whether my Grok login has room. Leave sign-in to me and keep my sessions open.”
 
 ## Keep two Antigravity logins ready

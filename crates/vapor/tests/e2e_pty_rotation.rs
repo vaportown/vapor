@@ -738,9 +738,97 @@ esac
         assert_eq!(outcome.exit_code, 0);
     }
 
+    // [sessions.open] [limit.safe] Both tabs belong to this same process.
+    // A reset retires the old id before another request can authorize a move.
+    fn real_pty_grok_follows_a_new_tab_after_clear() {
+        use vapor_test_support::grok;
+        const NEXT: &str = "28199460-a07e-4ff5-997a-4af3472d8897";
+        let (dir, store, mut config) = grok_workspace();
+        config.extra_args = vec!["--session-id".into(), GROK_SESSION.into()];
+        let profile = dir.join("a");
+        grok::snapshot(&profile, &dir, NEXT, 1, &[grok::request("Next task")]);
+        let folder = dir.canonicalize().unwrap();
+        let history = profile
+            .join("sessions")
+            .join(folder.to_str().unwrap().replace('/', "%2F"));
+        fs::create_dir_all(&history).unwrap();
+        fs::create_dir_all(profile.join("agent-host/session-leases")).unwrap();
+        let client = grok_client(
+            &dir,
+            "a",
+            &format!(
+                r#"
+{WATCHDOG}
+exec 8<>"$GROK_HOME/agent-host/session-leases/{GROK_SESSION}.lock"
+stty -echo icanon icrnl
+echo ORIGINAL
+IFS= read -r line && test "$line" = /clear || exit 2
+exec 9<>"$GROK_HOME/agent-host/session-leases/{NEXT}.lock"
+echo ANOTHER
+IFS= read -r line && test "$line" = 'Next task' || exit 3
+printf '{{"session_id":"{NEXT}","timestamp":"%s","is_bash":false}}\n' "$({STAMP})" > '{}/prompt_history.jsonl'
+cat '{}'
+IFS= read -r ack < new-tab.fifo || exit 4
+"#,
+                history.display(),
+                frame_file(&dir, "idle", samples::GROK_IDLE)
+            ),
+        );
+        let (tx, rx) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: SharedBuf::default(),
+            cues: [
+                ("ORIGINAL", b"/clear\r".as_slice()),
+                ("ANOTHER", b"Next task\r".as_slice()),
+            ]
+            .into(),
+            tx,
+            signal: None,
+        };
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&saved);
+        let ack = signal_fifo(&dir.join("new-tab.fifo"));
+        let outcome = PtySessionRunner::new(config, store)
+            .with_active_spawn_callback(move |_, _, _, _, id| {
+                observed.lock().unwrap().push(id.map(str::to_owned));
+                if id == Some(NEXT) {
+                    writeln!(&ack, "recorded").unwrap();
+                }
+            })
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.clone();
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        let mut saved = saved.lock().unwrap();
+        saved.dedup();
+        assert_eq!(*saved, [Some(GROK_SESSION.into()), None, Some(NEXT.into())]);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(outcome.handoff_receipts.is_empty());
+    }
+
     // [limit.safe] [sessions.open]
     fn real_pty_grok_moves_a_failed_request_without_copying_the_database() {
+        grok_switch(false);
+    }
+
+    // [limit.safe] A receipt can change while the replacement is starting,
+    // without an edit to meta.json or a redraw of the original terminal.
+    fn real_pty_grok_stays_on_the_original_when_the_meter_retracts_a_failure() {
+        grok_switch(true);
+    }
+
+    fn grok_switch(retract: bool) {
         let (dir, store, mut config) = grok_workspace();
+        let signal = retract.then(|| signal_fifo(&dir.join("withdraw.fifo")));
+        let update = if retract {
+            format!(
+                r#"perl -pi -e 's/failed:/cancel:/' "a/agent-host/sessions/{GROK_SESSION}/usage.json" || exit 4"#
+            )
+        } else {
+            String::new()
+        };
         config.extra_args = vec![
             "--session-id".into(),
             GROK_SESSION.into(),
@@ -778,12 +866,17 @@ esac
 stty raw -echo
 case "$*" in *'--session-id {GROK_SESSION}'*'Check the guide'*) ;; *) exit 2;; esac
 saved="$GROK_HOME/agent-host/sessions/{GROK_SESSION}"
+mkdir -p "$GROK_HOME/agent-host/session-leases"
+exec 9<>"$GROK_HOME/agent-host/session-leases/{GROK_SESSION}.lock"
 perl -MTime::HiRes=time -MPOSIX=strftime -pi -e '
   BEGIN {{ $now = time; $stamp = strftime("%Y-%m-%dT%H:%M:%S", gmtime($now)) . sprintf(".%03dZ", int(1000*$now)%1000); }}
   s/("updatedAtMs":)0/$1.int(1000*$now)/e;
   s/2027-01-01T00:00:00Z/$stamp/;
 ' "$saved/meta.json" "$saved/usage.json"
 cat '{}'
+if [ -p withdraw.fifo ]; then
+    IFS= read -r ack < withdraw.fifo && exit 0
+fi
 read -r key
 exit 3
 "#,
@@ -797,6 +890,7 @@ exit 3
                 r#"
 {WATCHDOG}
 case "$*" in *'--resume'*|*'{GROK_SESSION}'*|*'Check the guide'*) exit 2;; *'--effort high'*'--session-id '*) ;; *) exit 3;; esac
+{update}
 stty raw -echo min 0 time 40
 perl -0777 -e '
     use strict;
@@ -818,8 +912,23 @@ perl -0777 -e '
         );
         let screen = SharedBuf::default();
         let (events, collect) = event_log();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&saved);
         let outcome = PtySessionRunner::new(config, store)
-            .with_event_callback(collect)
+            .with_event_callback(move |event| {
+                if let Some(mut ack) = signal.as_ref()
+                    && matches!(event, PoolEvent::SwitchMissed(_))
+                {
+                    writeln!(ack, "withdrawn").unwrap();
+                }
+                collect(event);
+            })
+            .with_active_spawn_callback(move |_, _, login, _, id| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((login.0.clone(), id.map(str::to_owned)));
+            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "grok:a" {
                     original.clone()
@@ -831,6 +940,23 @@ perl -0777 -e '
             .run_with_writer(screen.clone(), None)
             .unwrap();
         let captured = screen.as_string();
+        if retract {
+            assert_eq!(outcome.active_account_id.0, "grok:a", "{captured}");
+            assert_eq!(outcome.exit_code, 0, "{captured}");
+            assert!(outcome.handoff_receipts.is_empty());
+            assert_eq!(
+                missed(&events.lock().unwrap()),
+                [("grok:a", SwitchMissedWhy::Record)]
+            );
+            assert!(
+                saved
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(login, _)| login == "grok:a")
+            );
+            return;
+        }
         assert_eq!(
             outcome.active_account_id.0,
             "grok:b",
@@ -840,6 +966,14 @@ perl -0777 -e '
         assert_eq!(outcome.exit_code, 0, "{captured}");
         assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
         assert!(!dir.join("b/agent-host").exists());
+        let saved = saved.lock().unwrap();
+        assert!(saved.iter().any(|(login, _)| login == "grok:b"));
+        assert!(
+            saved
+                .iter()
+                .all(|(login, id)| login != "grok:b" || id.is_none()),
+            "an unsaved conversation displaced the recovery record: {saved:?}"
+        );
         let handoff = fs::read_dir(dir.join("handoffs"))
             .unwrap()
             .next()
@@ -20245,7 +20379,9 @@ exec perl -e '
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_grok_delivers_a_message_only_after_the_editor_echo,
         real_pty_grok_resumes_on_the_login_with_the_named_workspace,
+        real_pty_grok_follows_a_new_tab_after_clear,
         real_pty_grok_moves_a_failed_request_without_copying_the_database,
+        real_pty_grok_stays_on_the_original_when_the_meter_retracts_a_failure,
         real_pty_recovers_a_codex_network_wait_once,
         real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
         real_pty_new_codex_request_after_reconnect_cancels_enter,

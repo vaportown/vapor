@@ -617,6 +617,34 @@ mod tests {
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
     }
 
+    // [limit.other-client] The paid route and the subscription pool obey
+    // the same restriction while a session is running.
+    #[test]
+    fn grok_restrictions_cannot_fall_off_on_a_switch() {
+        let pool = Snapshot::default();
+        let with = |args: &[&str]| {
+            let mut config = RunnerConfig::new(ProviderKind::Grok, "/work");
+            config.extra_args = args.iter().map(|s| s.to_string()).collect();
+            PtySessionRunner::new(config, LocalPoolStore::in_memory())
+        };
+        for args in [
+            &["--sandbox", "read-only"][..],
+            &["--sandbox=workspace"],
+            &["--deny", "Shell"],
+            &["--tools", "Read"],
+            &["--disallowed-tools=Edit"],
+            &["--no-subagents"],
+            &["--no-memory"],
+            &["--disable-web-search"],
+            &["--rules", "Read only"],
+        ] {
+            let runner = with(args);
+            assert!(!pool.allows_switch(&runner.config, true), "{args:?}");
+        }
+        let normal = with(&["--effort", "high", "--", "--sandbox"]);
+        assert!(pool.allows_switch(&normal.config, true));
+    }
+
     // [limit.other-client] Read the same files as the selection worker.
     #[test]
     fn paid_fallback_follows_the_saved_order_and_respects_a_separate_login() {

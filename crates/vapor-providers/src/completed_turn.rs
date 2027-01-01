@@ -527,12 +527,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     use crate::interrupted::read_tail_window;
     if provider != ProviderKind::Codex {
         let (records, revision) = if provider == ProviderKind::Grok {
-            let before = crate::stage::TranscriptRevision::read(path)?;
-            let records = crate::grok::records(path)?;
-            if before != crate::stage::TranscriptRevision::read(path)? {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
-            (records, before)
+            crate::grok::read_at(path, at_limit)?
         } else {
             follow::read_at(provider, path, false)?
         };

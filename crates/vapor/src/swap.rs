@@ -1291,6 +1291,7 @@ impl LivePty {
                         profile: PathBuf::from(profile),
                         cwd: spec.cwd.clone(),
                         explicit_id: native_id.clone(),
+                        request_after_ms: None,
                         pid,
                     })
                 })
@@ -1315,6 +1316,7 @@ impl LivePty {
                         profile,
                         cwd: spec.cwd.clone(),
                         explicit_id: native_id.clone(),
+                        request_after_ms: None,
                         pid,
                     })
             })
@@ -3562,7 +3564,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// For a pool that others change too.
-    pub fn from_shared(config: RunnerConfig, transport: Arc<T>) -> Self {
+    pub fn from_shared(mut config: RunnerConfig, transport: Arc<T>) -> Self {
+        if config.provider == ProviderKind::Grok
+            && !vapor_providers::grok::can_switch_clients(&config.extra_args)
+        {
+            config.allow_cross_provider = false;
+        }
         let size = TermSize {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
@@ -5580,12 +5587,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // Grok reports the reason on the screen and the failed request id
                 // in usage.json. Neither is sufficient by itself. [sessions.open]
                 if active.provider == ProviderKind::Grok
-                    && !window.as_ref().is_some_and(|tail| {
-                        vapor_providers::grok::failed_since(
-                            tail.records(),
-                            unix_ms(active.started_at),
-                        )
-                    })
+                    && (router.conversation_resets(active.provider) != seen_conversation_resets
+                        || failures.grok_writer().as_deref() != active_conversation.as_deref()
+                        || !window.as_ref().is_some_and(|tail| {
+                            vapor_providers::grok::failed_since(
+                                tail.records(),
+                                unix_ms(failures.opened_at.unwrap_or(active.started_at)),
+                            )
+                        }))
                 {
                     waits_for("failed turn", &mut tracker)?;
                     writer_recheck = look_again();
@@ -6690,6 +6699,37 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;
+                if active.provider == ProviderKind::Grok {
+                    // /clear and /new leave the old database open. Cancel its
+                    // observation and wait for a request on this child's tab.
+                    let after = router.grok_reset_ms();
+                    active.native_id = None;
+                    active.waiting_for_record = true;
+                    failures.set_native_id(None);
+                    failures.opened_at = Some(UNIX_EPOCH + Duration::from_millis(after));
+                    if let Some(source) = &mut active.conversation_source {
+                        source.request_after_ms = Some(after);
+                        source.explicit_id = None;
+                    }
+                    heartbeat.follow(
+                        rotation.active_lease(),
+                        &active.account,
+                        active.trail_source.clone(),
+                        active.conversation_source.clone(),
+                    );
+                    if let Some(recorder) = &mut recovery {
+                        recorder.follow(
+                            &self.config,
+                            &active.account,
+                            Some(&self.used(active.provider)),
+                            active.child.process_id(),
+                            None,
+                            &mut host_out,
+                        );
+                    }
+                    self.registers(&active.account, None);
+                    network = network::Recovery::default();
+                }
                 reset_from_native_id = matches!(
                     active.provider,
                     ProviderKind::Codex | ProviderKind::Antigravity
@@ -6703,7 +6743,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut followup,
                     &mut pending_handoff,
                 );
-                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
+                if matches!(active.provider, ProviderKind::Codex | ProviderKind::Grok)
+                    && active.conversation_source.is_some()
+                {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -6711,7 +6753,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let current_conv_enters = router.enters();
             if current_conv_enters != seen_conversation_enters {
                 seen_conversation_enters = current_conv_enters;
-                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
+                if matches!(active.provider, ProviderKind::Codex | ProviderKind::Grok)
+                    && active.conversation_source.is_some()
+                {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -6774,10 +6818,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.native_id.as_deref() != Some(id.as_str())
             {
                 let prior = active.native_id.replace(id);
+                if active.provider == ProviderKind::Grok {
+                    active.waiting_for_record = true;
+                }
                 if let Some(old) = prior
                     && matches!(
                         active.provider,
-                        ProviderKind::Codex | ProviderKind::Antigravity
+                        ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok
                     )
                 {
                     check_conversation_at = None;
@@ -6797,7 +6844,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 false
             };
             if copied || discovered {
-                if copied && let Some(recorder) = &mut recovery {
+                if (copied || active.provider == ProviderKind::Grok)
+                    && let Some(recorder) = &mut recovery
+                {
                     recorder.follow(
                         &self.config,
                         &active.account,
@@ -8006,6 +8055,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Register it before SessionEnded, never from the newest file in a folder.
         if active.waiting_for_record && active.native_id.is_none() {
             active.native_id = heartbeat.observed_id(rotation.active_lease(), &active);
+            failures.set_native_id(active.native_id.as_deref());
         }
         self.register_saved_turn(&mut active, &failures);
         active.look_over(&mut host_out);
@@ -9607,7 +9657,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // replacement saved a turn. Keep the old recovery record.
                             active.waiting_for_record = !goes_on
                                 && (active.native_id.is_none()
-                                    || active.launch.explicit_id == active.native_id);
+                                    || active.launch.explicit_id == active.native_id
+                                    || active.provider == ProviderKind::Grok);
                             // Starting over on the same login needs no new
                             // registration yet. None there means a deliberate clear.
                             if receipt.from_account != receipt.to_account
@@ -11955,7 +12006,7 @@ impl BeforeSwap {
             ProviderKind::Claude => {
                 evidence.reader.named_claude_path().as_deref() != evidence.source.path
             }
-            ProviderKind::Grok => evidence.reader.active_path().as_deref() != evidence.source.path,
+            ProviderKind::Grok => evidence.reader.grok_writer().as_deref() != evidence.source.path,
             ProviderKind::Antigravity => match evidence.reader.antigravity_conversation() {
                 Ok(current) => {
                     agy_writer_appeared = current.is_some() && evidence.source.path.is_none();
@@ -12298,6 +12349,19 @@ impl FailureReader {
             self.last = None;
         }
         self.native_id = native_id.map(str::to_owned);
+    }
+
+    /// Recheck the owner on both sides of a switch. A Grok process can
+    /// have several open tabs in the same workspace. [limit.safe]
+    fn grok_writer(&self) -> Option<PathBuf> {
+        let files = vapor_os::process::writable_files(self.child_pid?)?;
+        let (id, path) = vapor_providers::grok::current(
+            self.config_dir.as_deref()?,
+            &self.cwd,
+            &files,
+            self.opened_at.map(unix_ms),
+        )?;
+        (self.native_id.as_ref() == Some(&id)).then_some(path)
     }
 
     fn active_path(&self) -> Option<PathBuf> {
@@ -13923,9 +13987,11 @@ pub(crate) fn provider_config_dir(
         ProviderKind::Claude => {
             claude::login_folder(account).or_else(|| home.map(|h| h.join(".claude")))
         }
+        // Writer paths on macOS use /private/var even for a profile in /var.
         ProviderKind::Grok => vapor_providers::grok::folder(account)
-            .ok()
-            .map(Path::to_owned),
+            .ok()?
+            .canonicalize()
+            .ok(),
         ProviderKind::Codex => own
             .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .or_else(|| home.map(|h| h.join(".codex"))),
@@ -14613,6 +14679,7 @@ mod tests {
                 profile_key: String::new(),
                 kind: ProviderKind::Claude,
                 explicit_id: Some("first".into()),
+                request_after_ms: None,
             })
         };
         let mut state = HeartbeatState {

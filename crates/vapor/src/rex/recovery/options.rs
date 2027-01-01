@@ -55,6 +55,21 @@ pub(super) fn known(
     }
     note(&mut opts, used);
     all &= leave_out_unknown(kind, &mut opts).is_empty();
+    if kind == Grok {
+        let args = if config.provider == Grok {
+            config.extra_args.as_slice()
+        } else {
+            &[]
+        };
+        if !vapor_providers::grok::can_switch_clients(args) {
+            // Don't store tool lists, sandbox profiles, or the environment.
+            // Refuse an unattended checkpoint. A person can reopen the
+            // session in plan mode, with automatic actions off. [sessions.open]
+            all = false;
+            only_read(kind, &mut opts);
+            opts.turn_off_approvals();
+        }
+    }
     (opts, all)
 }
 
@@ -269,6 +284,25 @@ mod tests {
             "--resume=last",
         ] {
             assert!(saved(grok, &[wrong]).is_none());
+        }
+    }
+
+    // [sessions.open] Never replay an unsupported Grok restriction as an
+    // unrestricted session, even when the person reopens it from Home.
+    #[test]
+    fn grok_registration_falls_back_to_plan_when_restrictions_cannot_be_saved() {
+        for restriction in ["--deny=Shell", "--sandbox=enabled", "--no-subagents"] {
+            let mut config = RunnerConfig::new(Grok, "/work");
+            config.extra_args = vec!["--effort=high".into(), restriction.into()];
+            config.auto_continue = true;
+            config.auto_followup = true;
+            assert!(saved(Grok, &[restriction]).is_none());
+            let options = super::super::for_registration(&config);
+            assert_eq!(options.mode.as_deref(), Some("plan"), "{restriction}");
+            assert_eq!(options.effort.as_deref(), Some("high"));
+            assert_eq!(options.permissions, "off");
+            assert!(!options.retries && !options.followup && !options.native_review);
+            assert!(!options.launch_questions);
         }
     }
 

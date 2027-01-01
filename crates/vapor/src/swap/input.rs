@@ -299,6 +299,9 @@ pub(super) struct InputRouter {
     new_resets: Arc<AtomicU64>,
     /// Submitted `/clear` slash commands from the person.
     clear_resets: Arc<AtomicU64>,
+    /// Grok has both aliases, a session picker, and keys for new tabs.
+    grok_resets: Arc<AtomicU64>,
+    grok_reset_ms: Arc<AtomicU64>,
     /// What the person's keys have drafted since the last submit.
     pub(super) keys: Arc<Mutex<TurnKeys>>,
     /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
@@ -315,6 +318,7 @@ pub(super) struct TurnKeysRead {
     pub(super) submits: u64,
     new_resets: u64,
     clear_resets: u64,
+    grok_resets: u64,
 }
 
 /// Claude Code's `/btw` panel. It stands in place of the editor and takes single keys, such as
@@ -354,9 +358,10 @@ fn closes_side_question(key: &[u8]) -> bool {
 pub(super) struct TurnKeys {
     pub(super) drafted: bool,
     in_paste: bool,
-    /// Single-line ASCII draft buffer for recognizing `/new` and `/clear` submits.
+    /// Keep the prefix and length of a single-line ASCII draft. A command
+    /// such as /resume can have a UUID longer than the prefix.
     line: [u8; 16],
-    line_len: u8,
+    line_len: usize,
     line_dirty: bool,
     /// A single printable key can answer a menu without Enter. Only a key
     /// read alone at an empty editor can qualify.
@@ -380,20 +385,18 @@ impl TurnKeys {
         if self.line_dirty {
             return;
         }
-        let len = usize::from(self.line_len);
-        if len < self.line.len() {
-            self.line[len] = b;
-            self.line_len += 1;
-        } else {
-            self.line_dirty = true;
+        if let Some(slot) = self.line.get_mut(self.line_len) {
+            *slot = b;
         }
+        self.line_len = self.line_len.saturating_add(1);
     }
 
-    fn classify_reset(&self) -> (u64, u64) {
+    fn classify_reset(&self) -> (u64, u64, u64) {
         if self.line_dirty {
-            return (0, 0);
+            return (0, 0, 0);
         }
-        let raw = &self.line[..usize::from(self.line_len)];
+        let complete = self.line_len <= self.line.len();
+        let raw = &self.line[..self.line_len.min(self.line.len())];
         let trimmed = raw
             .iter()
             .position(|b| !b.is_ascii_whitespace())
@@ -404,9 +407,24 @@ impl TurnKeys {
             })
             .unwrap_or(&[]);
         match trimmed {
-            b"/new" => (1, 0),
-            b"/clear" => (0, 1),
-            _ => (0, 0),
+            b"/new" if complete => (1, 0, 1),
+            b"/clear" if complete => (0, 1, 1),
+            _ if matches!(
+                trimmed.split(u8::is_ascii_whitespace).next(),
+                Some(
+                    b"/resume"
+                        | b"/sessions"
+                        | b"/fork"
+                        | b"/home"
+                        | b"/welcome"
+                        | b"/dashboard"
+                        | b"/delete"
+                )
+            ) =>
+            {
+                (0, 0, 1)
+            }
+            _ => (0, 0, 0),
         }
     }
 
@@ -474,14 +492,23 @@ impl TurnKeys {
             }
             b'\r' | b'\n' => {
                 out.enters += 1;
-                if self.drafted && !at_limit {
-                    out.submits += 1;
-                    let (new_reset, clear_reset) = self.classify_reset();
-                    out.new_resets += new_reset;
-                    out.clear_resets += clear_reset;
+                if self.drafted {
+                    let (new_reset, clear_reset, grok_reset) = self.classify_reset();
+                    out.grok_resets += grok_reset;
+                    if !at_limit {
+                        out.submits += 1;
+                        out.new_resets += new_reset;
+                        out.clear_resets += clear_reset;
+                    }
                 }
                 self.drafted = false;
                 self.clear_line();
+            }
+            // Grok can fork, open a new tab, choose a conversation, or
+            // show the dashboard with Ctrl+F, Ctrl+N, Ctrl+R, or Ctrl+\.
+            0x06 | 0x0e | 0x12 | 0x1c if !self.in_paste => {
+                out.grok_resets += 1;
+                self.line_dirty |= self.line_len > 0;
             }
             0x03 | 0x15 if !self.in_paste => {
                 self.drafted = false;
@@ -553,6 +580,8 @@ impl InputRouter {
             pressed: Arc::default(),
             new_resets: Arc::default(),
             clear_resets: Arc::default(),
+            grok_resets: Arc::default(),
+            grok_reset_ms: Arc::default(),
             keys: Arc::default(),
             at_limit: Arc::default(),
             asks: Arc::default(),
@@ -563,10 +592,15 @@ impl InputRouter {
     pub(super) fn conversation_resets(&self, provider: ProviderKind) -> u64 {
         match provider {
             ProviderKind::Claude => self.clear_resets.load(Ordering::Relaxed),
-            ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok => {
+            ProviderKind::Grok => self.grok_resets.load(Ordering::Acquire),
+            ProviderKind::Codex | ProviderKind::Antigravity => {
                 self.new_resets.load(Ordering::Relaxed)
             }
         }
+    }
+
+    pub(super) fn grok_reset_ms(&self) -> u64 {
+        self.grok_reset_ms.load(Ordering::Relaxed)
     }
 
     /// Records whether the screen just read is a limit screen or a limit picker.
@@ -650,6 +684,11 @@ impl InputRouter {
                 .fetch_add(read.new_resets, Ordering::Relaxed);
             self.clear_resets
                 .fetch_add(read.clear_resets, Ordering::Relaxed);
+            if read.grok_resets != 0 {
+                self.grok_reset_ms.store(wall_ms, Ordering::Relaxed);
+                self.grok_resets
+                    .fetch_add(read.grok_resets, Ordering::Release);
+            }
         }
         let now = self.now_ms().max(1);
         {

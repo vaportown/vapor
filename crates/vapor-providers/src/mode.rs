@@ -215,6 +215,7 @@ pub fn left_open(kind: ProviderKind, args: &[String]) -> bool {
             "--restricted",
         ],
         Codex => &["--profile", "-p"],
+        Grok if !crate::grok::can_switch_clients(args) => return false,
         Antigravity | Grok => &[],
     };
     let mut own = args.iter().take_while(|arg| arg.as_str() != "--");

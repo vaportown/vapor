@@ -29,6 +29,7 @@ pub struct TranscriptRevision {
     pub(crate) path: PathBuf,
     modified: SystemTime,
     changed: Option<(i64, i64)>,
+    grok_limit: Option<Box<[u8; 32]>>,
 }
 
 impl TranscriptRevision {
@@ -39,7 +40,15 @@ impl TranscriptRevision {
             path: path.to_owned(),
             modified: meta.modified()?,
             changed: vapor_os::private_file::file_change_time(&meta),
+            grok_limit: None,
         })
+    }
+
+    /// A Grok refusal is a joint observation of the branch and the meter.
+    /// Take it when reading the turn, before preparing a replacement.
+    pub(crate) fn with_grok_limit(mut self, digest: [u8; 32]) -> Self {
+        self.grok_limit = Some(Box::new(digest));
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -47,7 +56,16 @@ impl TranscriptRevision {
     }
 
     pub fn unchanged(&self) -> bool {
-        Self::read(&self.path).is_ok_and(|current| current == *self)
+        let Ok(mut current) = Self::read(&self.path) else {
+            return false;
+        };
+        if self.grok_limit.is_some() {
+            let Ok(digest) = crate::grok::limit_digest(&self.path) else {
+                return false;
+            };
+            current = current.with_grok_limit(digest);
+        }
+        current == *self
     }
 }
 
@@ -77,8 +95,12 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            end: (self.digest_end(self.watermark.byte_len))
-                .filter(|_| self.only_grew(|| Self::read(&self.path))),
+            end: if self.grok_limit.is_some() {
+                None // Neither file is an append-only log.
+            } else {
+                self.digest_end(self.watermark.byte_len)
+                    .filter(|_| self.only_grew(|| Self::read(&self.path)))
+            },
         }
     }
 
@@ -109,6 +131,13 @@ impl SwitchCheckpoint {
     /// Verify both sides of a possible append. An edit during either read, replacement,
     /// truncation or an unavailable end cannot carry the previous refusal into another walk.
     pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
+        if provider == ProviderKind::Grok {
+            return if self.original.grok_limit.is_some() && self.original.unchanged() {
+                TranscriptChange::Unchanged
+            } else {
+                TranscriptChange::Rewritten
+            };
+        }
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
         };

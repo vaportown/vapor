@@ -7,7 +7,7 @@
 
 use crate::{
     completed_turn::{CompletedTurn, turn_id},
-    stage::HandoffHistory,
+    stage::{HandoffHistory, TranscriptRevision},
     trail,
     used::{self, Answer, Tokens},
 };
@@ -56,7 +56,64 @@ fn read(path: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A new session can exist before its first receipt. Read each file once
+/// so the switch checkpoint covers exactly the bytes given to the parsers.
+struct Snapshot {
+    meta: Vec<u8>,
+    meter: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = read(path, META, 64 << 10)?;
+        let meter = match read(path, "usage.json", LIMIT) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Self { meta, meter })
+    }
+
+    /// Grok can replace the receipt without redrawing or select a
+    /// different branch without writing a receipt. Require both at a limit.
+    fn digest(&self) -> io::Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        for bytes in [
+            &self.meta,
+            self.meter.as_ref().ok_or(io::ErrorKind::NotFound)?,
+        ] {
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        Ok(digest.finalize().into())
+    }
+
+    fn selected(self, path: &Path) -> io::Result<Exchange> {
+        let meta = parse_metadata(path, &self.meta)?;
+        let turns = self
+            .meter
+            .as_deref()
+            .map(|bytes| usage(bytes, &meta.session_id))
+            .transpose()?
+            .unwrap_or_default();
+        drop(self);
+        let rows = messages(path, &meta, false)?;
+        if metadata(path)? != meta {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(selected(meta, rows, turns))
+    }
+}
+
+pub(crate) fn limit_digest(path: &Path) -> io::Result<[u8; 32]> {
+    Snapshot::read(path)?.digest()
+}
+
 fn metadata(path: &Path) -> io::Result<Meta> {
+    parse_metadata(path, &read(path, META, 64 << 10)?)
+}
+
+fn parse_metadata(path: &Path, bytes: &[u8]) -> io::Result<Meta> {
     let dir = path.parent().ok_or(INVALID)?;
     let id = dir.file_name().and_then(|s| s.to_str()).ok_or(INVALID)?;
     if !trail::uuid(id)
@@ -67,7 +124,7 @@ fn metadata(path: &Path) -> io::Result<Meta> {
     {
         return Err(INVALID.into());
     }
-    let meta: Meta = serde_json::from_slice(&read(path, META, 64 << 10)?).map_err(|_| INVALID)?;
+    let meta: Meta = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     if meta.session_id != id
         || meta.origin != "host-native"
         || meta.schema_version != 1
@@ -113,6 +170,20 @@ struct Turn {
     model_usage: BTreeMap<String, Counts>,
 }
 
+impl Turn {
+    fn completed_at(&self, request: &str) -> Option<u64> {
+        (self.turn_id == request && self.model_calls > 0)
+            .then(|| parse_rfc3339_to_unix_ms(&self.ended_at))?
+    }
+}
+
+// The meter labels an interrupted or failed retry of the same request.
+fn request_id(id: &str) -> &str {
+    id.strip_prefix("failed:")
+        .or_else(|| id.strip_prefix("unfinished:"))
+        .unwrap_or(id)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Counts {
@@ -125,14 +196,21 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    pub(super) fn tokens(&self) -> Tokens {
-        Tokens {
-            input: self.input_tokens,
+    fn tokens(&self) -> io::Result<Tokens> {
+        // The native meter includes both cache buckets in inputTokens.
+        // Vapor, like the client's headless output, keeps them disjoint.
+        let input = self
+            .input_tokens
+            .checked_sub(self.cached_read_tokens)
+            .and_then(|n| n.checked_sub(self.cache_creation_tokens))
+            .ok_or(INVALID)?;
+        Ok(Tokens {
+            input,
             output: self.output_tokens,
             cache_read: self.cached_read_tokens,
             cache_write: self.cache_creation_tokens,
             ..Tokens::default()
-        }
+        })
     }
 }
 
@@ -148,11 +226,7 @@ pub(crate) fn answers(bytes: &[u8], id: &str) -> io::Result<Vec<Answer>> {
     let mut out = Vec::new();
     for turn in usage(bytes, id)? {
         let at = parse_rfc3339_to_unix_secs(&turn.ended_at).ok_or(INVALID)?;
-        let key = turn
-            .turn_id
-            .strip_prefix("failed:")
-            .or_else(|| turn.turn_id.strip_prefix("unfinished:"))
-            .unwrap_or(&turn.turn_id);
+        let key = request_id(&turn.turn_id);
         if !trail::uuid(key) {
             return Err(INVALID.into());
         }
@@ -165,7 +239,7 @@ pub(crate) fn answers(bytes: &[u8], id: &str) -> io::Result<Vec<Answer>> {
                 id: used::id("grok", &format!("{key}/{model}")),
                 at,
                 model,
-                tokens: Some(counts.tokens()),
+                tokens: Some(counts.tokens()?),
             });
         }
     }
@@ -287,6 +361,7 @@ pub(crate) fn first_request(path: &Path) -> io::Result<Option<String>> {
 
 struct Exchange {
     public: Vec<PublicTurn>,
+    finals: Vec<usize>,
     ended: Option<(String, u64)>,
     failed_at_ms: Option<u64>,
     output: u64,
@@ -294,20 +369,29 @@ struct Exchange {
 }
 
 fn exchange(path: &Path) -> io::Result<Exchange> {
-    let meta = metadata(path)?;
-    let rows = messages(path, &meta, false)?;
-    let turns = match read(path, "usage.json", LIMIT) {
-        Ok(bytes) => usage(&bytes, &meta.session_id)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    if metadata(path)? != meta {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
+    Snapshot::read(path)?.selected(path)
+}
+
+fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>) -> Exchange {
+    let receipts: BTreeMap<_, _> = turns
+        .iter()
+        .map(|turn| (request_id(&turn.turn_id), turn))
+        .collect();
     let mut public = Vec::new();
-    let mut request = None;
+    let mut finals = Vec::new();
+    let mut request: Option<String> = None;
     let mut answered = false;
     for row in rows {
+        // A subsequent request doesn't close the earlier one. Require
+        // a final text response and its own completed receipt. [limit.safe]
+        if row["role"] == "user"
+            && answered
+            && let Some(id) = request.as_deref()
+            && let Some(turn) = receipts.get(id)
+            && turn.completed_at(id).is_some()
+        {
+            finals.push(public.len() - 1);
+        }
         answered = false;
         match row["role"].as_str() {
             Some("user") => {
@@ -345,24 +429,27 @@ fn exchange(path: &Path) -> io::Result<Exchange> {
         Some(parse_rfc3339_to_unix_ms(&t.ended_at)?.min(meta.updated_at_ms))
     });
     let ended = latest.and_then(|(id, t)| {
-        if !answered || t.turn_id != id || t.model_calls == 0 {
+        if !answered {
             return None;
         }
-        let when = parse_rfc3339_to_unix_ms(&t.ended_at)?;
-        Some((id.to_owned(), when))
+        Some((id.to_owned(), t.completed_at(id)?))
     });
     let output = latest.filter(|_| ended.is_some()).map_or(0, |(_, turn)| {
         turn.model_usage
             .values()
             .fold(0u64, |sum, usage| sum.saturating_add(usage.output_tokens))
     });
-    Ok(Exchange {
+    if ended.is_some() {
+        finals.push(public.len() - 1);
+    }
+    Exchange {
         public,
+        finals,
         output,
         ended,
         failed_at_ms,
         at_ms: meta.updated_at_ms,
-    })
+    }
 }
 
 pub fn saved_turn(path: &Path, id: &str) -> bool {
@@ -378,13 +465,8 @@ pub(crate) fn history(path: &Path, limit: usize) -> Option<HandoffHistory> {
         return None;
     }
     let mut history = HandoffHistory::new(limit);
-    let mut turns = exchange.public.into_iter().peekable();
-    while let Some(turn) = turns.next() {
-        let end = turn.role == "assistant"
-            && turns
-                .peek()
-                .map_or(exchange.ended.is_some(), |t| t.role == "user");
-        history.push(turn, end);
+    for (i, turn) in exchange.public.into_iter().enumerate() {
+        history.push(turn, exchange.finals.binary_search(&i).is_ok());
     }
     Some(history)
 }
@@ -417,9 +499,12 @@ pub(crate) fn completed(path: &Path) -> io::Result<Option<CompletedTurn>> {
 /// Only the latest message can close a turn. Usage is attached to that
 /// message so a new request clears the previous rate on the session card.
 pub(crate) fn rows(path: &Path) -> io::Result<impl Iterator<Item = Value>> {
-    let exchange = exchange(path)?;
+    Ok(public_rows(exchange(path)?))
+}
+
+fn public_rows(exchange: Exchange) -> impl Iterator<Item = Value> {
     let last = exchange.public.len().saturating_sub(1);
-    Ok(exchange
+    exchange
         .public
         .into_iter()
         .enumerate()
@@ -434,17 +519,25 @@ pub(crate) fn rows(path: &Path) -> io::Result<impl Iterator<Item = Value>> {
                 row["outputTokens"] = exchange.output.into();
             }
             row
-        }))
+        })
 }
 
 /// A bounded in-memory view for the readers shared with line-oriented clients.
 /// Never export Markdown and parse its headings as trusted role markers.
-pub(crate) fn records(path: &Path) -> io::Result<String> {
+pub(crate) fn read_at(path: &Path, at_limit: bool) -> io::Result<(String, TranscriptRevision)> {
+    let mut revision = TranscriptRevision::read(path)?;
+    let snapshot = Snapshot::read(path)?;
+    if at_limit {
+        revision = revision.with_grok_limit(snapshot.digest()?);
+    }
     let mut text = String::new();
-    for row in rows(path)? {
+    for row in public_rows(snapshot.selected(path)?) {
         let _ = writeln!(text, "{row}");
     }
-    Ok(text)
+    if !revision.unchanged() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok((text, revision))
 }
 
 /// A rendered limit can be a quotation or part of an older turn. Only the
@@ -469,6 +562,10 @@ mod tests {
     use vapor_test_support::grok::{self, ASK, answer, request};
 
     const ID: &str = "018f4b70-45aa-7000-8000-000000000001";
+
+    fn records(path: &Path) -> io::Result<String> {
+        read_at(path, false).map(|(records, _)| records)
+    }
 
     fn snapshot(profile: &Path, rows: &[Value]) -> PathBuf {
         grok::snapshot(profile, Path::new("/workspace"), ID, 1798814672281, rows)
@@ -589,6 +686,44 @@ mod tests {
         assert!(transcript(dir.path(), "/workspace", ID).is_none());
     }
 
+    // [limit.safe] A client can retract a refusal while its replacement starts.
+    #[test]
+    fn a_grok_switch_rechecks_the_meter_it_read_with_the_request() {
+        use crate::{completed_turn::read_limit_tail, stage::TranscriptChange};
+        use vapor_proto::ProviderKind::Grok;
+        let dir = tempfile::tempdir().unwrap();
+        let path = snapshot(dir.path(), &[request("start"), answer("progress")]);
+        let fail = || finish(&path, &format!("failed:{ASK}"), 1, 10);
+        fail();
+        let original = read_limit_tail(Grok, &path).unwrap();
+        assert!(failed_since(original.records(), 0));
+        let sealed = original.revision().for_switch();
+        assert_eq!(sealed.change(Grok), TranscriptChange::Unchanged);
+        // The metadata and the displayed refusal have not changed.
+        finish(&path, ASK, 1, 10);
+        assert_eq!(sealed.change(Grok), TranscriptChange::Rewritten);
+        // Never take a fresh snapshot of the meter after the decision.
+        assert_eq!(
+            original.revision().for_switch().change(Grok),
+            TranscriptChange::Rewritten
+        );
+        fail();
+        let again = read_limit_tail(Grok, &path)
+            .unwrap()
+            .revision()
+            .for_switch();
+        let usage = usage_path(&path);
+        let same_size = fs::read_to_string(&usage)
+            .unwrap()
+            .replace("failed:", "cancel:");
+        fs::write(&usage, same_size).unwrap();
+        assert_eq!(again.change(Grok), TranscriptChange::Rewritten);
+        fs::remove_file(usage).unwrap();
+        assert_eq!(again.change(Grok), TranscriptChange::Rewritten);
+        assert!(read_limit_tail(Grok, &path).is_err());
+        assert!(records(&path).is_ok());
+    }
+
     #[test]
     fn reopening_a_session_does_not_make_an_old_failure_current() {
         let dir = tempfile::tempdir().unwrap();
@@ -598,6 +733,80 @@ mod tests {
         // Grok finished the failed turn at .252 and wrote the metadata at .281.
         assert!(failed_since(&text, 1798814672252));
         assert!(!failed_since(&text, 1798814672253));
+    }
+
+    // [limit.safe] An interruption can look like an answer until a new
+    // request arrives. The usage row and the last assistant message must agree.
+    #[test]
+    fn a_grok_handoff_keeps_requests_after_unfinished_or_tool_turns() {
+        for (prefix, calls, tool, done) in [
+            ("unfinished:", 1, false, false),
+            ("failed:", 1, false, false),
+            ("", 0, false, false),
+            ("", 1, true, false),
+            ("", 1, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut reply = answer("Looking");
+            if tool {
+                reply["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"tool-call"}));
+            }
+            let mut next = request("Include tests");
+            next["providerOptions"]["cursor"]["requestId"] = ID.into();
+            let path = snapshot(dir.path(), &[request("Fix the bug"), reply, next]);
+            let row = |id: String, calls: u32| {
+                json!({
+                    "turnId":id,"modelCalls":calls,"endedAt":"2027-01-01T14:44:32.252132+00:00"
+                })
+            };
+            fs::write(usage_path(&path), json!({
+                "sessionId":ID,"turns":[row(format!("{prefix}{ASK}"), calls),row(format!("failed:{ID}"), 0)]
+            }).to_string()).unwrap();
+            let handoff = history(&path, 12).unwrap();
+            assert_eq!(
+                handoff.last_request().unwrap(),
+                if done {
+                    "Include tests"
+                } else {
+                    "Fix the bug\n\nInclude tests"
+                }
+            );
+            assert_eq!(handoff.finish().1, done.then_some(1));
+        }
+    }
+
+    // [usage.line] The native usage file includes cache hits in inputTokens.
+    #[test]
+    fn a_grok_read_counts_each_prompt_token_once() {
+        let meter = |read, written| {
+            json!({
+                "sessionId":ID,"turns":[{"turnId":ASK,"modelCalls":1,
+                    "endedAt":"2027-01-01T14:44:32.252132+00:00","modelUsage":{"grok-5-beta":{
+                    "inputTokens":20,"cachedReadTokens":read,"cacheCreationTokens":written,
+                    "outputTokens":10,"totalTokens":30
+                }}}]
+            })
+            .to_string()
+        };
+        let tokens = |read: u64, written: u64| answers(meter(read, written).as_bytes(), ID);
+        for (read, written) in [(6, 0), (6, 2), (0, 20)] {
+            let result = tokens(read, written).unwrap();
+            assert_eq!(
+                result[0].tokens,
+                Some(Tokens {
+                    input: 20 - read - written,
+                    output: 10,
+                    cache_read: read,
+                    cache_write: written,
+                    ..Tokens::default()
+                })
+            );
+        }
+        assert!(tokens(21, 0).is_err());
+        assert!(tokens(10, u64::MAX).is_err());
     }
 
     #[test]
@@ -621,7 +830,7 @@ mod tests {
         assert_eq!(
             first[0].tokens,
             Some(Tokens {
-                input: 20,
+                input: 17,
                 output: 10,
                 cache_read: 3,
                 ..Tokens::default()
