@@ -2314,3 +2314,28 @@ fn a_team_policy_preserves_inspection_and_stopping_without_restarting_work() {
     );
     assert_eq!(part.action, Action::Open);
 }
+
+// [missions.wait] [missions.stop]
+#[test]
+fn a_saved_timer_is_not_a_promised_check_after_a_pause() {
+    let mut item = mission("work", "Fix tests", MissionState::Paused);
+    item.next_check = Some(NOW + 3600);
+    for state in [
+        MissionState::Paused,
+        MissionState::Archived,
+        MissionState::WaitingForUsage {
+            until: Some(NOW + 9000),
+        },
+    ] {
+        item.state = state;
+        assert_eq!(check(&item, &cx(60)), None);
+    }
+    for state in [
+        MissionState::Working,
+        MissionState::Resting,
+        MissionState::Done,
+    ] {
+        item.state = state;
+        assert!(check(&item, &cx(60)).is_some());
+    }
+}

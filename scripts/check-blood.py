@@ -14,6 +14,8 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[missions.stop] replay a report due at the same time as a poll", "schedule.blood",
+     "timed && now >= report", "timed && now > report"),
     ("[screen.guard] presented boundary", "policy.blood", "at - first >= 400u64", "at - first > 400u64"),
     ("[screen.guard] replay interrupted restart", "turn.blood", "if flags != 1 { return CHECKPOINT }",
      "if (flags & 1u8) == 0 { return CHECKPOINT }"),
@@ -25,6 +27,8 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[missions.wait] only an active wait can be polled before its deadline",
+    "vaporpolicy.[usage.forecast] a nearby reset takes priority over a steady estimate",
     "vaporpolicy.[sessions.search] a section keeps ranking and counts across filters",
     "vaporpolicy.[sessions.search] a key and a background update recover a missing row differently",
     "vaporpolicy.[queue.changed] every notification edge matches the inbox model",
