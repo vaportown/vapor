@@ -873,6 +873,47 @@ fn other_opens_a_field_for_the_answer() {
     }
 }
 
+// [queue.next] [queue.person-answers] Returning to a draft must not turn
+// Enter into acceptance of the first suggestion or take the text cursor.
+#[test]
+fn returning_to_other_opens_the_draft_before_sending() {
+    let home = home([store(), keys()]);
+    let mut queue = entered(&home);
+    assert_eq!(tap(&mut queue, &home, "Other…"), Did::Done);
+    assert_eq!(queue.paste("SQLite", &home, &cx(WIDE)), Did::Done);
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert_eq!(
+        tap(&mut queue, &home, "Reject"),
+        answer("keys", Given::One("reject_once".into()))
+    );
+
+    assert_eq!(press(&mut queue, &home, &[Code::Char('x')]), Did::Pass);
+    assert_eq!(queue.paste("elsewhere", &home, &cx(WIDE)), Did::Pass);
+    assert!(foot(&queue, &home, WIDE).ends_with("↵ write"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("_  SQLite"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        answer("store", Given::Text("SQLite".into()))
+    );
+}
+
+// [queue.person-answers] Only an explicit choice can replace the draft.
+#[test]
+fn returning_to_other_keeps_the_named_answers_available() {
+    let home = home([store(), keys()]);
+    let mut queue = entered(&home);
+    tap(&mut queue, &home, "Other…");
+    queue.paste("SQLite", &home, &cx(WIDE));
+    tap(&mut queue, &home, "Rotate the signing keys");
+    tap(&mut queue, &home, "Add rate limits");
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]"));
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Left, Code::Enter]),
+        answer("store", Given::One("1".into()))
+    );
+}
+
 #[test]
 fn a_tap_takes_the_highlight_to_what_it_hit() {
     let home = home([keys(), store(), login()]);
