@@ -56,6 +56,10 @@ enum Intent {
         rows: Vec<String>,
         reader: Option<String>,
     },
+    Request {
+        frame: u64,
+        index: usize,
+    },
     Worker {
         frame: u64,
         index: usize,
@@ -360,10 +364,12 @@ struct Overview {
     layout: presentation::Layout,
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
+    requests: Vec<pages::RequestChoice>,
     workers: Vec<pages::WorkerChoice>,
     worker: Option<pages::Worker>,
     conversation: super::detail::Conversation,
     style: [u16; 8],
+    composer: [u16; 2],
     connected: bool,
     draft: Draft,
     query: String,
@@ -409,7 +415,7 @@ struct State {
     requested: bool,
     visible: bool,
     acknowledged: bool,
-    style: [u16; 8],
+    style: [u16; 10],
     selected: Option<String>,
     filter: u8,
     page: u8,
@@ -528,6 +534,7 @@ impl Screen {
                 launch,
                 question,
                 state.review.is_some(),
+                draft.text.trim().is_empty(),
             ],
         )?;
         let conversation = self.desktop_conversation(
@@ -536,6 +543,7 @@ impl Screen {
             state.review.is_some(),
         )?;
         let mut balances = Vec::new();
+        let mut requests = Vec::new();
         let workers = if controls.page == 4 {
             pages::workers(home)
         } else {
@@ -549,7 +557,7 @@ impl Screen {
         let mut reader = if let Some(active) = &worker {
             active.reader(home, connected)?
         } else if controls.page >= 3 {
-            self.desktop_page(controls.page, connected)?
+            self.desktop_page(controls.page, connected, &mut requests)?
         } else {
             let active = rows
                 .iter()
@@ -658,11 +666,12 @@ impl Screen {
             review.is_some(),
             draft.reply.is_some(),
             conversation.enter,
-            !workers.is_empty(),
+            !workers.is_empty() || !requests.is_empty(),
             !balances.is_empty(),
         ])?;
         Some(Overview {
             layout,
+            requests,
             workers,
             worker,
             balances,
@@ -672,7 +681,8 @@ impl Screen {
             launch,
             question,
             review,
-            style: state.style,
+            style: state.style[..8].try_into().ok()?,
+            composer: [state.style[8], state.style[9]],
             connected,
             draft,
             query: list.words.to_owned(),
@@ -807,6 +817,7 @@ impl State {
             && matches!(
                 intent,
                 Intent::Browse { .. }
+                    | Intent::Request { .. }
                     | Intent::Worker { .. }
                     | Intent::Pick { .. }
                     | Intent::Read { .. }
@@ -855,6 +866,18 @@ impl State {
                     screen.desktop_return_to_prompt();
                 } else {
                     return Err("destination");
+                }
+                screen.last_key = screen.ms;
+                screen.stale = true;
+            }
+            Intent::Request { frame, index } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.connected || view.controls.page != 3 || index >= view.requests.len() {
+                    return Err("missing");
+                }
+                let cx = screen.cx(Which::Queue);
+                if !screen.parts[Which::Queue as usize].desktop_request(&screen.home, &cx, index) {
+                    return Err("stale");
                 }
                 screen.last_key = screen.ms;
                 screen.stale = true;
@@ -1319,7 +1342,7 @@ mod tests {
 
     fn page_text(screen: &Screen, section: u8, connected: bool) -> String {
         screen
-            .desktop_page(section, connected)
+            .desktop_page(section, connected, &mut Vec::new())
             .unwrap()
             .into_iter()
             .map(|p| p.text)
@@ -2209,6 +2232,76 @@ mod tests {
         state.update(&mut screen);
         assert!(state.view.as_ref().unwrap().destinations.is_empty());
         no_writes(&mut screen);
+    }
+
+    // [queue.changed] [screen.guard] Picking a request changes only the terminal's highlight.
+    #[test]
+    fn a_replaced_question_cannot_inherit_a_request_selection() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Leave my prompt alone");
+        let mut question = screen.home.needs[1].clone();
+        let vapor_proto::home::Reply::One { answers } = &mut question.reply else {
+            unreachable!()
+        };
+        answers.truncate(2);
+        let mut other = question.clone();
+        other.id = "different".into();
+        other.text = "Which account should I use?".into();
+        screen.home.needs = vec![question, other.clone()];
+        state.update(&mut screen);
+        let select = |frame, index| Intent::Request { frame, index };
+        assert!(state.handle(&mut screen, select(state.frame, 1)).is_err());
+        state
+            .handle(
+                &mut screen,
+                Intent::Browse {
+                    frame: state.frame,
+                    page: 3,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        screen.effects();
+        let view = state.view.as_ref().unwrap();
+        assert!(view.layout.reading.picker);
+        assert_eq!(view.requests.len(), 2);
+        assert!(view.requests[0].selected);
+        assert!(!view.requests[1].selected);
+        assert!(state.handle(&mut screen, select(state.frame, 2)).is_err());
+        let frame = state.frame;
+        screen.home.needs[1].seen.push('x');
+        assert!(state.handle(&mut screen, select(frame, 1)).is_err());
+        state.update(&mut screen);
+        assert_ne!(frame, state.frame);
+        assert!(state.handle(&mut screen, select(frame, 1)).is_err());
+        state.handle(&mut screen, select(state.frame, 1)).unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.requests[1].selected);
+        assert!(view.reader.iter().any(|p| p.text.contains(&other.text)));
+        assert_eq!(view.draft.text, "Leave my prompt alone");
+        assert!(view.review.is_none());
+        let cx = screen.cx(Which::Queue);
+        let queue = &screen.parts[Which::Queue as usize];
+        assert_eq!(
+            queue.desktop_question(&screen.home, &cx),
+            Some(&screen.home.needs[1])
+        );
+        state
+            .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+            .unwrap();
+        state.update(&mut screen);
+        let panel = state.view.as_ref().unwrap();
+        assert!(panel.reader.iter().any(|p| p.text.contains(&other.text)));
+        assert!(panel.review.as_ref().unwrap().picked.is_none());
+        assert!(!panel.layout.reading.picker);
+        assert!(state.handle(&mut screen, select(state.frame, 0)).is_err());
+        assert!(
+            screen
+                .effects()
+                .into_iter()
+                .all(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { .. })))
+        );
     }
 
     fn prepared(kind: review::Kind) -> (Screen, State, String) {

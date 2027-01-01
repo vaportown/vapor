@@ -13,6 +13,13 @@ struct DesktopPacket: Decodable {
 
     struct Overview: Decodable {
         let style: [Int]
+        let composer: [Int]?
+
+        var validComposer: Bool {
+            guard let composer else { return true }
+            return composer.count == 2 && composer[0] > 0 && composer[1] >= composer[0] &&
+                composer[1] <= 512
+        }
         let connected: Bool
         let draft: Draft
         let query: String
@@ -30,12 +37,21 @@ struct DesktopPacket: Decodable {
         let conversation: Conversation?
         let balances: [Balance]?
         let layout: Layout?
+        let requests: [RequestChoice]?
         let workers: [WorkerChoice]?
         let worker: Worker?
 
         var reading: String? {
             guard review == nil else { return nil }
             return showingSession ? selected : worker?.session
+        }
+
+        var currentRequest: Int? { requests?.firstIndex(where: \.selected) }
+
+        var validRequests: Bool {
+            guard let requests, !requests.isEmpty else { return true }
+            return controls?.page == 3 && requests.filter(\.selected).count == 1 &&
+                requests.allSatisfy { !$0.label.isEmpty }
         }
 
         var validWorkers: Bool {
@@ -62,7 +78,7 @@ struct DesktopPacket: Decodable {
     }
 
     struct Panes: Decodable {
-        let list, reader, back, reply, workers, density, balances, editor: Bool
+        let list, reader, back, reply, picker, density, balances, editor: Bool
     }
 
     struct Layout: Decodable {
@@ -76,6 +92,11 @@ struct DesktopPacket: Decodable {
 
     struct Worker: Decodable {
         let mission, session: String
+    }
+
+    struct RequestChoice: Decodable {
+        let label: String
+        let selected: Bool
     }
 
     struct WorkerChoice: Decodable {
@@ -281,7 +302,7 @@ final class DesktopModel {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
-                  view.validWorkers && view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
+                  view.validComposer && view.validRequests && view.validWorkers && view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
                   view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
                       view.reader.allSatisfy { (0...4).contains($0.role) && (0...32).contains($0.gap) }
               }) ?? true else { return }
@@ -372,6 +393,16 @@ final class DesktopModel {
         guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
               packet.overview?.filters?.contains(where: { $0.index == section }) == true else { return false }
         request(["op": "filter", "frame": frame, "section": section])
+        return true
+    }
+
+    @discardableResult
+    func selectRequest(epoch: String, frame: UInt64, index: Int) -> Bool {
+        guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
+              let view = packet.overview, view.connected, view.controls?.page == 3,
+              view.controls?.choices.contains(where: { $0.page == 3 }) == true,
+              view.requests?.indices.contains(index) == true else { return false }
+        request(["op": "request", "frame": frame, "index": index])
         return true
     }
 

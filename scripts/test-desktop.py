@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import traceback
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 THIS = [sys.executable, "-I", __file__]
@@ -59,6 +61,7 @@ def journey(command, steps):
                 return False
             return True
         except Exception as error:
+            traceback.print_exc()
             result.append(str(error))
             app.quit()
             return False
@@ -410,6 +413,42 @@ def native(binary, reviewing=False):
     assert match("CAFÉ", "cafe\u0301", None, True) == ((0, 4), False)
     snippet = "draft 123 👩🏽‍💻\ncafé 更新"
 
+    def check_choices():
+        chosen = []
+        choices = [(f"Café {i}", "Group" if i % 2 else "", i == 99) for i in range(100)]
+        window = Gtk.Window()
+        window.set_default_size(1104, 740)
+        # The first response can arrive before GTK allocates the window.
+        first = host["Overview"](SimpleNamespace(window=window))
+        sizing = []
+        first.enqueue = sizing.append
+        first.metrics("overview")
+        assert sizing == [dict(op="overview", width=1104, zoom=100, compact=True)], sizing
+        assert first.window_size() == (1104, 740)
+        button = Gtk.MenuButton()
+        window.set_child(button)
+        popover = Gtk.Popover()
+        button.set_popover(popover)
+        window.present()
+        picker = host["ChoiceList"](popover, "Test", choices, chosen.append)
+        button.popup()
+        assert picker.list.get_selected_row().get_index() == 99
+        picker.field.set_text("GROUP cafe")
+        assert picker.list.get_selected_row().get_index() == 1
+        assert picker.navigate(None, Gdk.KEY_Down, 0, 0)
+        assert picker.list.get_selected_row().get_index() == 3
+        assert not chosen
+        picker.field.emit("activate")
+        picker.field.emit("activate")
+        assert chosen == [3]
+        picker.field.set_text("")
+        assert picker.list.get_selected_row().get_index() == 99
+        picker.field.emit("stop-search")
+        assert chosen == [3]
+        window.destroy()
+
+    check_choices()
+
     def focus(app):
         # Xvfb alone has no window manager to focus a newly mapped surface.
         import gi
@@ -424,7 +463,15 @@ def native(binary, reviewing=False):
         x11.XSetInputFocus(display, GdkX11.X11Surface.get_xid(surface), 2, 0)
         x11.XCloseDisplay(display)
 
+    def ready_to_type(app, _):
+        home = app.home
+        return (home.visible and home.view and home.editor.get_editable() and home.editor.get_mapped()
+                and home.width == app.window.get_width() > 0 and home.editor.get_width() > 0
+                and not home.waiting and not home.queue)
+
     def paste_text(app):
+        assert not app.home.review.get_sensitive()
+        assert app.home.review.get_label() == "Review prompt…"
         buf = app.home.editor.get_buffer()
         app.window.get_clipboard().set(snippet)
         buf.paste_clipboard(app.window.get_clipboard(), None, True)
@@ -433,7 +480,8 @@ def native(binary, reviewing=False):
         def received(app, _):
             return (app.home.view and app.home.view["draft"]["text"] == text
                     and host["text_of"](app.home.editor.get_buffer()) == text
-                    and not app.home.editing())
+                    and app.home.width == app.window.get_width()
+                    and not app.home.waiting and not app.home.queue)
         return received
 
     def history(app, redo):
@@ -518,26 +566,45 @@ def native(binary, reviewing=False):
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         app.home.find.emit("activate")
 
+    def choose_request(app):
+        home = app.home
+        assert home.item_picker.get_label() == "Requests" and home.item_picker.get_visible()
+        home.select_request("old", home.packet["frame"], 1)
+        home.select_request(home.packet["epoch"], home.packet["frame"], 4)
+        assert not any(i and i["op"] == "request" for i in [home.waiting, *home.queue])
+        home.item_picker.popup()
+        picker = home.item_picker.get_popover().get_child()
+        picker.field.set_text("counters")
+        assert picker.list.get_selected_row().get_index() == 1
+        picker.field.emit("activate")
+
     def open_missions(app):
         home = app.home
-        home.browse(None, home.packet["frame"], 4)
+        assert home.view["selected"] == home.rows[0]["id"]
+        assert home.view["draft"]["text"] == snippet and not home.view.get("review")
+        assert home.shortcut(None, Gdk.KEY_k, 0, Gdk.ModifierType.CONTROL_MASK)
+        picker = home.go.get_popover().get_child()
+        assert isinstance(picker, host["ChoiceList"])
+        picker.field.set_text("misS")
+        assert "Missions" in picker.list.get_selected_row().get_child().get_text()
+        assert home.find.get_text() == "flaky"
+        picker.field.emit("activate")
 
     def open_worker(app):
         home = app.home
-        assert home.workers.get_visible() and not home.missions.get_visible()
+        assert home.item_picker.get_visible() and not home.missions.get_visible()
         assert home.view["selected"] == home.rows[0]["id"]
-        home.workers.popup()
-        button = home.workers.get_popover().get_child().get_child()
-        # ScrolledWindow adds a viewport for a non-scrollable box.
-        if isinstance(button, Gtk.Viewport):
-            button = button.get_child()
-        button = button.get_first_child()
-        while button and not button.get_label().startswith("Fix the resize test"):
-            button = button.get_next_sibling()
-        assert button
         home.inspect_worker(None, "retired", home.packet["frame"], 0)
         assert not any(i and i["op"] == "worker" for i in [home.waiting, *home.queue])
-        button.emit("clicked")
+        home.item_picker.popup()
+        picker = home.item_picker.get_popover().get_child()
+        picker.field.set_text("no such worker")
+        assert picker.empty.get_visible() and picker.list.get_selected_row() is None
+        picker.field.emit("activate")
+        assert not any(i and i["op"] == "worker" for i in [home.waiting, *home.queue])
+        picker.field.set_text("resize")
+        assert picker.list.get_selected_row().get_child().get_text().startswith("Fix the resize test")
+        picker.field.emit("activate")
 
     def back_to_missions(app):
         home = app.home
@@ -618,10 +685,15 @@ def native(binary, reviewing=False):
         effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
 
         def paste_long(app):
+            assert app.home.hint.get_visible() and not app.home.hint.get_can_target()
+            assert app.home.compose.get_size_request()[1] == app.home.view["composer"][0]
             app.window.get_clipboard().set(draft)
             app.home.editor.get_buffer().paste_clipboard(app.window.get_clipboard(), None, True)
 
         def open_review(app):
+            assert not app.home.hint.get_visible()
+            low, high = app.home.view["composer"]
+            assert low < app.home.compose.get_size_request()[1] <= high
             assert app.home.view["launch"] and app.home.review.get_sensitive()
             app.home.review.emit("clicked")
             assert not app.home.editor.get_editable()
@@ -663,6 +735,7 @@ def native(binary, reviewing=False):
 
         def restored(app):
             assert app.home.editor.get_editable()
+            assert not app.home.hint.get_visible() and app.home.compose.get_visible()
             assert not effects.exists()
             app.quit()
 
@@ -670,7 +743,7 @@ def native(binary, reviewing=False):
             [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
             [
                 (lambda app, _: app.window.get_mapped(), focus),
-                (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_long),
+                (ready_to_type, paste_long),
                 (has_text(draft), open_review),
                 (lambda app, _: app.home.review_key and app.home.review_area(), jump, 140),
                 (lambda app, _: app.home.unread.get_sensitive(), missing, 550),
@@ -695,7 +768,7 @@ def native(binary, reviewing=False):
         [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
         [
             (lambda app, _: app.window.get_mapped(), focus),
-            (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_text),
+            (ready_to_type, paste_text),
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
             (has_text(snippet), filter_sessions),
@@ -706,7 +779,10 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
                             and app.home.view["query"] == "flaky"
                             and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
-            (lambda app, _: app.home.view["selected"] is not None, open_missions),
+            (lambda app, _: app.home.view["selected"] is not None,
+             lambda app: app.home.browse(None, app.home.packet["frame"], 3)),
+            (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
+            (lambda app, _: app.home.view["requests"][1]["selected"], open_missions),
             (lambda app, _: app.home.view.get("workers"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),

@@ -10,13 +10,14 @@ namespace vaporpolicy
 @budget(max_heap_allocs: 0)
 @export("vapor_navigation_v1")
 pub fn navigation(section: u8, caps: u8) -> u32 {
-    if section > 7 || caps > 63 { return 0 }
+    if section > 7 || caps > 127 { return 0 }
     let selected = (caps & 1u8) != 0
     let online = (caps & 2u8) != 0
     let editable = (caps & 4u8) != 0
     let launch = (caps & 8u8) != 0
     let answer = (caps & 16u8) != 0
     let reviewing = (caps & 32u8) != 0
+    let empty = (caps & 64u8) != 0
     let page = if !selected && (section == 1 || section == 2) { 0u8 } else { section }
     let menu = if !online || reviewing { 0u32 } else if selected { 255u32 } else { 249u32 }
     // Main control: disabled, prompt in terminal, review draft, review
@@ -24,7 +25,7 @@ pub fn navigation(section: u8, caps: u8) -> u32 {
     // against a current, exposed review can publish either kind of action.
     let action = if !online || !editable || reviewing { 0u32 }
         else if page == 3 { if answer { 3u32 } else { 4u32 } }
-        else if launch { 2u32 } else { 1u32 }
+        else if empty { 0u32 } else if launch { 2u32 } else { 1u32 }
     // Terminal route: resume, session, requests, missions, usage, setup, or keys.
     let route = if reviewing || !online || !editable { 0u32 } else {
         match page {
@@ -81,7 +82,7 @@ pub fn steady_prefix(seen: u32, top: u32, bottom: u32, height: u32,
 
 /// Plan three local presentations up front so moving the divider and
 /// opening a reader never need another round trip. Fields in each byte
-/// are list, reader, back, reply, workers, density, balances, and editor.
+/// are list, reader, back, reply, picker, density, balances, and editor.
 priv fn panels(flags: u8, mode: u8) -> u32 {
     let wide = (flags & 1u8) != 0
     let reviewing = (flags & 2u8) != 0

@@ -66,9 +66,9 @@ final class DesktopReader: NSTextView {
 final class ReaderFindBar: NSView, NSSearchFieldDelegate {
     let field = NSSearchField()
     let result = NSTextField(labelWithString: "")
-    private let previous = NSButton(title: "↑", target: nil, action: nil)
-    private let next = NSButton(title: "↓", target: nil, action: nil)
-    private let done = NSButton(title: "Done", target: nil, action: nil)
+    private let previous = DesktopButton(title: "↑", target: nil, action: nil)
+    private let next = DesktopButton(title: "↓", target: nil, action: nil)
+    private let done = DesktopButton(title: "Done", target: nil, action: nil)
     private weak var reader: DesktopReader?
     private var match: NSRange?
     var composing: Bool { (field.currentEditor() as? NSTextView)?.hasMarkedText() == true }

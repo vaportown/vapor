@@ -7,6 +7,163 @@ import XCTest
 
 @MainActor
 final class DesktopOverviewTests: XCTestCase {
+    // [screen.widths]
+    func testWindowFitsTheRemainingDisplayWithoutLosingItsMinimumSize() {
+        let main = NSRect(x: 0, y: 42, width: 1280, height: 704)
+        let second = NSRect(x: -1200, y: 150, width: 1200, height: 650)
+        let minimum = NSSize(width: 480, height: 348)
+        func fit(_ frame: NSRect, displays: [NSRect]? = nil) -> NSRect {
+            VaporPresentation.fit(frame, to: displays ?? [main, second], minimum: minimum)
+        }
+        let left = NSRect(x: -850, y: 180, width: 713, height: 490)
+        XCTAssertEqual(fit(left), left)
+        XCTAssertTrue(main.contains(fit(left, displays: [main])))
+        XCTAssertEqual(fit(left, displays: [main]).size, left.size)
+        let straddled = NSRect(x: -480, y: 40, width: 600, height: 600)
+        XCTAssertEqual(fit(straddled), NSRect(x: -600, y: 150, width: 600, height: 600))
+        XCTAssertEqual(fit(NSRect(x: 20, y: 730, width: 40, height: 70)),
+                       NSRect(x: 20, y: main.maxY - minimum.height, width: 480, height: minimum.height))
+        XCTAssertEqual(fit(NSRect(x: 10, y: 30, width: 2100, height: 960)), main)
+        XCTAssertEqual(fit(left, displays: []), left)
+    }
+
+    // [screen.widths] A clean launch gets the last normal window, including a move to Compact.
+    func testOnlyWindowGeometrySurvivesASeparatePresentation() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let key = VaporPresentation.frameKey
+        for bad in [[Double](), [1, 2, 3], [0, 0, 640, 0], [1, 2, -1, 620], [.nan, 2, 640, 480]] {
+            preferences.set(bad, forKey: key)
+            XCTAssertNil(VaporPresentation.loadFrame(from: preferences))
+        }
+        preferences.removeObject(forKey: key)
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1),
+                                  tokenProvider: { nil }, vaporBinaryProvider: { nil }, openRexHandler: { false })
+        let compact = NSWindow(contentRect: NSRect(origin: .zero, size: PopoverSizePreset.narrow.size),
+                               styleMask: .borderless, backing: .buffered, defer: false)
+        let screen = VaporPopoverController(daemonClient: client, defaults: preferences)
+        defer { screen.teardownTerminalNow(waitForExit: true) }
+        func launch() -> VaporPresentation {
+            let host = VaporPresentation(screen: screen, preferences: preferences, presentPopover: { panel in
+                compact.contentView = panel.contentViewController?.view
+            }, presentWindow: { window in XCTAssertFalse(window.isVisible) })
+            host.showWindow()
+            return host
+        }
+        let original = launch()
+        let first = try XCTUnwrap(original.window)
+        let visible = try XCTUnwrap(first.screen ?? NSScreen.main).visibleFrame
+        let proposed = NSRect(x: visible.minX + 12, y: visible.minY + 10, width: 640, height: 452)
+        first.setFrame(proposed, display: false)
+        original.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification, object: first))
+        let initial = first.frame
+        XCTAssertEqual(VaporPresentation.loadFrame(from: preferences), initial)
+        first.setFrameOrigin(NSPoint(x: initial.minX + 8, y: initial.minY + 7))
+        let moved = first.frame
+        original.showPopover()
+        XCTAssertEqual(VaporPresentation.loadFrame(from: preferences), moved)
+        original.close()
+        original.popoverDidClose(Notification(name: NSPopover.didCloseNotification,
+                                               object: original.popover))
+        let relaunched = launch()
+        defer { relaunched.close() }
+        let next = try XCTUnwrap(relaunched.window)
+        XCTAssertEqual(next.frame, moved)
+        XCTAssertEqual(preferences.array(forKey: key)?.count, 4)
+        next.setContentSize(NSSize(width: 630, height: 364))
+        let resized = next.frame
+        relaunched.close()
+        XCTAssertEqual(VaporPresentation.loadFrame(from: preferences), resized)
+    }
+
+    // [screen.select] [screen.widths]
+    func testFilteringThePickerPreservesTheRealIndexAndCancellingDoesNothing() throws {
+        _ = NSApplication.shared
+        let picker = DesktopPalette(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
+        let window = NSWindow(contentRect: picker.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = picker
+        let choices = (0..<100).map { i in
+            DesktopPalette.Choice(title: "Café \(i)", group: i < 10 ? "Account" : "Folder",
+                                  selected: i == 25, target: .destination(i))
+        }
+        let source = DesktopPalette.Source(epoch: "first", frame: 12, question: nil)
+        var picks = [DesktopPalette.Target]()
+        picker.picked = { _, choice in picks.append(choice.target) }
+        let entry = NSTextView()
+        func key(_ command: Selector) {
+            XCTAssertTrue(picker.control(picker.search, textView: entry, doCommandBy: command))
+        }
+        picker.show("Prompt settings", choices: choices, from: source, size: 22)
+        XCTAssertEqual(picker.table.selectedRow, 25)
+        XCTAssertTrue(picker.table.visibleRect.intersects(picker.table.rect(ofRow: 25)))
+        picker.search.stringValue = "folder cafe 9"
+        picker.filter()
+        XCTAssertFalse(picker.visible.isEmpty)
+        XCTAssertTrue(picker.visible.allSatisfy { $0.group == "Folder" && $0.title.contains("9") })
+        guard picker.visible.count > 1 else { return XCTFail("Expected multiple matching folders") }
+        key(#selector(NSResponder.moveDown(_:)))
+        let chosen = picker.visible[1].target
+        XCTAssertNotEqual(chosen, .destination(1))
+        XCTAssertTrue(picks.isEmpty)
+        key(#selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(picks, [chosen])
+        XCTAssertTrue(picker.isHidden)
+        picker.show("Prompt settings", choices: choices, from: source, size: 14)
+        picker.search.stringValue = "unavailable"
+        picker.filter()
+        key(#selector(NSResponder.insertNewline(_:)))
+        XCTAssertFalse(picker.isHidden)
+        key(#selector(NSResponder.cancelOperation(_:)))
+        XCTAssertTrue(picker.isHidden)
+        XCTAssertEqual(picks, [chosen])
+        XCTAssertFalse(window.isVisible)
+    }
+
+    // [screen.guard] [queue.answer-once]
+    func testARefreshedListCannotRedirectAPickerOrConfirmAnAnswer() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let model = view.model
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        model.onConnect = nil
+        var intents = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { intents.append(intent) }
+        }
+        model.receive(try packet("text"))
+        view.choosePage(nil)
+        let old = try XCTUnwrap(view.palette.source)
+        let option = try XCTUnwrap(view.palette.visible.last)
+        model.receive(try packet("text", frame: 2))
+        XCTAssertTrue(view.palette.isHidden)
+        view.palette.picked?(old, option)
+        XCTAssertTrue(intents.isEmpty)
+        var offer: [String: Any] = ["key": "a", "options": ["Alpha", "Beta"], "confirm": "Send",
+                                    "ready": false, "complete": false, "through": 0]
+        model.receive(try packet("text", frame: 3, review: offer))
+        view.chooseAnswer()
+        let source = try XCTUnwrap(view.palette.source)
+        let second = try XCTUnwrap(view.palette.visible.last)
+        offer["key"] = "b"
+        model.receive(try packet("text", frame: 4, review: offer))
+        XCTAssertTrue(view.palette.isHidden)
+        view.palette.picked?(source, second)
+        XCTAssertTrue(intents.isEmpty)
+        view.chooseAnswer()
+        view.palette.search.stringValue = "Beta"
+        view.palette.filter()
+        XCTAssertEqual(view.palette.visible.count, 1)
+        XCTAssertTrue(view.palette.control(view.palette.search, textView: NSTextView(),
+                                           doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["choose"])
+        XCTAssertEqual(intents.last?["index"] as? Int, 1)
+        XCTAssertEqual(intents.last?["key"] as? String, "b")
+        XCTAssertEqual(model.packet?.overview?.draft.text, "text")
+    }
+
     // [screen.guard]
     func testOnlyFullyVisiblePointsCountTowardReview() throws {
         let text = NSRect(x: 10, y: 8.5, width: 440, height: 1000.25)
@@ -112,6 +269,44 @@ final class DesktopOverviewTests: XCTestCase {
         response["overview"] = view
         if let error { response["error"] = error }
         return try JSONSerialization.data(withJSONObject: response)
+    }
+
+    // [screen.widths] [screen.select]
+    func testPromptGrowsWithWrappedTextAndReturnsSpaceToTheReader() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 1164, height: 726)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        func show(_ text: String, _ revision: Int) throws -> CGFloat {
+            var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet(text, revision: revision, frame: revision)) as? [String: Any])
+            var page = try XCTUnwrap(message["overview"] as? [String: Any])
+            page["composer"] = [44, 168]
+            message["overview"] = page
+            view.model.receive(try JSONSerialization.data(withJSONObject: message))
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.editor.string, text)
+            return try XCTUnwrap(view.editor.enclosingScrollView).frame.height
+        }
+        let small = try show("", 1)
+        XCTAssertEqual(small, 44)
+        let room = try XCTUnwrap(view.reader.enclosingScrollView).frame.height
+        let multiple = try show("One\nTwo\nThree\nFour\n", 2)
+        XCTAssertGreaterThan(multiple, small)
+        XCTAssertLessThan(multiple, 168)
+        XCTAssertGreaterThan(try show(String(repeating: "wrapped text café 更新 ", count: 30), 3), small)
+        XCTAssertEqual(try show(String(repeating: "long line\n", count: 3000), 4), 168)
+        XCTAssertLessThan(try XCTUnwrap(view.reader.enclosingScrollView).frame.height, room)
+        view.editor.setSelectedRange(NSRange(location: 5, length: 4))
+        window.setContentSize(NSSize(width: 480, height: 320))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(try XCTUnwrap(view.editor.enclosingScrollView).frame.height, 74)
+        XCTAssertEqual(view.editor.selectedRange(), NSRange(location: 5, length: 4))
+        window.setContentSize(NSSize(width: 1164, height: 726))
+        XCTAssertEqual(try show("Short", 5), small)
+        XCTAssertEqual(try XCTUnwrap(view.reader.enclosingScrollView).frame.height, room)
     }
 
     // [sessions.open] [screen.select]

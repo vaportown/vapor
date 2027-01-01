@@ -443,7 +443,7 @@ pub struct Panes {
     pub reader: bool,
     pub back: bool,
     pub reply: bool,
-    pub workers: bool,
+    pub picker: bool,
     pub density: bool,
     pub balances: bool,
     pub editor: bool,
@@ -459,7 +459,7 @@ impl Panes {
             reader: bits & 2 != 0,
             back: bits & 4 != 0,
             reply: bits & 8 != 0,
-            workers: bits & 16 != 0,
+            picker: bits & 16 != 0,
             density: bits & 32 != 0,
             balances: bits & 64 != 0,
             editor: bits & 128 != 0,
@@ -504,7 +504,7 @@ pub struct Navigation {
     pub terminal: u8,
 }
 
-pub fn navigation(section: u8, caps: [bool; 6]) -> Option<Navigation> {
+pub fn navigation(section: u8, caps: [bool; 7]) -> Option<Navigation> {
     let bits = caps
         .into_iter()
         .rev()
@@ -616,15 +616,16 @@ impl Reader<'_> {
     }
 }
 
-/// Heading, body, row, secondary, code, padding, sidebar, and row height in logical points.
-pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 8]> {
-    let mut sizes = [0; 8];
+/// Heading, body, row, secondary, code, padding, sidebar, row height,
+/// and the minimum and maximum composer heights in logical points.
+pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 10]> {
+    let mut sizes = [0; 10];
     // SAFETY: the entire array is initialized and the export borrows it exclusively.
     let (result, trap) = unsafe {
         let result = vapor_style_v1(width, zoom, compact.into(), sizes.as_mut_ptr(), sizes.len());
         (result, vaporpolicy_rt_last_trap_code())
     };
-    (result == 1 && trap == 0).then_some(sizes)
+    (result == 1 && trap == 0 && sizes[8] > sizes[1] && sizes[8] < sizes[9]).then_some(sizes)
 }
 
 #[cfg(test)]
@@ -647,9 +648,7 @@ mod tests {
                 assert!(mode.reader || mode.list);
                 assert_eq!(mode.editor, !bits[1]);
                 if bits[1] || bits[2] {
-                    assert!(
-                        mode.reader && !mode.list && !mode.back && !mode.workers && !mode.reply
-                    );
+                    assert!(mode.reader && !mode.list && !mode.back && !mode.picker && !mode.reply);
                 }
             }
         }
@@ -671,9 +670,12 @@ mod tests {
         assert_eq!(replace("", 0, 0, "x", 32).as_deref(), Some("x"));
         assert_eq!(
             style(1164, 100, false),
-            Some([21, 15, 14, 12, 13, 9, 376, 42])
+            Some([21, 15, 14, 12, 13, 9, 376, 42, 58, 168])
         );
-        assert_eq!(style(480, 200, true), Some([42, 30, 28, 24, 26, 4, 0, 60]));
+        assert_eq!(
+            style(480, 200, true),
+            Some([42, 30, 28, 24, 26, 4, 0, 60, 88, 336])
+        );
         assert_eq!(style(480, 201, true), None);
     }
 
