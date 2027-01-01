@@ -10,6 +10,17 @@ use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use vapor_proto::{AccountReadiness, AccountRecord, TaskRecord, TaskState};
 
+pub(crate) const HANDOFF_DEADLINE: Duration = Duration::from_secs(600);
+
+/// A recovery notice can name the local file without exposing a prompt.
+pub(crate) fn handoff_label(path: &Path) -> String {
+    let home = std::env::var_os("HOME");
+    let short = home
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map(|relative| Path::new("~").join(relative));
+    label(&short.as_deref().unwrap_or(path).to_string_lossy())
+}
+
 /// A request id the daemon has not seen: 16 random bytes in hex.
 pub(crate) fn request_id() -> String {
     use std::io::Read;
@@ -195,13 +206,8 @@ pub(crate) fn terminal_safe(text: &str) -> String {
         .collect()
 }
 
-pub(crate) async fn person_view_request(path: &str, body: &Value) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
-    person_view_bytes(path, &bytes).await
-}
-
-pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let home = crate::client::local_person_home("View management")?;
+pub(crate) async fn person_session_request(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let home = crate::client::local_person_home("This session command")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let answer = client
         .actor_response(
@@ -213,7 +219,7 @@ pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8
             Box::new(|| write_token(None, None, Some(&home))),
         )
         .await;
-    answer.map_err(|_| "The host could not complete the view request.".into())
+    answer.map_err(|_| "The host could not complete the session request.".into())
 }
 
 /// [usage.actions] A cached meter can outlast a change in the shared sign-in.

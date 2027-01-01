@@ -212,7 +212,7 @@ impl DaemonState {
                     // The earlier service had already discarded this task.
                     record_recovery(&mut task, now);
                 }
-                reopen(&mut task, req, pane, &item.account, &item.conversation);
+                reopen(&mut task, req, pane, &item);
                 tasks.upsert(task.clone());
                 tasks.flush(&db, Self::now_secs())?;
                 Ok((item, task, allowed))
@@ -306,13 +306,8 @@ impl DaemonState {
 type Saved = std::collections::HashMap<String, Checkpoint>;
 type Closed = std::collections::HashSet<String>;
 
-fn reopen(
-    task: &mut TaskRecord,
-    req: Claim,
-    pane: Pane,
-    account: &vapor_proto::AccountId,
-    conversation: &str,
-) {
+fn reopen(task: &mut TaskRecord, req: Claim, pane: Pane, item: &Checkpoint) {
+    crate::tasks::restore_login(task, item.provider, &item.account);
     task.rex_session = pane.session;
     task.rex_window = pane.window;
     task.rex_block = Some(req.block);
@@ -325,7 +320,7 @@ fn reopen(
     task.facets.remove(crate::home::finish::FACET);
     // Manual resume looks for an owner under this same lock. A fast claim
     // may precede the first native ID report or the sweep that records it.
-    crate::tasks::note_conversation(task, task.provider, account, Some(conversation));
+    crate::tasks::note_conversation(task, item.provider, &item.account, Some(&item.conversation));
     task.updated_at_secs = DaemonState::now_secs();
 }
 
@@ -693,8 +688,7 @@ mod tests {
             digest: String::new(),
         };
         let pane = view(&server("local", "new"), Some(false)).pane.unwrap();
-        let account = task.account_id.clone().unwrap();
-        reopen(&mut task, req, pane, &account, id);
+        reopen(&mut task, req, pane, &checkpoint("", "local"));
         assert_eq!(task.state, TaskState::Launching);
         assert!(super::super::runs_conversation(&task, id));
     }
@@ -762,6 +756,75 @@ mod tests {
         task.rex_block = Some(run.block.clone());
         state.hold_tasks().upsert(task);
         run
+    }
+
+    // [sessions.reopen] Rex can claim the pane before or after the reaper.
+    // A replacement's limit cannot start a turn on the previous login.
+    #[tokio::test]
+    async fn rex_recovers_the_saved_login_if_the_replacement_never_saved_a_turn() {
+        use vapor_proto::{
+            AccountId,
+            ProviderKind::{Antigravity, Claude, Codex},
+        };
+        for (from, to) in [
+            (Claude, Claude),
+            (Claude, Codex),
+            (Codex, Antigravity),
+            (Antigravity, Claude),
+        ] {
+            for reap in [false, true] {
+                let fake = FakeRex::new();
+                let pid = std::process::id();
+                let mut pane = seen(&server("local", "second"), Some(false));
+                pane["pane"]["foreground"] = pid.into();
+                let state = fake.daemon().with_rex_client(Arc::new(Says(pane)));
+                let mut run = lose(&state);
+                run.provider = from;
+                run.account = AccountId(format!("{}:a", from.as_str()));
+                run.working = false;
+                run.options.turn_off_approvals();
+                let files = Recovery::new(&state.effective_home_dir());
+                files.save(&run).unwrap();
+                let mut task = state.get_task("original").unwrap();
+                crate::tasks::note_conversation(
+                    &mut task,
+                    from,
+                    &run.account,
+                    Some(&run.conversation),
+                );
+                task.provider = to;
+                task.account_id = Some(AccountId(format!("{}:b", to.as_str())));
+                task.state = TaskState::Waiting;
+                task.attention = attention(AttentionKind::Limit);
+                state.hold_tasks().upsert(task);
+                if reap {
+                    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+                    let lost = state.get_task("original").unwrap();
+                    assert!(pending(&lost), "{from:?} to {to:?}");
+                    assert_eq!(state.saved_run(&lost).await.as_ref(), Some(&run));
+                    assert_eq!(lost.conversation_provider(), Some(from));
+                    assert_eq!(lost.conversation_account().as_ref(), Some(&run.account));
+                }
+                let claim = || Claim {
+                    reference: reference(&run.session),
+                    session: SessionId("restored".into()),
+                    block: run.block.clone(),
+                    pid,
+                    digest: run.digest(),
+                };
+                assert!(!state.claim_rex_restore(claim()).await.unwrap());
+                let task = state.get_task("original").unwrap();
+                assert_eq!(task.provider, from);
+                assert_eq!(task.account_id.as_ref(), Some(&run.account));
+                assert_eq!(task.conversation_provider(), Some(from));
+                assert_eq!(task.conversation_account(), task.account_id);
+                assert_eq!(
+                    task.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
+                    run.conversation
+                );
+                assert!(state.claim_rex_restore(claim()).await.is_err());
+            }
+        }
     }
 
     // [sessions.reopen] The new wrapper may end before writing its own checkpoint.

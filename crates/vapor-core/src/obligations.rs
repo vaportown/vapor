@@ -5,7 +5,7 @@
 
 use crate::secrets::redact_secrets;
 use vapor_proto::{
-    views::valid_text,
+    valid_display_text,
     work::{Answer, Followup},
 };
 
@@ -15,7 +15,8 @@ const MAX_BYTES: usize = 512;
 /// Keep untrusted reply text out of the prompt and command paths. Recheck
 /// this contract at the local API before publishing to Work.
 pub fn valid(answer: &Answer) -> bool {
-    let clean = |s: &str| s.trim() == s && valid_text(s, MAX_BYTES) && redact_secrets(s) == s;
+    let clean =
+        |s: &str| s.trim() == s && valid_display_text(s, MAX_BYTES) && redact_secrets(s) == s;
     (1..=MAX_ITEMS).contains(&answer.items.len())
         && answer
             .items
@@ -123,7 +124,7 @@ fn block<'a>(
     in_list: bool,
 ) -> Option<String> {
     const LIMIT: usize = 4096;
-    let mut body = valid_text(first, LIMIT).then(|| first.to_owned());
+    let mut body = valid_display_text(first, LIMIT).then(|| first.to_owned());
     let mut last = first;
     while let Some(next) = lines.next_if(|line| {
         let next = line.trim();
@@ -147,7 +148,7 @@ fn block<'a>(
     }) {
         last = next.trim();
         if let Some(text) = &mut body {
-            if text.len() + 1 + last.len() > LIMIT || !valid_text(last, LIMIT) {
+            if text.len() + 1 + last.len() > LIMIT || !valid_display_text(last, LIMIT) {
                 body = None;
             } else {
                 text.push(' ');
@@ -316,11 +317,11 @@ fn candidate(text: &str, list: List) -> Option<Followup> {
         action: action.into(),
         wait: wait.map(str::to_owned),
     };
-    (valid_text(&item.action, MAX_BYTES)
+    (valid_display_text(&item.action, MAX_BYTES)
         && item
             .wait
             .as_deref()
-            .is_none_or(|s| valid_text(s, MAX_BYTES)))
+            .is_none_or(|s| valid_display_text(s, MAX_BYTES)))
     .then_some(item)
 }
 

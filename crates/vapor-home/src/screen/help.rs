@@ -63,8 +63,6 @@ const EVERYWHERE: &[Does] = &[
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
     ("^L", "Ctrl+L", "fold or expand list"),
-    ("^T", "Ctrl+T", "open views"),
-    ("^O", "Ctrl+O", "preview session rows"),
 ];
 
 /// Where a text can also be spoken. The page has it only on a machine that can listen.

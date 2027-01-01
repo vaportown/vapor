@@ -244,36 +244,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &["-h", "--help"],
     },
     CommandSpec {
-        name: "view",
-        description: "Preview or propose a view in Vapor",
-        subcommands: &[
-            "inspect", "sample", "preview", "status", "propose", "publish",
-        ],
-        flags: &[
-            "--size",
-            "--conversation",
-            "--mission",
-            "--session",
-            "--revision",
-            "--json",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
-        name: "layout",
-        description: "Preview session rows with sample pull requests",
-        subcommands: &["list", "show", "preview"],
-        flags: &[
-            "--size",
-            "--search",
-            "--keep-model",
-            "--json",
-            "-h",
-            "--help",
-        ],
-    },
-    CommandSpec {
         name: "guide",
         description: "Print the reference for agents in a Vapor session",
         subcommands: &[],
