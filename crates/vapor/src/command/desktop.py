@@ -573,6 +573,7 @@ class Overview:
         self.reader_version = 0
         self.review_key = self.exposure = self.pressed = None
         self.picker = None
+        self.popovers = ()
         self.document = None
         self.path_panel = None
         self.timer = None
@@ -608,7 +609,14 @@ class Overview:
 
     def visibility(self, *_, force=False):
         window = self.app.window
-        active = window.get_mapped() and window.is_active()
+        mapped = window.get_mapped()
+        active = mapped and window.is_active()
+        # A mapped popover can briefly take keyboard focus on X11. Keep
+        # the current surface, with no credit for anything behind the
+        # menu. Never activate a window on the strength of a popup.
+        if (not force and mapped and not active and self.visible and self.view
+                and any(menu.get_visible() for menu in self.popovers)):
+            return
         if self.packet is not None and (force or self.visible != active):
             self.visible = active
             self.receipt = self.exposure = None
@@ -616,6 +624,22 @@ class Overview:
                 self.review.set_sensitive(False)
             self.enqueue({"op": "visible", "active": active})
             self.schedule_report()
+
+    def menu_visibility(self, menu, *_):
+        if menu.get_visible():
+            # Revoke the old area even if the menu closes before the
+            # next idle report. An earlier mouse press cannot follow it.
+            if self.pressed is not None:
+                self.pressed = (object(), None)
+            if self.visible and self.view and self.review_key:
+                self.review.set_sensitive(False)
+                frame = self.packet["frame"]
+                self.exposure = (frame, None)
+                self.write(0, {"op": "exposed", "frame": frame, "key": self.review_key, "area": None})
+        else:
+            # Dismissal outside the app is a genuine loss of focus.
+            self.visibility()
+        self.schedule_report()
 
     def window_size(self):
         # The pipe can open before the first allocation. Use GTK's requested
@@ -914,7 +938,7 @@ class Overview:
         self.destination.set_popover(self.destinations)
         self.popovers = (answers, choices, self.destinations, items, sections)
         for popover in self.popovers:
-            popover.connect("notify::visible", self.schedule_report)
+            popover.connect("notify::visible", self.menu_visibility)
             popover.connect("closed", self.choices_closed)
         foot.append(self.destination)
         self.info = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)

@@ -403,6 +403,57 @@ def reopen(binary):
 
 
 
+def check_menu_focus():
+    # X11 may transfer focus to a popover just as Home receives a
+    # review. A real switch away still has to cancel that review.
+    mapped, active, shown = True, True, True
+    window = SimpleNamespace(get_mapped=lambda: mapped, is_active=lambda: active)
+    menu = SimpleNamespace(get_visible=lambda: shown)
+    home = host["Overview"](SimpleNamespace(window=window))
+    home.visible = True
+    home.popovers = (menu,)
+    home.packet = {"frame": 3}
+    home.view = {"review": {"key": "one"}}
+    sent, sensitive = [], []
+    home.schedule_report = lambda: None
+    home.write = lambda _, intent: sent.append(intent)
+    home.review = SimpleNamespace(set_sensitive=sensitive.append)
+
+    # Losing and regaining focus with the menu up must not discard
+    # a request that is still waiting for its first response.
+    active = False
+    home.visibility()
+    active = True
+    home.visibility()
+    assert not sent and home.visible, sent
+    home.review_key = "one"
+    home.exposure = (3, {"height": 350})
+    home.pressed = (object(), "old")
+    home.menu_visibility(menu)
+    assert sent == [dict(op="exposed", frame=3, key="one", area=None)]
+    assert home.exposure == (3, None) and sensitive == [False]
+    assert home.pressed[1] is None
+    home.review_or_restore()
+    assert not home.waiting and len(sent) == 1
+
+    # Closing outside the window, unmapping the parent during a
+    # popup, and ordinary deactivation revoke the visible surface.
+    for mapped, shown in [(True, True), (False, True), (True, False)]:
+        active = False
+        home.visibility()
+        if mapped and shown:
+            assert home.visible
+            shown = False
+            home.menu_visibility(menu)
+        assert not home.visible and sent[-1] == dict(op="visible", active=False)
+        home.waiting = None
+        mapped = active = True
+        shown = False
+        home.visibility()
+        assert home.visible and sent[-1] == dict(op="visible", active=True)
+        home.waiting = None
+
+
 def native(binary, reviewing=False):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
@@ -492,6 +543,7 @@ def native(binary, reviewing=False):
         window.destroy()
 
     check_choices()
+    check_menu_focus()
 
     def focus(app):
         # Xvfb alone has no window manager to focus a newly mapped surface.
