@@ -169,6 +169,16 @@ final class DesktopModel {
         case history(redo: Bool)
         case terminal(route: String, text: String, anchor: Int, caret: Int)
 
+        var operation: String? {
+            if case let .intent(intent) = self { return intent["op"] as? String }
+            return nil
+        }
+
+        var changesEditor: Bool {
+            if case .terminal = self { return true }
+            return operation == "compose" || operation == "review"
+        }
+
         var edits: Bool {
             switch self {
             case .replace, .history: return true
@@ -188,8 +198,11 @@ final class DesktopModel {
     private var lastText = ""
 
     var switching: Bool {
-        if case let .intent(action)? = waiting { return action["op"] as? String == "compose" }
-        return false
+        waiting?.changesEditor == true || queue.contains(where: \.changesEditor)
+    }
+
+    var pendingSearch: Bool {
+        waiting?.operation == "search" || queue.contains { $0.operation == "search" }
     }
 
     var canRefreshEditor: Bool {
@@ -252,7 +265,7 @@ final class DesktopModel {
     }
 
     func request(_ intent: Intent) {
-        if let op = intent["op"] as? String, ["search", "resize", "visible"].contains(op),
+        if let op = intent["op"] as? String, ["search", "resize"].contains(op),
            case let .intent(previous)? = queue.last, previous["op"] as? String == op {
             queue.removeLast()
         }
@@ -310,7 +323,6 @@ final class DesktopModel {
         request(["op": "compose", "frame": packet.frame, "revision": packet.revision,
                  "replying": replying, "anchor": text[..<range.lowerBound].utf8.count,
                  "caret": text[..<range.upperBound].utf8.count])
-        render?()
         return true
     }
 
@@ -324,7 +336,7 @@ final class DesktopModel {
     }
 
     func beginReview(prompt: Bool, text: String) {
-        guard let packet, canRefreshEditor, let view = packet.overview, view.review == nil,
+        guard let packet, canRefreshEditor, !switching, let view = packet.overview, view.review == nil,
               view.connected, view.draft.reply == nil, view.draft.text.utf8.elementsEqual(text.utf8),
               (prompt ? view.launch : view.question) == true else { return }
         request(["op": "review", "kind": prompt ? "prompt" : "question", "frame": packet.frame,
@@ -366,6 +378,9 @@ final class DesktopModel {
         guard packet != nil else { return }
         guard queue.count < 32 else { refuse(); return }
         queue.append(action)
+        // Freeze typing before the first asynchronous write. A preceding
+        // update may still be waiting for its acknowledgement.
+        if action.changesEditor { render?() }
         advance()
     }
 

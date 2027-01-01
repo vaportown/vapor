@@ -828,6 +828,12 @@ impl State {
             } => {
                 if let Some(review) = &mut self.review {
                     review.unshow();
+                    // The host may already have reported the new geometry.
+                    // Even with unchanged typography and zero coverage it
+                    // needs a new frame to send another receipt. Invalidate
+                    // old receipts before processing the next input.
+                    self.frame += 1;
+                    self.changed = true;
                 }
                 self.style = presentation::style(width, zoom, compact).ok_or("size")?;
             }
@@ -1831,6 +1837,57 @@ mod tests {
         present(&mut screen, &mut state, visible(69, 100), pause, 100);
         state.exposed(&screen, state.frame, &key, None).unwrap();
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        no_writes(&mut screen);
+    }
+
+    // [screen.guard]
+    #[test]
+    fn resize_invalidates_an_early_receipt_even_if_the_layout_style_did_not_change() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Prompt);
+        let old = state.frame;
+        let style = state.style;
+        let area = Some(visible(0, 100));
+        state.exposed(&screen, old, &key, area).unwrap();
+        screen.ms += presentation::HOLD_MS - 1;
+        state
+            .handle(
+                &mut screen,
+                Intent::Resize {
+                    width: 1164,
+                    zoom: 100,
+                    compact: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.style, style);
+        assert!(state.exposed(&screen, old, &key, area).is_err());
+        state.update(&mut screen).unwrap();
+        assert_ne!(state.frame, old);
+        screen.ms += presentation::HOLD_MS;
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        read_all(&mut screen, &mut state, &key);
+        assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        no_writes(&mut screen);
+    }
+
+    // [screen.guard]
+    #[test]
+    fn reselecting_the_same_answer_preserves_the_current_receipt() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Question);
+        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.update(&mut screen);
+        let frame = state.frame;
+        state
+            .exposed(&screen, frame, &key, Some(visible(0, 100)))
+            .unwrap();
+        screen.ms += 1;
+        state.choose(&screen, frame, &key, 0).unwrap();
+        screen.ms += presentation::HOLD_MS;
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.update(&mut screen);
+        assert!(!state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
         no_writes(&mut screen);
     }
 

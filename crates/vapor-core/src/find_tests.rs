@@ -322,7 +322,7 @@ proptest! {
         let q = Query::new(&words);
         let title = &values[0];
         let summary = &values[1];
-        let chapters = values[2..].chunks_exact(2).map(|pair| (&*pair[0], &*pair[1]));
+        let chapters = values[2..].as_chunks::<2>().0.iter().map(|pair| (&*pair[0], &*pair[1]));
         let rows = once((&**title, chapters.clone(), &**summary));
         prop_assert_eq!(q.1.search(rows.clone()).unwrap()[0], q.reference(title, chapters, summary));
         prop_assert_eq!(q.find_many(rows.clone()), q.1.search(rows).unwrap());

@@ -384,8 +384,10 @@ impl State {
         if index >= review.offer.options().len() {
             return Err("answer");
         }
-        review.picked = Some(index);
-        review.unshow();
+        if review.picked != Some(index) {
+            review.picked = Some(index);
+            review.unshow();
+        }
         Ok(())
     }
 

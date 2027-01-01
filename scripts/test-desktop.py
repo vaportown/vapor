@@ -418,6 +418,23 @@ def native(binary, reviewing=False):
         key = Gdk.KEY_y if redo else Gdk.KEY_z
         assert app.home.shortcut(None, key, 0, Gdk.ModifierType.CONTROL_MASK)
 
+    def search_while_refreshing(app):
+        home = app.home
+        home.find.grab_focus()
+        home.find.set_text("first")
+        home.refresh()
+        assert home.find.get_text() == "first"
+        home.find.set_text("")
+        pending = [i["query"] for i in [home.waiting, *home.queue] if i and i["op"] == "search"]
+        assert pending and pending[-1] == "", pending
+        home.find.set_text("flaky")
+        assert not home.current_results()
+        home.read_row(None, home.row_widgets[0][0])
+        assert not any(i and i["op"] == "read" for i in [home.waiting, *home.queue])
+        home.enqueue({"op": "visible", "active": False})
+        home.enqueue({"op": "visible", "active": True})
+        assert [i["active"] for i in home.queue[-2:]] == [False, True]
+
     def select_result(app):
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         row = app.home.row_widgets[0][0]
@@ -462,6 +479,10 @@ def native(binary, reviewing=False):
         def open_review(app):
             assert app.home.view["launch"] and app.home.review.get_sensitive()
             app.home.review.emit("clicked")
+            assert not app.home.editor.get_editable()
+            assert app.home.switching()
+            app.home.navigate("prompt")
+            assert sum(i["op"] == "review" for i in [app.home.waiting, *app.home.queue] if i) == 1
 
         def jump(app):
             scroll = app.home.transcript.get_vadjustment()
@@ -530,8 +551,9 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_text),
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
-            (has_text(snippet), lambda app: app.home.find.set_text("flaky")),
-            (lambda app, _: app.home.view["query"] == "flaky" and app.home.rows, select_result),
+            (has_text(snippet), search_while_refreshing),
+            (lambda app, _: app.home.current_results() and app.home.view["query"] == "flaky"
+                            and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
             (lambda app, _: app.home.view["selected"] is not None, copy_title),
             (copied("Fix the flaky upload test"), lambda app: app.home.scale(10)),
             (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),

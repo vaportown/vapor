@@ -139,6 +139,9 @@ final class DesktopOverviewTests: XCTestCase {
         model.reviewReply(text: "stale", steer: true)
         XCTAssertEqual(sent.count, 1)
         model.reviewReply(text: draft, steer: false)
+        XCTAssertTrue(model.switching)
+        model.edit(draft + "!", typing: true)
+        XCTAssertFalse(model.unsaved)
         XCTAssertEqual(sent.last?["kind"] as? String, "reply")
         model.receive(try packet(draft, ack: 2, revision: 2, frame: 3, reply: "a"))
         model.reviewReply(text: draft, steer: true)
@@ -175,6 +178,42 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["browse", "pick"])
         XCTAssertEqual(intents.last?["revision"] as? Int, 1)
         XCTAssertEqual(model.packet?.overview?.draft.text, "draft")
+    }
+
+    // [screen.guard] [screen.select]
+    func testReviewFreezesTypingBeforeItsAcknowledgementAndPreservesVisibilityEdges() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        var sent = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { sent.append(intent) }
+        }
+        model.receive(try packet("hello"))
+        XCTAssertTrue(view.editor.isEditable)
+        model.request(["op": "resize", "width": 1164, "zoom": 100, "compact": false])
+        model.beginReview(prompt: true, text: view.editor.string)
+        XCTAssertFalse(view.editor.isEditable)
+        view.editor.insertPlainText("!")
+        model.edit("hello!", typing: true)
+        model.history(redo: false)
+        model.beginReview(prompt: true, text: view.editor.string)
+        XCTAssertEqual(view.editor.string, "hello")
+        XCTAssertFalse(model.unsaved)
+        model.receive(try packet("hello", ack: 1))
+        XCTAssertFalse(view.editor.isEditable)
+        model.request(["op": "visible", "active": false])
+        model.request(["op": "visible", "active": true])
+        model.receive(try packet("hello", ack: 2, error: "stale"))
+        XCTAssertTrue(view.editor.isEditable)
+        model.receive(try packet("hello", ack: 3))
+        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["resize", "review", "visible", "visible"])
+        XCTAssertEqual(sent.compactMap { $0["active"] as? Bool }, [false, true])
+        XCTAssertFalse(model.refused)
+        XCTAssertEqual(view.editor.string, "hello")
     }
 
     // [screen.guard] [queue.answer-once]

@@ -1082,7 +1082,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             table.deselectAll(nil)
         }
         search.isEnabled = !model.refused && reviewing == nil && !replying
-        if search.currentEditor() == nil { search.stringValue = view.query }
+        if search.currentEditor() == nil && !model.pendingSearch { search.stringValue = view.query }
         let unit = view.query.isEmpty ? (rows.count == 1 ? "session" : "sessions") : (rows.count == 1 ? "match" : "matches")
         var summary = "\(rows.count) \(unit)"
         if view.waiting == true { summary += " · Searching history…" }
@@ -1131,13 +1131,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         section.isEnabled = available && (replying ? buttons?.back == true : view.controls?.choices.isEmpty == false)
         respond.isEnabled = available && buttons?.enter == true
         steer.isEnabled = available && buttons?.steer == true
-        destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && !hasComposition
+        destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && available && !hasComposition
         destination.toolTip = route.isEmpty ? "Choose a destination" : route
         smaller.isEnabled = zoom > 100
         larger.isEnabled = zoom < 200
         density.title = compact ? "Roomier" : "Compact"
         density.setAccessibilityLabel(compact ? "Use comfortable spacing" : "Use compact spacing")
-        open.isEnabled = !model.refused
+        open.isEnabled = available
 
         editor.isEditable = reviewing == nil && draft.editable && available
         editor.hint = replying ? "Write a reply…" : "Describe a new task…"

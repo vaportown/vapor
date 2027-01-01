@@ -356,12 +356,16 @@ class Overview:
     def enqueue(self, intent):
         if self.packet is None:
             return
-        if self.queue and intent["op"] in ("search", "resize", "visible") and self.queue[-1]["op"] == intent["op"]:
+        if self.queue and intent["op"] in ("search", "resize") and self.queue[-1]["op"] == intent["op"]:
             self.queue.pop()
         if len(self.queue) >= 32:
             self.refuse()
             return
         self.queue.append(intent)
+        # The editor must stop accepting text as soon as a document can
+        # change, including while another request is awaiting its reply.
+        if intent["op"] in ("compose", "review", "terminal") and self.root:
+            self.editor.set_editable(False)
         self.advance()
 
     def advance(self):
@@ -387,7 +391,7 @@ class Overview:
         return self.view is not None and self.view["draft"].get("reply") is not None
 
     def switching(self):
-        return self.waiting is not None and self.waiting["op"] == "compose"
+        return any(i and i["op"] in ("compose", "review", "terminal") for i in [self.waiting, *self.queue])
 
     def editing(self):
         choices = [self.waiting, *self.queue]
@@ -489,7 +493,7 @@ class Overview:
         self.find = Gtk.SearchEntry()
         self.find.set_property("placeholder-text", "Find sessions")
         self.find.set_hexpand(True)
-        self.find.connect("search-changed", self.search)
+        self.find.connect("changed", self.search)
         bar.append(self.find)
         self.back = button(bar, "Sessions", self.sessions)
         self.home = button(bar, "Summary", self.summary)
@@ -598,8 +602,19 @@ class Overview:
         self.metrics()
 
     def search(self, field):
-        if not self.refreshing and self.view and not self.replying() and field.get_text() != self.view["query"]:
+        if self.refreshing or not self.view or self.replying() or self.review_key:
+            return
+        # A clear can arrive before the first search is acknowledged.
+        latest = next((i["query"] for i in [*reversed(self.queue), self.waiting]
+                       if i and i["op"] == "search"), self.view["query"])
+        if field.get_text() != latest:
             self.enqueue({"op": "search", "query": field.get_text()})
+
+    def current_results(self):
+        pending = any(i and i["op"] in ("search", "filter") for i in [self.waiting, *self.queue])
+        return (self.view is not None and not self.switching() and not self.refused and not self.marked
+                and not self.replying() and not self.review_key and not pending
+                and self.find.get_text() == self.view["query"])
 
     def toggle_sidebar(self):
         if (not self.view or not self.view["style"][6] or self.marked
@@ -620,7 +635,7 @@ class Overview:
         self.find.grab_focus()
 
     def read_row(self, _box, row):
-        if self.refreshing or self.marked or self.replying() or row is None or self.view is None:
+        if self.refreshing or row is None or not self.current_results() or not 0 <= row.get_index() < len(self.rows):
             return
         selected = self.rows[row.get_index()]["id"]
         self.narrow_reader = True
@@ -674,7 +689,6 @@ class Overview:
         self.enqueue({"op": "compose", "frame": self.packet["frame"], "revision": self.packet["revision"],
                       "replying": replying, "anchor": offset(buffer.get_selection_bound()),
                       "caret": offset(buffer.get_insert())})
-        self.editor.set_editable(False)
 
     def review_reply(self, steer):
         if not self.replying() or self.marked or self.refused or self.switching() or self.view.get("review"):
@@ -829,7 +843,7 @@ class Overview:
                 self.navigate("requests")
 
     def navigate(self, route):
-        if not self.view or self.marked or self.refused:
+        if not self.view or self.marked or self.refused or self.switching() or self.view.get("review") or self.replying():
             return
         self.finish_edit()
         offered = {"prompt": "launch", "requests": "question"}.get(route)
@@ -1292,11 +1306,14 @@ class Overview:
             self.info.set_text(message)
             self.info.set_tooltip_text(message)
             self.find.set_sensitive(not self.refused)
-            if not self.find.has_focus() and not self.waiting and not self.queue and self.find.get_text() != view["query"]:
+            if (not self.find.get_focus_child() and not self.find.has_focus()
+                    and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
                 self.find.set_text(view["query"])
             available = not self.switching() and not self.refused
             self.editor.set_editable(not panel and draft["editable"] and available)
-            self.editor.set_tooltip_text(draft["model"] if replying else "Prompt")
+            label = draft["model"] if replying else "New session prompt"
+            self.editor.set_tooltip_text(label)
+            self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.new_prompt.set_sensitive(available and bool(buttons.get("back")))
             self.respond.set_sensitive(available and bool(buttons.get("enter")))
             self.steer.set_sensitive(available and bool(buttons.get("steer")))
