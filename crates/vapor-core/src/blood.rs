@@ -76,6 +76,16 @@ mod tests {
     ];
 
     #[test]
+    fn invalid_tags_refuse_without_raising_a_trap() {
+        for flags in 8..=255 {
+            // SAFETY: the boundary explicitly accepts and refuses every reserved tag.
+            assert_eq!(unsafe { vapor_observe_v1(flags, 0, 0, 0, 0) }, 0);
+            // SAFETY: read this thread's trap immediately after the call.
+            assert_eq!(unsafe { vaporpolicy_rt_last_trap_code() }, 0);
+        }
+    }
+
+    #[test]
     fn screen_guard_matches_the_reference_at_and_around_the_boundary() {
         for first in VALUES {
             for at in VALUES

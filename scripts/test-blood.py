@@ -37,3 +37,15 @@ for change in (
     except RuntimeError:
         continue
     raise AssertionError(f"Accepted incomplete evidence {probe}")
+
+
+classify = runpy.run_path(str(Path(__file__).with_name("check-apple-sqlite-abi.py")))["strong_imports"]
+assert classify("helper", "(undefined) external _sqlite3_libversion (from libsqlite3)") == {"sqlite3_libversion"}
+for symbol in ("os_sync_wait_on_address", "os_sync_wake_by_address_all", "os_sync_wake_by_address_any"):
+    assert not classify("runtime", f"(undefined) weak external _{symbol} (from libSystem)")
+    try:
+        classify("runtime", f"   (undefined) external _{symbol} (from libSystem)")
+    except SystemExit as error:
+        assert symbol in str(error)
+    else:
+        raise AssertionError(f"Accepted a strong import of {symbol}")
