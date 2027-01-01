@@ -12,6 +12,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Check a mission’s progress.** See when the next check is due and read a worker’s latest answer. A worker that has run out of quota shows **Waiting for usage**.
 - **Plan around usage limits.** See how much quota remains and when Vapor last checked it. In the terminal, open a session or mission to see its fuel use over time.
 - **Work from the terminal or the window.** The two views share Home, including search, draft history, and review checks. Blood now drives the order of work, terminal updates, and notification decisions in release builds.
+- **Catch up after a break.** The rows below a session show its latest work or saved answer. Delayed messages from other sessions can share one notice. Messages you send stay separate.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
 - **Recover a switch between logins.** Vapor can recognize a Codex handoff that stayed in the editor. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
