@@ -1205,6 +1205,10 @@ impl BackgroundTracker {
         self.ended.contains(id)
     }
 
+    pub(crate) fn ended(&self) -> impl Iterator<Item = &str> {
+        self.ended.iter().map(String::as_str)
+    }
+
     /// The newest work that has not ended, oldest first.
     pub(crate) fn running(&self) -> &[BackgroundWork] {
         &self.started[self.started.len().saturating_sub(MAX_BACKGROUND)..]

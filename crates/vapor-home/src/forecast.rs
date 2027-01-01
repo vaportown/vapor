@@ -10,10 +10,9 @@
 //! two of them differ.
 
 use crate::view::{CellWidth, Tone, age};
-use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 pub use vapor_core::usage_outlook::{about, clock, day, short, until, when};
-use vapor_proto::home::{Curve, Family, Login, LoginState, Outlook, Secs, Usage, Window};
+use vapor_proto::home::{Curve, Family, Login, Outlook, Secs, Usage, Window};
 
 /// A limit of a login, and how long what is left of it is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +169,7 @@ pub fn later(login: &Login) -> Option<u32> {
 }
 
 /// In steps of five minutes below ten hours, so that it doesn't change with each reading.
-fn roughly(secs: Secs) -> String {
+pub(crate) fn roughly(secs: Secs) -> String {
     let (fives, hours) = ((secs + 150) / 300, (secs + 1_800) / 3_600);
     match (fives, hours) {
         (..=1, _) => "~5m".into(),
@@ -182,9 +181,9 @@ fn roughly(secs: Secs) -> String {
     }
 }
 
-/// A login can take work before the combined balance rises. Show the time of
-/// the rise from the same forecast that draws it. [usage.line]
-pub(crate) fn separate_refill(usage: &Usage, now: Secs) -> Option<(Secs, Secs, Secs)> {
+/// Keep the first later increase on the axis. A session can resume before
+/// the balance rises, for example after a five-hour limit. [usage.line]
+pub(crate) fn refill(usage: &Usage, now: Secs) -> Option<Secs> {
     let (pause, back) = match usage.outlook {
         Outlook::Depleted {
             at,
@@ -198,34 +197,33 @@ pub(crate) fn separate_refill(usage: &Usage, now: Secs) -> Option<(Secs, Secs, S
         _ => return None,
     };
     let curve = usage.curve.as_ref()?;
-    let refill = crate::curve::refills(curve).find(|r| r.at > pause)?.at;
-    (back > now.max(pause) && back < refill).then_some((pause, back, refill))
+    let rise = crate::curve::refills(curve).find(|r| r.at > pause)?.at;
+    (back > now.max(pause) && back < rise).then_some(rise)
 }
 
-fn times((pause, back, refill): (Secs, Secs, Secs), now: Secs, utc_offset: i32) -> String {
-    // Rounding to the hour can put the return after the refill, or on a
-    // different day. Keep the minutes when adjacent times are close.
-    let close = back - pause < 3_600;
-    let time = |at, minutes| {
-        if minutes {
-            format!("~{}", clock(at, now, utc_offset))
+/// Keep scheduled minutes within a day, and both minutes when rounding
+/// could hide the interval. A brief 11:45pm–12:15am fits on one line
+/// with the starting day. A longer overnight wait names both days.
+fn pause(at: Secs, end: Secs, now: Secs, utc_offset: i32) -> String {
+    let brief = end - at < 3_600;
+    let time = |t: Secs| {
+        if brief || t - now < 3_600 || (t == end && t - now < 86_400) || t - now >= 7 * 86_400 {
+            clock(t, now, utc_offset)
         } else {
-            estimate(at, now, utc_offset)
+            about(t, now, utc_offset)
         }
     };
-    let pause = if pause <= now {
-        "Sessions paused".to_owned()
-    } else {
-        format!("Pause {}", time(pause, close))
+    let (start, end) = (time(at), time(end));
+    if start == end {
+        return format!("Sessions may pause {start}");
+    }
+    let until = match (start.split_once(' '), end.split_once(' ')) {
+        (Some((day, _)), Some((last, hour))) if (day == last || brief) && hour.ends_with('m') => {
+            hour
+        }
+        _ => &end,
     };
-    let opens = time(back, close || refill - back < 3_600);
-    let what = if opens.len() <= 8 {
-        "login back"
-    } else {
-        "back"
-    };
-    let refill = clock(refill, now, utc_offset);
-    format!("{pause}, {what} {opens}, refill {refill}")
+    format!("Sessions may pause {start}–{until}")
 }
 
 fn estimate(at: Secs, now: Secs, utc_offset: i32) -> String {
@@ -261,15 +259,16 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
     if usage.logins.iter().any(crate::usage::unread_limit) {
         match usage.outlook {
             Outlook::Empty {
-                resets: Some(at), ..
-            } => return Some(format!("At limit, retry {}", when(at, now, utc_offset))),
+                resets: Some(at),
+                to_claim: 0,
+            } if at > now => return Some(format!("At limit, retry {}", when(at, now, utc_offset))),
             Outlook::Depleted {
                 at,
                 resets: Some(end),
-                ..
-            } if at > now => {
+                to_claim: 0,
+            } if end > at && at > now => {
                 return Some(format!(
-                    "Sessions pause {}, retry {}",
+                    "Sessions may pause {}, retry {}",
                     about(at, now, utc_offset),
                     when(end, now, utc_offset)
                 ));
@@ -277,66 +276,10 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
             _ => {}
         }
     }
-    if let Some(dates) = separate_refill(usage, now) {
-        return Some(times(dates, now, utc_offset));
-    }
-    // A five-hour limit can stop work with most of the week left. [usage.line]
-    if let Outlook::Empty { resets, to_claim } = usage.outlook
-        && usage
-            .clients
-            .iter()
-            .any(|c| c.left.is_some_and(|left| left > 0))
-        && usage
-            .logins
-            .iter()
-            .any(|l| crate::usage::short_limit(l).is_some())
-    {
-        return Some(match (to_claim, resets) {
-            (0, Some(at)) => format!("Sessions paused {}", until(at, now, utc_offset)),
-            (0, None) => "Sessions paused".into(),
-            (n, _) => format!("Sessions paused, {}", offer(n)),
-        });
-    }
-    let reserve_ends = |back, empty: bool| {
-        usage.logins.iter().any(|login| {
-            (!empty || login.state == LoginState::Empty)
-                && login.windows.iter().any(|window| {
-                    window.only.is_none()
-                        && (!empty || (1..=10).contains(&window.left))
-                        && window
-                            .resets
-                            .is_some_and(|reset| reset.saturating_sub(back) == RESERVE_ENDS_SECS)
-                })
-        })
-    };
-    match usage.outlook {
-        // A five-hour reset can free only the managers' share of the week.
-        Outlook::Empty {
-            resets: Some(back), ..
-        } if reserve_ends(back, true) => {
-            return Some(format!("Sessions paused {}", until(back, now, utc_offset)));
-        }
-        Outlook::Depleted { at, resets, .. } if at > now => {
-            let kept = usage
-                .logins
-                .iter()
-                .any(|login| login.state == LoginState::Kept);
-            if kept || resets.is_some_and(|back| reserve_ends(back, false)) {
-                let at = about(at, now, utc_offset);
-                return Some(match resets {
-                    Some(end) => {
-                        format!("Sessions pause {at}, back {}", when(end, now, utc_offset))
-                    }
-                    None => format!("Sessions pause {at}"),
-                });
-            }
-        }
-        _ => {}
-    }
     line(usage.outlook, now, utc_offset)
 }
 
-fn offer(n: u32) -> String {
+pub(super) fn offer(n: u32) -> String {
     let noun = if n == 1 { "reset" } else { "resets" };
     format!("{n} {noun} to claim")
 }
@@ -344,27 +287,29 @@ fn offer(n: u32) -> String {
 /// The line above the logins. Before the first login there is none: first run takes its place.
 pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     let when = |at| when(at, now, utc_offset);
-    let then = |resets: Option<Secs>, to_claim: u32| match (to_claim, resets) {
-        (0, None) => String::new(),
-        (0, Some(at)) => format!(", back {}", when(at)),
-        (n, _) => format!(", {}", offer(n)),
+    let paused = |resets, to_claim| match (to_claim, resets) {
+        (0, Some(at)) if at > now => format!("Sessions paused {}", until(at, now, utc_offset)),
+        (0, _) => "Sessions paused".into(),
+        (n, _) => format!("Sessions paused, {}", offer(n)),
     };
     Some(match outlook {
         Outlook::NotSetUp => return None,
         Outlook::NoneUsable => "Every login is paused or signed out".into(),
         Outlook::NotRead => "Reading usage…".into(),
-        Outlook::Depleted { at, resets, .. } if at <= now => match resets {
-            Some(end) => format!("Sessions paused {}", until(end, now, utc_offset)),
-            None => "Sessions paused".into(),
-        },
         Outlook::Depleted {
             at,
             resets,
             to_claim,
-        } => {
-            let at = estimate(at, now, utc_offset);
-            format!("Empty {at}{}", then(resets, to_claim))
-        }
+        } if at <= now => paused(resets, to_claim),
+        Outlook::Depleted {
+            at,
+            resets,
+            to_claim,
+        } => match (to_claim, resets) {
+            (0, Some(end)) if end > at => pause(at, end, now, utc_offset),
+            (0, _) => format!("Sessions may pause {}", estimate(at, now, utc_offset)),
+            (n, _) => format!("Limit {}, {}", estimate(at, now, utc_offset), offer(n)),
+        },
         Outlook::OnPace { resets } => format!("On pace, resets {}", when(resets)),
         Outlook::Spare {
             percent,
@@ -374,7 +319,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
             let from = if several { "from " } else { "" };
             format!("{percent}% expires {from}{}", when(expires))
         }
-        Outlook::Empty { resets, to_claim } => format!("Empty{}", then(resets, to_claim)),
+        Outlook::Empty { resets, to_claim } => paused(resets, to_claim),
         Outlook::Stale { read } => {
             let hours = now.saturating_sub(read) / 3_600;
             format!("Usage last read {}h ago", hours.max(1))
@@ -398,6 +343,7 @@ pub fn within(line: String, cells: usize) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use vapor_proto::home::LoginState;
 
     /// Thursday, 17 December 2026, 3pm UTC.
     const NOW: Secs = 1_797_519_600;
@@ -429,12 +375,10 @@ mod tests {
             after: 900,
         }];
         let caption = |usage: &Usage| for_logins(usage, NOW, 0).unwrap();
-        assert_eq!(
-            caption(&usage),
-            "Pause ~11pm, login back ~11:45pm, refill 11:50pm"
-        );
+        assert_eq!(caption(&usage), "Sessions may pause 11pm–11:45pm");
+        assert_eq!(refill(&usage, NOW), Some(opens + 300));
         usage.outlook = outlook(1);
-        assert_eq!(caption(&usage), "Empty ~11pm, 1 reset to claim");
+        assert_eq!(caption(&usage), "Limit ~11pm, 1 reset to claim");
     }
 
     /// A login with only a week. This much is left of it now, and then after each hour, in
@@ -649,6 +593,48 @@ mod tests {
             to_claim: 0,
         };
         assert_eq!(for_logins(&usage, NOW, 0).unwrap(), "At limit, retry 4pm");
+        usage.outlook = Outlook::Empty {
+            resets: Some(NOW + HOUR),
+            to_claim: 1,
+        };
+        assert_eq!(
+            for_logins(&usage, NOW, 0).unwrap(),
+            "Sessions paused, 1 reset to claim"
+        );
+    }
+
+    // [usage.line] A short wait can cross midnight. Keep the estimate
+    // and the return on the same local clock and in one narrow column.
+    #[test]
+    fn a_wait_keeps_the_minutes_that_distinguish_its_start_and_end() {
+        let midnight = NOW + 9 * HOUR;
+        let range = |at, duration, offset| pause(at, at + duration, NOW, offset);
+        let quarter = HOUR / 4;
+        assert_eq!(
+            range(midnight - quarter, 2 * quarter, 0),
+            "Sessions may pause 11:45pm–Fri 12:15am"
+        );
+        assert_eq!(
+            range(midnight + DAY - quarter, 2 * quarter, 0),
+            "Sessions may pause Fri 11:45pm–12:15am"
+        );
+        assert_eq!(
+            range(midnight, HOUR, -3_600),
+            "Sessions may pause 11pm–Fri 12am"
+        );
+        assert_eq!(
+            range(midnight + 12 * HOUR, HOUR, 0),
+            "Sessions may pause Fri 12pm–1pm"
+        );
+        assert_eq!(range(midnight, HOUR, 0), "Sessions may pause Fri 12am–1am");
+        assert_eq!(
+            says(Outlook::Depleted {
+                at: midnight,
+                resets: None,
+                to_claim: 0
+            }),
+            "Sessions may pause ~Fri 12am"
+        );
     }
 
     // Finding 4. [usage.line]
@@ -698,14 +684,20 @@ mod tests {
                 to_claim,
             })
         };
-        assert_eq!(out(198_000, monday, 0), "Empty ~Sat 10pm, back Mon 1pm");
-        assert_eq!(out(104_400, monday, 0), "Empty ~Fri 8pm, back Mon 1pm");
-        assert_eq!(out(1_800, monday, 0), "Empty in 30m, back Mon 1pm");
-        assert_eq!(out(7_200, NOW + 16_200, 0), "Empty ~5pm, back 7:30pm");
-        assert_eq!(out(198_000, monday, 1), "Empty ~Sat 10pm, 1 reset to claim");
+        assert_eq!(
+            out(198_000, monday, 0),
+            "Sessions may pause Sat 10pm–Mon 1pm"
+        );
+        assert_eq!(
+            out(104_400, monday, 0),
+            "Sessions may pause Fri 8pm–Mon 1pm"
+        );
+        assert_eq!(out(1_800, monday, 0), "Sessions may pause 3:30pm–Mon 1pm");
+        assert_eq!(out(7_200, NOW + 16_200, 0), "Sessions may pause 5pm–7:30pm");
+        assert_eq!(out(198_000, monday, 1), "Limit ~Sat 10pm, 1 reset to claim");
         assert_eq!(
             out(198_000, monday, 2),
-            "Empty ~Sat 10pm, 2 resets to claim"
+            "Limit ~Sat 10pm, 2 resets to claim"
         );
         let pace = |resets| says(Outlook::OnPace { resets });
         assert_eq!(pace(NOW + 360_000), "On pace, resets Mon 7pm");
@@ -721,10 +713,10 @@ mod tests {
         assert_eq!(spare(82, true), "82% expires from Mon 1pm");
         assert_eq!(spare(98, false), "98% expires Mon 1pm");
         let empty = |resets, to_claim| says(Outlook::Empty { resets, to_claim });
-        assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, back in 44m");
-        assert_eq!(empty(Some(monday), 0), "Empty, back Mon 1pm");
-        assert_eq!(empty(Some(monday), 1), "Empty, 1 reset to claim");
-        assert_eq!(empty(None, 0), "Empty");
+        assert_eq!(empty(Some(NOW + 2_640), 0), "Sessions paused for 44m");
+        assert_eq!(empty(Some(monday), 0), "Sessions paused until Mon 1pm");
+        assert_eq!(empty(Some(monday), 1), "Sessions paused, 1 reset to claim");
+        assert_eq!(empty(None, 0), "Sessions paused");
         let read = NOW - 7_260;
         assert_eq!(says(Outlook::Stale { read }), "Usage last read 2h ago");
         let left = 62;
@@ -740,8 +732,14 @@ mod tests {
     #[test]
     fn a_phone_has_the_main_part_of_the_line() {
         let phone = |line: &str| within(line.into(), 27);
-        assert_eq!(phone("Empty ~Sat 10pm, back Sun 5am"), "Empty ~Sat 10pm");
-        assert_eq!(phone("Empty, back Mon 1pm"), "Empty, back Mon 1pm");
+        assert_eq!(
+            phone("Limit ~Sat 10pm, 1 reset to claim"),
+            "Limit ~Sat 10pm"
+        );
+        assert_eq!(
+            phone("Sessions paused until Mon 1pm"),
+            "Sessions paused until Mon 1pm"
+        );
         assert_eq!(
             phone("82% expires from Mon 1pm"),
             "82% expires from Mon 1pm"

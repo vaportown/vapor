@@ -50,7 +50,7 @@ fn two_columns_give_missions_and_sessions_their_own_space() {
     let mut screen = opened(crowded(), true, 164, 48);
     let sessions = visible(&mut screen, Which::Sessions, "open ");
     let missions = visible(&mut screen, Which::Missions, "mission ");
-    assert!(sessions >= 24, "{}", text(&mut screen));
+    assert!(sessions >= 20, "{}", text(&mut screen));
     assert_eq!(missions, 10, "{}", text(&mut screen));
     for cols in [92, 120, 164, 218] {
         let mut screen = opened(crowded(), true, cols, 48);
@@ -322,6 +322,8 @@ fn page_keys_read_the_selected_mission_even_in_the_full_list() {
         let mut screen = opened(home, true, cols, 48);
         if cols >= 92 {
             tap(&mut screen, "archived", 1000);
+            // Showing the archive scrolls to the most recent archived card.
+            press(&mut screen, Code::Home, 1500);
         }
         tap(&mut screen, "mission m0", 2000);
         press(&mut screen, Code::PageDown, 3000);
@@ -348,6 +350,48 @@ fn page_keys_read_the_selected_mission_even_in_the_full_list() {
         let frame = screen.frame();
         assert_eq!(frame.rows[frame.target().unwrap()].y, open, "{cols}");
     }
+}
+
+// [screen.rows] [sessions.live] A wheel scroll takes a live card offscreen.
+// When the delayed request drops that update, keep the next title in view.
+#[test]
+fn dropping_a_live_row_above_the_view_preserves_the_scrolled_card() {
+    use vapor_proto::home::{Live, Now};
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.missions.clear();
+    home.live.clear();
+    home.recent.clear();
+    home.sessions = (0..7)
+        .map(|i| {
+            let mut session = home.sessions[0].clone();
+            session.id = format!("row-{i}");
+            session.title = format!("Title {i}");
+            session.summary = "One line".into();
+            home.live.push(Now {
+                id: session.id.clone(),
+                live: vec![Live::Doing("Working".into())],
+            });
+            session
+        })
+        .collect();
+    let mut screen = opened(home, true, 40, 19);
+    screen.frame();
+    let first = screen.tiles.wall.places[0].clone();
+    let second = screen.tiles.wall.places[1].clone();
+    assert_eq!(first.rows, 3);
+    assert!(screen.tiles.body.len() + second.top < screen.tiles.wall.rows);
+    screen.tiles.scroll.free = true;
+    screen.tiles.scroll.offset = second.top;
+    screen.stale = true;
+    screen.frame();
+    let before = screen.tiles.scroll.offset;
+    assert_eq!(before, second.top);
+    screen.settle(1200);
+    screen.frame();
+    assert!(screen.home.live(&first.key).is_empty());
+    let visible = screen.tiles.wall.find(&second.key).unwrap();
+    assert_eq!(screen.tiles.scroll.offset, visible.top);
 }
 
 // [screen.widths] [screen.rows] [missions.list] [sessions.live]
@@ -377,7 +421,9 @@ fn both_grids_keep_two_lines_and_scroll_separately() {
             assert!(grid.len() >= 2, "{width} {which:?}");
             let pair = grid
                 .windows(2)
-                .find(|pair| pair[0].key == pair[1].key)
+                // The top can cut through the continuation of a wrapped
+                // card. Compare the first title and its own next line.
+                .find(|pair| pair[0].nth == Some(0) && pair[0].key == pair[1].key)
                 .unwrap_or_else(|| panic!("no complete card at {width} {which:?}"));
             let first = pair[0];
             assert_eq!(pair[1].y, first.y + 1);

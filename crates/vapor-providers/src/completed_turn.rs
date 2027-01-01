@@ -373,7 +373,7 @@ pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
 pub(crate) use antigravity::{
-    agy_has_tool_calls, agy_news, agy_step_text, agy_written, asked as antigravity_asked,
+    agy_agent, agy_has_tool_calls, agy_news, agy_step_text, agy_written, asked as antigravity_asked,
 };
 pub use claude::claude_completed_turn;
 pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
@@ -653,6 +653,19 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
     use std::fs;
+
+    /// Poll an immutable test file until its background read completes.
+    /// A concurrent test can evict the cached conversation between two looks.
+    pub(super) fn read_when_ready<T>(look: impl Fn() -> std::io::Result<T>) -> T {
+        loop {
+            match look() {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                }
+                seen => return seen.unwrap(),
+            }
+        }
+    }
 
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();

@@ -307,7 +307,8 @@ type Saved = std::collections::HashMap<String, Checkpoint>;
 type Closed = std::collections::HashSet<String>;
 
 fn reopen(task: &mut TaskRecord, req: Claim, pane: Pane, item: &Checkpoint) {
-    crate::tasks::restore_login(task, item.provider, &item.account);
+    let now = DaemonState::now_secs();
+    crate::tasks::restore_login(task, item.provider, &item.account, now);
     task.rex_session = pane.session;
     task.rex_window = pane.window;
     task.rex_block = Some(req.block);
@@ -321,7 +322,7 @@ fn reopen(task: &mut TaskRecord, req: Claim, pane: Pane, item: &Checkpoint) {
     // Manual resume looks for an owner under this same lock. A fast claim
     // may precede the first native ID report or the sweep that records it.
     crate::tasks::note_conversation(task, item.provider, &item.account, Some(&item.conversation));
-    task.updated_at_secs = DaemonState::now_secs();
+    task.updated_at_secs = now;
 }
 
 /// Whether the session has a turn to finish: one was under way, or the client stood at a limit.

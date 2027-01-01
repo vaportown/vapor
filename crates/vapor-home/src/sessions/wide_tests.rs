@@ -141,7 +141,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert_eq!(
         text(&first),
         [
-            "● Fix the flaky upload test  Vapor   2m",
+            "● Fix the flaky upload test  Vapor Cld 2m",
             "  Chapter 4 of 4, Fix the race. The retry starts",
             "  before the lock is released.",
         ]
@@ -150,7 +150,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert_eq!(
         text(&part.tile("s13", &home, &cx(3))),
         [
-            "↺ Make uploads resumable  ops  3 Dec",
+            "↺ Make uploads resumable  ops Cld 3 Dec",
             "  Chapter 5 of 5, Locking. One writer for each",
             "  file.",
         ]
@@ -230,8 +230,8 @@ fn the_grid_keeps_its_order_across_tabs_and_shows_custom_groups() {
             ]
         );
     }
-    let title = &text(&part.tile("s7", &home, &cx(7)))[0];
-    assert_eq!(title, "● Split billing into its own service  api   1m");
+    let rows = text(&part.tile("s7", &home, &cx(7)));
+    assert_eq!(rows[0], "● Split billing into its own service  api Cld 1m");
 }
 
 #[test]
@@ -277,7 +277,10 @@ fn enter_opens_the_details_of_a_tile() {
     let did = Did::And(Then::Detail("s5".into()));
     assert_eq!(press(&mut part, &home, Code::Enter), did);
     let tile = part.tile("s5", &home, &cx(15));
-    assert_eq!(part.tap(tile[9].tap.as_ref().unwrap(), &home, &cx(0)), did);
+    assert_eq!(
+        part.tap(tile.last().unwrap().tap.as_ref().unwrap(), &home, &cx(0)),
+        did
+    );
 }
 
 /// Whatever took a session out of view, Enter doesn't open it.
@@ -470,7 +473,11 @@ fn matching_prefixes_keep_their_endings_in_the_list_and_tiles() {
         let tile = part.tile(id, &home, &cx(3));
         for lines in [&list, &tile] {
             let rows: Vec<_> = lines.iter().filter(|r| r.key == id).collect();
-            assert!(rows[0].text().contains("uploads"), "{:?}", text(lines));
+            assert!(
+                rows[..2].iter().any(|r| r.text().contains("uploads")),
+                "{:?}",
+                text(lines)
+            );
             assert!(rows[1].text().contains(end), "{:?}", text(lines));
             assert_eq!(rows[1].tap, Some(Tap(format!("open {id}"))));
             assert!(rows.iter().skip(1).all(|line| !line.marked));

@@ -11,7 +11,7 @@ use crate::screen::{Effect, Screen, parts};
 use crate::theme::Theme;
 use crate::view::Which;
 use proptest::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Changing, Effort, HomeEvent, HomeRequest, Live, MomentLine, Now, PullState,
@@ -78,6 +78,185 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.live] [screen.widths] [screen.tap]
+#[test]
+fn home_cards_use_two_title_and_two_summary_lines_before_clipping() {
+    let mut home = busy();
+    home.live.clear();
+    let mut s = session(SessionState::Working);
+    s.title = "Review the release notes for the new upload worker".into();
+    s.summary = "Two new cases pass. The nightly test needs one more run.".into();
+    for pictures in [false, true] {
+        for width in [40, 60, 80] {
+            let cx = Cx {
+                pictures,
+                ..cx(width, 4)
+            };
+            let rows = tile(&s, None, &home, &cx);
+            let shown = text(&rows).join(" ");
+            assert!(!shown.contains("clb") && !shown.contains("Opus"), "{shown}");
+            let mark = if pictures { "(Claude)" } else { "Cld" };
+            assert!(shown.contains(mark) && shown.contains("vapor"), "{shown}");
+            let words = rows
+                .iter()
+                .map(|line| Line::new("", line.left.clone()).text())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                words.contains(&s.title) && words.contains(&s.summary),
+                "{words}"
+            );
+            if width == 40 {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[1].join, Join::Space);
+                assert_eq!(rows[3].join, Join::Space);
+                assert!(rows[1].text().contains("vapor"));
+            }
+            for row in rows {
+                assert_eq!(row.tap.as_ref().unwrap().0, "open s0");
+                let cells = row
+                    .left
+                    .iter()
+                    .chain(&row.right)
+                    .map(Piece::width)
+                    .sum::<usize>();
+                let gap = 2 * usize::from(!row.left.is_empty() && !row.right.is_empty());
+                assert!(
+                    usize::from(row.indent) + cells + gap <= width.into(),
+                    "{shown}"
+                );
+            }
+        }
+    }
+}
+
+// [screen.widths] [screen.tap] [missions.list]
+#[test]
+fn title_and_summary_continuations_open_their_own_card_on_home() {
+    let mut home = busy();
+    home.sessions.truncate(1);
+    home.missions.truncate(1);
+    home.live.clear();
+    home.needs.clear();
+    home.recently_closed = 0;
+    let title = "Review the release notes for the upload worker";
+    let summary = "Two new cases pass. The nightly test needs another run.";
+    home.sessions[0].title = title.into();
+    home.sessions[0].summary = summary.into();
+    home.missions[0].title = title.into();
+    home.missions[0].status = summary.into();
+    home.missions[0].next_check = None;
+    let mission = home.missions[0].id.clone();
+    let saved = Saved::new(Some(home), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(NOW, 0);
+    for cols in [40, 60, 80, 144, 218] {
+        screen.resize(cols, 52);
+        let frame = screen.frame();
+        let mut last = None;
+        for (key, action) in [("s0", "open"), (mission.as_str(), "mission")] {
+            let rows: Vec<_> = frame
+                .rows
+                .iter()
+                .filter(|r| r.region == Region::Tiles && r.key == key)
+                .collect();
+            assert!((2..=4).contains(&rows.len()), "{cols} {key}: {rows:?}");
+            if let Some(last) = last {
+                assert!(
+                    rows[0].y <= last + 6,
+                    "{cols} columns left a gap before missions"
+                );
+            }
+            last = rows.last().map(|row| row.y);
+            if matches!(cols, 40 | 80) {
+                assert_eq!(rows.len(), 4, "{cols} {key}: {rows:?}");
+                assert_eq!((rows[1].join, rows[3].join), (Join::Space, Join::Space));
+            }
+            for row in rows {
+                let hit = crate::targets::hit(frame, row.text.start, row.y).unwrap();
+                assert_eq!(hit.tap.0, format!("{action} {key}"), "{cols}: {row:?}");
+                assert!(
+                    row.spots
+                        .iter()
+                        .all(|spot| !matches!(spot.what, crate::layout::What::Bar { .. }))
+                );
+            }
+        }
+    }
+}
+
+fn card_text(frame: &Frame, id: &str) -> String {
+    use crate::layout::What;
+    frame
+        .rows
+        .iter()
+        .filter(|r| r.region == Region::Tiles && r.key == id)
+        .flat_map(|r| {
+            r.spots.iter().filter_map(|spot| match &spot.what {
+                What::Words(words, _) if r.text.contains(&spot.x) => Some(words.as_str()),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// [sessions.live] [missions.list] [screen.widths] Two busy grids, with
+// ten sessions and eighteen missions competing for the same height.
+#[test]
+fn both_lists_can_wrap_their_titles_and_updates_when_the_missions_scroll() {
+    let home = crate::sample::packed();
+    let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(NOW, 0);
+    screen.resize(164, 48);
+    let frame = screen.frame();
+    let session = &home.sessions[0];
+    let mission = &home.missions[0];
+    for (key, title, update) in [
+        (&session.id, &session.title, &session.summary),
+        (&mission.id, &mission.title, &mission.status),
+    ] {
+        let words = card_text(frame, key);
+        assert!(words.contains(title), "{key}: {words}");
+        assert!(words.contains(update), "{key}: {words}");
+    }
+}
+
+// [missions.list] [screen.widths]
+#[test]
+fn mission_titles_use_available_rows_before_a_gap_even_on_a_busy_home() {
+    let mut home = busy();
+    home.needs.clear();
+    let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(NOW, 0);
+    for (cols, rows) in [
+        (40, 32),
+        (60, 40),
+        (80, 40),
+        (144, 44),
+        (160, 52),
+        (200, 56),
+    ] {
+        screen.resize(cols, rows);
+        let frame = screen.frame();
+        for mission in home.missions.iter().take(if cols >= 144 { 5 } else { 2 }) {
+            let words = card_text(frame, &mission.id);
+            assert!(
+                words.contains(&mission.title),
+                "{cols}x{rows}, {}: {words}",
+                mission.id
+            );
+            assert!(
+                words.contains(&mission.status),
+                "{cols}x{rows}, {}: {words}",
+                mission.id
+            );
+        }
+    }
+}
+
 // [sessions.live]
 #[test]
 fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
@@ -142,9 +321,10 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     assert_eq!(
         text(&rows),
         [
-            "● Fix the flaky upload test  vapor  2m",
+            "● Fix the flaky upload test  vapor Cld 2m",
             "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
-            "Found the race: the retry starts before the…",
+            "Found the race: the retry starts before the",
+            "lock is released.",
             "",
             "The retry starts before the lock is released,",
             "so two jobs write the same part.",
@@ -156,7 +336,6 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
             "",
             "",
             "",
-            "Cld·clb · Opus high  fix-upload-lock",
         ]
     );
     let open = Some(Tap("open s0".into()));
@@ -165,7 +344,7 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
 
 // [sessions.live] [sessions.options] [screen.widths]
 #[test]
-fn the_tile_and_preview_show_the_dispatched_model_before_the_login_arrives() {
+fn only_the_preview_shows_the_dispatched_model_before_the_login_arrives() {
     let home = busy();
     let mut s = home.session("s9").unwrap().clone();
     s.effort = Some(Effort::Max);
@@ -181,13 +360,13 @@ fn the_tile_and_preview_show_the_dispatched_model_before_the_login_arrives() {
                 s.login = claimed;
                 let tile = tile(&s, None, &home, &cx);
                 let preview = preview(&s, None, &[], &home, &cx);
-                for line in [tile.last().unwrap(), &preview[1]] {
-                    let text = line.text();
-                    assert!(
-                        text.contains(client) && text.contains("Astra max"),
-                        "{text}"
-                    );
-                }
+                let card = text(&tile).join(" ");
+                assert!(card.contains(client) && !card.contains("Astra"), "{card}");
+                let details = preview[1].text();
+                assert!(
+                    details.contains(client) && details.contains("Astra max"),
+                    "{details}"
+                );
             }
         }
     }
@@ -195,7 +374,7 @@ fn the_tile_and_preview_show_the_dispatched_model_before_the_login_arrives() {
 
 // [sessions.live] [sessions.options] [screen.widths]
 #[test]
-fn session_column_uses_one_muted_label_with_or_without_a_branch() {
+fn only_session_details_show_the_model_with_or_without_a_branch() {
     use Effort::{Max, Ultra, Xhigh};
     let home = busy();
     for (key, id, effort, ultra, label) in [
@@ -223,14 +402,19 @@ fn session_column_uses_one_muted_label_with_or_without_a_branch() {
                 for branch in [Some("fix-upload-lock"), None] {
                     s.branch = branch.map(String::from);
                     let rows = tile(&s, None, &home, &cx);
-                    let last = rows.last().unwrap();
+                    let card = text(&rows).join(" ");
+                    assert!(
+                        !card.contains(label) && !card.contains("fix-upload-lock"),
+                        "{card}"
+                    );
+                    let detail = fit::line(identity(&s, &home, &cx), super::branch(&s), width);
                     assert_eq!(
-                        last.left.last(),
+                        detail.left.last(),
                         Some(&Piece::new(Tone::Dim, label)),
-                        "{width}: {last:?}"
+                        "{width}: {detail:?}"
                     );
                     if width >= 50 && branch.is_some() {
-                        assert!(last.text().ends_with("fix-upload-lock"));
+                        assert!(detail.text().ends_with("fix-upload-lock"));
                     }
                 }
             }
@@ -271,11 +455,8 @@ fn session_column_numbers_only_known_older_releases() {
             .unwrap();
         model.release = release.map(String::from);
         model.newest = newest.map(String::from);
-        let rows = tile(&s, None, &home, &cx(60, 3));
-        assert_eq!(
-            rows.last().unwrap().left.last(),
-            Some(&Piece::new(Tone::Dim, expected))
-        );
+        let words = fit::line(identity(&s, &home, &cx(60, 3)), vec![], 60);
+        assert_eq!(words.left.last(), Some(&Piece::new(Tone::Dim, expected)));
     }
 }
 
@@ -319,8 +500,8 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
         ..session(SessionState::Working)
     };
     let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
-    assert_eq!(text(&rows)[..14], text(&upload_tile(15))[..14]);
-    assert_eq!(text(&rows)[14], "Cld·clb · Opus high  fix-upload-lock");
+    assert_eq!(text(&rows), text(&upload_tile(15)));
+    assert!(!text(&rows).join(" ").contains("Opus"));
 }
 
 // [sessions.live]
@@ -344,7 +525,7 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         (9, 3),
         (7, 3),
         (6, 2),
-        (3, 1),
+        (3, 2),
         (2, 1),
         (1, 1),
     ] {
@@ -353,9 +534,8 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         }
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
-    for rows in [2, 3] {
-        assert_eq!(last(rows), "Cld·clb · Opus high  fix-upload-lock");
-    }
+    assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
+    assert_eq!(last(3), "Found the race: the retry starts before the…");
     // Outside the grid, the second row can describe the current step.
     let list = Cx {
         tiles: false,
@@ -368,7 +548,7 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         "flaky-upload 4/8 · Editing upload_test.rs  3 bg"
     );
     assert_eq!(
-        text(&upload_tile(7))[4],
+        text(&upload_tile(7))[5],
         "The retry starts before the lock is released,…"
     );
 }
@@ -385,7 +565,7 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
     ] {
         let session = session(state);
         let rows = tile(&session, Some(&upload()), &busy(), &cx(49, 12));
-        let start = if state == SessionState::Closed { 4 } else { 3 };
+        let start = if state == SessionState::Working { 4 } else { 3 };
         assert!(rows[..start].iter().all(|row| row.ground == Ground::None));
         assert!(
             rows[start..].iter().take(8).all(|row| row.ground == ground),
@@ -393,18 +573,18 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
         );
         let grounds = |rows: &[Line]| rows.iter().filter(|r| r.ground == ground).count();
         if ground != Ground::None {
-            assert_eq!((rows.len(), grounds(&rows)), (12, 8), "{state:?}");
+            assert_eq!((rows.len(), grounds(&rows)), (12, 12 - start), "{state:?}");
         }
         // A session that needs someone is red without a word of it, too. Any other ground would
         // be an empty field.
         let empty = tile(&session, None, &busy(), &cx(49, 12));
-        let red = usize::from(ground == Ground::Alarm) * 8;
+        let red = usize::from(ground == Ground::Alarm) * (12 - start);
         let colored = empty.iter().filter(|row| row.ground != Ground::None);
         assert_eq!(colored.count(), red, "{state:?}");
         // With many sessions there is no room for words, and the title gets the ground. Tiles
         // of two rows stand directly under each other, so theirs would run together.
         let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
-        assert_eq!(grounds(&low(3)), 3, "{state:?}");
+        assert_eq!(grounds(&low(3)), low(3).len(), "{state:?}");
         assert!(low(2).iter().all(|row| row.ground == Ground::None));
     }
 }
@@ -419,7 +599,7 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
     recent.moments.last_mut().unwrap().lines = vec![line("Run 30 of 50"), line("Run 31 of 50")];
     let session = session(SessionState::Working);
     let rows = tile(&session, Some(&recent), &busy(), &cx(49, 15));
-    assert_eq!(text(&rows)[9], "        Run 31 of 50");
+    assert_eq!(text(&rows)[10], "        Run 31 of 50");
     assert!(!text(&rows).iter().any(|row| row.contains("Run 30")));
 }
 
@@ -677,19 +857,37 @@ fn a_command_under_a_title_keeps_its_lines() {
     assert_eq!(under(&home, 3), question);
 }
 
+// [sessions.live] [screen.widths]
+#[test]
+fn a_short_question_leaves_room_for_the_title_and_client() {
+    let mut home = busy();
+    let mut session = session(SessionState::NeedsYou);
+    session.title = "Review the upload service changes".into();
+    let mut need = home.needs[0].clone();
+    need.session = Some(session.id.clone());
+    need.kind = NeedKind::Question;
+    need.text = "Ship this build?".into();
+    home.needs = vec![need];
+    let rows = tile(&session, None, &home, &cx(40, 3));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].join, Join::Space);
+    assert!(rows[0].right.is_empty());
+    assert!(rows[1].text().contains("changes") && rows[1].text().contains("Cld"));
+    assert_eq!(rows[2].text(), "Ship this build?");
+    assert!(!text(&rows).join(" ").contains('…'));
+}
+
 #[test]
 fn a_long_title_goes_on_where_a_summary_is_missing() {
     let home = rough();
     let new = home.session("s0").unwrap();
     let rows = |height| text(&tile(new, None, &home, &cx(49, height)));
     let title = [
-        "● Find out why the nightly export of  vapor  2m",
-        "the customer list … covers more than one page",
+        "● Find out why the nightly export of the customer",
+        "list stops … more than one page  vapor Cld 2m",
         "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
     ];
-    assert_eq!(rows(3)[..2], title[..2]);
-    let metadata = "Cld·clb · Opus high  fix-upload-lock";
-    assert_eq!(rows(3)[2], metadata);
+    assert_eq!(rows(3), title);
     assert_eq!(rows(12)[..3], title);
     // One that fits has its row, as ever.
     let short = Session {
@@ -699,7 +897,7 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
     let rows = text(&tile(&short, None, &home, &cx(49, 3)));
     assert_eq!(
         rows,
-        ["● Fix the flaky upload test  vapor  2m", title[2], metadata]
+        ["● Fix the flaky upload test  vapor Cld 2m", title[2]]
     );
 }
 
@@ -726,8 +924,14 @@ fn a_closed_session_says_when_it_ended() {
         };
         text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
     };
-    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  vapor  3:09pm");
-    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  vapor  Tue");
+    assert_eq!(
+        ended(11 * 60),
+        "↺ Fix the flaky upload test  vapor Cld 3:09pm"
+    );
+    assert_eq!(
+        ended(2 * 86_400),
+        "↺ Fix the flaky upload test  vapor Cld Tue"
+    );
 }
 
 #[test]
@@ -1461,9 +1665,9 @@ fn wide_letters_stay_inside() {
     };
     let tile = tile(&session, Some(&recent), &home, &cx(49, 15));
     assert!(text(&tile)[0].starts_with("! アップロード"));
-    assert!(text(&tile)[1].ends_with("🚀"));
+    assert!(Line::new("", tile[1].left.clone()).text().ends_with("🚀"));
     assert!(text(&tile)[2].starts_with("アップロード"));
-    assert_eq!(widest(tile), 49);
+    assert_eq!(widest(tile), 48);
     let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
     let grounded = preview.iter().filter(|row| row.ground == Ground::Soft);
     assert_eq!(widest(grounded.cloned().collect()), 58);
@@ -1524,10 +1728,13 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         assert_eq!(columns(screen.frame()), across, "{cols}");
     }
     let frame = screen.frame();
-    let mut heights = BTreeMap::new();
-    for row in frame.rows.iter().filter(session_tile) {
-        *heights.entry(row.key.clone()).or_insert(0) += 1;
-    }
+    let high: BTreeSet<_> = frame
+        .rows
+        .iter()
+        .filter(session_tile)
+        .filter(|row| !row.wide)
+        .map(|row| row.key.clone())
+        .collect();
     let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
     let look = |screen: &mut Screen, ms| {
         screen.settle(ms);
@@ -1542,8 +1749,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     };
     let (read, _) = look(&mut screen, 1_000);
     // The closed ones have a row each, which says nothing of what they did.
-    let high = heights.into_iter().filter(|(_, rows)| *rows > 3);
-    assert_eq!(read, high.map(|(id, _)| id).collect::<Vec<_>>());
+    assert_eq!(read, high.into_iter().collect::<Vec<_>>());
     // Every session in Rex has a record, and the newest of it is there.
     let newest = read
         .iter()
@@ -1723,7 +1929,7 @@ fn changing_switching_and_login_surface_in_tiles_preview_and_footer_at_40_60_and
 
 // [sessions.live] [sessions.options]
 #[test]
-fn session_column_tile_fits_the_client_login_and_branch_together() {
+fn session_cards_only_show_the_client_and_details_keep_the_login_and_branch() {
     let mut home = busy();
     let mut s = session(SessionState::Working);
     let login = home
@@ -1746,14 +1952,19 @@ fn session_column_tile_fits_the_client_login_and_branch_together() {
             ..cx(47, 3)
         };
         let rows = tile(&s, None, &home, &cx);
-        let last = rows.last().unwrap();
-        let words = last.text();
-        assert!(words.contains("exp") && words.contains("high"), "{words}");
-        assert!(words.ends_with("fix-upload-lock"), "{words}");
-        assert!(!words.contains('@') && !text(&rows).join(" ").contains("/src/"));
+        let shown = text(&rows).join(" ");
+        for hidden in ["exp", "high", "fix-upload-lock", "@", "/src/"] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
         assert_eq!(
-            last.left.iter().any(|p| matches!(p, Piece::Mark(_))),
+            rows[0].right.iter().any(|p| matches!(p, Piece::Mark(_))),
             pictures
+        );
+        let words = fit::line(identity(&s, &home, &cx), branch(&s), cx.width).text();
+        assert!(words.contains("exp") && words.contains("high"), "{words}");
+        assert!(
+            words.ends_with("fix-upload-lock") && !words.contains('@'),
+            "{words}"
         );
     }
 }
@@ -1792,7 +2003,8 @@ fn opencode_shows_a_local_summary_only_for_the_current_turn() {
             text(&tile(&session, recent, home, &cx(width, 2)))
         };
         let before = compact(&home);
-        assert!(!before[1].is_empty());
+        assert!(before.join(" ").contains("Opn"));
+        assert!(before.iter().all(|line| !line.is_empty()));
         let mut recent = upload();
         recent.session.clone_from(&session.id);
         recent.moments = vec![

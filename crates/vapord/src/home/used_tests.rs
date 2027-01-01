@@ -287,6 +287,313 @@ fn steps() -> String {
 /// for its helper, and 6 for Antigravity.
 const ALL: u32 = 88;
 
+// [sessions.live] A helper has its own file but belongs to its lead's session,
+// even when we rediscover the files after restoring a mission's cursors.
+#[test]
+fn helpers_keep_their_session_across_restarts() {
+    let mut bed = Bed::whole();
+    for _ in 0..2 {
+        assert_eq!(bed.fuel(), exactly(ALL));
+        let files = &bed.books.files[&bed.mission.id];
+        let owner = |name: &str| {
+            let file = files.iter().find(|f| f.path == bed.path(name)).unwrap();
+            file.owner.as_ref().unwrap()
+        };
+        assert_eq!(owner(&rollout(4)).root, id(2));
+        assert_eq!(owner(&rollout(4)).login.0, "codex");
+        assert_eq!(owner(&chat("one")).root, id(1));
+        bed.books = Books::default();
+    }
+}
+
+// [sessions.live] The chart and token meters have independent cursors. Reading
+// the chart, replaying a file, and interrupting a read cannot change a limit.
+#[test]
+fn session_charts_include_helpers_but_only_once() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let chat = bed
+        .db()
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "chat")
+        .unwrap();
+    let files = &bed.books.files[&bed.mission.id];
+    let mut reader = history::Session::default();
+    let mut budget = 1;
+    assert!(reader.read(files, &chat, NOON..=bed.now, &mut budget));
+    for _ in 0..2 {
+        budget = MOST;
+        assert!(!reader.read(files, &chat, NOON..=bed.now, &mut budget));
+        let chart = reader
+            .chart("chat", NOON, bed.now, |row| {
+                let key = listed(&row.client, &row.model).unwrap();
+                bed.books.prices[&(key.0, key.1.to_owned())].clone()
+            })
+            .unwrap();
+        assert!(!chart.partial);
+        assert_eq!(chart.microfuel.iter().sum::<u64>(), 50_000_000);
+        assert_eq!(chart.start, NOON);
+        assert_eq!(chart.microfuel.last(), Some(&0));
+    }
+    assert_eq!(bed.fuel(), exactly(ALL));
+}
+
+// [sessions.live] One native conversation can resume in a second session.
+// Its old messages remain in the file, but only the new work belongs here.
+#[test]
+fn a_reopened_conversation_counts_only_the_new_answers_in_the_new_session() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let began = NOON + 100;
+    let mut reopened = bed
+        .db()
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "chat")
+        .unwrap();
+    reopened.id = "reopened".into();
+    reopened.created_at_secs = began;
+    let mut reader = history::Session::default();
+    let mut budget = MOST;
+    let files = &bed.books.files[&bed.mission.id];
+    assert!(!reader.read(files, &reopened, NOON..=bed.now, &mut budget));
+    let chart = reader
+        .chart("reopened", began, bed.now, |row| {
+            let key = listed(&row.client, &row.model).unwrap();
+            bed.books.prices[&(key.0, key.1.to_owned())].clone()
+        })
+        .unwrap();
+    assert!(!chart.partial);
+    assert_eq!(chart.microfuel.iter().sum::<u64>(), 20_000_000);
+}
+
+// [sessions.live] A tile never initiates a transcript replay. Opening its
+// details prices just this session. Leaving the reader frees the cursors.
+#[test]
+fn the_session_chart_follows_the_selected_reader_only() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+    use vapor_proto::work::Subject;
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    for mut task in db.mission_sessions(&bed.mission.id).unwrap() {
+        if task.id == "chat" {
+            task.state = vapor_proto::TaskState::Idle;
+        }
+        state.hold_tasks().upsert(task);
+    }
+    let logins = bed.logins();
+    let now = bed.now;
+    let at = At {
+        home: bed.dir.path(),
+        logins: &logins,
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    let select = |books: &mut Books, id: &str, detail| {
+        let view = View {
+            detail,
+            tiles: vec![id.into()],
+            ..View::default()
+        };
+        looks.update(None, view, None);
+        assert!(!books.charts(&state, &db, &at, &mut |_, _, _| panic!(
+            "price already known"
+        )));
+        assert_eq!(books.readers.len(), usize::from(detail));
+        state.used().charts(&[], &[shown("chat"), shown("w1")])
+    };
+    assert!(select(&mut bed.books, "chat", false).is_empty());
+    // The helper answers more than a minute after the lead went idle.
+    // Keep the cursor live and include this answer again when it resumes.
+    let first = select(&mut bed.books, "chat", true);
+    assert_eq!(first[0].microfuel.iter().sum::<u64>(), 50_000_000);
+    bed.write(
+        &helper("one", "x"),
+        &[claude("late", NOON + HOUR + 600, HELP)],
+    );
+    let idle = select(&mut bed.books, "chat", true);
+    assert_eq!(idle[0].microfuel.iter().sum::<u64>(), 60_000_000);
+    assert_eq!(idle[0].microfuel.last(), Some(&10_000_000));
+    state.used().fail();
+    assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
+    assert!(state.used().ended(true));
+    let mut resumed = state.get_task("chat").unwrap();
+    resumed.state = vapor_proto::TaskState::Working;
+    state.hold_tasks().upsert(resumed);
+    for (id, amount) in [("chat", 60), ("w1", 32)] {
+        let charts = select(&mut bed.books, id, true);
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0].subject, Subject::Session(id.into()));
+        assert_eq!(charts[0].microfuel.iter().sum::<u64>(), amount * 1_000_000);
+        assert!(!charts[0].partial);
+    }
+    assert!(select(&mut bed.books, "w1", false).is_empty());
+    // Revisiting the idle prompt nine days later still shows the work
+    // leading up to that prompt and the helper's last reply.
+    let mut idle = state.get_task("chat").unwrap();
+    idle.state = vapor_proto::TaskState::Idle;
+    state.hold_tasks().upsert(idle);
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec!["chat".into()],
+            ..View::default()
+        },
+        None,
+    );
+    let later = At {
+        now: now + 9 * DAY,
+        ..at
+    };
+    assert!(
+        !bed.books
+            .charts(&state, &db, &later, &mut |_, _, _| Err(()))
+    );
+    let older = state.used().charts(&[], &[shown("chat")]);
+    assert_eq!(older[0].start, NOON);
+    assert_eq!(older[0].microfuel.iter().sum::<u64>(), 60_000_000);
+    assert_eq!(bed.fuel(), exactly(ALL + 10));
+}
+
+// [sessions.live] Looking back at the last week of an older session must
+// neither advance the token cursors nor drop a helper after a restart.
+#[test]
+fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let db = bed.db();
+    let mut task = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "w1")
+        .unwrap();
+    task.facets.remove(FACET);
+    task.state = vapor_proto::TaskState::Idle;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec![task.id.clone()],
+            ..View::default()
+        },
+        None,
+    );
+    let logins = bed.logins();
+    let now = bed.now + 17 * DAY;
+    let at = At {
+        home: bed.dir.path(),
+        logins: &logins,
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    assert_eq!(books.sessions.len(), 1);
+    let file = bed.path(&rollout(4));
+    let helper = || db.token_reader(&file.to_string_lossy()).unwrap();
+    assert!(helper().is_none());
+    for _ in 0..2 {
+        assert!(
+            !books.charts(&state, &db, &at, &mut |provider, model, tokens| {
+                let (rates, _) = prices(provider, model).unwrap();
+                Ok(Some(
+                    tokens.iter().zip(rates).map(|(n, p)| n * p * 10).sum(),
+                ))
+            })
+        );
+        let charts = state.used().charts(&[], &[shown("w1")]);
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+        assert!(!charts[0].partial);
+        assert!(books.prices.is_empty());
+        assert_eq!(books.sessions.len(), 1);
+        assert!(helper().is_none());
+    }
+    looks.update(None, View::default(), None);
+    assert!(!books.charts(&state, &db, &at, &mut |_, _, _| unreachable!()));
+    assert!(books.readers.is_empty());
+}
+
+// [missions.fuel] A chart can encounter a new model before its price is
+// known. A mission using it immediately afterwards gets a fresh quote.
+#[test]
+fn a_missing_chart_price_never_delays_a_mission_price() {
+    use crate::home::recent::View;
+    let mut bed = Bed::whole();
+    let db = bed.db();
+    let mut task = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "w1")
+        .unwrap();
+    task.facets.remove(FACET);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec![task.id.clone()],
+            ..View::default()
+        },
+        None,
+    );
+    let logins = bed.logins();
+    let now = bed.now;
+    let at = At {
+        home: bed.dir.path(),
+        logins: &logins,
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    assert!(!bed.books.count_sessions(&db, &at, &[task]).unwrap());
+    let mut asked = 0;
+    for _ in 0..2 {
+        assert!(!bed.books.charts(&state, &db, &at, &mut |_, _, _| {
+            asked += 1;
+            Ok(None)
+        }));
+    }
+    assert_eq!(asked, 5);
+    assert_eq!(bed.fuel(), exactly(ALL));
+}
+
+// [missions.fuel] Display the same seven local days and fractional amounts
+// that govern the mission, without rounding each day up to a whole fuel.
+#[test]
+fn fuel_chart_shares_the_mission_window() {
+    let mut bed = Bed::whole();
+    bed.now += 2 * DAY;
+    bed.write(&chat("one"), &[claude("another", bed.now, HELP)]);
+    assert_eq!(bed.fuel(), exactly(ALL + 10));
+    let week = &bed.books.shown[&bed.mission.id].week.unwrap();
+    let chart = history::mission(&bed.mission.id, week, bed.now);
+    assert_eq!(chart.start, NOON - 12 * HOUR - 4 * DAY);
+    assert_eq!(chart.microfuel, [0, 0, 0, 0, 88_000_000, 0, 10_000_000]);
+}
+
 fn exactly(fuel: u32) -> MissionFuel {
     MissionFuel {
         week: fuel,
@@ -300,6 +607,56 @@ fn at_least(fuel: u32) -> MissionFuel {
         gap: Some(Gap::Week),
         ..exactly(fuel)
     }
+}
+
+// [usage.login] An unreadable transcript is not new evidence that a helper
+// is still running. Restoring it should pick up the same cursor.
+#[test]
+fn a_failed_scan_does_not_renew_a_helpers_last_sighting() {
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let db = bed.db();
+    let mut task = db.mission_sessions(&bed.mission.id).unwrap().remove(0);
+    task.state = vapor_proto::TaskState::Working;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task);
+    let mut session = shown("chat");
+    session.login = Some("one".into());
+    session.state = vapor_proto::home::SessionState::Working;
+    let logins = bed.logins();
+    let scan = |books: &mut Books, now| {
+        let at = At {
+            home: bed.dir.path(),
+            logins: &logins,
+            now,
+            read_at: &|| now,
+            offset: &|_| 0,
+        };
+        books
+            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .unwrap();
+        let usage = crate::home::usage::screen(
+            &state,
+            now,
+            Some(logins.to_vec()),
+            std::slice::from_ref(&session),
+        )
+        .0;
+        usage.logins.iter().find(|l| l.id == "one").unwrap().agents
+    };
+    let start = json!({"timestamp":time(bed.now),"type":"user","toolUseResult":{"status":"async_launched","agentId":"helper"}});
+    bed.write(&chat("one"), &[start]);
+    assert_eq!(scan(&mut bed.books, bed.now), Some(2));
+    let path = bed.path(&chat("one"));
+    let away = bed.path("away");
+    std::fs::rename(&path, &away).unwrap();
+    for wait in [30, 60, 90] {
+        scan(&mut bed.books, bed.now + wait);
+    }
+    assert_eq!(scan(&mut bed.books, bed.now + 120), Some(1));
+    std::fs::rename(&away, &path).unwrap();
+    assert_eq!(scan(&mut bed.books, bed.now + 150), Some(2));
 }
 
 // [usage.line] A failed cursor write rolls back its counts. Retrying after a
@@ -766,6 +1123,50 @@ fn a_session_that_cant_be_read_makes_the_sum_at_least() {
     let shown = &bed.books.shown[&bed.mission.id];
     assert_eq!(shown.fuel, Some(at_least(ALL)));
     assert!(shown.week.is_some_and(|week| week.at_least));
+}
+
+// [missions.fuel] [sessions.live] Report a bad task while continuing to
+// refresh the chart for another readable session.
+#[test]
+fn a_broken_task_does_not_freeze_other_readers() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let state = DaemonState::new(Default::default(), None, None);
+    let db = bed.db();
+    for task in db.mission_sessions(&bed.mission.id).unwrap() {
+        state.hold_tasks().upsert(task);
+    }
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec!["chat".into()],
+            ..View::default()
+        },
+        None,
+    );
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w1'");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    assert!(
+        bed.books
+            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .is_err()
+    );
+    assert!(bed.books.whole);
+    assert_eq!(state.used().of(&bed.mission.id).fuel, Some(at_least(ALL)));
+    let charts = state.used().charts(&[], &[shown("chat")]);
+    assert_eq!(charts.len(), 1);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 50_000_000);
 }
 
 // [missions.fuel]

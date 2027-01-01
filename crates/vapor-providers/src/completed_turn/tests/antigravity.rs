@@ -294,18 +294,6 @@ fn long_work() -> Vec<Value> {
     steps
 }
 
-/// Looks until no thread reads any more.
-fn look<T>(look: impl Fn() -> std::io::Result<T>) -> T {
-    loop {
-        match look() {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::yield_now();
-            }
-            seen => return seen.unwrap(),
-        }
-    }
-}
-
 #[test]
 fn a_long_antigravity_turn_ends_like_a_short_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -327,13 +315,13 @@ fn a_long_antigravity_turn_ends_like_a_short_one() {
     let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
     assert_eq!(turn.user_prompt.as_deref(), Some("Build it."));
     assert_eq!(turn.assistant_response, "Built.");
-    let later = look(|| poll_completed_turn(ProviderKind::Antigravity, &path));
+    let later = read_when_ready(|| poll_completed_turn(ProviderKind::Antigravity, &path));
     assert_eq!(later, Some(turn));
 
     // A server error can only be tried again when the start of the turn is known.
     write(&failed);
     assert_eq!(read_completed_turn(ProviderKind::Antigravity, &path), None);
-    let tail = look(|| read_turn_tail(ProviderKind::Antigravity, &path));
+    let tail = read_when_ready(|| read_turn_tail(ProviderKind::Antigravity, &path));
     let steps = tail.for_automation().unwrap();
     assert!(steps.contains("Build it.") && steps.len() < 10_000);
     let failure = crate::interrupted::antigravity_turn_failure(steps).unwrap();

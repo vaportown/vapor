@@ -1231,7 +1231,10 @@ impl Desk {
                 return None;
             }
             let client = call.provider;
-            let ran = call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped);
+            let ran = {
+                let _manager = crate::home::usage::manager_agent(&self.state, &turn.login);
+                call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped)
+            };
             let when = (mission, turn.id, clock.now);
             crate::home::used::add_turn(&self.state, when, client, ran.used.as_deref());
             ran.outcome

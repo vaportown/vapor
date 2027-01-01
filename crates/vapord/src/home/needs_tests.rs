@@ -2254,11 +2254,13 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
     }
 }
 
-// [queue.changed] The hook's connection can outlive its session.
+// [queue.changed] [usage.forecast] The hook's connection can outlive its
+// session. While the hook is waiting, the wrapper can still say Working.
 #[tokio::test]
 async fn a_native_question_disappears_when_its_worker_is_dismissed() {
     let state = state();
     let id = session(&state, "worker").await;
+    prompts(&state, "worker", None);
     let (_, agent) = state.tokens().issue("worker", "report").unwrap().unwrap();
     let field = json!({"prompt":"Which target?","labels":["Desktop","Phone"],"many":false});
     let path = vapor_notify::question::ASK;
@@ -2268,7 +2270,13 @@ async fn a_native_question_disappears_when_its_worker_is_dismissed() {
         mut items = until(&state, |ns| !ns.is_empty()) => items.remove(0),
     };
     assert_eq!(shown.session.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        state.get_task(&id).unwrap().state,
+        vapor_proto::TaskState::Working
+    );
+    assert_eq!(waiting_sessions(&state), Some(HashSet::from([id.clone()])));
     assert!(state.dismiss_task(&id).await.unwrap());
+    assert_eq!(waiting_sessions(&state), Some(HashSet::new()));
     assert!(read(&state).is_empty());
     let late = answer(&state, shown.id, shown.seen, Given::One("0".into())).await;
     assert_eq!(late.unwrap_err().0, Refusal::Changed);
