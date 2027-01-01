@@ -18,6 +18,7 @@ import textwrap
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/release-build.yml").read_text()
 TARGET = "x86_64-unknown-linux-gnu"
+MAC = "aarch64-apple-darwin"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
@@ -39,8 +40,13 @@ def check_archive_jobs():
 
     # Each installation waits for exactly the archives it downloads.
     assert {name for name, body in jobs.items() if re.search(r"(?m)^    needs:", body)} == {
-        "consumer_mac", "consumer_linux", "install"}
+        "consumer_mac", "mac_app", "consumer_linux", "install"}
     fields("consumer_mac", needs="build_mac", runs_on="macos-15", strategy="*mac", steps="&consume")
+    fields("mac_app", needs="build_mac", runs_on="macos-latest", strategy="*mac", env="*target")
+    assert "      - &download_archive\n        uses: actions/download-artifact@" in jobs["consumer_mac"]
+    assert re.findall(r"(?m)^      - (.+)$", jobs["mac_app"]) == [
+        "*checkout", "*download_archive", 'run: python3 -IB scripts/test-release-archive.py --mac-app "$TARGET"']
+    assert not re.search(r"(?m)^\s+(if|continue-on-error):", jobs["mac_app"])
     fields("consumer_linux", needs="build_gnu", runs_on="ubuntu-26.04", strategy="*gnu", steps="*consume")
     fields("install", needs="[build_gnu, build_musl_x86]", runs_on="ubuntu-24.04")
     assert "name: release-${{ matrix.target }}" in jobs["consumer_mac"]
@@ -51,7 +57,7 @@ def check_archive_jobs():
         "gnu": ("x86_64-unknown-linux-gnu", "ubuntu-24.04"),
         "musl_x86": ("x86_64-unknown-linux-musl", "ubuntu-24.04"),
         "musl_arm": ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm"),
-        "mac": ("aarch64-apple-darwin", "macos-latest"),
+        "mac": (MAC, "macos-latest"),
     }
     limits = json.loads((ROOT / "budgets.json").read_text())["releaseTargets"]
     assert sorted(target for target, _ in targets.values()) == sorted(limits)
@@ -282,7 +288,44 @@ def windows_reader():
 windows_reader()
 
 
-def exercise(version, change="", digest=None):
+def check_mac_app(root, env):
+    # [settings.first-run] Only the Mac-specific tools are stand-ins. Use the
+    # archive, including its hard link and checkout revision, in a fresh folder.
+    scripts = root / "scripts"
+    (scripts / "build-mac-app.sh").write_text("""set -eu
+test "$VAPOR_MAC_BUILD" = 1
+test "$(cat "$VAPOR_MAC_RUNTIME/vapor")" = vapor-runtime
+test "$VAPOR_MAC_RUNTIME/vapor" -ef "$VAPOR_MAC_RUNTIME/vapord"
+echo "$1" > built
+mkdir -p "$1/Contents/MacOS"
+cat > "$1/Contents/MacOS/Vapor" <<'SH'
+#!/bin/sh
+test "$1" = --self-test && test -f installed && touch tested
+SH
+chmod +x "$1/Contents/MacOS/Vapor"
+""")
+    (scripts / "test-mac-app-install.py").write_text("""import sys
+from pathlib import Path
+assert sys.argv[1:] == [Path("built").read_text().strip(), "--bundled", "--distribution"]
+Path("installed").touch()
+""")
+    command = [sys.executable, "-IB", ROOT / "scripts/test-release-archive.py", "--mac-app", env["TARGET"]]
+    subprocess.run(command, cwd=root, env=env, check=True, timeout=15)
+    assert (root / "tested").exists()
+    assert not Path((root / "built").read_text().strip()).exists()
+    (root / "tested").unlink()
+    (scripts / "test-mac-app-install.py").write_text("raise SystemExit(1)\n")
+    result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=15)
+    assert result.returncode and not (root / "tested").exists()
+    (root / "built").unlink()
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "later"], cwd=root, env=env, check=True)
+    result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=15)
+    assert result.returncode and not (root / "built").exists()
+
+
+def exercise(version, change="", digest=None, *, target=TARGET):
+    prefix = f"vapor-{TAG}-{target}"
     with tempfile.TemporaryDirectory(prefix="vapor-package-") as directory:
         root = Path(directory)
         scripts = root / "scripts"
@@ -293,7 +336,7 @@ def exercise(version, change="", digest=None):
         assert count == 1
         (scripts / "stage-trail.sh").write_text(stage + "\n" + change + "\n")
         pinned = digest or hashlib.sha256(PAYLOAD).hexdigest()
-        (scripts / "trail-release.sha256").write_text(f"{pinned}  trail-{TARGET}\n")
+        (scripts / "trail-release.sha256").write_text(f"{pinned}  trail-{target}\n")
         # Only the download is a stand-in. Run both staging scripts and the workflow's tar command.
         curl = scripts / "curl"
         curl.write_text('#!/bin/bash\nprintf %s "fixture helper" > "${!#}"\n')
@@ -301,7 +344,7 @@ def exercise(version, change="", digest=None):
         # A versioned interpreter may have no python3 beside it. Keep the
         # workflow on this interpreter when it imports tomllib.
         (scripts / "python3").symlink_to(sys.executable)
-        build = root / "target" / TARGET / "release"
+        build = root / "target" / target / "release"
         build.mkdir(parents=True)
         for binary in ("vapor-runtime", "vapor-plugin-host"):
             (build / binary).write_bytes(binary.encode())
@@ -311,7 +354,7 @@ def exercise(version, change="", digest=None):
         (root / MARK_LICENSE).parent.mkdir(parents=True)
         shutil.copy(ROOT / MARK_LICENSE, root / MARK_LICENSE)
         (root / "README.md").write_text("README.md")
-        env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
+        env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=target)
         subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
         for release in ("0.7.0", TAG[1:]):
             (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{release}"\n')
@@ -320,7 +363,7 @@ def exercise(version, change="", digest=None):
                             "commit", "-qm", "fixture"], cwd=root, env=env, check=True)
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", command("Package release archive")], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
-        archive = root / "dist" / (PREFIX + ".tar.gz")
+        archive = root / "dist" / (prefix + ".tar.gz")
         if change or digest:
             assert result.returncode and not archive.exists(), (change, digest)
             return
@@ -328,20 +371,23 @@ def exercise(version, change="", digest=None):
         with tarfile.open(archive) as package:
             helper = f"vapor-trail-{version}"
             expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", MARK_LICENSE.name, BLOOD_LICENSE.name, "README.md", "SOURCE_COMMIT"]
-            assert package.getnames() == [f"{PREFIX}/{name}" for name in expected]
-            notice = package.extractfile(f"{PREFIX}/LICENSE").read()
+            assert package.getnames() == [f"{prefix}/{name}" for name in expected]
+            notice = package.extractfile(f"{prefix}/LICENSE").read()
             assert notice == (ROOT / "LICENSE").read_bytes()
             assert notice.startswith(b"MIT License\n")
-            assert package.extractfile(f"{PREFIX}/{BLOOD_LICENSE.name}").read() == (ROOT / BLOOD_LICENSE).read_bytes()
-            assert package.extractfile(f"{PREFIX}/{MARK_LICENSE.name}").read() == (ROOT / MARK_LICENSE).read_bytes()
-            daemon = package.getmember(f"{PREFIX}/vapord")
-            assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
-            assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD
-            receipt = package.extractfile(f"{PREFIX}/SOURCE_COMMIT").read().decode().strip()
+            assert package.extractfile(f"{prefix}/{BLOOD_LICENSE.name}").read() == (ROOT / BLOOD_LICENSE).read_bytes()
+            assert package.extractfile(f"{prefix}/{MARK_LICENSE.name}").read() == (ROOT / MARK_LICENSE).read_bytes()
+            daemon = package.getmember(f"{prefix}/vapord")
+            assert daemon.islnk() and daemon.linkname == f"{prefix}/vapor"
+            assert package.extractfile(f"{prefix}/{helper}").read() == PAYLOAD
+            receipt = package.extractfile(f"{prefix}/SOURCE_COMMIT").read().decode().strip()
             check_revision(root, env, receipt)
+        if target == MAC:
+            check_mac_app(root, env)
 
 
 exercise("0.6.4")
+exercise("9.8.7", target=MAC)
 exercise("9.8.7")
 exercise("9.8.7", digest="0" * 64)
 exercise("9.8.7", 'mv "$dest/$name" "$dest/unrelated"')

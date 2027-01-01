@@ -25,8 +25,11 @@ mode.add_argument(
     help="verify archive layout, ABI, size budgets, versions, and isolated daemon health without repeating consumer E2E suites",
 )
 mode.add_argument("--recovery", action="store_true", help="rehearse Rex recovery and upgrades with pinned releases")
+mode.add_argument("--mac-app", action="store_true", help="build and test Vapor.app with the packaged Mac programs")
 parser.add_argument("target")
 args = parser.parse_args()
+if args.mac_app and args.target != "aarch64-apple-darwin":
+    parser.error("--mac-app needs the Mac archive")
 
 tag = "v" + tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
 trail_version, = (line.removeprefix("version=") for line in Path("scripts/stage-trail.sh").read_text().splitlines()
@@ -65,6 +68,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
     assert (extracted / "Blood-LICENSE.txt").read_bytes() == Path("blood/Blood-LICENSE.txt").read_bytes()
     marks = Path("crates/vapor-home/src/marks/LobeHub-LICENSE.txt")
     assert (extracted / marks.name).read_bytes() == marks.read_bytes()
+    if args.mac_app:
+        # [settings.first-run] Use the programs from this archive for the
+        # distribution check. The packaging job tests the programs themselves.
+        app = root / "Vapor.app"
+        subprocess.run(["bash", "scripts/build-mac-app.sh", app], check=True,
+                       env=dict(os.environ, VAPOR_MAC_BUILD="1", VAPOR_MAC_RUNTIME=str(extracted)))
+        subprocess.run([sys.executable, "-I", "scripts/test-mac-app-install.py", app,
+                        "--bundled", "--distribution"], check=True)
+        subprocess.run([app / "Contents/MacOS/Vapor", "--self-test"], check=True)
+        sys.exit(0)
     if os.environ.get("VAPOR_SIZE_MODE"):
         assert os.environ["VAPOR_BUILD_COMMIT"] == source
     # Surface size deltas before subprocess smoke tests. Keep the original

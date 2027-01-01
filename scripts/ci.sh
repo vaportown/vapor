@@ -7,15 +7,18 @@
 # request can hold anyone's code, so its build must never reach another run.
 set -euo pipefail
 
-# The Mac's tests run in three jobs, which take about equally long. These are Cargo's options for each.
+# Core has room for the provider tests while the third Mac builds and tests the desktop.
+# Derive the third job's exclusions from the other two lists.
 packages() { # part
+  local core programs plain
+  core=(vapor-core vapor-proto vapor-vt vapor-providers)
+  programs=(vapor vapor-runtime vapor-os vapord vapor-store)
   # Cargo.toml optimizes these for their own tests. Where only others are tested, that takes longer than it saves.
-  local plain
   plain=(--config=profile.test.package.{vapor-core,vapor-home,vapor-providers,vapor-search}.opt-level=0)
   case "$1" in
-    core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
-    programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} "${plain[@]}" ;;
-    rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
+    core) echo "${core[@]/#/--package=}" ;;
+    programs) echo "${programs[@]/#/--package=}" "${plain[@]}" ;;
+    rest) echo --workspace "${programs[@]/#/--exclude=}" "${core[@]/#/--exclude=}" ;;
     all) echo --workspace ;;
     *) echo "Unknown part $1. Choose core, programs, or rest." >&2; return 2 ;;
   esac
@@ -30,8 +33,10 @@ every_test() { # parts that have the whole workspace together...
   features all > "$folder/whole"
   for part; do features "$part"; done > "$folder/parts"
   comm -23 <(sort -u "$folder/whole") <(sort -u "$folder/parts") > "$folder/lost"
-  sed 's/^/error: `packages` in scripts\/ci.sh loses tests. None of its parts has /' "$folder/lost"
-  [[ -s "$folder/whole" && ! -s "$folder/lost" ]]
+  awk 'NF { print $1 }' "$folder/parts" | sort | uniq -d > "$folder/repeated"
+  sed 's/^/No Mac test job covers /' "$folder/lost"
+  sed 's/^/Multiple Mac jobs test /' "$folder/repeated"
+  [[ -s "$folder/whole" && ! -s "$folder/lost" && ! -s "$folder/repeated" ]]
 }
 
 tests() { # part
