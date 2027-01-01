@@ -122,7 +122,7 @@ struct DesktopPacket: Decodable {
         let status: String
     }
 
-    struct Page: Decodable {
+    struct Page: Decodable, Equatable {
         let page: Int
         let label: String
     }
@@ -130,10 +130,19 @@ struct DesktopPacket: Decodable {
     struct Controls: Decodable {
         let page, action: Int
         let choices: [Page]
+        let toolbar: [Page]?
         let terminal: String
 
+        private var validToolbar: Bool {
+            guard let toolbar else { return true }
+            return toolbar.count <= 4 && Set(toolbar.map(\.page)).count == toolbar.count
+                && toolbar.allSatisfy { link in
+                    !link.label.isEmpty && choices.contains { $0.page == link.page }
+                }
+        }
+
         var valid: Bool {
-            (0...7).contains(page) && (0...4).contains(action)
+            validToolbar && (0...7).contains(page) && (0...4).contains(action)
                 && ["resume", "session", "requests", "missions", "usage", "setup", "keys"].contains(terminal)
                 && choices.allSatisfy { (0...7).contains($0.page) && !$0.label.isEmpty }
         }
@@ -399,6 +408,14 @@ final class DesktopModel {
         guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
               packet.overview?.filters?.contains(where: { $0.index == section }) == true else { return false }
         request(["op": "filter", "frame": frame, "section": section])
+        return true
+    }
+
+    @discardableResult
+    func readSession(epoch: String, frame: UInt64, id: String) -> Bool {
+        guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
+              let view = packet.overview, view.connected, view.rows.contains(where: { $0.id == id }) else { return false }
+        request(["op": "read", "frame": frame, "session": id])
         return true
     }
 

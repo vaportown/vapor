@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Exercise the Linux host on a private X server, with no service or account."""
+"""Exercise the Linux host on an isolated display, with no service or account."""
 
 from collections import deque
 from ctypes import CDLL, c_char_p, c_ulong, c_void_p
@@ -18,6 +18,10 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 THIS = [sys.executable, "-I", __file__]
+# Keep an accessible tree for the native checks, even on a private display
+# without a running accessibility bus. A dedicated AT-SPI test can supply one.
+if sys.argv[1:2] in (["--native"], ["--native-review"]) and os.getenv("GTK_A11Y", "none") == "none":
+    os.environ["GTK_A11Y"] = "test"
 host = runpy.run_path(str(ROOT / "crates/vapor/src/command/desktop.py"), run_name="desktop")
 GLib = host["GLib"]
 Vte = host["Vte"]
@@ -578,6 +582,10 @@ def native(binary, reviewing=False):
     check_menu_focus()
 
     def focus(app):
+        # Let the Wayland compositor focus each new toplevel.
+        if os.environ.get("GDK_BACKEND") == "wayland":
+            app.window.present()
+            return
         # Xvfb alone has no window manager to focus a newly mapped surface.
         import gi
         gi.require_version("GdkX11", "4.0")
@@ -598,6 +606,11 @@ def native(binary, reviewing=False):
                 and not home.waiting and not home.queue)
 
     def paste_text(app):
+        home = app.home
+        for name in ("find", "list", "reader", "editor"):
+            assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
+        assert app.search.get_tooltip_text() == "Find a session (Ctrl+F)"
+        home.panes.set_position(333)
         assert not app.home.review.get_sensitive()
         assert app.home.review.get_label() == "Review prompt…"
         buf = app.home.editor.get_buffer()
@@ -634,15 +647,47 @@ def native(binary, reviewing=False):
         home.enqueue({"op": "visible", "active": True})
         assert [i["active"] for i in home.queue[-2:]] == [False, True]
 
+    def make_narrow(app):
+        home = app.home
+        assert home.page_strip.get_visible()
+        assert home.page_strip.get_width() >= home.page_bar.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+        assert home.panes.get_position() == 333
+        minimum = app.window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+        assert minimum <= 550, minimum
+        app.window.set_default_size(550, 460)
+
+    def widen(app):
+        home = app.home
+        assert app.window.get_width() <= 550
+        assert home.filter.get_label() == "Filter"
+        assert "Claude" in home.info.get_text(), home.info.get_text()
+        assert not home.info.get_layout().is_ellipsized(), home.info.get_width()
+        assert not home.page_strip.get_visible() and home.go.get_visible()
+        assert home.view["draft"]["text"] == snippet
+        assert home.editor.get_editable()
+        app.window.set_default_size(1104, 740)
+
     def filter_sessions(app):
         home = app.home
         assert home.filter.get_visible()
+        assert home.panes.get_position() == 333, home.panes.get_position()
+        assert home.collapse.get_label() == "Hide list"
+        assert home.filter.get_label() == "Filter"
+        prompt = home.editor.get_pango_context().get_font_description()
+        size = prompt.get_size() / host["Pango"].SCALE
+        if prompt.get_size_is_absolute():
+            dpi = home.editor.get_settings().get_property("gtk-xft-dpi") / 1024
+            size *= 96 / (dpi if dpi > 0 else 96)
+        else:
+            size *= 96 / 72
+        assert abs(size - home.view["style"][1]) < 0.25, (size, prompt.to_string())
         if home.view["style"][6]:
             assert home.balances.get_visible()
             home.toggle_sidebar()
             assert home.balances.get_visible() and not home.sidebar.get_visible()
             home.toggle_sidebar()
             assert home.balances.get_visible() and home.sidebar.get_visible()
+            assert home.panes.get_position() == 333
         ctrl_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
         assert home.shortcut(None, Gdk.KEY_F, 0, ctrl_shift)
 
@@ -669,6 +714,8 @@ def native(binary, reviewing=False):
         home = app.home
         rows = home.rows
         assert rows and all(r["status"] == "Needs you" for r in rows)
+        assert home.filter.get_label() == "Filter · Needs you"
+        assert all(isinstance(icon, Gtk.Label) and icon.get_text() == "?" for _, _, _, icon in home.row_widgets)
         assert len(rows) == home.view["filters"][1]["count"]
         assert home.view["draft"]["text"] == snippet
         home.pick_filter(None, "old", home.packet["frame"], 0)
@@ -715,6 +762,46 @@ def native(binary, reviewing=False):
         home.receive(settled)
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         app.home.find.emit("activate")
+
+    old_link = []
+
+    def use_link(page):
+        def visit(app):
+            home = app.home
+            assert home.page_strip.get_visible()
+            assert home.page_strip.get_sensitive()
+            labels = [item.get_label() for item in home.page_buttons.values()]
+            if home.showing_session():
+                assert labels == ["Overview", "Latest answer", "Activity"]
+                if not old_link:
+                    old_link.append(home.page_buttons[2])
+            else:
+                assert labels == ["Overview", "Needs you", "Missions", "Usage"]
+                if old_link:
+                    old_link.pop().emit("clicked")
+                    assert not home.waiting and not home.queue
+            active = home.view["controls"]["page"]
+            assert home.page_buttons[active].get_active()
+            assert home.view["draft"]["text"] == snippet
+            home.page_buttons[page].emit("clicked")
+
+        return visit
+
+    def jump_to_session(app):
+        home = app.home
+        epoch, frame = home.packet["epoch"], home.packet["frame"]
+        row = home.rows[0]
+        home.read_session("expired", frame, row["id"])
+        home.read_session(epoch, frame - 1, row["id"])
+        home.read_session(epoch, frame, "missing")
+        assert not home.waiting and not home.queue
+        assert home.shortcut(None, Gdk.KEY_k, 0, Gdk.ModifierType.CONTROL_MASK)
+        picker = home.go.get_popover().get_child()
+        picker.field.set_text("upload test " + row["folder"])
+        matches = [item for item, _ in picker.entries if item.get_visible()]
+        assert len(matches) == 1 and row["title"] in matches[0].get_child().get_text()
+        assert home.find.get_text() == "flaky" and home.view["draft"]["text"] == snippet
+        picker.field.emit("activate")
 
     def choose_request(app):
         home = app.home
@@ -900,6 +987,20 @@ def native(binary, reviewing=False):
             assert not home.picker and home.editor.get_editable() and not effects.exists()
 
         def jump(app):
+            home = app.home
+            assert not home.page_strip.get_visible()
+            assert app.search.get_tooltip_text() == "Find in reader (Ctrl+F)"
+            key = home.review_key
+            previous = (home.collapsed, home.narrow_reader)
+            app.search.emit("clicked")
+            assert home.reader_find.bar.get_visible()
+            assert home.shortcut(None, Gdk.KEY_Escape, 0, 0)
+            assert not home.reader_find.bar.get_visible()
+            assert home.shortcut(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+            assert home.reader_find.bar.get_visible()
+            assert home.shortcut(None, Gdk.KEY_Escape, 0, 0)
+            assert home.review_key == key and not effects.exists()
+            assert (home.collapsed, home.narrow_reader) == previous
             scroll = app.home.transcript.get_vadjustment()
             assert scroll.get_upper() > 2 * scroll.get_page_size()
             scroll.set_value(scroll.get_upper())
@@ -954,6 +1055,15 @@ def native(binary, reviewing=False):
         )
         return
 
+    def terminal_ready(app, text):
+        return (app.home.view is None and app.terminal.get_mapped()
+                and app.terminal.has_focus() and "draft 123" in text)
+
+    def return_to_overview(app):
+        # Require a fresh copy from the selection after the second handoff.
+        app.window.get_clipboard().set("Waiting for the next copy")
+        app.overview.emit("clicked")
+
     def verify_selection(app):
         draft = app.home.view["draft"]
         assert (draft["anchor"], draft["caret"]) == (0, 1), draft
@@ -971,7 +1081,11 @@ def native(binary, reviewing=False):
             (ready_to_type, paste_text),
             (has_text(snippet), lambda app: history(app, False)),
             (has_text(""), lambda app: history(app, True)),
-            (has_text(snippet), filter_sessions),
+            (has_text(snippet), make_narrow),
+            (lambda app, text: has_text(snippet)(app, text) and not app.home.view["style"][6]
+                               and app.home.info.get_width() > 0, widen),
+            (lambda app, text: has_text(snippet)(app, text) and app.home.view["style"][6]
+                               and app.home.info.get_width() > 0, filter_sessions),
             (menu_ready, choose_needs),
             (filtered(1), all_sessions),
             (menu_ready, choose_all),
@@ -981,8 +1095,11 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
                             and app.home.view["query"] == "flaky"
                             and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
-            (lambda app, _: app.home.view["selected"] is not None,
-             lambda app: app.home.browse(None, app.home.packet["frame"], 3)),
+            (lambda app, _: app.home.view["selected"] is not None, use_link(2)),
+            (lambda app, _: app.home.view["controls"]["page"] == 2, jump_to_session),
+            (lambda app, _: app.home.view["controls"]["page"] == 1, use_link(0)),
+            (lambda app, _: app.home.view["controls"]["page"] == 0, use_link(5)),
+            (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_worker),
@@ -994,14 +1111,14 @@ def native(binary, reviewing=False):
             (copied("Fix the flaky upload test"), find_in_reader),
             (lambda app, _: app.home.view["style"][1] > 15, pick_emoji),
             (copied("👩🏽‍💻"), verify_zoom),
-            # Change only the range. The unchanged text cannot distinguish the two selections.
-            ("draft 123", lambda app: app.send(b"\x1b[1;5H\x1b[1;2C"), 200),
-            ("draft 123", lambda app: app.overview.emit("clicked"), 200),
+            # Ctrl+Home, Shift+Right, and the terminal's Copy key. Only the range
+            # changes. Wait for the copy to prove Home saw it before switching.
+            (terminal_ready, lambda app: app.send(b"\x1b[1;5H\x1b[1;2C\x1b[99;6u")),
+            (copied("d"), return_to_overview),
             (has_text(snippet), verify_selection),
             # The first Ctrl+C copies the returned selection. The next
             # clears the prompt. Only an empty prompt offers to quit.
-            (lambda app, text: app.home.view is None and "draft 123" in text,
-             lambda app: app.send(b"\x03"), 200),
+            (terminal_ready, lambda app: app.send(b"\x03")),
             (copied("d"), lambda app: app.send(b"\x03\x03")),
             ("again to quit", lambda app: app.send(b"\x03")),
         ],

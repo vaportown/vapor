@@ -8,7 +8,7 @@ import AppKit
 @MainActor
 final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     enum Target: Equatable {
-        case section(Int), destination(Int), all, worker(Int), request(Int), filter(Int), answer(Int)
+        case section(Int), session(String), destination(Int), all, worker(Int), request(Int), filter(Int), answer(Int)
     }
 
     struct Choice: Equatable {
@@ -38,6 +38,8 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
     private let close = DesktopButton(title: "Cancel", target: nil, action: nil)
     private let scroll = DesktopScrollView(frame: .zero)
     private var card = NSRect.zero
+    private let measure = ChoiceCell(frame: .zero)
+    private var measuredWidth: CGFloat = 0
     private var all: [Choice] = []
     private(set) var visible: [Choice] = []
     private weak var previous: NSResponder?
@@ -53,10 +55,11 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         isHidden = true
+        setAccessibilityElement(true)
         setAccessibilityRole(.group)
         title.font = .systemFont(ofSize: 16, weight: .semibold)
         status.font = .systemFont(ofSize: 12, weight: .medium)
-        status.textColor = .secondaryLabelColor
+        status.textColor = .vaporDetail
         status.lineBreakMode = .byTruncatingTail
         search.delegate = self
         search.sendsSearchStringImmediately = true
@@ -155,6 +158,14 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
         scroll.frame = NSRect(x: card.minX + 8, y: card.minY + 82, width: max(1, width - 16),
                               height: max(1, height - 118))
         if scroll.contentSize.width > 0 { table.sizeLastColumnToFit() }
+        if measuredWidth != table.tableColumns[0].width {
+            measuredWidth = table.tableColumns[0].width
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                table.noteHeightOfRows(withIndexesChanged: IndexSet(visible.indices))
+            }
+            if table.selectedRow >= 0 { table.scrollRowToVisible(table.selectedRow) }
+        }
         status.frame = NSRect(x: card.minX + 16, y: card.maxY - 27, width: max(1, width - 32), height: 20)
         needsDisplay = true
     }
@@ -250,13 +261,21 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
 
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
 
+    private var choiceSize: CGFloat { min(23, floor((table.rowHeight - 8) / 1.85)) }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard visible.indices.contains(row) else { return table.rowHeight }
+        measure.configure(visible[row], size: choiceSize)
+        return max(table.rowHeight, measure.dimensions(table.tableColumns[0].width).height + 12)
+    }
+
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         guard visible.indices.contains(row) else { return nil }
         let option = visible[row]
         let key = NSUserInterfaceItemIdentifier("choice")
         let cell = table.makeView(withIdentifier: key, owner: nil) as? ChoiceCell ?? ChoiceCell(frame: .zero)
         cell.identifier = key
-        cell.show(option, size: min(23, floor((table.rowHeight - 8) / 1.85)))
+        cell.show(option, size: choiceSize)
         return cell
     }
 
@@ -287,38 +306,59 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
     }
 
     private final class ChoiceCell: NSTableCellView {
-        private let name = NSTextField(labelWithString: "")
-        private let group = NSTextField(labelWithString: "")
+        private let name = NSTextField(wrappingLabelWithString: "")
+        private let group = NSTextField(wrappingLabelWithString: "")
+        override var isFlipped: Bool { true }
         override init(frame: NSRect) {
             super.init(frame: frame)
-            name.lineBreakMode = .byTruncatingMiddle
-            group.lineBreakMode = .byTruncatingTail
-            group.alignment = .right
-            group.textColor = .secondaryLabelColor
+            group.textColor = .vaporDetail
             addSubview(name)
             addSubview(group)
             textField = name
         }
         required init?(coder: NSCoder) { nil }
-        func show(_ choice: Choice, size: CGFloat) {
+        func configure(_ choice: Choice, size: CGFloat) {
             name.stringValue = (choice.selected ? "✓  " : "") + choice.title
             name.font = .systemFont(ofSize: size, weight: choice.selected ? .semibold : .regular)
             group.stringValue = choice.group
             group.font = .systemFont(ofSize: max(12, size - 2), weight: .medium)
+        }
+        func show(_ choice: Choice, size: CGFloat) {
+            configure(choice, size: size)
             toolTip = [choice.group, choice.title].filter { !$0.isEmpty }.joined(separator: "\n")
             setAccessibilityLabel([choice.title, choice.group, choice.selected ? "Current" : ""]
                 .filter { !$0.isEmpty }.joined(separator: ", "))
             needsLayout = true
         }
+        // Keep short choices on one line. Show all of both labels when
+        // two folders or answers differ only in the middle.
+        func dimensions(_ width: CGFloat) -> (title: NSRect, detail: NSRect, height: CGFloat) {
+            let available = max(1, width - 20)
+            func measured(_ field: NSTextField, _ width: CGFloat) -> NSSize {
+                let area = NSRect(x: 0, y: 0, width: width, height: 1_000_000)
+                let size = field.cell?.cellSize(forBounds: area) ?? field.intrinsicContentSize
+                return NSSize(width: ceil(size.width), height: ceil(size.height))
+            }
+            let a = measured(name, available)
+            let title = NSRect(x: 10, y: 0, width: available, height: a.height)
+            if group.stringValue.isEmpty { return (title, .zero, a.height) }
+            let b = measured(group, available)
+            if a.width + b.width + 18 <= available {
+                let h = max(a.height, b.height)
+                let left = NSRect(x: 10, y: floor((h - a.height) / 2), width: available - b.width - 14, height: a.height)
+                let right = NSRect(x: width - b.width - 14, y: floor((h - b.height) / 2),
+                                   width: b.width + 4, height: b.height)
+                return (left, right, h)
+            }
+            let next = NSRect(x: 10, y: a.height + 2, width: available, height: b.height)
+            return (title, next, next.maxY)
+        }
         override func layout() {
             super.layout()
-            let width = group.stringValue.isEmpty ? 0 : min(bounds.width * 0.3, group.intrinsicContentSize.width + 4)
-            for field in [name, group] {
-                let h = ceil(field.intrinsicContentSize.height)
-                let x = field === name ? 10 : bounds.width - width - 10
-                let w = field === name ? max(1, bounds.width - 30 - width) : width
-                field.frame = NSRect(x: x, y: floor(bounds.midY - h / 2), width: w, height: h)
-            }
+            let row = dimensions(bounds.width)
+            let y = floor((bounds.height - row.height) / 2)
+            name.frame = row.title.offsetBy(dx: 0, dy: y)
+            group.frame = row.detail.offsetBy(dx: 0, dy: y)
         }
     }
 }
