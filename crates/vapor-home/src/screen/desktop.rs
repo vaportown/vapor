@@ -8,6 +8,7 @@ mod pages;
 mod review;
 use super::{InView, Screen, Since, Which};
 use crate::find::{Excerpt, Marked};
+use crate::missions;
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
 use crate::sessions::DesktopList;
 use serde::{Deserialize, Serialize};
@@ -590,22 +591,14 @@ impl Screen {
                 .iter()
                 .map(|n| (n.from.as_str(), n.text.as_str()))
                 .collect();
-            let mission_lines: Vec<_> = home
-                .missions
+            let updates = if active.is_none() {
+                missions::overview(home, &self.cx(Which::Missions), connected)
+            } else {
+                Vec::new()
+            };
+            let missions: Vec<_> = updates
                 .iter()
-                .filter_map(|m| {
-                    let title = pages::mission_title(m, self.now)?;
-                    let summary = if m.status.is_empty() {
-                        &m.brief
-                    } else {
-                        &m.status
-                    };
-                    Some((title, summary.as_str()))
-                })
-                .collect();
-            let missions: Vec<_> = mission_lines
-                .iter()
-                .map(|(title, summary)| (title.as_str(), *summary))
+                .map(|(title, text)| (title.as_str(), text.as_str()))
                 .collect();
             // On a split view the full balances have their own native row.
             // Narrow readers keep selectable, wrapping text instead.
@@ -1304,7 +1297,7 @@ mod tests {
         screen::{self, Effect},
         view::{Code, Key},
     };
-    use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest};
+    use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest, MissionState};
 
     mod conversation;
 
@@ -1433,7 +1426,7 @@ mod tests {
             preview
                 .reader
                 .iter()
-                .any(|p| p.text.contains("Paused at report time"))
+                .any(|p| p.text.contains("paused at report time, stop limit reached"))
         );
         let text = page_text(&screen, 4, true);
         assert!(text.contains("stop limit reached") && text.contains("Fix the layout"));
@@ -1659,6 +1652,264 @@ mod tests {
                 .iter()
                 .any(|p| p.text.contains("Unknown"))
         );
+    }
+
+    // [missions.list] [screen.select]
+    #[test]
+    fn worker_choices_follow_the_mission_list_without_moving_an_open_reader() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Keep my draft");
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page: 4 })
+            .unwrap();
+        state.update(&mut screen);
+        let frame = state.frame;
+        assert_eq!(state.view.as_ref().unwrap().workers[0].worker.mission, "m0");
+        screen.home.missions[1].state = MissionState::NeedsYou;
+        let worker = |frame| Intent::Worker { frame, index: 0 };
+        assert!(state.handle(&mut screen, worker(frame)).is_err());
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.workers[0].worker.mission, "m1");
+        let text = page_text(&screen, 4, true);
+        assert!(text.find("Move billing").unwrap() < text.find("Keep the test").unwrap());
+        state.handle(&mut screen, worker(state.frame)).unwrap();
+        state.update(&mut screen);
+        screen.home.missions[1].state = MissionState::Paused;
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.workers[0].worker.mission, "m0");
+        assert_eq!(view.reading(), Some("m1-w0"));
+        assert_eq!(view.draft.text, "Keep my draft");
+        no_writes(&mut screen);
+    }
+
+    // [missions.list] Both native hosts read the same paragraphs from Home.
+    #[test]
+    fn mission_summary_in_the_overview_tracks_new_reports_and_the_actual_state() {
+        let (mut screen, state) = open();
+        let overview = |screen: &Screen| {
+            screen
+                .desktop_overview(&state)
+                .unwrap()
+                .reader
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = overview(&screen);
+        assert!(text.contains("Six answered today, none left."), "{text}");
+        assert!(text.contains("scheduled") && text.contains("w1") && text.contains("problem"));
+        assert!(!text.contains("Six issues need a reply"));
+        assert!(!text.contains("Write the upgrade guide"));
+
+        let issues = &mut screen.home.missions[2];
+        issues.status = "Waiting for the count.".into();
+        issues.summary.status_first = true;
+        let text = overview(&screen);
+        assert!(text.contains("Waiting for the count.") && !text.contains("Six answered"));
+        screen.home.missions[2].summary.incomplete = true;
+        let text = overview(&screen);
+        assert!(text.contains("History incomplete") && !text.contains("Waiting for the count."));
+
+        let issues = &mut screen.home.missions[2];
+        issues.state = MissionState::Paused;
+        issues.status.clear();
+        issues.summary = Default::default();
+        issues.brief = "Check the new issues.\nDetailed instructions.".into();
+        let text = overview(&screen);
+        assert!(text.contains("paused") && text.contains("Check the new issues."));
+        assert!(!text.contains("Detailed instructions."));
+        assert!(text.find("Translate the help").unwrap() < text.find("Answer new issues").unwrap());
+        screen.home.missions[2].state = MissionState::Done;
+        assert!(overview(&screen).contains("done, still checking"));
+        screen.home.missions[2].next_check = None;
+        assert!(overview(&screen).contains("brief complete"));
+    }
+
+    // [missions.list] [missions.wait] [screen.guard]
+    #[test]
+    fn mission_summary_keeps_the_report_but_drops_a_disconnected_timer() {
+        use vapor_proto::missions::MissionActivity;
+        let (mut screen, state) = open();
+        let issues = screen.home.missions.remove(2);
+        screen.home.missions = vec![issues];
+        let overview = |screen: &Screen| {
+            screen
+                .desktop_overview(&state)
+                .unwrap()
+                .reader
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let row = &mut screen.home.missions[0];
+        row.state = MissionState::Resting;
+        row.next_check = Some(sample::NOW + 600);
+        row.summary.activity = Some(MissionActivity::Landing);
+        let online = overview(&screen);
+        assert!(online.contains("landing · check in 10m"), "{online}");
+        assert!(online.contains("Six answered today"));
+        assert!(page_text(&screen, 4, true).contains("Next check"));
+        screen.missed_feed();
+        let saved = overview(&screen);
+        assert!(!saved.contains("check in 10m"), "{saved}");
+        assert!(saved.contains("landing") && saved.contains("Six answered today"));
+        let page = page_text(&screen, 4, false);
+        assert!(!page.contains("Next check") && page.contains("w1 result #4"));
+        no_writes(&mut screen);
+    }
+
+    fn open_missions() -> (Screen, impl Fn(&Screen) -> String) {
+        let (mut screen, mut state) = open();
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page: 4 })
+            .unwrap();
+        let text = move |screen: &Screen| {
+            let view = screen.desktop_overview(&state).unwrap();
+            assert_eq!(view.controls.page, 4);
+            view.reader
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        (screen, text)
+    }
+
+    // [missions.list] Browsing the native Missions page must preserve the
+    // unread reports, their order, and the earlier manager's next step.
+    #[test]
+    fn mission_summary_in_the_native_missions_page_keeps_evidence_and_requests() {
+        use vapor_proto::missions::{MissionReview, ObjectiveStep, ObjectiveSummary};
+        let (mut screen, text) = open_missions();
+        let issues = &mut screen.home.missions[2];
+        issues.summary.review = Some(MissionReview {
+            at: sample::NOW - 480,
+            seq: Some(2),
+            brief_revision: 1,
+            read_through: 1,
+            headline: issues.status.clone(),
+        });
+        issues.summary.objectives = Some(ObjectiveSummary {
+            done: 2,
+            remaining: 1,
+            waiting: 1,
+            uncertain: 0,
+            step: Some(ObjectiveStep {
+                key: "responses".into(),
+                evidence: "The inbox was rescanned.".into(),
+                next: "Check the public replies.".into(),
+                changed_at: sample::NOW - 480,
+                unchanged: 2,
+            }),
+        });
+        let page = text(&screen);
+        assert!(
+            page.contains("w1 result #4") && page.contains("w1 problem #3"),
+            "{page}"
+        );
+        assert!(
+            page.lines()
+                .any(|line| line.contains("w1 result #4") && line.contains("Six answered today"))
+        );
+        assert!(page.contains("Status without these reports · Six issues need a reply"));
+        let offset = |needle: &str| page.find(needle).unwrap();
+        assert!(offset("w1 result #4") < offset("w1 problem #3"));
+        assert!(offset("w1 problem #3") < offset("Status without these reports"));
+        assert!(offset("Status without these reports") < offset("Six issues need a reply"));
+        assert_eq!(page.matches("Six answered today, none left.").count(), 1);
+        assert!(page.contains("Manager review #2") && page.contains("read through #1"));
+        assert!(page.contains("Next for responses") && page.contains("Check the public replies."));
+        assert!(page.contains("Same evidence for 2 manager checks"));
+        assert!(page.contains("scheduled") && !page.contains("Write the upgrade guide"));
+
+        let issues = &mut screen.home.missions[2];
+        issues.summary.status_first = true;
+        issues.status = "Check limit reached.".into();
+        let warning = text(&screen);
+        assert!(
+            warning.find("Check limit reached.").unwrap() < warning.find("w1 result #4").unwrap()
+        );
+        let issues = &mut screen.home.missions[2];
+        issues.summary.incomplete = true;
+        let gap = text(&screen);
+        assert!(gap.contains("History incomplete") && !gap.contains("Six answered today"));
+        let issues = &mut screen.home.missions[2];
+        issues.state = MissionState::Paused;
+        issues.summary = Default::default();
+        issues.next_check = None;
+        screen.home.needs[0].mission = Some(issues.id.clone());
+        screen.home.needs[0].text = "Private choice from another pane".into();
+        let paused = text(&screen);
+        assert!(paused.contains("paused, needs you") && !paused.contains("Private choice"));
+        screen.home.needs.clear();
+        assert!(text(&screen).contains("paused") && !text(&screen).contains("paused, needs you"));
+        no_writes(&mut screen);
+    }
+
+    // [missions.list] The service spells out worker names in the log.
+    // The full diagnostic stays there, even beside a same-second message.
+    #[test]
+    fn mission_summary_in_the_native_missions_page_does_not_repeat_the_log() {
+        use vapor_proto::home::LogKind;
+        let (mut screen, read) = open_missions();
+        let issues = &mut screen.home.missions[2];
+        issues.log[0].by = "Worker 1".into();
+        let page = read(&screen);
+        assert_eq!(page.matches("Six answered today, none left.").count(), 1);
+        assert_eq!(
+            page.matches("One worker is fixing two screen tests.")
+                .count(),
+            1
+        );
+
+        let issues = &mut screen.home.missions[2];
+        issues.log.remove(0);
+        issues.summary.latest = issues.summary.earlier.take();
+        issues.log[0].by = "Worker 1".into();
+        let problem = read(&screen);
+        assert!(
+            problem.contains("See log entry 3.") && !problem.contains("The first check timed out.")
+        );
+        screen.home.missions[2].log[0].by = "Worker 2".into();
+        assert!(read(&screen).contains("The first check timed out."));
+        let log = &mut screen.home.missions[2].log[0];
+        log.kind = LogKind::Message;
+        log.by = "Worker 1".into();
+        log.text = "Check the revised plan.".into();
+        assert!(read(&screen).contains("Check the revised plan."));
+        no_writes(&mut screen);
+    }
+
+    // [missions.list] An elapsed estimate does not prove that usage returned.
+    #[test]
+    fn mission_summary_in_the_reader_keeps_an_elapsed_usage_wait() {
+        let (mut screen, read) = open_missions();
+        screen.home.missions.truncate(1);
+        for at in [sample::NOW - 120, sample::NOW] {
+            let row = &mut screen.home.missions[0];
+            row.state = MissionState::WaitingForUsage { until: Some(at) };
+            row.next_check = Some(at);
+            let page = read(&screen);
+            assert!(
+                page.contains("waits for usage") && !page.contains("waits until now"),
+                "{page}"
+            );
+            assert!(page.contains("Waiting for a new usage reading."));
+            assert!(!page.contains("Check due") && !page.contains("Next check"));
+            let offline = page_text(&screen, 4, false);
+            assert!(offline.contains("waits for usage"));
+            assert!(!offline.contains("new usage reading") && !offline.contains("Check due"));
+            screen.home.missions[0].state = MissionState::Resting;
+            assert!(read(&screen).contains("Check due now"));
+            assert!(!page_text(&screen, 4, false).contains("Check due"));
+        }
+        no_writes(&mut screen);
     }
 
     // [screen.select] [screen.guard]

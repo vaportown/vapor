@@ -13,15 +13,16 @@ use crate::client::{DaemonEndpoint, RequestFailure};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
-use vapor_core::missions::{findings, grouped};
+use vapor_core::missions::{check_in, findings, grouped, report_pause};
 use vapor_core::usage_outlook::{clock, when};
 use vapor_home::markdown;
-use vapor_home::missions::doing;
+use vapor_home::missions::{activity_label, doing, report_heading, status_heading};
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
 use vapor_proto::missions::{
-    AutoStop, Bound, Checks, Edit, Entry, EntryKind, Launch, Limit, Plan as MissionPlan, ROUTE,
-    Reply, Request, Schedule, Shepherd, Shown, check_ids, check_start_key,
+    AutoStop, Bound, Checks, Edit, Entry, EntryKind, Launch, Limit, MissionCheckIn, PauseReason,
+    Plan as MissionPlan, ROUTE, Reply, Request, Schedule, Shepherd, Shown, check_ids,
+    check_start_key,
 };
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
@@ -33,6 +34,10 @@ enum Plan {
     Follow {
         mission: Option<String>,
         log: u32,
+    },
+    Summaries {
+        all: bool,
+        json: bool,
     },
     Send {
         request: Box<Request>,
@@ -303,13 +308,18 @@ fn parse(
             }
         }
         "list" => {
-            let args = Args::read(rest, &["--all", "--json"], &[])?;
+            let args = Args::read(rest, &["--all", "--json", "--summary"], &[])?;
             if !args.words.is_empty() {
                 return Err("list takes no title. See vapor mission --help.".into());
             }
             json = args.has("--json");
+            let all = args.has("--all");
+            if args.has("--summary") {
+                return Ok(Plan::Summaries { all, json });
+            }
             Request::List {
-                all: args.has("--all"),
+                all,
+                summary: false,
             }
         }
         "show" => {
@@ -850,7 +860,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 }
 
 async fn run_plan(plan: Plan) -> Result<i32, String> {
-    let (request, json) = match plan {
+    let (request, json, summary) = match plan {
         Plan::Follow { mission, log } => return follow(mission, log).await,
         Plan::Preview(text) => {
             println!("{}", crate::shared::terminal_safe(&text));
@@ -863,9 +873,13 @@ async fn run_plan(plan: Plan) -> Result<i32, String> {
         Plan::Ask(question) => {
             return crate::notification_cli::run_ask(&["--no-wait".into(), question]).await;
         }
-        Plan::Send { request, json } => (*request, json),
+        Plan::Summaries { all, json } => (Request::List { all, summary: true }, json, true),
+        Plan::Send { request, json } => (*request, json, false),
     };
-    let reply = send(&request, false).await?;
+    let mut reply = send(&request, false).await?;
+    if summary {
+        reply = summary_reply(reply)?;
+    }
     let text = if json {
         json_reply(&reply)?
     } else {
@@ -947,10 +961,27 @@ fn fresh_log(
 fn json_reply(reply: &Reply) -> Result<String, String> {
     match reply {
         Reply::Missions { missions } => serde_json::to_string_pretty(missions),
+        Reply::Summaries { missions } => serde_json::to_string_pretty(missions),
         Reply::Mission { mission } => serde_json::to_string_pretty(mission),
         reply => serde_json::to_string_pretty(reply),
     }
     .map_err(|e| e.to_string())
+}
+
+/// [missions.list] The same projection on either end of the socket. An
+/// earlier daemon ignores the request hint and sends full records once.
+fn summary_reply(reply: Reply) -> Result<Reply, String> {
+    let mut missions = match reply {
+        Reply::Summaries { missions } => missions,
+        Reply::Missions { missions } => missions.iter().map(check_in).collect(),
+        _ => return Err("Vapor did not return the mission list.".into()),
+    };
+    for m in &mut missions {
+        let text = markdown::plain(&m.headline);
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        m.headline = vapor_home::view::cut(&line, vapor_core::missions::HEADLINE);
+    }
+    Ok(Reply::Summaries { missions })
 }
 
 async fn send(request: &Request, following: bool) -> Result<Reply, String> {
@@ -1043,27 +1074,81 @@ fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String>
 
 // ---- Words ----
 
+fn list_rows(missions: &[MissionCheckIn], summary: bool, now: Secs, offset: i32) -> String {
+    if missions.is_empty() {
+        return "There are no missions. Run vapor mission create \"BRIEF\" to start one.".into();
+    }
+    let widest = missions.iter().map(|m| m.title.chars().count());
+    let widest = widest.max().unwrap_or(0).min(48);
+    let row = |m: &MissionCheckIn| {
+        let title = vapor_home::view::cut(&m.title, widest);
+        let state = list_state(m, now, offset);
+        let mut line = format!("{:<10}  {title:<widest$}  {state}", m.id);
+        if !summary && m.summary.incomplete {
+            return format!("{line}  History incomplete. Check the log.");
+        }
+        if m.summary.status_first {
+            if !summary {
+                return format!("{line}  {}", vapor_home::view::cut(&m.headline, 80));
+            }
+            line.push_str(&format!("\n  Status  {}", m.headline));
+        }
+        for report in m.summary.reports() {
+            let text = markdown::plain(&report.text);
+            let text = if summary {
+                text
+            } else {
+                vapor_home::view::cut(&text, 80)
+            };
+            if summary {
+                line.push('\n');
+            }
+            line.push_str(&format!("  {}  {text}", report_heading(report, now)));
+            if !summary {
+                if let Some(earlier) = &m.summary.earlier {
+                    let kind = if earlier.kind == EntryKind::Problem {
+                        "problem"
+                    } else {
+                        "result"
+                    };
+                    line.push_str(&format!("  + earlier {kind} #{}", earlier.seq));
+                }
+                break;
+            }
+        }
+        if summary && !m.summary.status_first && !m.headline.is_empty() {
+            let label = if m.summary.latest.is_some() {
+                status_heading(&m.summary)
+            } else {
+                "Status"
+            };
+            line.push_str(&format!("\n  {label}  {}", m.headline));
+        }
+        if summary {
+            for note in vapor_home::missions::progress_lines(&m.summary, now) {
+                line.push_str(&format!("\n  {note}"));
+            }
+        }
+        line
+    };
+    missions.iter().map(row).collect::<Vec<_>>().join("\n")
+}
+
 fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
     match (request, reply) {
-        (_, Reply::Missions { missions }) if missions.is_empty() => {
-            "There are no missions. Run vapor mission create \"BRIEF\" to start one.".into()
-        }
-        (_, Reply::Missions { missions }) => {
-            let widest = missions.iter().map(|m| m.mission.title.chars().count());
-            let widest = widest.max().unwrap_or(0).min(48);
-            let row = |m: &Shown| {
-                let title = vapor_home::view::cut(&m.mission.title, widest);
-                let state = list_state(m, now, offset);
-                format!("{:<10}  {title:<widest$}  {state}", m.mission.id)
-            };
-            missions.iter().map(row).collect::<Vec<_>>().join("\n")
-        }
+        (_, Reply::Missions { missions }) => list_rows(
+            &missions.iter().map(check_in).collect::<Vec<_>>(),
+            false,
+            now,
+            offset,
+        ),
+        (_, Reply::Summaries { missions }) => list_rows(missions, true, now, offset),
         (
             Request::Create { .. } | Request::CreateChecked { .. } | Request::CreatePlanned { .. },
             Reply::Mission { mission },
         ) => {
             let title = vapor_home::view::cut(&mission.mission.title, 48);
-            let state = list_state(mission, now, offset);
+            let state = list_state(&check_in(mission), now, offset);
             format!("{}  {title}  {state}", mission.mission.id)
         }
         (Request::Shepherd { .. }, Reply::Mission { mission }) => {
@@ -1094,53 +1179,44 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
 
 // [missions.chat] A title can be a shortened excerpt from a previous brief.
 fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
-    format!("{}  {}", shown.mission.id, state(shown, now, offset))
+    format!(
+        "{}  {}",
+        shown.mission.id,
+        state(&check_in(shown), now, offset)
+    )
 }
 
 // [missions.stop] Show the planned pause on creation and in the list.
 // The detail view already gives the schedule and both limits separately.
-fn list_state(shown: &Shown, now: Secs, offset: i32) -> String {
+fn list_state(shown: &MissionCheckIn, now: Secs, offset: i32) -> String {
     let mut state = state(shown, now, offset);
-    if shown.mission.status == vapor_proto::missions::Status::Active
-        && let Some(limit) = shown
-            .progress
-            .as_ref()
-            .and_then(|p| p["rejected_action_limit"].as_u64())
+    let active = shown.status == vapor_proto::missions::Status::Active;
+    if active
+        && !shown.summary.status_first
+        && let Some(limit) = shown.rejected_action_limit
     {
         state.push_str(&format!(
             ", last answer exceeded {limit} actions (none ran)"
         ));
     }
-    if shown.mission.status == vapor_proto::missions::Status::Active
-        && let Some(at) = shown.plan.as_ref().and_then(|plan| plan.report_at)
+    if active
+        && let Some(at) = shown.report_at
         && at > now
-        && shown
-            .mission
-            .auto_stop
-            .and_then(|stop| stop.until)
-            .is_none_or(|end| at < end)
+        && shown.until.is_none_or(|end| at < end)
     {
-        format!("{state}, pauses for a report at {}", clock(at, now, offset))
-    } else {
-        state
+        state.push_str(&format!(
+            ", pauses for a report at {}",
+            clock(at, now, offset)
+        ));
     }
+    state
 }
 
-fn report_pause(shown: &Shown) -> Option<Secs> {
-    if shown.mission.status != vapor_proto::missions::Status::Paused || shown.mission.done {
-        return None;
-    }
-    let wake = &shown.progress.as_ref()?["wake"];
-    shown
-        .plan
-        .as_ref()?
-        .reported_deadline(wake["reported_at"].as_u64(), !wake["observed_at"].is_null())
-}
-
-fn state(shown: &Shown, now: Secs, offset: i32) -> String {
-    let open = |s: &Option<SessionState>| s.is_some_and(|s| s != SessionState::Closed);
-    let workers = shown.workers.iter().filter(|w| open(&w.state)).count();
-    let (action, label) = match report_pause(shown) {
+fn state(shown: &MissionCheckIn, now: Secs, offset: i32) -> String {
+    use vapor_proto::home::MissionState;
+    let active = shown.status == vapor_proto::missions::Status::Active;
+    let needs_you = shown.state == MissionState::NeedsYou || shown.open_request == Some(true);
+    let (mut action, label) = match shown.paused_for_report_at {
         Some(at) => (
             format!(
                 "paused automatically at the {} report",
@@ -1148,37 +1224,49 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
             ),
             "check",
         ),
-        None if shown.state == vapor_proto::home::MissionState::Done
-            && shown.mission.check_at.is_none() =>
-        {
+        None if shown.pause == Some(PauseReason::Failed) => {
+            ("failed at a stop limit".into(), "check")
+        }
+        None if shown.pause == Some(PauseReason::StopLimit) => {
+            ("paused at a stop limit".into(), "check")
+        }
+        None if shown.state == MissionState::Done && shown.check_at.is_none() => {
             ("brief complete, scheduled checks stopped".into(), "check")
         }
-        None if shown.state == vapor_proto::home::MissionState::NeedsYou
-            || (shown.state == vapor_proto::home::MissionState::Paused
-                && shown
-                    .progress
-                    .as_ref()
-                    .is_some_and(|p| p["open_request"] == true)) =>
-        {
-            let active = shown.mission.status == vapor_proto::missions::Status::Active;
-            (
-                vapor_home::missions::request_status(active).into(),
-                "next check",
-            )
+        None if needs_you => (
+            vapor_home::missions::request_status(active).into(),
+            "next check",
+        ),
+        None if shown.state == MissionState::Done => {
+            ("brief complete, still checking".into(), "next check")
         }
-        None => match doing(shown.state, workers, now, offset) {
+        None if shown.state == MissionState::Resting => (
+            shown
+                .summary
+                .activity
+                .map_or("active", activity_label)
+                .into(),
+            "next check",
+        ),
+        None => match doing(shown.state, shown.working, now, offset) {
             Some(action) => (action, "check"),
             None => ("active".into(), "next check"),
         },
     };
+    if needs_you && shown.pause.is_some() {
+        action.push_str(", needs you");
+    }
     let check = shown
-        .mission
         .check_at
         .map(|at| format!("{label} {}", when(at, now, offset)));
-    let checks = shown.mission.checks.as_ref().map(Checks::summary);
-    let counts = (!shown.findings.is_empty()).then(|| findings::summary(&shown.findings));
     let earlier = shown.expected_findings.map(findings::earlier_count);
-    let parts = [Some(action), check, checks, earlier, counts];
+    let parts = [
+        Some(action),
+        check,
+        shown.checks_summary.clone(),
+        earlier,
+        shown.findings_summary.clone(),
+    ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -1287,12 +1375,20 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             }
         }
         if let Some(objectives) = progress["watches"]["objectives"].as_object() {
+            let step = shown
+                .summary
+                .objectives
+                .as_ref()
+                .and_then(|s| s.step.as_ref());
             for (key, item) in objectives {
-                lines.push(format!(
-                    "  {key}  {}  {}",
-                    item["state"].as_str().unwrap_or_default(),
-                    item["next"].as_str().unwrap_or_default()
-                ));
+                let state = item["state"].as_str().unwrap_or_default();
+                let next = item["next"].as_str().unwrap_or_default();
+                let mut line = format!("  {key}  {state}");
+                if !next.is_empty() && !step.is_some_and(|s| &s.key == key && s.next == next) {
+                    line.push_str("  ");
+                    line.push_str(next);
+                }
+                lines.push(line);
             }
         }
         for line in [&progress["wake"]["reason"], &progress["pace"]["reason"]] {
@@ -1302,9 +1398,23 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         }
     }
     lines.extend(used(mission.limit, shown.fuel));
-    if !mission.status_line.is_empty() {
+    if shown.summary.status_first {
         lines.push(markdown::report(&mission.status_line));
     }
+    for report in shown.summary.reports() {
+        lines.push(report_heading(report, now));
+        lines.push(markdown::report(&report.text));
+    }
+    if shown.summary.latest.is_some()
+        && !shown.summary.status_first
+        && !mission.status_line.is_empty()
+    {
+        lines.push(status_heading(&shown.summary).into());
+    }
+    if !shown.summary.status_first && !mission.status_line.is_empty() {
+        lines.push(markdown::report(&mission.status_line));
+    }
+    lines.extend(vapor_home::missions::progress_lines(&shown.summary, now));
     if !shown.findings.is_empty() {
         lines.extend([String::new(), "Findings".into()]);
         let mut items: Vec<_> = shown.findings.iter().collect();

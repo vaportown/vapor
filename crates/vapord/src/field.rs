@@ -19,7 +19,10 @@ use vapor_proto::{
     TaskState,
     field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
-use vapor_store::field::Author;
+use vapor_store::field::{
+    Author,
+    stats::{self as local, Phase, ReadTiming},
+};
 
 pub(crate) async fn handle(
     State(state): State<DaemonState>,
@@ -30,18 +33,27 @@ pub(crate) async fn handle(
     let peer = peer.map(|p| p.0.0);
     let result = crate::blocking::run(move || {
         let start = std::time::Instant::now();
+        let mut timing =
+            (matches!(request.action, Action::Read(_)) && !request.skip_stats && local::enabled())
+                .then(|| ReadTiming::new(start));
         let Some((folder, session)) = caller(&state, &writer, peer, request.folder.clone()) else {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Use Field from a local terminal or a running Vapor session.".to_owned(),
             ));
         };
+        if let Some(timing) = &mut timing {
+            timing.mark(Phase::Caller);
+        }
         let Some(project) = project(&folder) else {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "Vapor could not find the project folder.".into(),
             ));
         };
+        if let Some(timing) = &mut timing {
+            timing.mark(Phase::Project);
+        }
         // [field.project] The registered project is authoritative. A
         // changed working directory can only veto a write, never redirect it.
         if session.is_some()
@@ -60,10 +72,21 @@ pub(crate) async fn handle(
             )
         })?;
         let author = session.as_deref().map_or(Author::Person, Author::Session);
-        let result = answer(&state, &db, &project, author, &request.action);
+        if let Some(timing) = &mut timing {
+            timing.mark(Phase::Store);
+        }
+        let result = answer(
+            &state,
+            &db,
+            &project,
+            author,
+            &request.action,
+            timing.as_mut(),
+        );
         let output = stats::Output::Daemon {
             author,
             skip_stats: request.skip_stats,
+            timing,
         };
         stats::reply(&db, &project, output, &request.action, result, start)
             .map_err(|message| (StatusCode::CONFLICT, message))
@@ -188,10 +211,14 @@ fn answer(
     project: &str,
     author: Author<'_>,
     action: &Action,
+    mut timing: Option<&mut ReadTiming>,
 ) -> Result<Board, String> {
     let now = DaemonState::now_secs;
     if let Action::Read(q) = action {
-        let page = db.field_read(project, q, now())?;
+        let page = db.field_read_timed(project, q, now(), timing.as_deref_mut())?;
+        if let Some(ref mut timing) = timing {
+            timing.mark(Phase::Records);
+        }
         let mut board = Board {
             entries: page.entries,
             more: page.more,
@@ -216,6 +243,9 @@ fn answer(
                     .skip((q.page as usize).saturating_mul(PAGE));
                 board.chapters = page.by_ref().take(PAGE).collect();
                 board.more |= page.next().is_some();
+                if let Some(timing) = timing {
+                    timing.mark(Phase::Chapters);
+                }
             }
         }
         return Ok(board);
@@ -291,16 +321,15 @@ fn chapters(
         state,
         q.session.as_deref(),
         belongs,
-        |(source, chapter)| {
-            if chapter.at < q.since
+        |session, number, chapter| {
+            let source = chapter.source.as_str();
+            if q.source.as_deref().is_some_and(|id| id != source)
+                || chapter.at < q.since
                 || q.until.is_some_and(|end| chapter.at >= end)
                 || (!words.is_empty()
                     && !chapter.title.to_ascii_lowercase().contains(&words)
                     && !chapter.summary.to_ascii_lowercase().contains(&words))
             {
-                return;
-            }
-            if q.source.as_deref().is_some_and(|id| id != source) {
                 return;
             }
             let file_mention = !include(source);
@@ -314,7 +343,7 @@ fn chapters(
             }
             hits.push(Citation {
                 source: source.to_owned(),
-                chapter,
+                chapter: chapter.numbered(session, number),
                 file_mention,
             });
         },

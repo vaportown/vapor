@@ -301,23 +301,33 @@ fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
 
 /// A name for the newest failed check or merge of a session's pull request, and what to say.
 fn landing(task: &TaskRecord) -> Option<(String, String)> {
+    use vapor_core::landing::{FAILED_WATCH, MERGE_MISSING};
+
     let landing = task.landing()?;
+    let (pr, detail) = (&landing.url, landing.detail.trim());
+    let result = crate::landing::base_detail(detail);
+    let key = || format!("{pr}/{}/{detail}", landing.phase.as_str());
     let what = match landing.phase {
-        LandingPhase::Failed => "a check failed on",
-        LandingPhase::Abandoned => "Vapor stopped watching",
-        _ if crate::landing::base_detail(&landing.detail) == vapor_core::landing::MERGE_MISSING => {
-            "check the missing merge request for"
+        // A failed watch stays ineligible to merge. Its detail can now
+        // describe a retry or a separate approval, even on the same head.
+        LandingPhase::Failed => {
+            let latest = if detail.is_empty() {
+                "a previous check failed"
+            } else {
+                detail
+            };
+            return Some((key(), format!("{latest}. {FAILED_WATCH} {pr}")));
         }
+        LandingPhase::Abandoned => "Vapor stopped watching",
+        _ if result == MERGE_MISSING => "check the missing merge request for",
         _ if landing.merge_refused => "the merge was refused for",
         _ => return None,
     };
-    let (pr, detail) = (&landing.url, landing.detail.trim());
-    let phase = landing.phase.as_str();
     let mut text = format!("{what} {pr}");
     if !detail.is_empty() {
         text = format!("{text}: {detail}");
     }
-    Some((format!("{pr}/{phase}/{detail}"), text))
+    Some((key(), text))
 }
 
 #[cfg(test)]
@@ -328,6 +338,52 @@ mod tests {
     use std::fs;
     use vapor_proto::AccountReadiness;
     use vapor_providers::claude::slug_for_cwd;
+
+    #[test]
+    fn mission_summary_distinguishes_a_rerun_from_a_new_failure() {
+        use vapor_core::landing::{
+            FAILED_WATCH, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING,
+        };
+
+        let url = "https://github.com/o/r/pull/7";
+        let mut task = task("m-1-w1");
+        for (detail, passed, total) in [
+            ("action requested by Approval", 1, 2),
+            ("action requested by Approval failed", 0, 1),
+            ("Required failed", 0, 1),
+            (RERUN_PASSED, 1, 1),
+            (RERUN_CONFLICT, 1, 1),
+            (RERUN_PENDING, 0, 1),
+            (RERUN_INCOMPLETE, 0, 0),
+            ("checks passed after a failure elsewhere", 0, 1),
+            ("", 0, 0),
+        ] {
+            for (merge, suffix) in [(false, ""), (true, "; no live session to message")] {
+                let receipt = format!("{detail}{suffix}")
+                    .trim_start_matches("; ")
+                    .to_owned();
+                task.facets.insert(
+                    vapor_proto::LANDING_FACET.into(),
+                    json!({
+                        "repo":"o/r","pr":7,"url":url,"phase":"failed","merge":merge,
+                        "checks_passed":passed,"checks_total":total,"detail":receipt
+                    }),
+                );
+                let (key, text) = landing(&task).unwrap();
+                assert_eq!(key, format!("{url}/failed/{receipt}"));
+                if receipt.is_empty() {
+                    assert!(text.starts_with("a previous check failed"));
+                } else {
+                    assert!(text.starts_with(&receipt), "{text}");
+                }
+                assert!(text.contains(url) && text.contains(FAILED_WATCH));
+                assert!(!text.contains("a check failed on"));
+                task.facets.get_mut(vapor_proto::LANDING_FACET).unwrap()["phase"] =
+                    json!("checking");
+                assert!(landing(&task).is_none());
+            }
+        }
+    }
 
     #[test]
     fn a_missing_queue_entry_needs_attention_without_claiming_a_refusal() {

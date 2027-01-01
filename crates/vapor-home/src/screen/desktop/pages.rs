@@ -5,11 +5,12 @@
 //! prompt. Browsing cannot open the terminal, acknowledge a request,
 //! or change a setting.
 use super::{Route, Screen, Which};
+use crate::missions;
 use serde::Serialize;
 use vapor_core::presentation;
 use vapor_proto::home::{
-    ClientUse, Home, LoginState, Mission, MissionState, Outlook, ReportPause, Role, Secs, Session,
-    SessionState, WakeMode,
+    ClientUse, Home, LoginState, Mission, MissionState, Outlook, Role, Secs, Session, SessionState,
+    WakeMode,
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -49,24 +50,6 @@ impl Balance {
     }
 }
 
-pub(super) fn mission_title(mission: &Mission, now: Secs) -> Option<String> {
-    let state = match mission.state {
-        MissionState::NeedsYou => "Needs you",
-        MissionState::WaitingForUsage { .. } => "Waiting for usage",
-        MissionState::Working => "Working",
-        MissionState::Done => "Done",
-        MissionState::Resting => "Resting",
-        MissionState::Paused if mission.failed => "Failed",
-        MissionState::Paused => match crate::missions::report_pause(mission, now) {
-            Some(ReportPause::Limited) => "Paused at report time, stop limit reached",
-            Some(ReportPause::Resume { .. }) => "Paused at report time",
-            None => "Paused",
-        },
-        MissionState::Archived => return None,
-    };
-    Some(format!("{}  ·  {state}", mission.title))
-}
-
 fn member<'a>(home: &'a Home, mission: &Mission, id: &str) -> Option<&'a Session> {
     home.session(id).filter(|s| {
         s.role == Some(Role::Worker) && s.mission.as_deref() == Some(mission.id.as_str())
@@ -99,10 +82,7 @@ pub(super) struct WorkerChoice {
 
 pub(super) fn workers(home: &Home) -> Vec<WorkerChoice> {
     let mut result = Vec::new();
-    for mission in &home.missions {
-        if mission.state == MissionState::Archived {
-            continue;
-        }
+    for mission in missions::in_order(home, false) {
         for id in &mission.workers {
             if let Some(session) = member(home, mission, id) {
                 let status = worker_status(session);
@@ -213,6 +193,37 @@ impl Controls {
     }
 }
 
+/// [missions.list] The full reader has room for both reports. Name the
+/// older manager status so that it cannot look like a newer observation.
+fn updates(mission: &Mission, now: Secs) -> Vec<String> {
+    let summary = &mission.summary;
+    let mut lines = Vec::new();
+    if !summary.incomplete {
+        let status = mission.status.trim();
+        if summary.status_first && !status.is_empty() {
+            lines.push(status.to_owned());
+        }
+        for report in summary.reports() {
+            lines.push(format!(
+                "{} · {}",
+                missions::report_heading(report, now),
+                report.text
+            ));
+        }
+        if status.is_empty() {
+            lines.push(mission.brief.clone());
+        } else if !summary.status_first {
+            lines.push(if summary.latest.is_some() {
+                format!("{} · {status}", missions::status_heading(summary))
+            } else {
+                status.to_owned()
+            });
+        }
+    }
+    lines.extend(missions::progress_lines(summary, now));
+    lines
+}
+
 impl Screen {
     pub(super) fn desktop_page(
         &self,
@@ -268,19 +279,14 @@ impl Screen {
                 }
             }
             4 => {
-                for mission in &home.missions {
-                    let Some(title) = mission_title(mission, self.now) else {
-                        continue;
-                    };
-                    let mut lines = vec![if mission.status.is_empty() {
-                        mission.brief.clone()
-                    } else {
-                        mission.status.clone()
-                    }];
+                let cx = self.cx(Which::Missions);
+                for mission in missions::in_order(home, false) {
+                    let title = missions::desktop_title(mission, home, &cx);
+                    let mut lines = updates(mission, self.now);
                     if !mission.folder.is_empty() {
                         lines.push(mission.folder.clone());
                     }
-                    if let Some((week, all)) = crate::missions::used(mission) {
+                    if let Some((week, all)) = missions::used(mission) {
                         lines.push(format!("{week}  ·  {all}"));
                         if let Some(limit) = mission.limit.filter(|n| *n > 0) {
                             lines.push(format!("Weekly limit  ·  {limit} fuel"));
@@ -299,7 +305,7 @@ impl Screen {
                             } else {
                                 lines.push("Waiting for a new usage reading.".into());
                             }
-                        } else if let Some(next) = crate::missions::next_check(mission) {
+                        } else if let Some(next) = missions::next_check(mission) {
                             lines.push(if next <= self.now {
                                 "Check due now".into()
                             } else {
@@ -320,7 +326,11 @@ impl Screen {
                     }
                     lines.extend(mission.findings.iter().map(|f| f.text.clone()));
                     lines.extend(mission.waiting.iter().cloned());
-                    if let Some(log) = mission.log.first() {
+                    if let Some(log) = mission.log.first()
+                        && !mission.summary.incomplete
+                        && log.text.trim() != mission.status.trim()
+                        && !missions::covered(mission, log)
+                    {
                         lines.push(format!("{}  ·  {}\n{}", log.by, time(log.at), log.text));
                     }
                     entries.push((title, lines.join("\n")));

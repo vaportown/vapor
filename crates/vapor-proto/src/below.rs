@@ -72,6 +72,10 @@ pub struct Details {
     pub chapters: Vec<Chapter>,
     pub earlier: usize,
     pub mission: Option<Mission>,
+    /// A request in another pane can still need an answer while work is paused.
+    /// The prompt and its controls stay with the session that asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mission_needs_you: bool,
     /// Present when the mission log holds complete entries for this page.
     pub log: Option<LogPage>,
     /// Only a worker's own expanded pane gets its full assignment here.

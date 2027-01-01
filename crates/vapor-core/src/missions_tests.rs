@@ -1789,6 +1789,71 @@ fn a_status_has_no_password() {
     assert_eq!(bed.mission.status_line, "It runs with TOKEN=[redacted].");
 }
 
+// [missions.list] Keep the end of the update available if the manager
+// exceeds the space on the list, without creating another log entry.
+#[test]
+fn mission_summary_keeps_the_next_step_in_the_log_after_a_long_update() {
+    for size in [HEADLINE + 10, RESULT + 10] {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        let answer = ManagerAnswer {
+            totals: Some(Default::default()),
+            status: format!(
+                "{}\nTOKEN=example-value\nVerify the upload.",
+                "界".repeat(size)
+            ),
+            next_check: String::new(),
+            done: false,
+            actions: Vec::new(),
+        };
+        let notes = bed.count(EntryKind::Note);
+        bed.ends(Outcome::Answer(answer, T0 + DAY));
+        assert_eq!(bed.count(EntryKind::Note), notes + 1);
+        assert_eq!(bed.mission.status_line.chars().count(), HEADLINE);
+        assert!(bed.mission.status_line.ends_with('…'));
+        let note = bed.last();
+        assert_eq!(
+            (note.author.clone(), note.kind),
+            (Author::Manager, EntryKind::Note)
+        );
+        assert!(!note.text.contains("example-value"));
+        if size < RESULT {
+            assert!(note.text.ends_with("TOKEN=[redacted] Verify the upload."));
+        } else {
+            assert!(note.text.ends_with('…'));
+            assert_eq!(note.text.chars().count(), RESULT);
+        }
+    }
+}
+
+// [missions.list] Two updates can share every visible character and
+// disagree about the outcome after the cut.
+#[test]
+fn mission_summary_keeps_a_changed_conclusion_after_the_same_headline() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    let prefix = "Output from the upload. ".repeat(12);
+    let notes = bed.count(EntryKind::Note);
+    for (i, conclusion) in ["Retry in an hour.", "The retry worked."]
+        .iter()
+        .enumerate()
+    {
+        let answer = ManagerAnswer {
+            totals: Some(Default::default()),
+            status: format!("{prefix}{conclusion}"),
+            next_check: String::new(),
+            done: false,
+            actions: Vec::new(),
+        };
+        let next = bed.now + HOUR;
+        bed.ends(Outcome::Answer(answer, next));
+        assert_eq!(bed.mission.status_line, head(&prefix, HEADLINE));
+        assert_eq!(bed.count(EntryKind::Note), notes + i + 1);
+        assert!(bed.last().text.ends_with(conclusion));
+        bed.wait(HOUR);
+    }
+}
+
 /// The store writes a question and its answer as one entry, in the person's name. A worker
 /// wrote the question.
 #[test]
@@ -3650,3 +3715,175 @@ fn old_workers_leave_the_record() {
 
 #[path = "missions/watch_tests.rs"]
 mod watch_tests;
+
+// [missions.list] A live watch and blocked objectives explain a wait.
+// Running work and questions always keep their existing state.
+#[test]
+fn mission_summary_explains_only_the_wait_it_can_confirm() {
+    use MissionActivity::*;
+    let mut bed = Bed::checked();
+    let activity =
+        |b: &Bed, state, landing| summary(&b.mission, &b.manager, state, landing, &[]).activity;
+    let waiting = |b: &Bed| activity(b, MissionState::Resting, false);
+    assert_eq!(waiting(&bed), None);
+    bed.mission.every_secs = Some(DAY);
+    bed.mission.run_at = bed.mission.check_at;
+    assert_eq!(waiting(&bed), Some(Scheduled));
+    bed.mission.check_at = Some(T0 + HOUR);
+    assert_eq!(waiting(&bed), None);
+    // Tracking an objective schedules another look. Exercise the
+    // objective states independently of the recurring run above.
+    let mut bed = Bed::checked();
+    let track = |bed: &mut Bed, key: &str, state: &str| {
+        bed.act(
+            Author::Chat,
+            Act::Track {
+                key: key.into(),
+                state: state.into(),
+                evidence: "Read the report.".into(),
+                next: "Check the release.".into(),
+            },
+        )
+        .unwrap();
+    };
+    track(&mut bed, "docs", "blocked");
+    assert_eq!(waiting(&bed), Some(ManagerReview));
+    for state in ["open", "working"] {
+        track(&mut bed, "code", state);
+        assert_eq!(waiting(&bed), None);
+    }
+    track(&mut bed, "code", "uncertain");
+    assert_eq!(waiting(&bed), Some(ManagerReview));
+    track(&mut bed, "code", "done");
+    assert_eq!(waiting(&bed), Some(ManagerReview));
+    assert_eq!(activity(&bed, MissionState::Resting, true), Some(Landing));
+    for state in [
+        MissionState::NeedsYou,
+        MissionState::Working,
+        MissionState::Paused,
+        MissionState::Archived,
+        MissionState::Done,
+        MissionState::WaitingForUsage { until: None },
+    ] {
+        assert_eq!(activity(&bed, state, true), None);
+    }
+}
+
+// [missions.turn] A gap can leave a report beyond read_to even after a
+// successful manager turn consumed it. No retry may bring it back.
+#[test]
+fn mission_summary_respects_a_read_ahead_on_restart_and_redacts_before_cutting() {
+    let mut bed = Bed::checked();
+    let mut entry = Entry {
+        at: T0,
+        seq: bed.mission.read_to + 2,
+        author: Author::Worker,
+        session: Some("m-1-w3-2".into()),
+        key: None,
+        kind: EntryKind::Result,
+        text: format!(
+            "{}\nPASSWORD={}\u{1b}{}",
+            "調".repeat(204),
+            "hidden".repeat(50),
+            " words".repeat(40)
+        ),
+    };
+    bed.mission.last_line = entry.seq;
+    let report = |manager: &Manager, e: &Entry| {
+        summary(
+            &bed.mission,
+            manager,
+            MissionState::Resting,
+            false,
+            std::slice::from_ref(e),
+        )
+        .latest
+    };
+    let latest = report(&bed.manager, &entry).unwrap();
+    assert_eq!(latest.by, "w3");
+    assert_eq!(latest.text.chars().count(), HEADLINE);
+    assert!(latest.text.ends_with('…') && latest.text.contains("[redacted]"));
+    assert!(!latest.text.contains("hidden") && !latest.text.contains(char::is_control));
+    // A nonempty log entry can have no printable text. Keep the evidence
+    // pointer and any earlier problem visible through a wire round trip.
+    entry.text = "\u{7} \u{1b}".into();
+    let earlier = Entry {
+        kind: EntryKind::Problem,
+        seq: entry.seq - 1,
+        text: "Read the logs.".into(),
+        ..entry.clone()
+    };
+    let shown = summary(
+        &bed.mission,
+        &bed.manager,
+        MissionState::Resting,
+        false,
+        &[entry.clone(), earlier],
+    );
+    let shown: MissionSummary =
+        serde_json::from_value(serde_json::to_value(shown).unwrap()).unwrap();
+    assert_eq!(
+        shown.latest.unwrap().text,
+        format!("See log entry {}.", entry.seq)
+    );
+    assert_eq!(shown.earlier.unwrap().seq, entry.seq - 1);
+    entry.kind = EntryKind::Problem;
+    let problem = report(&bed.manager, &entry).unwrap();
+    assert_eq!(problem.text, format!("See log entry {}.", entry.seq));
+    bed.manager.read_ahead.insert(entry.seq);
+    let restored = Manager::decode(&bed.manager.json()).unwrap();
+    assert_eq!(report(&restored, &entry), None);
+    entry.seq = bed.mission.read_to;
+    assert_eq!(report(&bed.manager, &entry), None);
+}
+
+// [missions.list] A later note can advance the mission's updated time,
+// but cannot change the answer's date, scope, log entry, or read cursor.
+#[test]
+fn mission_summary_preserves_only_a_review_of_this_brief() {
+    let mut b = Bed::new();
+    b.wait(120);
+    let now = b.now;
+    let check = |b: &Bed| {
+        let value = summary(&b.mission, &b.manager, MissionState::Resting, false, &[]);
+        serde_json::to_value(value).unwrap()["review"].clone()
+    };
+    assert!(check(&b).is_null());
+    b.answer(
+        now + DAY,
+        false,
+        vec![Act::Track {
+            key: "release".into(),
+            state: "blocked".into(),
+            evidence: "Tests failed. PASSWORD=private-sample".into(),
+            next: "Check the test.".into(),
+        }],
+    );
+    let review = check(&b);
+    assert_eq!(review["at"], now);
+    assert_eq!(review["brief_revision"], b.mission.brief_revision);
+    assert_eq!(review["read_through"], b.mission.read_to);
+    assert_eq!(review["headline"], b.mission.status_line);
+    assert_eq!(review["seq"], b.last().seq);
+    let displayed = serde_json::to_value(summary(
+        &b.mission,
+        &b.manager,
+        MissionState::Resting,
+        false,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        displayed["objectives"]["step"]["evidence"],
+        "Tests failed. PASSWORD=[redacted]"
+    );
+    b.manager = Manager::decode(&b.manager.json()).unwrap();
+    b.mission.updated += 100;
+    assert_eq!(check(&b), review);
+    b.mission.brief_revision += 1;
+    assert!(check(&b).is_null());
+    let mut data = serde_json::to_value(&b.manager).unwrap();
+    data["review"] = serde_json::json!({"at":"future", "headline": false});
+    b.manager = Manager::decode(&data.to_string()).unwrap();
+    assert!(check(&b).is_null());
+}

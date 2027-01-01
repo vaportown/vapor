@@ -209,7 +209,8 @@ def at_its_limit(home):
     until(lambda: [r for r in home.calls("manager answers") if "Fix the lexer" in str(r["answer"])], "the manager gets no turn", 90)
     home.check(not starts("Fix the lexer", 10), "a worker starts although nobody can count")
     me.size(156, 60)
-    me.tap("Keep the suite green", row=-1)
+    # The mission title can wrap on its card and also name the question.
+    me.tap("Open mission")
     me.sees("nothing new starts", "waits for the count", "at least")
     me.picture("opened-without-a-count")
     me.tap("Go on without the count", row=-1)
