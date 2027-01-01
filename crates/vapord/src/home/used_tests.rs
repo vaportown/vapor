@@ -1422,6 +1422,76 @@ fn a_broken_task_does_not_freeze_other_readers() {
     assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 50_000_000);
 }
 
+// [sessions.live] [missions.fuel] A warning from one mission can arrive
+// on the same pass that runs out of room before another session's helper.
+#[test]
+fn a_mission_warning_cannot_hide_a_session_backlog() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let mut first = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "chat")
+        .unwrap();
+    first.facets.remove(FACET);
+    let mut books = Books::default();
+    assert!(
+        !books
+            .count_sessions(&db, &at, std::slice::from_ref(&first))
+            .unwrap()
+    );
+    state.hold_tasks().upsert(first);
+    state.hold_tasks().upsert(bed.personal_codex(&db));
+    let _pane = state.used().pane_reader("w1");
+    bed.large_record(&chat("one"));
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w2'");
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(books.refresh(&state, &db, &at, &mut price).is_err());
+    assert!(books.whole && books.catching_up);
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert!(!charts[0].partial);
+}
+
+// [sessions.live] If the rate store is unavailable, the open reader
+// can find the files without a persisted cursor.
+#[test]
+fn a_rate_store_error_cannot_hide_a_readable_session() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(bed.personal_codex(&db));
+    let _pane = state.used().pane_reader("w1");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    bed.sql("ALTER TABLE token_files RENAME TO unavailable");
+    let mut books = Books::default();
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(!books.refresh(&state, &db, &at, &mut price).unwrap());
+    assert!(state.used().rates().is_none());
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts.len(), 1);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert!(!charts[0].partial);
+    assert_eq!(state.used().of(&bed.mission.id).fuel, Some(exactly(ALL)));
+}
+
 // [missions.fuel]
 #[test]
 fn a_mission_without_any_use_has_no_number() {
