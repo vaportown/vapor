@@ -17,6 +17,8 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Refine a session search.** Home reuses the text of unchanged rows as you type. Clearing the filter releases the saved text.
 - **Use spare weekly quota.** In the last two days before a reset, a mission manager can propose one extra task. Vapor checks expected demand and the mission’s worker limit before anyone starts.
 - **Finish signing in.** In Needs you, choose **Open browser** to return to a pending Claude renewal or Antigravity switch. Check the time left or cancel the sign-in from the same row.
+- **Continue a Codex answer.** Choose **Edit draft…** in Needs you to finish a custom reply. Press Esc to return to the choices and keep your edits in Home.
+- **Keep your session list width on Linux.** Drag the divider to give the reader more room. When you narrow the window and widen it again, Vapor restores your choice.
 - **Check the current pane in Rex.** Press F6 at the client to open the session summary and mission details. With a question focused, F6 expands the request.
 - **Coordinate changes in Vapor Field.** Reserve several files together and follow changes to them. Use `vapor field status --file src/upload.rs --file tests/upload.rs` to check both files.
 - **Recover a switch between logins.** Vapor gives Codex time to redraw its editor before sending a handoff. If you start typing, you control when to send. Antigravity gets more time to verify a sign-in before Vapor saves a new default.
