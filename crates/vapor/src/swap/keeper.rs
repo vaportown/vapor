@@ -39,6 +39,8 @@ pub(super) struct Keeper {
     empty: Option<Instant>,
     /// Since when the text has stood in the editor.
     shown: Option<Instant>,
+    /// We asked Codex to repaint a missing draft after the switch.
+    redraw_requested: bool,
     repeated: bool,
     expired: bool,
     dismissed_offer: bool,
@@ -93,6 +95,7 @@ impl Keeper {
             entered: false,
             empty: None,
             shown: None,
+            redraw_requested: false,
             repeated: false,
             expired: false,
             dismissed_offer: false,
@@ -132,6 +135,48 @@ impl Keeper {
             && client.screen.drawn_since_resize()
             && client.delivery_refusal(true, false).is_none()
             && client.shows_complete_prompt(&self.line)
+    }
+
+    fn awaiting_first_enter(&self, generation: u64) -> bool {
+        self.kind == Kind::Handoff
+            && self.pasted_on.is_some()
+            && !self.entered
+            && !self.expired
+            && self.generation == generation
+    }
+
+    /// The startup card can arrive after the swap. Only the untouched
+    /// handoff awaiting its first Enter can close it.
+    pub(super) fn recap_over_draft(&self, client: &LivePty, generation: u64) -> bool {
+        self.awaiting_first_enter(generation) && client.handoff_recap(Some(&self.line))
+    }
+
+    /// A lost resize can leave the terminal waiting for a frame. A torn
+    /// status line can hide the editor or look like part of our draft.
+    fn unreadable_editor(
+        &self,
+        client: &LivePty,
+        input: MenuSelection<'_>,
+        view: &ScreenView,
+    ) -> bool {
+        if client.provider != ProviderKind::Codex
+            || !self.awaiting_first_enter(input.generation)
+            || client.redraw_restore.is_some()
+            || client.skip_handoff
+            || client.looks.on()
+            || input.router.has_draft()
+            || view.dialog.is_some()
+        {
+            return false;
+        }
+        if !client.screen.drawn_since_resize() {
+            return true;
+        }
+        matches!(
+            view.classification,
+            ScreenClassification::Codex(CodexState::Unknown)
+        ) && (!shows_draft(vapor_vt::ProviderKind::Codex, &client.screen)
+            || vapor_vt::classify::codex_draft_above_partial_status(&client.screen, &self.line))
     }
 
     fn matches_editor(&self, client: &LivePty) -> bool {
@@ -187,7 +232,13 @@ impl Keeper {
         if entered {
             // Delivery can pump several frames before it returns.
             let now = now.max(Instant::now());
-            self.retry = now + enter_pause(self.retries);
+            let mut pause = enter_pause(self.retries);
+            if self.redraw_requested {
+                // Codex can wait two seconds for a cursor position report
+                // after the resize. Let it read the first Enter before retrying.
+                pause = pause.max(SECOND * 3);
+            }
+            self.retry = now + pause;
             self.retries += 1;
         }
     }
@@ -371,6 +422,7 @@ impl Keeper {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Update {
     Waiting,
+    Redraw,
     Enter(Kind),
     Accepted(Kind),
     Notice,
@@ -553,7 +605,10 @@ impl LivePty {
         });
         if (pending.expired && !unsent)
             || working
-            || !complete
+            || !self.screen.frame_complete()
+            // A cursor query can update the digest while the grid holds
+            // rows from the temporary size. Wait for Codex to repaint them.
+            || (pending.redraw_requested && (self.redraw_restore.is_some() || !self.screen.redrawn()))
             || !self.output_current()
             || self.reserved()
             || self.turn_activity() != SessionActivity::Idle
@@ -565,6 +620,26 @@ impl LivePty {
             || view.model_change
             || offers_paid_usage(&self.screen)
         {
+            pending.empty = None;
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
+
+        // [limit.safe] If we lose sight of the draft after the switch,
+        // ask for a fresh frame once. Never type to provoke a repaint.
+        let echo = typed && complete && pending.matches_editor(self);
+        if !echo && pending.unreadable_editor(self, input, view) {
+            if pending.redraw_requested
+                || now.saturating_duration_since(self.last_change) < SECOND * 2
+            {
+                self.keeper = Some(pending);
+                return Ok(Update::Waiting);
+            }
+            pending.redraw_requested = true;
+            self.keeper = Some(pending);
+            return Ok(Update::Redraw);
+        }
+        if !complete {
             pending.empty = None;
             self.keeper = Some(pending);
             return Ok(Update::Waiting);
@@ -619,7 +694,6 @@ impl LivePty {
         }
 
         let provider = to_vt_provider(self.provider);
-        let echo = typed && pending.matches_editor(self);
         let clear = view.at_empty_prompt
             && !shows_draft(provider, &self.screen)
             && (kind != Kind::Own || self.can_continue(view));
@@ -694,6 +768,7 @@ impl LivePty {
                 .pasted_on
                 .is_some_and(|screen| self.last_change != screen || grew)
                 && !pending.repeated
+                && !pending.redraw_requested
                 && now.duration_since(empty) >= SECOND * 20;
             if !typed || repeat && receipt.allows_repeat(reader) {
                 let enters = self.enters_written.get();

@@ -297,6 +297,60 @@ pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> O
     prompt_progress(provider, screen, prompt).and_then(|draft| draft.echo)
 }
 
+/// The welcome banner at the top of a new Codex screen. It can delay
+/// admission while the editor animates. It never authorizes a key.
+#[must_use]
+pub fn codex_welcome(screen: &VtScreen) -> bool {
+    settled(screen)
+        && screen
+            .visible_lines()
+            .iter()
+            .map(|row| row.trim())
+            .find(|row| !row.is_empty())
+            .is_some_and(|row| row.starts_with(">_ OpenAI Codex (v") && row.ends_with(')'))
+}
+
+/// For a redraw only. When Codex has room for one status row, a
+/// fragment of that row can look like another line of the draft. Require
+/// the whole draft above a full-width rule. Never send a key on this basis.
+#[must_use]
+pub fn codex_draft_above_partial_status(screen: &VtScreen, prompt: &str) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    let Some((rows, width)) = codex_screen::draft_for_enter(screen.visible_lines(), screen.cols())
+    else {
+        return false;
+    };
+    let [draft @ .., rule, _status] = rows.as_slice() else {
+        return false;
+    };
+    rule.trim_end().chars().eq(std::iter::repeat_n('─', width))
+        && prompt_rows(draft, ProviderKind::Codex, prompt, width).and_then(|draft| draft.echo)
+            == Some(PromptEcho::Complete)
+}
+
+/// Whether Escape can dismiss the yearly Codex recap over the expected
+/// empty editor or complete draft. Never use this result to submit a prompt.
+#[must_use]
+pub fn codex_recap_over_editor(screen: &VtScreen, prompt: Option<&str>) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    let width = screen.cols();
+    let Some(lines) = codex_screen::behind_recap(screen.visible_lines(), width) else {
+        return false;
+    };
+    let Some(prompt) = prompt else {
+        return codex_state(&lines, Some(width)) == CodexState::EmptyInputBox;
+    };
+    let Some((rows, cols)) = codex_screen::draft_for_enter(lines, width) else {
+        return false;
+    };
+    prompt_rows(&rows, ProviderKind::Codex, prompt, cols).and_then(|draft| draft.echo)
+        == Some(PromptEcho::Complete)
+}
+
 /// A matching draft can arrive across several terminal reads. A partial
 /// prefix permits waiting for more text, never sending a key.
 pub struct PromptProgress {
@@ -906,6 +960,136 @@ mod tests {
         let mut s = VtScreen::new(rows, cols, 16);
         s.feed(content.as_bytes());
         s
+    }
+
+    // [limit.safe] A card can authorize Escape, never Enter. A quoted card,
+    // another dialog, or a different draft cannot authorize Escape.
+    #[test]
+    fn a_codex_recap_must_cover_the_expected_editor() {
+        let line = "Continue from the handoff file";
+        let idle = crate::samples::CODEX_RECAP_CARD;
+        let card = idle.replace("Ask Codex to do anything", line);
+        for width in [80, 164] {
+            let screen = |frame: &str| feed_screen(24, width, frame);
+            let shown = screen(&card);
+            assert_eq!(prompt_echo(ProviderKind::Codex, &shown, line), None);
+            assert!(codex_recap_over_editor(&shown, Some(line)));
+            assert!(!codex_recap_over_editor(&shown, None));
+            assert!(!codex_recap_over_editor(&shown, Some("Continue")));
+            assert!(codex_recap_over_editor(&screen(idle), None));
+            assert!(!codex_recap_over_editor(&screen(idle), Some(line)));
+            for other in [
+                card.replace("Watch now", "Accept"),
+                card.replace("esc dismiss", "esc select"),
+                card.replace("Your 2026", "Your 2027"),
+                card.replace("› Continue", "• Answer.\r\n› Continue"),
+                card.replace("› Continue", "› 1. Yes\r\n  2. No\r\n› Continue"),
+                card.replace(
+                    "  Your 2026",
+                    "• Working (12s • esc to interrupt)\r\n  Your 2026",
+                ),
+                format!("{card}\x1b[?2026h"),
+            ] {
+                assert!(
+                    !codex_recap_over_editor(&screen(&other), Some(line)),
+                    "{other}"
+                );
+            }
+        }
+    }
+
+    // [limit.safe] The key hint can span several rows in a narrow
+    // terminal. A partial card cannot own Escape or expose the editor.
+    #[test]
+    fn wrapped_recap_hints_block_enter_and_only_complete_cards_allow_escape() {
+        let hint = "↑↓ choose · enter select · esc dismiss · type to continue";
+        let line = "Continue the guide";
+        let card = crate::samples::CODEX_RECAP_CARD.replace("Ask Codex to do anything", line);
+        for (width, keys) in [
+            (
+                30,
+                "↑↓ choose · enter select ·\r\n  esc dismiss · type to\r\n  continue",
+            ),
+            (
+                30,
+                "↑↓ choose · enter select ·\r\nesc dismiss · type to\r\ncontinue",
+            ),
+            (
+                40,
+                "↑↓ choose · enter select\r\n  · esc dismiss · type to continue",
+            ),
+            (40, hint),
+        ] {
+            let wrapped = card.replace(hint, keys);
+            let screen = feed_screen(24, width, &wrapped);
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &screen, line),
+                None,
+                "{width}"
+            );
+            assert!(codex_recap_over_editor(&screen, Some(line)), "{width}");
+            for bad in [
+                wrapped.replace("continue", "cont"),
+                wrapped.replace("esc dismiss", "esc back"),
+                wrapped.replace("Your 2026", "Your 2025"),
+                wrapped.replace("› Watch now", "  Watch now"),
+                card.replace(hint, ""),
+            ] {
+                let screen = feed_screen(24, width, &bad);
+                assert!(!codex_recap_over_editor(&screen, Some(line)));
+                assert_eq!(
+                    prompt_echo(ProviderKind::Codex, &screen, line),
+                    None,
+                    "{bad}"
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        // [limit.safe] A broken status row can prompt a repaint but
+        // cannot stand in for a verified editor.
+        #[test]
+        fn a_single_broken_status_row_never_authorizes_enter(width in 40..120usize) {
+            let rule = "─".repeat(width);
+            let line = "Resume from the last step";
+            let frame = format!("{rule}\r\n› {line}\r\n{rule}\r\n  partial status");
+            let screen = feed_screen(24, width, &frame);
+            proptest::prop_assert!(shows_draft(ProviderKind::Codex, &screen));
+            proptest::prop_assert_eq!(prompt_echo(ProviderKind::Codex, &screen, line), None);
+            proptest::prop_assert!(codex_draft_above_partial_status(&screen, line));
+            proptest::prop_assert!(!codex_draft_above_partial_status(&screen, "Resume"));
+            for other in [
+                frame.replace("step", "step with changes"),
+                frame.replace(&rule, "────────"),
+                frame.replace("partial status", "1. Yes\r\n  2. No"),
+                format!("{frame}\x1b[?2026h"),
+            ] {
+                let screen = feed_screen(24, width, &other);
+                proptest::prop_assert!(!codex_draft_above_partial_status(&screen, line));
+            }
+        }
+
+        // [limit.safe] Splitting a redraw cannot make a partial card actionable
+        // or turn a different paste count into our draft.
+        #[test]
+        fn a_folded_draft_under_the_recap_needs_the_right_count(
+            count in 1_001..4_000usize, width in 30..180usize, chunk in 1..96usize,
+        ) {
+            let card = crate::samples::CODEX_RECAP_CARD.replace(
+                "Ask Codex to do anything", &format!("[Pasted Content {count} chars]"),
+            );
+            let line = "é".repeat(count);
+            let mut screen = feed_screen(24, width, "\x1b[?2026h");
+            for part in card.as_bytes().chunks(chunk) {
+                screen.feed(part);
+                proptest::prop_assert!(!codex_recap_over_editor(&screen, Some(&line)));
+            }
+            screen.feed(b"\x1b[?2026l");
+            proptest::prop_assert!(codex_recap_over_editor(&screen, Some(&line)));
+            proptest::prop_assert!(!codex_recap_over_editor(&screen, Some(&line[2..])));
+            proptest::prop_assert_eq!(prompt_echo(ProviderKind::Codex, &screen, &line), None);
+        }
     }
 
     /// A screen 100 columns wide that shows `rows`.

@@ -196,9 +196,31 @@ impl LivePty {
             *seen = Some((frame, Instant::now()));
             pty.last_change
         };
+        // Codex can draw its yearly recap after admission. Accept only the
+        // full card over the expected editor. Escape waits for the reader
+        // to catch up and never substitutes for the next editor check.
+        let progress = self.turn_progress();
+        let recap = |pty: &Self, draft| {
+            destination == Destination::PrivateDraft
+                && pty.turn_progress() == progress
+                && pty.handoff_recap(draft)
+        };
+        let attempted = Cell::new(false);
+        let dismiss = |pty: &Self, draft| {
+            if !recap(pty, draft) {
+                return false;
+            }
+            if pty.output_current() && !attempted.replace(true) {
+                // Retry only a key deferred for unread output. Even a
+                // failed write might have reached the client.
+                let _ =
+                    pty.send_keys_or_defer(b"\x1b", || !person_typed(), || attempted.set(false));
+            }
+            true
+        };
         let ready = |pty: &LivePty| {
             if pty.delivery_refusal(false, false).is_some() {
-                return true;
+                return person_typed() || !dismiss(pty, None);
             }
             if !pty.screen.frame_complete()
                 || !pty.screen.drawn_since_resize()
@@ -214,12 +236,11 @@ impl LivePty {
                 && (is_admitted_state(state) || person_typed())
         };
         let draw_window = step * PROMPT_DRAWN_STEPS;
-        let progress = self.turn_progress();
         let before_key = |pty: &Self, typed| {
             last_edit(pty);
             pty.turn_progress() == progress && pty.delivery_refusal(typed, false).is_none()
         };
-        let before_paste = |pty: &Self| before_key(pty, false);
+        let before_paste = |pty: &Self| before_key(pty, false) || recap(pty, None);
         let mut settled =
             self.pump_while(host_out, answer_query, draw_window, ready, before_paste)?;
         if settled == PromptWait::Incomplete && !self.eof_seen && !person_typed() {
@@ -313,27 +334,36 @@ impl LivePty {
             if confirmed {
                 saw_our_draft.set(true);
             }
-            !require_echo || confirmed
+            confirmed || (!require_echo && !saw_our_draft.get())
         };
         let drawing = |pty: &Self| {
-            before_key(pty, true)
-                && (!pty.screen.frame_complete()
-                    || echo_current(pty, false)
-                    // A partial echo can repaint through a bare prompt mark
-                    // without the footer. A recognized empty editor, changed
-                    // draft or loss of a confirmed echo ends the wait.
-                    || (!saw_our_draft.get()
-                        && !shows_draft(provider, &pty.screen)
-                        && matches!(
-                            classify(provider, &pty.screen),
-                            ScreenClassification::Codex(CodexState::Unknown)
-                                | ScreenClassification::Antigravity(AntigravityState::Unknown)
-                        )))
+            if !before_key(pty, true) {
+                if !recap(pty, Some(&collapsed)) {
+                    return false;
+                }
+                saw_our_draft.set(true);
+                return true;
+            }
+            !pty.screen.frame_complete()
+                || echo_current(pty, false)
+                // A partial echo can repaint through a bare prompt mark
+                // without the footer. A recognized empty editor, changed
+                // draft or loss of a confirmed echo ends the wait.
+                || (!saw_our_draft.get()
+                    && !shows_draft(provider, &pty.screen)
+                    && matches!(
+                        classify(provider, &pty.screen),
+                        ScreenClassification::Codex(CodexState::Unknown)
+                            | ScreenClassification::Antigravity(AntigravityState::Unknown)
+                    ))
         };
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
         let ready_to_enter = |pty: &Self| {
             if person_typed() || !drawing(pty) {
                 return true;
+            }
+            if saw_our_draft.get() && dismiss(pty, Some(&collapsed)) {
+                return false;
             }
             let edit = last_edit(pty);
             let now = Instant::now();
