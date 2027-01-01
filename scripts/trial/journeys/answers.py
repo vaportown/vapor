@@ -252,11 +252,41 @@ ASKED = "What should the settings page be called?"
 OPTIONS = ["Settings", "Preferences", "Options"]
 
 
-def said(home, count=1):
+def said(home, count=1, within=15):
     """What `vapor ask` printed in the sessions, once `count` of them have heard an answer."""
-    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"), "no session got an answer")
+    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"),
+                lambda: f"no session got an answer, last rows: {' '.join(home.app.text().split())[-340:]}", within)
     home.check(len(got) == count, f"{count} answers were given, and the sessions got {got}")
     return [r["text"] for r in got]
+
+
+@journey("sessions.live", "queue.person-answers", "settings.now", limit=200, new=True, classic=True)
+def session_details(home):
+    """Each client keeps its draft while the person reads the pane. The setting also changes in an open pane."""
+    for client in MODELS:
+        home.login(client)
+    home.begin()
+    home.screen()
+    home.wait_for_logins(len(MODELS))
+    for client, model in MODELS.items():
+        task = f"Plan a page with {client}"
+        home.plan(**{task: [["say", "The plan is ready."]]})
+        session = home.start_session(task, model)
+        home.client(task)
+        home.act(do="open", session=session)
+        home.front("The plan is ready.", "F6 Details", picture=f"{client}-summary")
+        home.app.type("Keep this draft")
+        home.front("Keep this draft")
+        home.app.key("f6")
+        home.front("Session", "Esc close", "Started", picture=f"{client}-details")
+        home.app.key("enter")
+        home.app.key("esc")
+        home.front("Keep this draft", "F6 Details")
+        home.check(not any(r["prompt"] == "Keep this draft" for r in home.calls("prompt")), "the reader submitted the draft")
+    home.vapor("settings", "session-details", "off")
+    until(lambda: "F6 Details" not in home.app.text(), "the summary still takes up space", 30)
+    home.vapor("settings", "session-details", "on")
+    home.front("Keep this draft", "F6 Details")
 
 
 @journey("queue.first", "queue.answer-once", limit=200, classic=True)
@@ -274,13 +304,20 @@ def below_its_client(home):
         me.tap("Open")
         # They came to answer, so the question has the keys at once.
         home.front(ASKED, *OPTIONS, "Esc back", picture=f"{client}-asks")
+        home.app.key("f6")
+        home.front(ASKED, *OPTIONS, "F6 fold", picture=f"{client}-expanded")
+        # The pane can reach its final width only after the person has
+        # expanded the question. All of it still fits, with its choices.
+        home.app.resize(80, 24)
+        home.front(ASKED, *OPTIONS, "F6 fold", "↵ send", picture=f"{client}-resized")
         time.sleep(0.5)  # What was drawn a moment ago takes no answer.
         home.app.key("right")
-        home.front("Esc back")
+        home.front("↵ send", "Esc back")
         home.app.key("enter")
         home.check("Preferences" in said(home, count)[-1], f"{client} got {said(home, count)[-1]}")
         text = home.front("It has a name.", picture=f"{client}-answered")
         home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
+        home.app.resize(*home.window)
         me.misses(ASKED, cols=54)
 
 
@@ -325,8 +362,10 @@ def beside_the_work(home):
     home.start_daemon()
     home.front("short please", "Esc back", picture="after-the-restart")
     home.check(not home.calls("program ended"), f"the session got {home.calls('program ended')} before the person sent it")
+    # A resize gives every question a fresh reading interval. A local restart can be faster than that.
+    time.sleep(0.5)
     home.app.key("enter")
-    got = said(home)[0]
+    got = said(home, within=30)[0]
     home.check(all(words in got for words in ("Prefs, not", "the old name", "and short please")), f"the session got {got}")
     text = home.front("It has a name.", "Keep the old links", picture="goes-on")
     home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands there: {text[-300:]}")
@@ -348,6 +387,7 @@ def two_below(home):
     home.front("I asked twice.", "Which color?", "Blue", "Ctrl+Q answer", picture="the-first")
     home.vapor("settings", "session-questions", "off")
     until(lambda: "Which color?" not in home.app.text(), "the question stays below the session although the setting is off", 40)
+    home.front("F6 Details")
     me.sees("Which color?")
     home.vapor("settings", "session-questions", "on")
     home.front("Which color?", "Blue", within=40)

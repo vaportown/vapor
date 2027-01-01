@@ -173,7 +173,7 @@ fn compact_questions_show_the_prompt_for_every_client() {
                 ..need("build", "Try", prompt, Reply::Text)
             };
             for width in [PHONE, 56, WIDE] {
-                let row = drawn(vec![peek(&item, &Home::empty(), &cx(width))]);
+                let row = drawn(vec![peek(&item, &Home::empty(), &cx(width), false)]);
                 if !row.contains("Which") {
                     missing.push((client, width, row));
                 }
@@ -204,6 +204,18 @@ fn a_question_summary_leaves_other_first_lines_alone() {
         "Which build?\n\nRead the choices.",
     ] {
         item.text = text.into();
+        assert_eq!(compact_text(&item).lines().next(), text.lines().next());
+    }
+    item.client = Some(Client::Claude);
+    for text in [
+        "Question 0 of 2\nStart here.",
+        "Question 9 of 2\nStart here.",
+        "Question 1 of 1\nStart here.",
+        "Question 1 of 2",
+        "Question 1 of 2\n\nDesktop\nThe first choice",
+    ] {
+        item.text = text.into();
+        assert!(!vapor_proto::below::is_part_of_form(&item), "{text}");
         assert_eq!(compact_text(&item).lines().next(), text.lines().next());
     }
     item.client = Some(Client::OpenCode);
@@ -5451,6 +5463,36 @@ fn up_from_the_first_page_reaches_the_choices_above_it() {
         assert_eq!(lit(screen.frame()), None);
         assert!(
             place(screen.frame(), "Read these rows first.").is_some(),
+            "{size:?}"
+        );
+    }
+}
+
+// [queue.show-all] [screen.widths] [screen.guard]
+#[test]
+fn down_on_the_last_visible_page_reaches_the_choices_in_one_press() {
+    for size in [(40, 20), (60, 22), (80, 24), (120, 32)] {
+        let long = Need {
+            text: (0..49).map(|i| format!("step-{i}\n")).collect(),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        for n in 1..=49 {
+            if in_queue(screen.frame(), "step-48").is_some() {
+                break;
+            }
+            assert_eq!(
+                answered(&mut screen, pressed(Code::PageDown), 3_000 + n * 500),
+                NONE
+            );
+        }
+        assert!(in_queue(screen.frame(), "step-48").is_some(), "{size:?}");
+        assert_eq!(lit(screen.frame()), None, "{size:?}");
+        assert_eq!(answered(&mut screen, pressed(Code::Down), 28_000), NONE);
+        assert_eq!(
+            lit(screen.frame()).as_deref(),
+            Some("Allow once"),
             "{size:?}"
         );
     }

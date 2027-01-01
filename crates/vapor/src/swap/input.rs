@@ -253,6 +253,22 @@ impl HostInputQueue {
         Self { progress, receiver }
     }
 
+    /// A client with its own event loop waits for neither a key nor
+    /// the rest of an escape sequence while it has output to draw.
+    pub(super) fn try_bytes(&self) -> Result<Option<Vec<u8>>, mpsc::TryRecvError> {
+        match self.receiver.try_recv() {
+            Ok(input) => Ok(Some(input.bytes)),
+            Err(mpsc::TryRecvError::Empty) => {
+                let split = self.progress.counts().split();
+                Ok(split
+                    .filter(|(at, wait)| at.elapsed() >= *wait)
+                    .and_then(|(at, _)| self.progress.give_up(at))
+                    .map(|input| input.bytes))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The next read, or the key that half a sequence turned out to be.
     pub(super) fn next(&self) -> Option<HostInput> {
         loop {
@@ -800,6 +816,25 @@ mod tests {
         let last = split.and_then(|split| progress.give_up(split));
         let inputs = receiver.try_iter().chain(last);
         inputs.flat_map(|input| input.bytes).collect()
+    }
+
+    // [sessions.live] The caller and the reader agree on a whole key,
+    // even when the wire splits UTF-8 or a paste across several reads.
+    #[test]
+    fn split_function_keys_and_pastes_stay_on_their_side() {
+        let draft = "café \x1b[200~\x1b[17~\r\x11\x1b[201~";
+        let reading = "\x1b[17~\x1b[200~\x1b[17~\r\x11\x1b[201~\r\x1b[6~\x1b[57369u";
+        let rest = "done\x1b[17;2~";
+        let stream = format!("{draft}{reading}{rest}");
+        let expected = format!("{draft}{rest}");
+        for split in 0..=stream.len() {
+            let rows = below::asking(Vec::new());
+            rows.details(Some(below::details()));
+            rows.draw();
+            let (a, b) = stream.as_bytes().split_at(split);
+            assert_eq!(client_gets(&rows, &[a, b]), expected.as_bytes(), "{split}");
+            assert!(!rows.here(), "{split}");
+        }
     }
 
     #[test]

@@ -2168,6 +2168,7 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
         let n = until(&state, |ns| !ns.is_empty()).await.remove(0);
         assert_eq!(n.kind, NeedKind::Permission);
         assert_eq!(labels(&n.reply), ["Allow once", "Decline"]);
+        assert!(!vapor_proto::below::is_part_of_form(&n));
         assert!(
             answer(
                 &state,
@@ -2242,6 +2243,7 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
             assert_eq!(n.kind, NeedKind::Question);
             assert_eq!(n.text, prompt);
             assert!(n.seen.starts_with("question-"));
+            assert!(vapor_proto::below::is_part_of_form(&n));
             assert_ne!(n.seen, previous);
             previous.clone_from(&n.seen);
             assert!(answer(&state, n.id, n.seen, choice).await.is_ok());

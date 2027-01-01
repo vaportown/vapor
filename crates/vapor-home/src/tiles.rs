@@ -1117,7 +1117,7 @@ fn native_release(client: Client, id: &str) -> Option<(Family, Vec<u32>, Option<
     Some((family, version, effort))
 }
 
-fn model_label(session: &Session, home: &Home, footer: bool) -> String {
+pub(crate) fn model_label(session: &Session, home: &Home, footer: bool) -> String {
     let mut effort = session.effort;
     let id = session.launch.as_ref().map(|run| run.model.as_str());
     let mut name = match id.filter(|id| !id.is_empty()) {
@@ -1302,7 +1302,9 @@ pub(crate) fn in_rows(facts: impl IntoIterator<Item = String>, width: usize) -> 
             _ => rows.push(fact),
         }
     }
-    rows.into_iter().map(|row| words(Tone::Dim, row)).collect()
+    rows.into_iter()
+        .flat_map(|row| joined(Tone::Dim, flow(&row, width, 0)))
+        .collect()
 }
 
 /// When something happened: `3:09pm` today, `Tue` in the six days before, and `3 Dec` earlier.

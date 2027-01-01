@@ -8,6 +8,142 @@ use crate::below::Rows;
 use crate::below::tests::{asking, question};
 use vapor_proto::below::Asks;
 
+/// Exercise the separate terminal used by OpenCode and by a named
+/// connection, with a real shell as the client. A child test owns the
+/// outer PTY so changing its terminal state cannot change the runner's.
+// [sessions.live]
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "runs a shell through two real PTYs (scripts/long-tests.sh)"]
+async fn a_direct_client_keeps_its_draft_and_recovers_the_terminal() {
+    use std::{
+        io::{Read, Write},
+        process::Command,
+    };
+    const INNER: &str = "VAPOR_TEST_REX_DIRECT";
+    if std::env::var_os(INNER).is_some() {
+        // The kernel sets PENDIN when canonical mode returns.
+        let attrs = || host_tty::tests::lflag(libc::STDIN_FILENO) & !libc::PENDIN;
+        let before = attrs();
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-c")
+            .arg(format!(
+                "{AWAITS}stty raw -echo\n\
+             printf '\\033[2J\\033[H'\n\
+             awaits '[ \"$(stty size)\" = \"22 80\" ]'\nprintf 'ready-%s' \"$(stty size)\"\n\
+             awaits '[ \"$(stty size)\" = \"8 80\" ]'\nprintf 'open-%s' \"$(stty size)\"\n\
+             awaits '[ \"$(stty size)\" = \"7 80\" ]'\n\
+             trap 'echo >drawn' WINCH\nprintf 'split-%s' \"$(stty size)\"\n\
+             awaits '[ -f drawn ]'\n[ -f drawn ] || exit 5\n\
+             awaits '[ \"$(stty size)\" = \"7 80\" ]'\nprintf 'paint-%s' \"$(stty size)\"\n\
+             awaits '[ \"$(stty size)\" = \"20 80\" ]'\nprintf 'back-%s' \"$(stty size)\"\n\
+             result=$(dd bs=1 count=5 2>/dev/null)\nprintf 'last-%s' \"$result\"\n\
+             [ \"$result\" = draft ] || exit 4\nexit 23\n"
+            ));
+        let mut child = direct::Child::spawn(shell).unwrap();
+        let rows = child.rows().unwrap();
+        rows.details(Some(crate::below::tests::details()));
+        let status = tokio::time::timeout(Duration::from_secs(18), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(23));
+        assert_eq!(attrs(), before);
+        assert!(child.rows().is_none());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            ..PtySize::default()
+        })
+        .unwrap();
+    let mut program = CommandBuilder::new(std::env::current_exe().unwrap());
+    program.env_clear();
+    program.args([
+        "--exact",
+        "swap::tests::rows_below::a_direct_client_keeps_its_draft_and_recovers_the_terminal",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    program.env("HOME", dir.path());
+    program.cwd(dir.path());
+    program.env("PATH", "/usr/bin:/bin");
+    program.env("TERM", "xterm-256color");
+    program.env("TERM_PROGRAM", "rex");
+    program.env("REX_BLOCK", "test-pane");
+    program.env(INNER, "yes");
+    let mut child = pty.slave.spawn_command(program).unwrap();
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let mut writer = pty.master.take_writer().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let pump = std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut bytes) {
+            if send.send(bytes[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut output = Vec::new();
+    let mut see = |word: &str| {
+        while !String::from_utf8_lossy(&output).contains(word) {
+            if let Ok(bytes) = receive.recv_timeout(Duration::from_secs(8)) {
+                output.extend(bytes);
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Missing {word} in {}", String::from_utf8_lossy(&output));
+            }
+        }
+        output.len()
+    };
+    see("ready-22 80");
+    see("F6 Details");
+    writer.write_all(b"dr\x1b[17~").unwrap();
+    see("open-8 80");
+    let whole = see("Esc close");
+    // At both 23 and 22 rows the reader leaves the client seven.
+    // The second resize can still have erased its picture.
+    let resize = |rows| {
+        pty.master
+            .resize(PtySize {
+                rows,
+                cols: 80,
+                ..PtySize::default()
+            })
+            .unwrap();
+    };
+    resize(23);
+    let split = see("split-7 80");
+    resize(22);
+    see("paint-7 80");
+    writer.write_all(b"discard\r\x1b[17~").unwrap();
+    see("back-20 80");
+    writer.write_all(b"aft").unwrap();
+    see("last-draft");
+    let status = child.wait().unwrap();
+    pump.join().unwrap();
+    output.extend(receive.try_iter().flatten());
+    assert!(status.success(), "{}", String::from_utf8_lossy(&output));
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(&output[..whole]);
+    screen.resize(23, 80);
+    screen.feed(&output[whole..split]);
+    screen.resize(22, 80);
+    screen.feed(&output[split..]);
+    let text = screen.visible_lines().join("\n");
+    assert!(!text.contains("F6 Details"), "{text}");
+}
+
 const WHOLE: TermSize = TermSize { rows: 24, cols: 80 };
 const SHORT: [&str; 2] = ["Yes", "No"];
 /// Each of these needs a row of its own.

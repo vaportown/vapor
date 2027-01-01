@@ -11,15 +11,98 @@
 //! answers 426, and the question stays on the screen alone until the wrapper is replaced. An
 //! earlier daemon answers 404.
 
-use crate::home::{HomeRequest, Need};
+use crate::home::{
+    Chapter, Client, FuelHistory, HomeRequest, Live, Mission, Need, Secs, Session, SessionState,
+};
+use crate::work;
 use serde::{Deserialize, Serialize};
 
 /// Takes a [`Read`] and answers with [`Asks`].
 pub const READ: &str = "/v2/question/below";
+/// Takes a [`PaneRead`] and answers with a [`Pane`]. This request never reports a visible question.
+pub const DETAILS: &str = "/v2/session/details";
 /// Takes an [`Act`] and answers with a [`HomeReply`](crate::home::HomeReply).
 pub const ACT: &str = "/v2/question/below/act";
 /// The daemon holds a [`Read`] for at most this long.
 pub const HOLD_SECS: u64 = 20;
+
+/// A reader has no actions and makes no claims about visible questions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRead {
+    pub format: u32,
+    pub session_id: String,
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have: Option<u64>,
+    /// Ask for complete records only while the reader is open.
+    #[serde(default)]
+    pub expanded: bool,
+    /// Only while reading a mission log. Zero asks for the latest page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_through: Option<u64>,
+}
+
+/// The part of Home that belongs to one open Rex pane. The wrapper cannot
+/// choose a different session, mission, or login. No input requests travel here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pane {
+    pub version: u64,
+    /// Absent when the person has disabled details or the session has closed.
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Details {
+    pub session: Session,
+    /// The short label from Usage. The login's address and ID stay on Home.
+    pub login_code: String,
+    /// Activity on this login, when the daemon can count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
+    /// The open session and its current mission, only while expanded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fuel: Vec<FuelHistory>,
+    pub limits: Vec<Limit>,
+    pub live: Vec<Live>,
+    /// Newest first. The expanded reader gets all the chapters.
+    pub chapters: Vec<Chapter>,
+    pub earlier: usize,
+    pub mission: Option<Mission>,
+    /// Present when the mission log holds complete entries for this page.
+    pub log: Option<LogPage>,
+    /// Only a worker's own expanded pane gets its full assignment here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
+    pub members: Vec<Member>,
+    pub work: Vec<work::Card>,
+    pub work_unavailable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogPage {
+    /// Echo the requested upper bound, so a late page can never replace another.
+    pub through: u64,
+    pub older: Option<u64>,
+    pub newer: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub name: String,
+    pub left: u8,
+    pub resets: Option<Secs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
+    pub client: Client,
+    pub state: SessionState,
+    pub chat: bool,
+}
 
 /// The first line of each question in a form of several. A client shows them together. Vapor asks
 /// one after the other, and at last whether all the answers may go.
@@ -28,16 +111,48 @@ pub fn part_of_form(nth: usize, count: usize) -> String {
     format!("Question {nth} of {count}")
 }
 
+// The OpenCode broker tells us when the next field or review follows.
+// Keep that fact with the version on every surface, including older
+// screens that recognize only the question prefix.
+const STAGED: &str = "question-staged-";
+
+/// The client supplies the text. Only the broker can mark a staged field.
+#[must_use]
+pub fn native_version(nonce: u128, staged: bool) -> String {
+    let prefix = if staged { STAGED } else { "question-" };
+    format!("{prefix}{nonce:032x}")
+}
+
 /// Whether another question follows the answer to this one at once.
 #[must_use]
 pub fn is_part_of_form(need: &Need) -> bool {
-    let first = need.text.lines().next().unwrap_or_default();
-    let numbers = first
+    if need.client == Some(Client::OpenCode) {
+        // A single field can have any title, including "Question 1 of 2".
+        return need.seen.starts_with(STAGED);
+    }
+    let Some((first, body)) = need.text.split_once('\n') else {
+        return false;
+    };
+    // A blank line here begins the option descriptions of a single
+    // question whose own text happens to look like a counter.
+    if !need.seen.starts_with("question-")
+        || body
+            .lines()
+            .next()
+            .is_none_or(|line| line.trim().is_empty())
+    {
+        return false;
+    }
+    let Some((nth, count)) = first
         .strip_prefix("Question ")
-        .and_then(|rest| rest.split_once(" of "));
-    let is_number = |text: &str| text.parse::<usize>().is_ok();
-    need.seen.starts_with("question-")
-        && numbers.is_some_and(|(nth, count)| is_number(nth) && is_number(count))
+        .and_then(|s| s.split_once(" of "))
+    else {
+        return false;
+    };
+    let (Ok(nth), Ok(count)) = (nth.parse::<usize>(), count.parse::<usize>()) else {
+        return false;
+    };
+    count > 1 && (1..=count).contains(&nth)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

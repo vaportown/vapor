@@ -306,6 +306,841 @@ fn refused(why: Refusal, say: &str) -> HomeReply {
 }
 
 const CTRL_Q: &str = "\x11";
+const F6: &str = "\x1b[17~";
+
+fn details() -> Details {
+    let mut home = crate::sample::busy();
+    let mut session = home.sessions.remove(0);
+    session.mission = None;
+    session.role = None;
+    session.title = "Plan the next release".into();
+    session.summary = "Prepared the checklist".into();
+    Details {
+        session,
+        login_code: "ABC".into(),
+        agents: None,
+        fuel: vec![],
+        limits: vec![],
+        live: vec![],
+        chapters: home.chapters,
+        earlier: 0,
+        mission: None,
+        log: None,
+        assignment: None,
+        members: vec![],
+        work: vec![],
+        work_unavailable: false,
+    }
+}
+
+// [sessions.live]
+#[test]
+fn every_client_can_show_its_model_summary_and_folder_in_its_own_rows() {
+    for client in Client::ALL {
+        let mut data = details();
+        data.session.client = client;
+        data.session.family = None;
+        data.session.launch = Some(vapor_proto::dispatch::Launched {
+            client,
+            model: "release-candidate".into(),
+            effort: None,
+            changed: false,
+        });
+        data.session.folder = "/work/開発".into();
+        data.session.summary = "Reviewed the tests.\nThe last result is green.".into();
+        data.live = vec![vapor_proto::home::Live::Doing("Checking the build".into())];
+        let mut pane = Pane::new(92, 27, vec![]);
+        pane.below.details(Some(data), pane.ms);
+        assert!(pane.text().contains("Reviewed the tests."));
+        assert!(pane.types("\x1b[57369u").is_empty());
+        let text = pane.text();
+        for words in [
+            client.name(),
+            "release-candidate",
+            "Checking the build",
+            "The last result is green.",
+            "/work/開発",
+        ] {
+            assert!(text.contains(words), "{client:?} {words} {text}");
+        }
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.types(ESC).is_empty());
+        assert!(!pane.below.here());
+    }
+}
+
+// [sessions.live]
+#[test]
+fn the_summary_expands_and_scrolls_without_taking_an_answer() {
+    for cols in [40, 60, 80, 120] {
+        let mut pane = Pane::new(cols, 24, Vec::new());
+        let mut data = details();
+        data.session.summary.push_str(&" more".repeat(500));
+        data.session.summary.push_str(" last-line");
+        data.session.branch = Some("release/next".into());
+        assert!(pane.below.details(Some(data.clone()), pane.ms));
+        pane.below.shown(pane.ms);
+        assert_eq!(pane.stands(), (false, 2));
+        assert!(pane.text().contains("F6"), "{}", pane.text());
+        assert!(pane.text().contains("Prepared the checklist"));
+        assert!(!pane.below.details(Some(data.clone()), pane.ms));
+        assert!(pane.types(F6).is_empty());
+        assert!(pane.below.here());
+        assert!(pane.below.height() > 4);
+        let mut all = String::new();
+        for _ in 0..12 {
+            all.push_str(&pane.text());
+            assert!(pane.types("\x1b[6~").is_empty());
+        }
+        for text in ["Prepared", "last-line", "release/next", "ABC"] {
+            assert!(all.contains(text), "{cols} {text} {all}");
+        }
+        assert!(pane.types("\t").is_empty());
+        assert!(pane.text().contains("Chapters"), "{}", pane.text());
+        pane.set(vec![permission()]);
+        assert!(pane.below.here());
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(!pane.below.panel.open);
+        assert!(pane.below.here());
+        assert!(pane.text().contains("Permission"));
+        assert!(pane.types(ESC).is_empty());
+        assert!(!pane.below.here());
+        assert!(pane.text().contains("F6"));
+        pane.set(vec![]);
+        assert!(pane.types(F6).is_empty());
+        pane.below.resize(cols, 7, pane.ms);
+        assert_eq!(pane.stands(), (false, 0));
+        assert!(pane.below.drops(Key::plain(Code::Enter), pane.ms));
+        pane.below.resize(cols, 24, pane.ms + HOLD);
+        assert_eq!(pane.stands(), (false, 2));
+    }
+}
+
+// [sessions.live]
+#[test]
+fn the_rows_show_the_usage_wait_and_its_reset_time() {
+    use vapor_proto::home::SessionState;
+    let mut pane = Pane::new(100, 24, vec![]);
+    let mut data = details();
+    data.session.state = SessionState::WaitingForUsage {
+        until: Some(NOW + 600),
+    };
+    data.limits.push(vapor_proto::below::Limit {
+        name: "Weekly".into(),
+        left: 0,
+        resets: Some(NOW + 600),
+    });
+    pane.below.details(Some(data), pane.ms);
+    assert!(pane.text().contains("in 10m"), "{}", pane.text());
+    pane.below.tick(NOW + 120, pane.ms);
+    assert!(pane.text().contains("in 8m"), "{}", pane.text());
+    pane.types(F6);
+    for words in ["Prepared the checklist", "Weekly", "Resets in 8m"] {
+        assert!(pane.text().contains(words), "{words} {}", pane.text());
+    }
+}
+
+// [sessions.live] [missions.fuel] [usage.login] A worker and its
+// mission have different meters. A chart belongs on just one page.
+#[test]
+fn session_and_mission_fuel_stay_on_their_own_pages() {
+    use vapor_proto::home::{FuelEvent, FuelHistory, MissionFuel, Role};
+    use vapor_proto::work::Subject;
+
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.fuel = Some(MissionFuel {
+        week: 118,
+        all: 250,
+        ..MissionFuel::default()
+    });
+    data.agents = Some(2);
+    data.session.mission = Some(mission.id.clone());
+    data.session.role = Some(Role::Worker);
+    data.fuel = vec![
+        FuelHistory {
+            subject: Subject::Session(data.session.id.clone()),
+            start: NOW - 60,
+            step: 60,
+            microfuel: vec![1_000_000, 2_000_000],
+            partial: true,
+            events: vec![(NOW, FuelEvent::Switched)],
+        },
+        FuelHistory {
+            subject: Subject::Mission(mission.id.clone()),
+            start: NOW - 6 * 86_400,
+            step: 86_400,
+            microfuel: vec![0, 2_000_000, 0, 50_000_000, 60_000_000, 0, 6_000_000],
+            partial: false,
+            events: vec![(NOW, FuelEvent::NeedsYou)],
+        },
+    ];
+    data.mission = Some(mission);
+    for cols in [22, 40, 80] {
+        let mut pane = Pane::new(cols, 72, vec![]);
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(!pane.text().contains("per bar"));
+        assert!(pane.types(F6).is_empty());
+        let session = flat(&pane.text());
+        for words in [
+            "2 agents working on this login",
+            "At least 3 fuel",
+            "Switched",
+            if cols == 22 { "per row" } else { "█" },
+        ] {
+            assert!(session.contains(words), "{words}\n{session}");
+        }
+        assert!(!session.contains("118 fuel"));
+        assert!(pane.types(RIGHT).is_empty());
+        let mission = flat(&pane.text());
+        for words in [
+            "118 fuel",
+            "Needs you",
+            if cols == 22 { "Tue" } else { "█" },
+        ] {
+            assert!(mission.contains(words), "{words}\n{mission}");
+        }
+        assert!(!mission.contains("Switched"));
+        let mut empty = data.clone();
+        empty.fuel.clear();
+        pane.below.details(Some(empty), pane.ms);
+        assert!(!pane.text().contains('█'));
+        pane.types(LEFT);
+        assert!(!pane.text().contains("per bar") && !pane.text().contains("per row"));
+    }
+}
+
+// [sessions.live]
+#[test]
+fn a_chat_opens_its_mission_and_a_worker_opens_its_assignment() {
+    for role in [
+        vapor_proto::home::Role::Chat,
+        vapor_proto::home::Role::Worker,
+    ] {
+        let mut pane = Pane::new(60, 24, vec![]);
+        let mut data = details();
+        let mut mission = crate::sample::busy().missions.remove(0);
+        mission.title = "Measure startup time".into();
+        mission.brief = "Compare each build against the first run.".into();
+        mission.waiting = vec!["Waiting on the first run".into()];
+        data.session.mission = Some(mission.id.clone());
+        data.mission = Some(mission);
+        data.session.role = Some(role);
+        pane.below.details(Some(data), pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        assert_eq!(pane.stands(), (false, 3));
+        assert!(pane.click("F6").is_none());
+        assert!(pane.below.here(), "{}", pane.text());
+        if role == vapor_proto::home::Role::Worker {
+            assert!(pane.text().contains("Plan the next release"));
+            pane.types(RIGHT);
+        }
+        assert!(
+            pane.text().contains("Compare each build"),
+            "{}",
+            pane.text()
+        );
+        pane.types(RIGHT);
+        assert!(pane.text().contains("Waiting on the first run"));
+        pane.types(F6);
+        assert_eq!(pane.stands(), (false, 3));
+    }
+}
+
+// [sessions.live] A title is only a preview of the manager's assignment.
+#[test]
+fn a_worker_can_read_its_whole_assignment_and_the_other_workers() {
+    use vapor_proto::{below::Member, home::Role};
+
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.waiting = vec!["w3 waits for w2\nCheck the untested build.".into()];
+    data.session.mission = Some(mission.id.clone());
+    data.session.role = Some(Role::Worker);
+    data.mission = Some(mission);
+    data.assignment = Some("Compare every build.\n".repeat(40) + "Include the slowest target.");
+    data.members.push(Member {
+        id: "other".into(),
+        title: "Review the results".into(),
+        client: Client::Codex,
+        state: data.session.state,
+        chat: false,
+        assignment: Some("List each failure.\nMention the skipped job.".into()),
+    });
+    let mut pane = Pane::new(40, 24, vec![]);
+    pane.below.details(Some(data), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    pane.types(F6);
+    assert!(pane.text().contains("ASSIGNMENT"), "{}", pane.text());
+    pane.types("\x1b[F");
+    assert!(
+        pane.text().contains("Include the slowest target."),
+        "{}",
+        pane.text()
+    );
+    pane.types(RIGHT);
+    pane.types(RIGHT);
+    let text = pane.text();
+    assert!(text.contains("Mention the skipped job."), "{text}");
+    assert!(text.contains("Check the untested build."), "{text}");
+    assert!(!text.contains("Include the slowest target."), "{text}");
+}
+
+// [sessions.live]
+#[test]
+fn an_older_log_page_replaces_only_its_own_text_and_can_go_back() {
+    use vapor_proto::{
+        below::LogPage,
+        home::{LogKind, LogLine},
+    };
+    let mut pane = Pane::new(80, 26, vec![]);
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.log = vec![LogLine {
+        kind: LogKind::Message,
+        at: NOW,
+        by: "Manager".into(),
+        text: "Latest decision".into(),
+    }];
+    data.mission = Some(mission);
+    data.chapters.clear();
+    pane.below.details(Some(data.clone()), pane.ms);
+    pane.types(F6);
+    pane.wait();
+    assert!(pane.click("Log").is_none());
+    assert_eq!(pane.below.log_through(), Some(0));
+    assert!(pane.text().contains("Loading the log"));
+    data.log = Some(LogPage {
+        through: 0,
+        older: Some(4),
+        newer: None,
+    });
+    pane.below.details(Some(data.clone()), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    assert!(pane.text().contains("Latest decision"));
+    assert!(pane.click("Older").is_none());
+    assert_eq!(pane.below.log_through(), Some(4));
+    assert!(!pane.text().contains("Latest decision"));
+    data.mission.as_mut().unwrap().log[0].text = "A newer decision".into();
+    pane.below.details(Some(data.clone()), pane.ms);
+    assert!(!pane.text().contains("newer decision"));
+    let mut older = data.clone();
+    older.log = Some(LogPage {
+        through: 4,
+        older: None,
+        newer: Some(0),
+    });
+    older.mission.as_mut().unwrap().log[0].text = "First decision".into();
+    pane.below.details(Some(older), pane.ms);
+    assert!(pane.text().contains("First decision"));
+    assert!(pane.types("\x1b[5~").is_empty());
+    assert_eq!(pane.below.log_through(), Some(0));
+    pane.below.details(Some(data), pane.ms);
+    assert!(pane.text().contains("A newer decision"));
+    assert!(pane.types("\x1b[6~").is_empty());
+    assert_eq!(pane.below.log_through(), Some(4));
+    pane.types(ESC);
+    assert_eq!(pane.below.log_through(), None);
+}
+
+// [sessions.live]
+#[test]
+fn work_wraps_and_leaves_the_reader_when_removed() {
+    use vapor_proto::work;
+    for cols in [40, 60, 80] {
+        let mut pane = Pane::new(cols, 20, vec![]);
+        let mut data = details();
+        data.chapters.clear();
+        let owner = work::Subject::Session(data.session.id.clone());
+        data.work.push(work::Card {
+            id: 1,
+            owner,
+            title: "Compare the two builds".into(),
+            status: "Ready for review".into(),
+            next: format!("{} last step", "Compare the outputs. ".repeat(80)),
+        });
+        pane.below.details(Some(data.clone()), pane.ms);
+        pane.types(F6);
+        assert!(pane.types(RIGHT).is_empty());
+        assert!(pane.text().contains("Ready for review"), "{}", pane.text());
+        pane.types("\x1b[F");
+        assert!(
+            flat(&pane.text().replace('▕', " ")).contains("last step"),
+            "{}",
+            pane.text()
+        );
+        data.work.clear();
+        pane.below.details(Some(data.clone()), pane.ms);
+        assert!(pane.text().contains("Prepared the checklist"));
+        assert!(!pane.text().contains("last step"));
+        data.work_unavailable = true;
+        pane.below.details(Some(data), pane.ms);
+        pane.types(LEFT);
+        assert!(pane.text().contains("Work unavailable"));
+        assert!(pane.types("\r").is_empty());
+    }
+}
+
+// [sessions.live]
+#[test]
+fn a_long_mission_fact_and_a_changed_brief_can_be_read_to_the_end() {
+    let mut pane = Pane::new(40, 24, Vec::new());
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.folder = format!("/work/{}last-folder", "nested/".repeat(30));
+    mission.brief = "First brief".into();
+    data.session.role = Some(vapor_proto::home::Role::Chat);
+    data.session.mission = Some(mission.id.clone());
+    data.mission = Some(mission);
+    pane.below.details(Some(data.clone()), pane.ms);
+    pane.types(F6);
+    assert!(pane.text().contains("First brief"));
+    data.mission.as_mut().unwrap().brief = "An updated brief\n".repeat(150);
+    pane.below.details(Some(data), pane.ms);
+    assert!(pane.text().contains("An updated brief"));
+    pane.types("\x1b[F");
+    let text = pane.text();
+    let path = text.split_whitespace().collect::<String>();
+    assert!(path.contains("last-folder"), "{text}");
+    pane.types("\x1b[H");
+    assert!(pane.text().contains("An updated brief"));
+}
+
+// [sessions.live] Another assignment starts on its own first line.
+#[test]
+fn the_reader_leaves_the_previous_mission_and_drops_its_text() {
+    let mut pane = Pane::new(80, 24, vec![]);
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.title = "First mission".into();
+    mission.brief = "First assignment\n".repeat(40);
+    data.session.role = Some(vapor_proto::home::Role::Chat);
+    data.session.mission = Some(mission.id.clone());
+    data.mission = Some(mission.clone());
+    pane.below.details(Some(data.clone()), pane.ms);
+    pane.types(F6);
+    pane.types("\x1b[F");
+    assert!(!pane.text().contains("First mission"));
+    mission.id = "another".into();
+    mission.title = "New mission".into();
+    mission.brief = "New assignment\n".repeat(40);
+    data.session.mission = Some(mission.id.clone());
+    data.mission = Some(mission);
+    pane.below.details(Some(data.clone()), pane.ms);
+    let text = pane.text();
+    assert!(
+        text.contains("New mission") && !text.contains("First assignment"),
+        "{text}"
+    );
+    data.session.role = None;
+    data.session.mission = None;
+    data.mission = None;
+    pane.below.details(Some(data), pane.ms);
+    let text = pane.text();
+    assert!(
+        text.contains("Plan the next release") && !text.contains("New mission"),
+        "{text}"
+    );
+}
+
+// [sessions.live] Anchoring the question at the bottom must leave a
+// usable client, including when the reader opens in a short split.
+#[test]
+fn the_question_and_reader_share_even_a_short_pane() {
+    for cols in [21, 22, 28, 40, 60, 80, 120] {
+        for rows in [7, 8, 9, 10, 11, 12, 14, 16, 20, 24, 40] {
+            let mut ask = permission();
+            ask.detail = Some("An important change.\n".repeat(30));
+            ask.until = Some(NOW + 86400);
+            let mut pane = Pane::new(cols, rows, vec![ask]);
+            let mut data = details();
+            data.session.title =
+                "Check the complete nightly report and its final recommendation".into();
+            data.session.summary =
+                "Compared the prior results and collected the remaining measurements.".into();
+            pane.below.details(Some(data), pane.ms);
+            pane.below.shown(pane.ms);
+            pane.wait();
+            for key in ["", F6, CTRL_Q, F6, ESC, ESC, F6] {
+                assert!(pane.types(key).is_empty());
+                let h = pane.below.height();
+                assert!(h <= rows - 2, "{cols}x{rows} {key:?} {h}\n{}", pane.text());
+                assert_eq!(usize::from(h), pane.below.print().len());
+                if !pane.below.here() && cols >= 22 && rows >= 8 {
+                    assert!(pane.below.has_details());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expansion_and_summary_refresh_preserve_the_chosen_answer() {
+    let mut pane = Pane::new(80, 24, vec![permission()]);
+    let mut data = details();
+    pane.below.details(Some(data.clone()), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.types(CTRL_Q);
+    pane.types(RIGHT);
+    pane.types(F6);
+    data.session.summary = "A new summary".into();
+    pane.below.details(Some(data), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    let asks = pane.types("\r");
+    assert!(
+        matches!(&asks[..],[HomeRequest::Answer {given:Given::One(id),..}] if id=="1"),
+        "{asks:?}\n{}",
+        pane.text()
+    );
+}
+
+#[test]
+fn a_moving_summary_cannot_turn_a_click_into_an_answer() {
+    let mut pane = Pane::new(80, 24, vec![]);
+    pane.below.details(Some(details()), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    let start = pane.find("F6");
+    pane.down(start, 0);
+    pane.set(vec![permission()]);
+    pane.wait();
+    pane.up(pane.find("Allow once"), 0);
+    assert!(!pane.below.here());
+    assert!(pane.text().contains("Permission"));
+}
+
+// [sessions.live] The title gets room ahead of repeated metadata. A
+// tall pane can show a second line, including wide glyphs. Treat control
+// sequences in an agent's summary as ordinary untrusted words.
+#[test]
+fn summaries_wrap_and_cannot_send_terminal_commands() {
+    let mut p = Pane::new(80, 32, vec![]);
+    let mut data = details();
+    data.session.title = "Review the overnight build and release schedule".into();
+    data.session.summary = format!(
+        "{} final note \x1b]52;c;AA==\x07\u{202e}safe",
+        "測量 ".repeat(16)
+    );
+    p.below.details(Some(data.clone()), p.ms);
+    p.below.shown(p.ms);
+    let preview = p.text();
+    assert!(preview.contains(&data.session.title), "{preview}");
+    assert!(preview.contains("final note"), "{preview}");
+    assert_eq!(p.stands(), (false, 3));
+    for key in [F6, ESC] {
+        p.types(key);
+        let ansi = p.below.print().join("\n");
+        assert!(!ansi.contains("\x1b]52") && !ansi.contains('\u{202e}'));
+    }
+    let mut ask = permission();
+    ask.until = Some(NOW + 86000);
+    let mut p = Pane::new(40, 24, vec![ask]);
+    p.types(CTRL_Q);
+    let first = p.text().lines().next().unwrap().to_owned();
+    assert!(
+        first.contains("23 h") && first.contains("F6 expand"),
+        "{first}"
+    );
+    p.types(F6);
+    let first = p.text().lines().next().unwrap().to_owned();
+    assert!(
+        first.contains("23 h") && first.contains("F6 fold"),
+        "{first}"
+    );
+}
+
+fn permission() -> Need {
+    let mut ask = need(
+        "edit",
+        "Apply this mission edit?\nSaved title \"Options…\"\nProposed title \"Compare every option\"",
+        Reply::One {
+            answers: answers(&["Allow once", "Reject"]),
+        },
+    );
+    ask.kind = NeedKind::Permission;
+    ask
+}
+
+// [queue.show-all] [queue.person-answers] A mission edit has no default.
+// The marker on a wrapped row means focus, not permission to send.
+#[test]
+fn expanding_and_resizing_a_mission_edit_waits_for_an_explicit_choice() {
+    for (from, to) in [(80, 26), (26, 80), (40, 22), (22, 40)] {
+        let mut edit = permission();
+        edit.unchecked = true;
+        edit.until = Some(NOW + 86000);
+        let mut pane = Pane::new(from, 32, vec![edit]);
+        assert!(pane.types(&format!("{CTRL_Q}{F6}")).is_empty());
+        pane.cols = to;
+        pane.below.resize(to, 32, pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        let frame = pane.text();
+        let heading = frame.lines().next().unwrap();
+        assert!(heading.contains("F6"), "{frame}");
+        if to >= 40 {
+            assert!(heading.contains("←→ choose"), "{frame}");
+        }
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.types(DOWN).is_empty());
+        assert_eq!(pane.below.queue.on, None);
+        assert!(pane.types("\x1b[A").is_empty());
+        assert!(pane.types("\r").is_empty());
+        assert_eq!(pane.below.queue.on, None);
+        assert_eq!(
+            pane.types(&format!("{RIGHT}{RIGHT}\r")),
+            [answer("edit", Given::One("1".into()))],
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+    }
+}
+
+// [queue.person-answers] [screen.guard] Rex may finish sizing a new
+// pane after the person has already opened and expanded its question.
+#[test]
+fn a_short_expanded_question_keeps_the_choices_through_a_resize() {
+    for (from, to) in [(80, 99), (120, 99), (99, 80), (99, 42)] {
+        let mut pane = Pane::new(from, 24, vec![store()]);
+        pane.below.take(Some("store"), pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(pane.types(F6).is_empty());
+        pane.cols = to;
+        pane.below.resize(to, 60, pane.ms);
+        pane.below.shown(pane.ms);
+        assert!(
+            pane.text().contains("▸   Redis"),
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+        // The new layout gets its own reading interval.
+        assert!(pane.types("\r").is_empty());
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer("store", Given::One("1".into()))],
+            "{from} to {to}\n{}",
+            pane.text()
+        );
+    }
+}
+
+// [queue.show-all] [queue.person-answers]
+#[test]
+fn a_resize_keeps_reject_and_never_gives_credit_for_hidden_text() {
+    let mut ask = permission();
+    ask.detail = Some((1..=10).map(|n| format!("Change {n}\n")).collect());
+    for rows in [8, 32] {
+        let mut pane = Pane::new(99, 60, vec![ask.clone()]);
+        assert!(pane.types(&format!("{CTRL_Q}{F6}{RIGHT}")).is_empty());
+        pane.cols = 80;
+        pane.below.resize(80, rows, pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        if rows == 8 {
+            assert!(!pane.text().contains("Change 10"), "{}", pane.text());
+            assert!(pane.types("\r").is_empty());
+            assert!(pane.types("\x1b[F").is_empty());
+            assert!(pane.types(&format!("{DOWN}\r")).is_empty());
+        } else {
+            assert!(pane.text().contains("Change 10"), "{}", pane.text());
+            assert_eq!(pane.types("\r"), [answer("edit", Given::One("1".into()))]);
+        }
+    }
+}
+
+// [queue.show-all]
+#[test]
+fn reading_a_single_line_uses_the_singular() {
+    let mut pane = Pane::new(99, 60, vec![store()]);
+    assert!(pane.types(&format!("{CTRL_Q}{F6}{DOWN}")).is_empty());
+    assert!(pane.text().contains("Review this line"), "{}", pane.text());
+}
+
+#[test]
+fn a_long_permission_uses_available_rows_and_can_be_read_by_mouse() {
+    let mut ask = permission();
+    ask.detail = Some((1..=62).map(|n| format!("Change {n}\n")).collect());
+    let mut pane = Pane::new(80, 32, vec![ask]);
+    assert!(pane.text().contains("Change 9"), "{}", pane.text());
+    assert!(!pane.text().contains("Allow once"));
+    assert!(pane.click("Expand").is_none());
+    pane.wait();
+    assert!(pane.text().contains("Allow once"), "{}", pane.text());
+    // Jumping to the end cannot make the intervening rows count as read.
+    assert!(pane.click("End").is_none());
+    pane.wait();
+    assert!(pane.text().contains("Change 62"), "{}", pane.text());
+    assert!(pane.click("Allow once").is_none());
+    pane.wait();
+    assert!(
+        pane.text().contains("Read these rows first"),
+        "{}",
+        pane.text()
+    );
+    pane.click("Top");
+    pane.wait();
+    for _ in 0..5 {
+        if pane.text().contains("Change 62") {
+            break;
+        }
+        assert!(pane.click("Next").is_none());
+        pane.wait();
+    }
+    assert!(pane.text().contains("Change 62"), "{}", pane.text());
+    assert!(
+        matches!(pane.click("Reject"), Some(HomeRequest::Answer { given: Given::One(id), .. }) if id == "1")
+    );
+}
+
+#[test]
+fn a_short_permission_can_expand_without_choosing_an_answer() {
+    for cols in [40, 60, 80, 120] {
+        let mut pane = Pane::new(cols, 28, vec![permission()]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.text().contains("F6"), "{}", pane.text());
+        assert!(pane.types(F6).is_empty());
+        let text = flat(&pane.text());
+        for word in [
+            "Allow once",
+            "Reject",
+            "Saved title",
+            "Compare every option",
+        ] {
+            assert!(text.contains(word), "{cols} {text}");
+        }
+        assert!(pane.types(ESC).is_empty());
+        assert!(pane.below.here());
+        assert!(pane.types(ESC).is_empty());
+        assert!(!pane.below.here());
+    }
+}
+
+#[test]
+fn a_line_count_never_hides_the_key_to_read_a_request() {
+    for cols in [22, 26, 30, 32, 36, 40, 60, 80] {
+        let mut ask = permission();
+        ask.detail = Some("Read this too.\n".repeat(61));
+        let mut pane = Pane::new(cols, 24, vec![ask]);
+        assert!(pane.text().contains("Ctrl+Q"), "{cols} {}", pane.text());
+        // The queue's own heading must never continue under our rule.
+        assert!(
+            pane.text().lines().nth(1).unwrap().contains("Apply"),
+            "{cols} {}",
+            pane.text()
+        );
+        pane.types(CTRL_Q);
+        for _ in 0..2 {
+            let text = pane.text();
+            assert!(text.lines().next().unwrap().contains("F6"), "{cols} {text}");
+            assert!(pane.types(F6).is_empty());
+        }
+    }
+}
+
+// [queue.person-answers]
+#[test]
+fn page_down_reaches_the_end_even_in_the_smallest_split() {
+    for cols in [20, 22, 32, 40, 60, 80] {
+        for rows in [8, 9, 10, 12, 16] {
+            let mut ask = permission();
+            ask.detail = Some((1..=24).map(|i| format!("Row {i:02} 終\n")).collect());
+            let mut pane = Pane::new(cols, rows, vec![ask]);
+            assert!(pane.types(CTRL_Q).is_empty());
+            assert!(pane.types(F6).is_empty());
+            let mut seen = String::new();
+            for _ in 0..48 {
+                let text = pane.text();
+                seen.push_str(&text);
+                if text.contains("Row 24 終") {
+                    break;
+                }
+                assert!(pane.types("\x1b[6~").is_empty());
+            }
+            for i in 1..=24 {
+                assert!(
+                    seen.contains(&format!("Row {i:02} 終")),
+                    "{cols}x{rows} {i}\n{}",
+                    pane.text()
+                );
+            }
+        }
+    }
+}
+
+// [queue.show-all] [queue.person-answers] [screen.widths]
+#[test]
+fn one_down_from_the_last_visible_page_reaches_the_choices() {
+    for (cols, rows) in [(22, 17), (40, 15), (80, 21), (100, 25)] {
+        let mut ask = permission();
+        ask.text = "Review the proposal?".into();
+        ask.detail = Some((1..=48).map(|n| format!("Step {n:02} done\n")).collect());
+        let mut pane = Pane::new(cols, rows, vec![ask]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.types(F6).is_empty());
+        for _ in 0..48 {
+            if pane.text().contains("Step 48 done") {
+                break;
+            }
+            assert!(pane.types("\x1b[6~").is_empty());
+        }
+        assert!(pane.text().contains("Step 48 done"), "{}", pane.text());
+        assert!(pane.types(DOWN).is_empty());
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer("edit", Given::One("1".into()))],
+            "{cols}x{rows}\n{}",
+            pane.text()
+        );
+    }
+}
+
+#[test]
+fn the_last_line_fits_without_making_room_for_a_pager() {
+    let mut ask = permission();
+    ask.detail = Some((1..=15).map(|n| format!("Change {n}\n")).collect());
+    let mut pane = Pane::new(100, 22, vec![ask]);
+    pane.types(CTRL_Q);
+    pane.types(F6);
+    let text = pane.text();
+    assert_eq!(pane.below.height(), 20, "{text}");
+    assert!(text.contains("Change 15"), "{text}");
+    assert!(!text.contains("Prev"), "{text}");
+    assert_eq!(
+        pane.types(&format!("{RIGHT}\r")),
+        [answer("edit", Given::One("1".into()))]
+    );
+}
+
+#[test]
+fn an_expanded_permission_reaches_every_line_and_pins_the_decision() {
+    for cols in [40, 60, 80, 120] {
+        let mut ask = permission();
+        ask.detail = Some((0..70).map(|i| format!("Line {i:02} done\n")).collect());
+        let mut pane = Pane::new(cols, 22, vec![ask]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.types(F6).is_empty());
+        let mut seen = String::new();
+        for _ in 0..30 {
+            let text = pane.text();
+            assert!(text.contains("Allow once"), "{text}");
+            assert!(text.contains("Reject"), "{text}");
+            seen.push_str(&text);
+            if text.contains("Line 69 done") {
+                break;
+            }
+            assert!(pane.types(DOWN).is_empty());
+        }
+        for i in 0..70 {
+            assert!(seen.contains(&format!("Line {i:02} done")), "{i} {seen}");
+        }
+        assert!(pane.types(ESC).is_empty());
+    }
+}
 const RIGHT: &str = "\x1b[C";
 const LEFT: &str = "\x1b[D";
 const DOWN: &str = "\x1b[B";
@@ -463,29 +1298,75 @@ fn a_question_put_off_leaves_one_row() {
     assert_eq!(pane.below.height(), height);
 }
 
-// [queue.first]
+// [queue.first] [screen.widths] The countdown changes while the
+// question is folded. Neither the page number nor the time can hide it.
 #[test]
 fn a_folded_form_still_names_its_question() {
-    for client in [Client::Claude, Client::Antigravity] {
+    for client in Client::ALL {
+        let header = match client {
+            Client::Claude | Client::Antigravity => "Question 1 of 2",
+            Client::OpenCode => "Drink · 1 of 2",
+            Client::Codex => "1 of 2",
+        };
+        for width in 40..=80 {
+            let mut pane = Pane::new(
+                width,
+                30,
+                vec![Need {
+                    client: Some(client),
+                    text: format!("{header}\nWhich one do you want?"),
+                    until: Some(NOW + 3_600),
+                    ..part(1)
+                }],
+            );
+            assert!(pane.types(CTRL_Q).is_empty());
+            let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+            assert_eq!(pane.types(&to_later), [later("part-1")]);
+            for (elapsed, time) in [(0, "1 h"), (1, "59 min"), (3_541, "59 s"), (3_591, "9 s")] {
+                pane.below.tick(NOW + elapsed, pane.ms);
+                assert_eq!(pane.stands(), (false, 1));
+                let folded = pane.text();
+                assert!(
+                    folded.contains("Which one"),
+                    "{client:?} at {width}: {folded}"
+                );
+                assert!(folded.contains("Ctrl+Q answer"), "{folded}");
+                assert!(folded.contains(&format!(" {time} ")), "{folded}");
+            }
+            for key in [CTRL_Q, F6] {
+                assert!(pane.types(key).is_empty());
+                let full = pane.text();
+                assert!(
+                    full.contains("Which one") && full.contains(header),
+                    "{full}"
+                );
+            }
+        }
+    }
+}
+
+// [queue.first] [queue.person-answers] Only the redundant Question label
+// gives way to the prompt. A permission keeps its warning.
+#[test]
+fn a_folded_permission_keeps_its_warning() {
+    for width in [40, 60, 80, 120] {
         let mut pane = Pane::new(
-            80,
+            width,
             30,
             vec![Need {
-                client: Some(client),
-                ..part(1)
+                care: true,
+                until: Some(NOW + 150),
+                ..permission()
             }],
         );
-        pane.types(CTRL_Q);
-        pane.types(&format!("{RIGHT}{RIGHT}{RIGHT}\r"));
-        assert_eq!(pane.below.height(), 1);
-        let folded = pane.text();
-        assert!(folded.contains("Which one"), "{folded}");
-        pane.types(CTRL_Q);
-        let full = pane.text();
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert_eq!(pane.types("l"), [later("edit")]);
+        let row = pane.text();
         assert!(
-            full.contains("Which one") && full.contains("Question 1 of 2"),
-            "{full}"
+            row.contains("High risk") || row.contains("High-risk permission"),
+            "{row}"
         );
+        assert!(row.contains("Ctrl+Q answer"), "{row}");
     }
 }
 
@@ -1350,16 +2231,18 @@ fn ticks_stay_with_the_words_beside_them() {
 #[test]
 fn up_from_the_first_page_reaches_the_choices_below_a_session() {
     for cols in [40, 60, 80] {
-        let mut question = store();
-        question.text = "Which store?\n".repeat(60);
-        let mut pane = Pane::new(cols, 24, vec![question]);
-        assert_eq!(pane.types(CTRL_Q), []);
-        assert_eq!(pane.types("\r"), []);
-        assert!(pane.text().contains("Which store?"), "{}", pane.text());
-        assert_eq!(pane.types("\x1b[A"), []);
-        assert!(pane.text().contains("▸   Redis"), "{}", pane.text());
-        assert_eq!(pane.types(DOWN), []);
-        assert!(pane.text().contains("▸   Which store?"), "{}", pane.text());
+        for open in ["\r", F6] {
+            let mut question = store();
+            question.text = "Which store?\n".repeat(60);
+            let mut pane = Pane::new(cols, 24, vec![question]);
+            assert_eq!(pane.types(CTRL_Q), []);
+            assert_eq!(pane.types(open), []);
+            assert!(pane.text().contains("Which store?"), "{}", pane.text());
+            assert_eq!(pane.types("\x1b[A"), []);
+            assert!(pane.text().contains("▸   Redis"), "{}", pane.text());
+            assert_eq!(pane.types(DOWN), []);
+            assert!(pane.text().contains("▸   Which store?"), "{}", pane.text());
+        }
     }
 }
 
@@ -1430,6 +2313,28 @@ fn enter_waits_for_answers_that_another_window_size_brings() {
     pane.wait();
     let first = answer("long", Given::One("0".into()));
     assert_eq!(pane.below.input(enter(), pane.ms), Some(first));
+}
+
+// [queue.person-answers] A fast daemon restart can finish before the
+// reading interval for a resized question. It must keep the draft.
+#[test]
+fn an_answer_survives_a_resize_and_a_new_copy_of_the_same_question() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.below.details(Some(details()), pane.ms);
+    pane.types(CTRL_Q);
+    pane.types("Use a table");
+    pane.cols = 80;
+    pane.below.resize(pane.cols, 24, pane.ms);
+    pane.below.shown(pane.ms);
+    pane.below.details(None, pane.ms);
+    pane.set(vec![store()]);
+    pane.below.details(Some(details()), pane.ms);
+    assert!(pane.types("\r").is_empty());
+    assert!(pane.text().contains("Use a table"), "{}", pane.text());
+    assert_eq!(
+        pane.types("\r"),
+        [answer("store", Given::Text("Use a table".into()))]
+    );
 }
 
 // [queue.person-answers]
@@ -1649,6 +2554,77 @@ fn another_question_begins_at_its_first_line() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+// [queue.first] In the client's own pane the session is already
+// visible. Removing its badge must not lose how to read the next field.
+#[test]
+fn the_next_field_has_a_question_below_its_client() {
+    for width in [40, 60, 80, 120] {
+        let next = Need {
+            client: Some(Client::OpenCode),
+            text: "Drink · 1 of 2\nWhich one do you want?".into(),
+            ..part(1)
+        };
+        let pane = Pane::new(width, 36, vec![store(), next]);
+        let screen = pane.text();
+        assert!(
+            screen.contains("Which one") || screen.contains("Which o…"),
+            "{width} {screen}"
+        );
+        assert!(
+            !screen.contains("Drink")
+                && !screen.contains("Opn")
+                && !screen.contains("Tidy the shared"),
+            "{screen}"
+        );
+    }
+}
+
+// [queue.person-answers] A field label can look exactly like a page
+// number. The broker knows whether a review follows.
+#[test]
+fn only_a_staged_opencode_field_keeps_the_keys() {
+    for (heading, more) in [
+        ("Drink · 1 of 2", true),
+        ("Cup · 2 of 2", true),
+        ("Question 1 of 2", false),
+        ("Drink · 1 of 2", false),
+    ] {
+        let field = Need {
+            client: Some(Client::OpenCode),
+            seen: vapor_proto::below::native_version(1, more),
+            text: format!("{heading}\nWhich one do you want?"),
+            ..part(1)
+        };
+        let mut pane = Pane::new(80, 30, vec![field.clone()]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert_eq!(
+            pane.types("\r"),
+            [answer_to(&field, Given::One("0".into()))]
+        );
+        pane.set(Vec::new());
+        assert_eq!(pane.below.here(), more, "{heading}");
+        if more {
+            assert!(pane.types("x\r").is_empty());
+            let review = Need {
+                client: Some(Client::OpenCode),
+                ..native(
+                    "send",
+                    "Send these answers together?\n\nDrink\nTea",
+                    &["Send answers"],
+                )
+            };
+            pane.set(vec![review.clone()]);
+            assert!(pane.below.here());
+            pane.wait();
+            assert_eq!(
+                pane.types("\r"),
+                [answer_to(&review, Given::One("0".into()))]
+            );
+            assert_eq!(pane.stands(), (false, 0));
+        }
+    }
+}
+
 /// Somebody has answered the first question of a form with two.
 fn answers_the_first(needs: Vec<Need>) -> Pane {
     let mut pane = Pane::new(104, 39, needs);
@@ -1768,6 +2744,43 @@ fn a_click_in_a_form_leaves_the_keys_with_the_client() {
     pane.wait();
     let second = answer_to(&part(2), Given::One("0".into()));
     assert_eq!(pane.click("Tea"), Some(second));
+}
+
+// [queue.person-answers]
+#[test]
+fn the_reader_works_before_and_during_a_written_answer() {
+    for cols in [40, 60, 100] {
+        let mut pane = Pane::new(cols, 26, vec![text("Which build?")]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        for words in ["", "The latest"] {
+            assert!(pane.types(words).is_empty());
+            assert!(pane.text().contains("F6"), "{}", pane.text());
+            assert!(pane.types(F6).is_empty());
+            assert!(pane.below.queue.page.is_some(), "{}", pane.text());
+            assert!(pane.text().contains(words), "{}", pane.text());
+            assert!(pane.types(ESC).is_empty());
+            assert!(pane.below.queue.page.is_none() && pane.below.here());
+        }
+        assert_eq!(
+            pane.types(" build\r"),
+            [answer("name", Given::Text("The latest build".into()))]
+        );
+    }
+    let mut ask = text("Which build?");
+    ask.detail = Some((1..=70).map(|n| format!("Build {n}\n")).collect());
+    let mut pane = Pane::new(80, 22, vec![ask]);
+    pane.types(CTRL_Q);
+    assert!(pane.types(F6).is_empty());
+    assert!(pane.text().contains("Esc"), "{}", pane.text());
+    for _ in 0..12 {
+        pane.types("\x1b[6~");
+        if pane.text().contains("Build 70") {
+            break;
+        }
+    }
+    assert!(pane.text().contains("Build 70"), "{}", pane.text());
+    assert!(pane.types(ESC).is_empty());
+    assert!(pane.below.queue.page.is_none() && pane.below.here());
 }
 
 #[test]
@@ -2501,6 +3514,7 @@ enum Step {
     Wheel(i16),
     Size(u16, u16),
     Needs(Vec<usize>),
+    Details(bool),
     Take(usize),
     Leave,
     Pause(u64),
@@ -2534,6 +3548,7 @@ fn samples() -> Vec<Need> {
 fn step() -> impl Strategy<Value = Step> {
     let keys = [
         CTRL_Q,
+        F6,
         "\r",
         ESC,
         RIGHT,
@@ -2567,6 +3582,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (-4..5i16).prop_map(Step::Wheel),
         1 => (1..180u16, 1..60u16).prop_map(|(cols, rows)| Step::Size(cols, rows)),
         1 => prop::sample::subsequence((0..7).collect::<Vec<_>>(), 0..=7).prop_map(Step::Needs),
+        1 => any::<bool>().prop_map(Step::Details),
         1 => (0..7usize).prop_map(Step::Take),
         1 => Just(Step::Leave),
         2 => (0..2 * HOLD).prop_map(Step::Pause),
@@ -2664,6 +3680,10 @@ fn walk(cases: u32) {
                     pane.set(needs);
                     None
                 }
+                Step::Details(show) => {
+                    pane.below.details(show.then(details), pane.ms);
+                    None
+                }
                 Step::Take(at) => {
                     pane.below.take(Some(&samples[at].id), pane.ms);
                     None
@@ -2729,7 +3749,7 @@ fn walk(cases: u32) {
             prop_assert!(!pane.below.here() || height > 0);
             prop_assert_eq!(shows.len(), usize::from(height));
             // The daemon hears of a question only while that stands there.
-            let stand = height > 0 && pane.below.queue.finished().is_none();
+            let stand = pane.below.has_question() && pane.below.queue.finished().is_none();
             prop_assert_eq!(pane.below.needs().count() > 0, stand && !asks.is_empty());
             stood.retain(|row, _| (rows - height..rows).contains(row));
             for (at, row) in (rows - height..rows).zip(shows) {

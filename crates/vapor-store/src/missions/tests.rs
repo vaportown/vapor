@@ -3403,6 +3403,33 @@ fn a_rename_or_a_failed_edit_preserves_the_result_and_its_actions() {
 // [missions.chat] A check may finish during review. A pause or edit must
 // cancel the request, even when the person later restores the same settings.
 #[test]
+fn a_rename_shows_the_exact_saved_and_proposed_titles() {
+    let db = store();
+    let mission = start(&db, "docs");
+    let rename = |s: &str| Edit {
+        title: Some(s.into()),
+        ..Edit::default()
+    };
+    let saved = "Review the whole chapter…";
+    db.edit_mission(&mission.id, &rename(saved), Author::Person, None, NOW)
+        .unwrap();
+    let old = db.mission_record(&mission.id).unwrap().unwrap();
+    let next = "Check \"edits\" in ".to_owned() + &"二".repeat(160);
+    let note = db
+        .propose_mission_edit(HOST, &old, "outside", &rename(&next), NOW)
+        .unwrap();
+    let body = db
+        .notification(&note)
+        .unwrap()
+        .unwrap()
+        .content
+        .body
+        .unwrap();
+    assert!(body.contains(&format!("Saved title {saved:?}")), "{body}");
+    assert!(body.contains(&format!("Proposed title {next:?}")), "{body}");
+}
+
+#[test]
 fn mission_edits_compare_settings_and_bind_one_immutable_request() {
     let db = store();
     let mission = start(&db, "a");

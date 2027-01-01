@@ -57,7 +57,13 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
         let mut prompt = if fields.len() == 1 {
             key.to_owned()
         } else {
-            format!("{}\n{key}", part_of_form(i + 1, fields.len()))
+            // A blank row separates a question from the choices. Keep
+            // its original key for the answer that goes back to the tool.
+            format!(
+                "{}\n{}",
+                part_of_form(i + 1, fields.len()),
+                key.trim_start()
+            )
         };
         let mut labels = Vec::new();
         if let Some(options) = q.get("options") {
@@ -212,7 +218,7 @@ mod tests {
         let drink = json!({"question":"Tea or coffee?","options":["Tea","Coffee"]});
         assert_eq!(follows(json!([drink])), [false]);
         assert_eq!(
-            follows(json!([drink, {"question":"Which cup?"}])),
+            follows(json!([drink, {"question":"\nWhich cup?"}])),
             [true, true]
         );
         // An agent can write the same in a question of its own.

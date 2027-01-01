@@ -370,8 +370,10 @@ fn fields(item: &Value) -> Option<Vec<Field>> {
             "multiselect" => true,
             _ => return None,
         };
-        let title = row["title"].as_str()?;
-        let question = row["description"].as_str()?;
+        // [queue.first] The field name gets one row. A blank line
+        // separates the question from the descriptions and review.
+        let title = row["title"].as_str()?.replace('\n', " ");
+        let question = row["description"].as_str()?.trim_start_matches('\n');
         if question.trim().is_empty() {
             return None;
         }
@@ -744,6 +746,14 @@ mod tests {
             "Target · 2 of 2\nWhich targets?\n\nPhone\nUse Phone\n\nTablet\nUse Tablet"
         );
         assert!(prompts[1].many);
+        let mut wrapped = item.clone();
+        wrapped["fields"][0]["title"] = json!("Build\nformat");
+        wrapped["fields"][0]["description"] = json!("\nWhich format?\n\nChoose one.");
+        let first = &fields(&wrapped).unwrap()[0].prompt;
+        assert!(
+            first.starts_with("Build format · 1 of 2\nWhich format?\n\nChoose one."),
+            "{first}"
+        );
         for path in [
             "",
             "/metadata",
