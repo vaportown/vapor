@@ -426,12 +426,61 @@ impl Pending {
     }
 }
 
+/// [field.project] One local monotonic clock per daemon read. Only the six
+/// elapsed durations and their common sample count reach the stored row.
+#[derive(Clone, Copy)]
+pub struct ReadTiming {
+    last: Instant,
+    micros: [u64; 6],
+}
+
+pub enum Phase {
+    Caller,
+    Project,
+    Store,
+    Reader,
+    Records,
+    Chapters,
+}
+
+impl ReadTiming {
+    pub fn new(start: Instant) -> Self {
+        Self {
+            last: start,
+            micros: [0; 6],
+        }
+    }
+
+    pub fn mark(&mut self, phase: Phase) {
+        self.mark_at(phase, Instant::now());
+    }
+
+    fn mark_at(&mut self, phase: Phase, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.micros[phase as usize] = elapsed.as_micros().try_into().unwrap_or(u64::MAX);
+        self.last = now;
+    }
+
+    fn add_to(self, sample: &mut Counts) {
+        sample.timed_reads = 1;
+        [
+            sample.caller_us,
+            sample.project_us,
+            sample.store_us,
+            sample.reader_us,
+            sample.records_us,
+            sample.chapters_us,
+        ] = self.micros;
+    }
+}
+
 /// [field.project] Skip stats reads, opt-outs, and times outside SQLite's range.
 /// An unnamed standalone reader and a terminal reader have the same board
 /// permissions, but only the terminal can ask the daemon to search chapters.
 pub enum Client<'a> {
     Standalone(Author<'a>),
     Vapor(Author<'a>),
+    TimedRead(Author<'a>, ReadTiming),
 }
 
 /// A standalone process writes before it exits. Daemon calls share a batch.
@@ -449,7 +498,8 @@ pub fn record(
     if !enabled() || at > i64::MAX as u64 {
         return;
     }
-    let (Client::Standalone(author) | Client::Vapor(author)) = client;
+    let (Client::Standalone(author) | Client::Vapor(author) | Client::TimedRead(author, _)) =
+        client;
     let Some(mut key) = Key::new(project, author, action, at) else {
         return;
     };
@@ -458,6 +508,9 @@ pub fn record(
     }
     let mut counts = measure(author, action, reply, at, elapsed);
     if let Some((board, _)) = reply {
+        if let (Client::TimedRead(_, timing), Action::Read(_)) = (client, action) {
+            timing.add_to(&mut counts);
+        }
         follow_through(&db.field_stats, key, author, board, at, &mut counts);
     }
     enqueue(db, key, counts);
