@@ -481,6 +481,16 @@ def native(binary, reviewing=False):
         assert not any(i and i["op"] == "read" for i in [home.waiting, *home.queue])
 
     def select_result(app):
+        # Home has accepted the query, but history can still replace the first match.
+        home = app.home
+        settled = home.packet
+        provisional = {**home.rows[0], "id": "previous-match"}
+        home.receive({**settled, "overview": {**home.view, "waiting": True, "rows": [provisional]}})
+        assert home.current_results() and home.rows[0]["id"] == "previous-match"
+        home.find.emit("activate")
+        home.find.emit("next-match")
+        assert not any(i and i["op"] == "read" for i in [home.waiting, *home.queue])
+        home.receive(settled)
         assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         app.home.find.emit("activate")
 
@@ -610,7 +620,8 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view["filter"] == 0, empty_search),
             (lambda app, _: app.home.view["query"] == "no such session 723489", clear_search),
             (lambda app, _: not app.home.view["query"] and app.home.rows, find_session),
-            (lambda app, _: app.home.current_results() and app.home.view["query"] == "flaky"
+            (lambda app, _: app.home.current_results() and not app.home.view["waiting"]
+                            and app.home.view["query"] == "flaky"
                             and app.home.rows and not app.home.waiting and not app.home.queue, select_result),
             (lambda app, _: app.home.view["selected"] is not None, copy_title),
             (copied("Fix"), copy_paragraph),

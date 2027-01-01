@@ -653,7 +653,8 @@ class Overview:
                 and self.find.get_text() == self.view["query"])
 
     def first_result(self, *_):
-        if not self.current_results() or not self.rows:
+        # Home can acknowledge a query before the history reply changes its first match.
+        if not self.current_results() or self.view.get("waiting") or not self.rows:
             return
         self.read_row(None, self.row_widgets[0][0])
         if self.reading.get_visible():

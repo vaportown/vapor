@@ -380,10 +380,11 @@ final class DesktopOverviewTests: XCTestCase {
             if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let intent = message["intent"] as? [String: Any] { intents.append(intent) }
         }
-        func show(_ frame: Int, _ ack: Int, _ query: String, _ id: String, count: Int = 1) throws {
+        func show(_ frame: Int, _ ack: Int, _ query: String, _ id: String, count: Int = 1, waiting: Bool = false) throws {
             var response = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("draft", ack: ack, frame: frame)) as? [String: Any])
             var page = try XCTUnwrap(response["overview"] as? [String: Any])
             page["query"] = query
+            page["waiting"] = waiting
             page["rows"] = [["id": id, "title": id, "status": "Working", "client": "Example", "folder": "", "summary": ""]]
             page["total"] = 1
             page["filter"] = 0
@@ -405,7 +406,13 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
         XCTAssertFalse(model.filter(epoch: "host", frame: 1, section: 2))
         XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["search"])
-        try show(3, 1, "new", "current")
+        // The acknowledgement can precede the history reply. Its first match can still move.
+        try show(3, 1, "new", "provisional", waiting: true)
+        XCTAssertFalse(model.pendingSearch)
+        XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
+        XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: #selector(NSResponder.moveDown(_:))))
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["search"])
+        try show(4, 1, "new", "current")
         XCTAssertFalse(model.filter(epoch: "host", frame: 1, section: 2))
         XCTAssertTrue(view.control(view.search, textView: field, doCommandBy: enter))
         XCTAssertEqual(intents.last?["session"] as? String, "current")

@@ -1080,8 +1080,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard control === search, !textView.hasMarkedText(), !hasComposition,
               command == #selector(NSResponder.insertNewline(_:)) || command == #selector(NSResponder.moveDown(_:))
         else { return false }
-        // Don't read the previous results while a newer query is in flight.
-        guard model.canChooseSession, let page = model.packet?.overview, !rows.isEmpty,
+        // Acknowledging the query can precede the history reply that ranks its matches.
+        guard model.canChooseSession, let page = model.packet?.overview, page.waiting != true, !rows.isEmpty,
               page.query.utf8.elementsEqual(search.stringValue.utf8) else { return true }
         table.scrollRowToVisible(0)
         if table.selectedRow == 0 {
