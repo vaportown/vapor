@@ -16,7 +16,7 @@ use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Join, Key, Line, Part, Piece,
-    Stick, Tap, Then, Tone, Which, age, flow, wrap,
+    ScrollBy, Stick, Tap, Then, Tone, Which, age, flow, wrap,
 };
 use crate::voice::{State, Voice};
 use crate::{markdown, tiles};
@@ -196,7 +196,7 @@ enum Choice {
     Answer(usize),
     /// An answer in their own words.
     Write,
-    /// Sends the ticked answers.
+    /// Sends the ticked answers or the draft next to Other.
     Send,
     Later,
     Open,
@@ -479,8 +479,8 @@ fn pill(choice: Choice, need: &Need, words: &str, on: bool) -> Piece {
 
 /// A phone has blank rows for a thumb. A column of a wide pane can be as narrow.
 fn thumbs(cx: &Cx) -> bool {
-    // In a low pane, use those rows for the answers.
-    cx.narrow() && cx.room.is_none() && cx.rows >= LOW
+    // Leave room for the editor before padding the answers on a phone.
+    cx.narrow() && cx.room.is_none() && cx.rows >= LOW + WRITTEN
 }
 
 /// The cells under a title.
@@ -1190,6 +1190,19 @@ impl Queue {
             choices: choices(need, None, home, cx),
             on: None,
         };
+        // Keep Other as the way back into the editor. A second tap on
+        // that same button must never submit the draft.
+        if !self.below
+            && matches!(need.reply, Reply::One { .. })
+            && !self.hears(need)
+            && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
+            && self
+                .written
+                .get(&version(need))
+                .is_some_and(|field| !field.text().trim().is_empty())
+        {
+            shown.choices.insert(i + 1, Choice::Send);
+        }
         let mut needs_choice = need.care || need.unchecked;
         if self.page.is_none() {
             let long = shown.text.len();
@@ -1375,6 +1388,10 @@ impl Queue {
         if let Some(row) = self.unread(shown, cx) {
             return self.review(shown, cx, row);
         }
+        self.send_reviewed(shown, given, home, cx)
+    }
+
+    fn send_reviewed(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
         let need = shown.need;
         let opens = opens(need, &given);
         if opens && self.is_sent(need, true, cx) {
@@ -1469,6 +1486,12 @@ impl Queue {
             }
             Choice::Write if !self.writing => self.writing = true,
             Choice::Write => return self.write(shown, false, home, cx),
+            Choice::Send if matches!(need.reply, Reply::One { .. }) => {
+                // If the question needs more reading, leave the draft editable.
+                self.on = Some(Choice::Write);
+                self.writing = true;
+                return self.write(shown, false, home, cx);
+            }
             Choice::Send => return self.write(shown, true, home, cx),
             Choice::Later => return Did::And(self.put_off(need, home, cx)),
             Choice::Read => {
@@ -1636,21 +1659,7 @@ impl Queue {
         lines.extend(held(need, cx));
         let all = shown.text.len();
         let mut answers = self.answers(shown, &key(need), here, cx);
-        let mut text = if let Some(page) = shown.inline {
-            let range = page.range();
-            let mut text = shown.text[range.clone()].to_vec();
-            let name = rows(need, cx);
-            for (line, index) in text.iter_mut().zip(range) {
-                line.review = Some(format!("{name}/{index}"));
-            }
-            if let Some(mut controls) = page.controls(cx.width) {
-                controls.key = key(need);
-                controls.indent = INDENT;
-                controls.tap = Some(item(need));
-                text.push(controls);
-            }
-            text
-        } else if shown.beside {
+        let mut text = if shown.beside {
             let mut text = shown.text[..START].to_vec();
             let more = format!("{} more lines", all - START);
             text.push(Line {
@@ -1662,8 +1671,24 @@ impl Queue {
             // Use the space above Show all below a live session.
             let free = usize::from(cx.rows).saturating_sub(lines.len() + answers.len());
             shown.text[..all.min(free.max(self.below_rows()))].to_vec()
-        } else {
+        } else if self.below || all < 2 || suspended_form(need) {
             shown.text.clone()
+        } else {
+            // Opening Other can take a row from a question that fit. Keep
+            // credit for every line seen before scrolling became necessary.
+            let range = shown.inline.map_or(0..all, Pages::range);
+            let mut text = shown.text[range.clone()].to_vec();
+            let name = rows(need, cx);
+            for (line, index) in text.iter_mut().zip(range) {
+                line.review = Some(format!("{name}/{index}"));
+            }
+            if let Some(mut controls) = shown.inline.and_then(|page| page.controls(cx.width)) {
+                controls.key = key(need);
+                controls.indent = INDENT;
+                controls.tap = Some(item(need));
+                text.push(controls);
+            }
+            text
         };
         // A short question stands on the row of its answers. A request never does, because it
         // has to stand out.
@@ -1833,23 +1858,28 @@ impl Part for Queue {
         }
         let answer = answers(need).get(index)?.id.clone();
         let shown = self.shown(need, home, cx);
-        Some(self.send(&shown, Given::One(answer), home, cx))
+        // Confirm requires the whole question and selected answer to have been
+        // visible in the native window. The terminal behind it can have zero rows.
+        Some(self.send_reviewed(&shown, Given::One(answer), home, cx))
     }
 
     fn set_spare_rows(&mut self, rows: usize) {
         self.spare = rows;
     }
 
-    fn scroll_request(&mut self, by: i16, home: &Home, cx: &Cx) -> bool {
+    fn scroll_request(&mut self, name: &str, by: ScrollBy, home: &Home, cx: &Cx) -> bool {
         let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
             return false;
         };
+        if key(need) != name {
+            return false;
+        }
         let Some(page) = self.shown(need, home, cx).inline else {
             return false;
         };
-        self.scroll = Some((rows(need, cx), page.shifted(by)));
+        self.scroll = Some((rows(need, cx), page.destination(by)));
         true
     }
 
@@ -2044,6 +2074,9 @@ impl Part for Queue {
             Some(Choice::Write) if self.enter_reads(&shown) => (line_count(all), "↵ read"),
             Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
             Some(Choice::Write) => ("Your own words".into(), "↵ write"),
+            Some(Choice::Send) if matches!(need.reply, Reply::One { .. }) => {
+                ("Your own words".into(), "↵ send")
+            }
             Some(Choice::Send) => {
                 let ticked = self.ticks(need).iter().map(|n| words(need, *n));
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
@@ -2219,7 +2252,12 @@ impl Part for Queue {
             && key == Key::plain(key.code)
             && matches!(key.code, Code::PageUp | Code::PageDown)
         {
-            self.scroll = Some((rows(need, cx), page.turn(key.code == Code::PageDown)));
+            let by = if key.code == Code::PageDown {
+                ScrollBy::Next
+            } else {
+                ScrollBy::Prev
+            };
+            self.scroll = Some((rows(need, cx), page.destination(by)));
             return Did::Done;
         }
         let sends = self.hears(need) && self.voice.sends();
@@ -2389,16 +2427,8 @@ impl Part for Queue {
             self.page = None;
             return Did::Done;
         }
-        let current = self.current(&items);
         for (index, need) in items.iter().enumerate() {
             let shown = self.shown(need, home, cx);
-            if index == current
-                && let Some(page) = shown.inline
-                && let Some(at) = page.destination(&tap.0)
-            {
-                self.scroll = Some((rows(need, cx), at));
-                return Did::Done;
-            }
             let hit = |choice: &Choice| target(*choice, need) == tap.0;
             let Some(on) = shown.choices.iter().position(hit) else {
                 continue;
@@ -2408,7 +2438,7 @@ impl Part for Queue {
             }
             self.page = self.page.map(|page| page.above(cx.width));
             self.on = Some(shown.choices[on]);
-            // A tap opens the field, and only Enter sends what is in it.
+            // A tap on the field edits it. Enter or Send submits the draft.
             self.writing = shown.choices[on] == Choice::Write;
             if self.writing {
                 return Did::Done;

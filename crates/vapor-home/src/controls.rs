@@ -4,7 +4,7 @@
 //! Controls shared by every host. The keys follow the same cells as a tap.
 
 use crate::layout::Scroll;
-use crate::view::{Code, Line, Piece, Tap, Tone};
+use crate::view::{Code, Line, Piece, ScrollBy, Tap, Tone};
 use vapor_proto::home::{HomeRequest, Wake, WakeMode, WakeSupport};
 
 /// Pack the buttons into rows. Width includes the padding at both ends.
@@ -252,12 +252,6 @@ impl Pages {
         self.first..self.first + self.visible
     }
 
-    pub fn shifted(self, by: i16) -> usize {
-        self.first
-            .saturating_add_signed(isize::from(by))
-            .min(self.last)
-    }
-
     pub fn new(total: usize, visible: usize, first: usize) -> Option<Self> {
         (visible > 0 && total > visible).then(|| Self {
             first: first.min(total - visible),
@@ -294,31 +288,36 @@ impl Pages {
         Some(Line::new(PAGES, buttons))
     }
 
-    pub fn turn(self, down: bool) -> usize {
-        let step = self.visible.saturating_sub(1).max(1);
-        if down {
-            self.first.saturating_add(step).min(self.last)
-        } else {
-            self.first.saturating_sub(step)
-        }
-    }
-
-    pub fn destination(self, action: &str) -> Option<usize> {
+    pub fn button(action: &str) -> Option<ScrollBy> {
         Some(match action {
-            "Top" => 0,
-            "Prev" => self.turn(false),
-            "Next" => self.turn(true),
-            "End" => self.last,
+            "Top" => ScrollBy::Top,
+            "Prev" => ScrollBy::Prev,
+            "Next" => ScrollBy::Next,
+            "End" => ScrollBy::End,
             _ => return None,
         })
     }
 
+    pub fn destination(self, by: ScrollBy) -> usize {
+        let step = self.visible.saturating_sub(1).max(1);
+        match by {
+            ScrollBy::Top => 0,
+            ScrollBy::Prev => self.first.saturating_sub(step),
+            ScrollBy::Next => self.first.saturating_add(step).min(self.last),
+            ScrollBy::End => self.last,
+            ScrollBy::Lines(n) => self
+                .first
+                .saturating_add_signed(isize::from(n))
+                .min(self.last),
+        }
+    }
+
     pub fn go(self, scroll: &mut Scroll, action: &str) {
-        let Some(offset) = self.destination(action) else {
+        let Some(by) = Self::button(action) else {
             return;
         };
         *scroll = Scroll {
-            offset,
+            offset: self.destination(by),
             free: true,
             tapped: None,
         };

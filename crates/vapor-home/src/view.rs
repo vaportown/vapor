@@ -716,6 +716,16 @@ pub enum From {
     Tab,
 }
 
+/// A wheel or a page button scrolls the item under the pointer.
+#[derive(Debug, Clone, Copy)]
+pub enum ScrollBy {
+    Lines(i16),
+    Top,
+    Prev,
+    Next,
+    End,
+}
+
 /// The same ordered requests and highlight that the terminal presents.
 #[cfg(feature = "desktop")]
 #[derive(Default)]
@@ -828,7 +838,7 @@ pub trait Part {
     fn set_spare_rows(&mut self, _rows: usize) {}
 
     /// Scroll the text under the pointer without moving the surrounding list.
-    fn scroll_request(&mut self, _by: i16, _home: &Home, _cx: &Cx) -> bool {
+    fn scroll_request(&mut self, _key: &str, _by: ScrollBy, _home: &Home, _cx: &Cx) -> bool {
         false
     }
 

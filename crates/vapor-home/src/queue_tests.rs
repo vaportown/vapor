@@ -867,7 +867,7 @@ fn other_opens_a_field_for_the_answer() {
     restored.changed(&home, &cx(WIDE));
     for mut queue in [queue, typed, restored] {
         press(&mut queue, &home, &[Code::Char('Q'), Code::Char('L')]);
-        assert!(draw(&queue, &home, WIDE).ends_with("[Other…]   Later    Open\n_  SQL"));
+        assert!(draw(&queue, &home, WIDE).ends_with("[Other…]   Send    Later    Open\n_  SQL"));
         let sent = answer("store", Given::Text("SQL".into()));
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
     }
@@ -2470,6 +2470,65 @@ fn inline_scroll_keeps_the_actions_and_next_request_in_place() {
     }
 }
 
+// [queue.show-all] [screen.guard] A tap is about the layout before focus moved.
+#[test]
+fn inline_answers_cannot_borrow_a_preview_that_showed_the_models() {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let mut screen = Screen::new(screen::parts(), None, None);
+    screen.resize(120, 60);
+    screen.clock(NOW, 0);
+    let feed = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+    screen.daemon(feed(home.clone()), 1_000);
+    screen.frame();
+    assert_eq!(answered(&mut screen, pressed(Code::Tab), 2_000), NONE);
+    // The request arrives after the preview starts showing models, so
+    // the person has never seen the last lines of the command.
+    home.version += 1;
+    home.needs = vec![Need {
+        text: (0..12).map(|n| format!("Step {n:02}\n")).collect(),
+        ..keys()
+    }];
+    screen.daemon(feed(home), 2_500);
+    let frame = screen.frame();
+    assert!(in_queue(frame, "Next").is_some(), "{:?}", on_screen(frame));
+    assert!(place(frame, "Step 11").is_none());
+    let (col, row) = in_queue(frame, "Allow once").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+    assert!(in_queue(screen.frame(), "Allow once").is_some());
+    assert!(place(screen.frame(), "Read these rows first.").is_some());
+}
+
+// [queue.show-all] [screen.tap]
+#[test]
+fn inline_next_stays_with_the_first_request_when_tapped_from_below() {
+    let long = Need {
+        text: (0..80).map(|n| format!("Step {n:02}\n")).collect(),
+        ..keys()
+    };
+    let mut screen = at_the_queue((80, 36), feed([long, store()]));
+    for time in [3_000, 4_000] {
+        assert_eq!(answered(&mut screen, pressed(Code::Down), time), NONE);
+    }
+    let frame = screen.frame();
+    assert!(
+        in_queue(frame, "Step 00").is_some(),
+        "{:?}",
+        on_screen(frame)
+    );
+    let allow = in_queue(frame, "Allow once").unwrap();
+    let (col, row) = in_queue(frame, "Next").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 5_000), NONE);
+    let frame = screen.frame();
+    assert_eq!(
+        in_queue(frame, "Allow once"),
+        Some(allow),
+        "{:?}",
+        on_screen(frame)
+    );
+    assert!(in_queue(frame, "Step 00").is_none());
+}
+
 // [queue.show-all] [queue.person-answers] [queue.answer-once]
 #[test]
 fn inline_pages_reach_every_line_and_send_only_the_chosen_answer() {
@@ -2519,6 +2578,152 @@ fn inline_pages_reach_every_line_and_send_only_the_chosen_answer() {
             assert_eq!(answered(&mut screen, send, ms + 5), NONE);
         }
     }
+}
+
+fn wrapped_question() -> Need {
+    let first = "Share one counter across all regions and accept the extra network delay";
+    let second = "Use separate counters in each region and reconcile the totals overnight";
+    let text = format!(
+        "Where should counters live?
+We serve requests in several regions.
+Each region has a fast local store.
+The shared store is further away.
+Cross-region reads add latency.
+Local counts can drift.
+Which option should we use?
+
+› 1. {first}
+  2. {second}
+  3. Other
+
+enter submit   ⌃] skip   ⇧→ main prompt"
+    );
+    Need {
+        seen: "question-1".into(),
+        text,
+        reply: Reply::One {
+            answers: answers(&[("pick-1", first), ("pick-2", second), ("other", "Other…")]),
+        },
+        ..store()
+    }
+}
+
+// [queue.show-all] [queue.answer-once] [queue.person-answers]
+#[test]
+fn other_sends_the_draft_once_after_reading_wrapped_choices() {
+    // At 42 and 53 rows, opening the editor takes a line from a
+    // question that fit. At 45 it already scrolls. At 35 use the reader.
+    for (rows, reader) in [(42, false), (53, false), (45, false), (35, true)] {
+        for tap in [false, true] {
+            let mut home = sample::busy();
+            home.needs = vec![wrapped_question()];
+            let event = FromDaemon::Event(HomeEvent::All(Box::new(home)));
+            let mut screen = at_the_queue((72, rows), event);
+            if reader {
+                assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            }
+            let mut ms = 4_000;
+            for _ in 0..15 {
+                if in_queue(screen.frame(), "main prompt").is_some() {
+                    break;
+                }
+                assert_eq!(answered(&mut screen, pressed(Code::PageDown), ms), NONE);
+                ms += 500;
+            }
+            let frame = screen.frame();
+            assert!(in_queue(frame, "main prompt").is_some(), "{rows}");
+            let scrolls = in_queue(frame, "Next").is_some();
+            let (col, row) = place(frame, "Other…").unwrap();
+            assert_eq!(answered(&mut screen, Input::Tap { col, row }, ms), NONE);
+            assert!(place(screen.frame(), "Send").is_none());
+            let reply = "Compare both with a load test";
+            assert_eq!(
+                answered(&mut screen, Input::Paste(reply.into()), ms + 1_000),
+                NONE
+            );
+            assert!(in_queue(screen.frame(), reply).is_some());
+            if matches!(rows, 42 | 53) {
+                assert!(
+                    !scrolls && in_queue(screen.frame(), "Next").is_some(),
+                    "{rows}"
+                );
+            }
+            if tap {
+                let (col, row) = place(screen.frame(), "Send").expect("Send beside Other");
+                screen.input(Input::Tap { col, row }, ms + 1_500);
+            } else {
+                screen.input(pressed(Code::Enter), ms + 1_050);
+            }
+            let sent = asked(&mut screen);
+            let answers = sent
+                .iter()
+                .filter(|r| matches!(r, HomeRequest::Answer { .. }));
+            assert_eq!(
+                answers.collect::<Vec<_>>(),
+                [&HomeRequest::Answer {
+                    need: "store".into(),
+                    seen: "question-1".into(),
+                    given: Given::Text(reply.into()),
+                }],
+                "{rows} tap={tap}"
+            );
+            assert_eq!(
+                answered(&mut screen, pressed(Code::Enter), ms + 1_550),
+                NONE
+            );
+        }
+    }
+}
+
+// [queue.changed] [queue.show-all] [screen.tap]
+#[test]
+fn sending_other_early_shows_the_unread_text_and_keeps_the_draft() {
+    let mut screen = at_the_queue((60, 24), feed([wrapped_question()]));
+    let tap = |screen: &mut Screen, label, ms| {
+        let (col, row) = place(screen.frame(), label).unwrap();
+        assert_eq!(answered(screen, Input::Tap { col, row }, ms), NONE);
+    };
+    tap(&mut screen, "Other…", 3_000);
+    assert_eq!(
+        answered(&mut screen, Input::Paste("Try both".into()), 3_500),
+        NONE
+    );
+    tap(&mut screen, "Other…", 4_000);
+    tap(&mut screen, "Send", 4_500);
+    assert!(place(screen.frame(), "Read these rows first.").is_some());
+    assert!(in_queue(screen.frame(), "Where should counters live?").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Char('.')), 5_000), NONE);
+    assert!(in_queue(screen.frame(), "Try both.").is_some());
+}
+
+// [screen.widths] [queue.show-all] The draft and long options share a phone pane.
+#[test]
+fn a_wrapped_other_draft_leaves_room_for_the_question() {
+    let mut request = wrapped_question();
+    request.from = "Add rate limits to the public API".into();
+    let mut screen = at_the_queue((40, 20), feed([request]));
+    for (n, key) in [Code::Right, Code::Right, Code::Right, Code::Enter]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            answered(&mut screen, pressed(key), 3_000 + n as u64 * 500),
+            NONE
+        );
+    }
+    assert_eq!(
+        answered(&mut screen, Input::Paste("Try both".into()), 5_000),
+        NONE
+    );
+    let frame = screen.frame();
+    let send = place(frame, "Send").unwrap();
+    let title = in_queue(frame, "Add rate").expect("title above the draft");
+    assert!(in_queue(frame, "Where should").is_some());
+    assert!(in_queue(frame, "We serve").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::PageDown), 5_500), NONE);
+    assert_eq!(in_queue(screen.frame(), "Add rate"), Some(title));
+    assert_eq!(place(screen.frame(), "Send"), Some(send));
+    assert!(in_queue(screen.frame(), "Try both").is_some());
 }
 
 // [queue.show-all] [queue.changed] [screen.guard]
