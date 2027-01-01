@@ -227,6 +227,8 @@ struct Shown<'a> {
     /// Only the first rows of it stand here.
     cut: bool,
     choices: Vec<Choice>,
+    /// A client is redrawing the form or confirming a selection.
+    pending: bool,
     /// The highlighted choice. An item that needs care has none until the person moves, and so
     /// has one that Vapor couldn't check.
     on: Option<usize>,
@@ -1240,6 +1242,9 @@ impl Queue {
             text,
             cut: false,
             choices: choices(need, None, home, cx),
+            pending: self.is_sent(need, Action::Control, cx)
+                || (need.seen.starts_with("question-")
+                    && matches!(&need.reply, Reply::One { answers } if answers.is_empty())),
             on: None,
         };
         if self.page.is_none() {
@@ -1267,8 +1272,9 @@ impl Queue {
         let mut places = shown.choices.iter();
         let on = self.on.and_then(|on| places.position(|c| c.is(on)));
         // A mission or session can leave the feed while its button has the highlight.
-        // Never let Enter answer the question in its place.
-        shown.on = if matches!(self.on, Some(Choice::Open | Choice::Read)) {
+        // Never let Enter answer the question in its place. Likewise, when the
+        // client withdraws buttons, Later and Open need an explicit choice.
+        shown.on = if shown.pending || matches!(self.on, Some(Choice::Open | Choice::Read)) {
             on
         } else {
             on.or(first)
@@ -1450,6 +1456,9 @@ impl Queue {
             taken: false,
             field: None,
         });
+        if action == Action::Control && self.is_at(need) {
+            self.on = None;
+        }
         if action == Action::Answer {
             let last = self.items(home, cx).is_empty();
             self.clear = last.then_some((cx.now + CLEAR, rows));
@@ -1467,6 +1476,9 @@ impl Queue {
 
     fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
         let Some(choice) = shown.choice() else {
+            if shown.pending {
+                return Did::Done;
+            }
             return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
         self.perform(choice, shown, home, cx)
@@ -1482,6 +1494,7 @@ impl Queue {
                     text: shown.text.clone(),
                     cut: false,
                     choices: choices(need, None, home, cx),
+                    pending: shown.pending,
                     on: None,
                 };
                 let fits = all.height(home, cx) <= usize::from(cx.rows);
@@ -2048,6 +2061,7 @@ impl Part for Queue {
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
+            None if shown.pending => ("Waiting for the client".into(), self.first(&shown, cx).0),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);

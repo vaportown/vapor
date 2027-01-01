@@ -2515,6 +2515,72 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
 
+// [queue.first] [queue.next] [queue.changed] The daemon can acknowledge
+// a step before it has the new buttons, or renew a suspended poll.
+#[test]
+fn enter_during_a_redraw_never_chooses_later_or_open() {
+    let mut item = need(
+        "build",
+        "Try",
+        "Which step?",
+        Reply::One {
+            answers: answers(&[("reveal", "Show question")]),
+        },
+    );
+    item.seen = "question-1-1".into();
+    for width in [40, 61, 80] {
+        let mut screen = at_the_queue((width, 30), feed([item.clone(), store()]));
+        assert_eq!(
+            answered(&mut screen, pressed(Code::Enter), 3_000),
+            ["build"]
+        );
+        let mut waiting = suspended(&item);
+        waiting.text = "Waiting for confirmation from the client.".into();
+        waiting.reply = Reply::One { answers: vec![] };
+        let mut now = 3_200;
+        for row in [waiting, suspended(&item), item.clone()] {
+            screen.daemon(feed([row, store()]), now);
+            screen.settle(now + 500);
+            screen.frame();
+            screen.input(pressed(Code::Enter), now + 1_600);
+            screen.frame();
+            for request in asked(&mut screen) {
+                assert!(
+                    !matches!(
+                        request,
+                        HomeRequest::Answer { .. }
+                            | HomeRequest::Open { .. }
+                            | HomeRequest::Later { .. }
+                    ),
+                    "{width} {request:?}"
+                );
+            }
+            now += 1_800;
+        }
+    }
+}
+
+// [queue.changed] The acknowledgement can arrive on a second screen
+// that never saw the sending gesture.
+#[test]
+fn waiting_for_a_client_leaves_navigation_to_the_person() {
+    for client in Client::ALL {
+        let mut item = suspended(&client_question());
+        item.client = Some(client);
+        item.reply = Reply::One { answers: vec![] };
+        let start = home([item.clone(), store()]);
+        let mut queue = entered(&start);
+        assert!(foot(&queue, &start, WIDE).contains("Waiting for the client"));
+        assert_eq!(press(&mut queue, &start, &[Code::Enter]), Did::Done);
+        assert!(queue.is_at(&item));
+        assert_eq!(
+            tap(&mut queue, &start, "Later"),
+            ask(HomeRequest::Later { need: item.id })
+        );
+        assert!(queue.is_at(&store()));
+    }
+}
+
 // [queue.person-answers] An answer called Later belongs to the client.
 // The Later beside it belongs to Vapor. Only one can send an answer.
 #[test]
