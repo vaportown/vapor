@@ -654,6 +654,19 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    /// Poll an immutable test file until its background read completes.
+    /// A concurrent test can evict the cached conversation between two looks.
+    pub(super) fn read_when_ready<T>(look: impl Fn() -> std::io::Result<T>) -> T {
+        loop {
+            match look() {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                }
+                seen => return seen.unwrap(),
+            }
+        }
+    }
+
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();
         for row in rows {
