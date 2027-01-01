@@ -88,10 +88,13 @@ impl<'a> ChoiceRows<'a> {
         self.buttons[index].tap
     }
 
-    /// A reader starts at the left margin, just below the last row of buttons.
-    pub fn bottom_left(&self) -> Option<&'a Tap> {
-        let row = self.buttons.last()?.row;
-        self.buttons.iter().find(|b| b.row == row).map(|b| b.tap)
+    /// Enter from the text below at the leftmost button on the nearest row.
+    /// A group without a default uses just the row for its focus mark.
+    pub fn bottom_left(lines: &'a [Line]) -> Option<(usize, &'a Tap)> {
+        lines.iter().enumerate().rev().find_map(|(row, line)| {
+            let (tap, _) = line.left.iter().find_map(pill)?;
+            Some((row, tap))
+        })
     }
 
     /// Start a detail at its title. Follow the first button back up only if
