@@ -42,7 +42,8 @@ const ANTIGRAVITY_CONVERSATION: &[u8] =
     include_bytes!("fixtures/antigravity-conversation-120x40.raw");
 
 const FOLDERS: &str = "/private/tmp/vapor-fixture/screen-emulator-120x40";
-const PROVIDERS: [ProviderKind; 3] = [
+const PROVIDERS: [ProviderKind; 4] = [
+    ProviderKind::Grok,
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
     ProviderKind::Antigravity,
@@ -239,6 +240,7 @@ fn a_recording_is_only_ever_read_by_its_own_clients_reader() {
                 ProviderKind::ClaudeCode => {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
                 }
+                ProviderKind::Grok => ScreenClassification::Grok(vapor_vt::GrokState::Unknown),
                 ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
                 ProviderKind::Antigravity => {
                     ScreenClassification::Antigravity(AntigravityState::Unknown)

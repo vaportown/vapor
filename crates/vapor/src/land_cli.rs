@@ -21,7 +21,7 @@ use vapor_proto::MergeMethod;
 
 const USE: &str = "Run `vapor land --help` for the forms.";
 const FALLBACK: &str = "Check the change on GitHub with `gh pr checks <url> --watch`.";
-const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks <url> --watch`.";
+const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, `vapor agy`, or `vapor grok`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks <url> --watch`.";
 
 /// The pull request an argument names.
 #[derive(Debug, Clone, PartialEq, Eq)]

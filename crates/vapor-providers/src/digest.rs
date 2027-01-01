@@ -325,7 +325,7 @@ pub fn eligible(
     match route.provider {
         ProviderKind::Codex => codex::eligible(account, route, reserved_microfuel),
         ProviderKind::Antigravity if agy::eligible(account, route, reserved_microfuel) => Ok(()),
-        ProviderKind::Antigravity | ProviderKind::Claude => Err(Skip::Other),
+        ProviderKind::Antigravity | ProviderKind::Claude | ProviderKind::Grok => Err(Skip::Other),
     }
 }
 

@@ -233,11 +233,7 @@ impl Command {
             Self::Home { .. } => "tui",
             Self::NativeResumeWrapper { .. } | Self::SessionResume { .. } => "sessions resume",
             Self::RunProvider { provider, .. } | Self::MissionWrapper(provider, _) => {
-                match provider {
-                    ProviderKind::Claude => "claude",
-                    ProviderKind::Codex => "codex",
-                    ProviderKind::Antigravity => "agy",
-                }
+                provider.command()
             }
             Self::PoolLs => "harness ls",
             Self::PoolAdd { .. } => "harness add",
@@ -391,9 +387,9 @@ where
             _ => Err("A native resume wrapper requires its task ID.".into()),
         },
         "model-wrapper" => Err("This pane cannot start a session. You can close it.".into()),
-        "claude" => Ok(client(ProviderKind::Claude, iter.collect())),
-        "codex" => Ok(client(ProviderKind::Codex, iter.collect())),
-        "agy" | "antigravity" => Ok(client(ProviderKind::Antigravity, iter.collect())),
+        name if ProviderKind::from_command(name).is_some() => {
+            Ok(client(parse_provider(name)?, iter.collect()))
+        }
         "harness" | "harnesses" => parse_pool_args(iter),
         "daemon" => parse_daemon_args(iter),
         "rex" => parse_rex_args(iter),
@@ -669,7 +665,7 @@ where
             }
 
             let provider = provider.ok_or_else(|| {
-                "missing required flag `--provider <claude|codex|agy>`".to_string()
+                "missing required flag `--provider <claude|codex|agy|grok>`".to_string()
             })?;
             let address = email.as_deref().or(label.as_deref()).ok_or_else(|| {
                 "missing required flag `--label <label>` (or pass `--email <email>`)".to_string()
@@ -1122,13 +1118,12 @@ where
 }
 
 fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude_code" | "claude-code" => Ok(ProviderKind::Claude),
-        "codex" => Ok(ProviderKind::Codex),
-        "agy" | "antigravity" => Ok(ProviderKind::Antigravity),
-        other => Err(format!(
-            "invalid provider `{other}` (expected: claude, codex, agy)"
-        )),
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude_code" | "claude-code" => Ok(ProviderKind::Claude),
+        other => ProviderKind::from_command(other).ok_or_else(|| {
+            format!("invalid provider `{other}` (expected: claude, codex, agy, grok)")
+        }),
     }
 }
 
@@ -1352,12 +1347,8 @@ fn ask_client(provider: ProviderKind, mut words: Vec<String>) -> Result<i32, Str
     // It doesn't know Vapor's own flags.
     extract_task_flag(&mut words)?;
     extract_autopilot_flags(&mut words, |_| None)?;
-    let program = match provider {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    };
-    let error = vapor_os::update::exec(std::process::Command::new(program).args(words));
+    let program = vapor_providers::program(provider);
+    let error = vapor_os::update::exec(std::process::Command::new(&program).args(words));
     Err(format!("Vapor couldn't start `{program}`: {error}"))
 }
 
@@ -1673,7 +1664,7 @@ https://vapor.town/docs/grid#host
             let snap = client.snapshot().await?;
             if snap.accounts.is_empty() {
                 println!(
-                    "Vapor has no login. Run `vapor harness login <claude|codex|antigravity>`."
+                    "Vapor has no login. Run `vapor harness login <claude|codex|antigravity|grok>`."
                 );
                 return Ok(0);
             }
@@ -1743,8 +1734,11 @@ https://vapor.town/docs/grid#host
                 usage: None,
                 active_sessions: 0,
                 active_frontier_sessions: 0,
-                supports_images: matches!(provider, ProviderKind::Claude | ProviderKind::Codex),
+                supports_images: vapor_providers::adapter_for(provider).supports_images(),
             };
+            if provider == ProviderKind::Grok {
+                crate::onboarding::logins::identify_grok(&mut record, email.as_deref()).await?;
+            }
             if provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ExclusiveHostSlot {
                 let target_host = record.pinned_host.as_ref();
                 let has_active_peer = !automatic
@@ -1889,7 +1883,7 @@ https://vapor.town/docs/grid#host
                 && resp.inventory.is_empty()
             {
                 println!(
-                    "No client is signed in here. Run `vapor harness login <claude|codex|antigravity>`."
+                    "No client is signed in here. Run `vapor harness login <claude|codex|antigravity|grok>`."
                 );
                 return Ok(0);
             }
@@ -2499,10 +2493,10 @@ async fn run_provider(
     // or start another would leave it unclear which, so they are refused.
     if let Some(resume) = &config.resume
         && handover.is_none()
-        && let Some(option) = names_a_session(&extra_args)
+        && let Some(option) = names_a_session(config.provider, &extra_args)
     {
         return Err(format!(
-            "This session resumes Claude session {}, so its arguments cannot use `{option}`. \
+            "This session resumes conversation {}, so its arguments cannot use `{option}`. \
              Remove it and start the session again.",
             resume.id
         ));
@@ -3163,9 +3157,9 @@ fn resume_from(
     }
 }
 
-/// The first option before `--` in a Claude command line that resumes, continues, forks or
+/// The first option before `--` in a client command line that resumes, continues, forks, or
 /// names a native session.
-fn names_a_session(args: &[String]) -> Option<&str> {
+fn names_a_session(provider: ProviderKind, args: &[String]) -> Option<&str> {
     args.iter()
         .take_while(|a| *a != "--")
         .map(|a| a.split_once('=').map_or(a.as_str(), |(name, _)| name))
@@ -3173,7 +3167,7 @@ fn names_a_session(args: &[String]) -> Option<&str> {
             matches!(
                 *a,
                 "--resume" | "-r" | "--continue" | "-c" | "--fork-session" | "--session-id"
-            )
+            ) || (provider == ProviderKind::Grok && *a == "-s")
         })
 }
 
@@ -3359,6 +3353,9 @@ fn uses_shared_sign_in(account: &AccountRecord) -> bool {
 }
 
 fn harness_state(account: &AccountRecord) -> &'static str {
+    if vapor_providers::interrupted::hold_reason(account.provider, &account.readiness).is_some() {
+        return "blocked";
+    }
     crate::shared::login_blocker(account).unwrap_or_else(|| format_readiness(&account.readiness))
 }
 
@@ -3518,8 +3515,13 @@ mod tests {
             (args(&["-c"]), "-c"),
             (args(&["--fork-session"]), "--fork-session"),
             (args(&[&format!("--session-id={id}")]), "--session-id"),
+            (args(&["-s", id]), "-s"),
         ] {
-            assert_eq!(names_a_session(&line), Some(option), "{line:?}");
+            assert_eq!(
+                names_a_session(ProviderKind::Grok, &line),
+                Some(option),
+                "{line:?}"
+            );
         }
         for line in [
             args(&[]),
@@ -3527,7 +3529,11 @@ mod tests {
             args(&["--", "--resume", id]),
             args(&["--resume-later"]),
         ] {
-            assert_eq!(names_a_session(&line), None, "{line:?}");
+            assert_eq!(
+                names_a_session(ProviderKind::Claude, &line),
+                None,
+                "{line:?}"
+            );
         }
     }
 
@@ -4048,7 +4054,9 @@ mod tests {
     // command it cannot interpret as the start of a regular session.
     #[test]
     fn a_mission_wrapper_accepts_only_its_task() {
-        for (name, provider) in vapor_proto::missions::SPARE_WRAPPERS {
+        for provider in ProviderKind::ALL {
+            let name = format!("mission-{}", provider.command());
+            let name = name.as_str();
             let command = parse_args(vec_s(&[name, "--task", "work"])).unwrap();
             assert_eq!(command, Command::MissionWrapper(provider, "work".into()));
             assert!(command.session().is_none());
@@ -4924,11 +4932,8 @@ mod tests {
             "0123456789abcdef0123456789abcdef",
             "--provider",
         ];
-        for (provider, wire) in [
-            ("codex", "codex"),
-            ("claude", "claude"),
-            ("agy", "antigravity"),
-        ] {
+        for client in ProviderKind::ALL {
+            let (provider, wire) = (client.command(), client.as_str());
             let mut args = base.to_vec();
             args.push(provider);
             for extra in [

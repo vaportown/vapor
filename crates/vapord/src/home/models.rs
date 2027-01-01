@@ -610,19 +610,10 @@ fn display_name(offer: &Offer) -> String {
             .map_or(name, |model| model.name)
             .to_owned();
     }
-    let mut parts = version(offer).unwrap_or_default();
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
+    match version(offer).and_then(|parts| choice::version_number(offer.family, parts)) {
+        Some(number) => format!("{name} {number}"),
+        None => name.into(),
     }
-    if parts.is_empty() {
-        return name.into();
-    }
-    let number = parts
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    format!("{name} {number}")
 }
 
 /// Without the date, because a later snapshot isn't a newer release.
@@ -1232,6 +1223,7 @@ fn a_model_shows_its_release_without_the_snapshot_date() {
         (Family::Opus, "claude-opus-5-6-20261201", "Opus 5.6"),
         (Family::Astra, "gpt-6.3-astra", "Astra 6.3"),
         (Family::Neon, "gemini-4-neon", "Neon 4"),
+        (Family::Grok, "grok-5-beta", "Grok 5 Beta"),
         (Family::Helium, "gemini-helium", "Helium"),
         (Family::Opus, "claude-opus-5-0-1", "Opus 5.0.1"),
         (Family::Opus, "claude-opus-5-6-preview", "Opus"),

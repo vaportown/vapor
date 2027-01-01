@@ -8,8 +8,7 @@ use vapor_proto::ProviderKind;
 
 pub async fn run(args: Vec<String>) -> Result<i32, String> {
     if args.first().is_some_and(|s| s == "advise") {
-        let usage =
-            "vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model <exact-id>]";
+        let usage = "vapor trail advise --provider <codex|claude|agy|grok> --fuel <amount> [--model <exact-id>]";
         if crate::command::asks_for_help(&args) {
             println!("{usage}");
             return Ok(0);
@@ -27,6 +26,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
                         "openai" | "codex" => ProviderKind::Codex,
                         "anthropic" | "claude" => ProviderKind::Claude,
                         "google" | "antigravity" | "agy" => ProviderKind::Antigravity,
+                        "xai" | "grok" => ProviderKind::Grok,
                         _ => return Err(usage.to_owned()),
                     })
                 }
@@ -227,7 +227,7 @@ impl NativeSource {
                 }
                 vapor_providers::trail::claude_subject(&auth, &self.profile)?
             }
-            ProviderKind::Antigravity => return None,
+            ProviderKind::Antigravity | ProviderKind::Grok => return None,
         };
         Some(vapor_providers::trail::account_key(self.kind, &subject))
     }
@@ -252,6 +252,13 @@ impl NativeSource {
         #[cfg(not(test))]
         use vapor_os::process::writable_files;
         use vapor_providers::trail::uuid;
+        if self.kind == ProviderKind::Grok {
+            let id = self.explicit_id.as_deref()?;
+            return Some((
+                id.to_owned(),
+                vapor_providers::grok::transcript(&self.profile, &self.cwd, id)?,
+            ));
+        }
         if self.kind == ProviderKind::Claude
             && let Some(id) = &self.explicit_id
         {
@@ -297,6 +304,7 @@ impl NativeSource {
                 .join("projects")
                 .join(vapor_providers::claude::slug_for_cwd(&self.cwd)),
             ProviderKind::Codex => self.profile.join("sessions"),
+            ProviderKind::Grok => return None,
             ProviderKind::Antigravity => self.profile.join("brain"),
         }
         .canonicalize()
@@ -499,6 +507,7 @@ impl MetadataIndex {
             let option = match source.kind {
                 ProviderKind::Claude => "--claude",
                 ProviderKind::Codex => "--codex",
+                ProviderKind::Grok => return Some(id),
                 ProviderKind::Antigravity => "--agy",
             };
             let mut cmd = Tracker::command(helper);
@@ -772,7 +781,7 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
             "OPENAI_BASE_URL",
             "CODEX_REMOTE_APP_SERVER_URL",
         ],
-        ProviderKind::Antigravity => return false,
+        ProviderKind::Antigravity | ProviderKind::Grok => return false,
     };
     let pays = |k: &str| {
         std::env::var_os(k).is_some() && !vapor_providers::claude_payer::is_left_out(k)

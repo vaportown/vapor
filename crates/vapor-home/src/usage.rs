@@ -1570,9 +1570,9 @@ impl Usage {
     /// The pills of the last row.
     fn last(&self, home: &Home) -> Vec<Act> {
         if self.at == Row::Last && self.step == Some(Step::Add) {
-            return [Client::Claude, Client::Codex, Client::Antigravity]
-                .map(Act::Add)
-                .into();
+            return Client::subscriptions()
+                .map(|(client, _)| Act::Add(client))
+                .collect();
         }
         Self::usual(home)
     }

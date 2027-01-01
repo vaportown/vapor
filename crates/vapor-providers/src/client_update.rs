@@ -19,7 +19,7 @@ pub const CLIENTS: [(ProviderKind, &str); 2] = [
 /// updates it.
 pub fn program(client: ProviderKind, home: &Path) -> Option<PathBuf> {
     match client {
-        ProviderKind::Claude => None,
+        ProviderKind::Claude | ProviderKind::Grok => None,
         ProviderKind::Antigravity => {
             let program = home.join(".local/bin/agy");
             let ours = program.symlink_metadata().is_ok_and(|m| m.is_file());

@@ -173,11 +173,7 @@ impl Hands for Stand {
     fn room(&self, manager: &Manager, _: u32, now: Secs) -> Room {
         let mut world = self.world();
         if let Some(real) = &world.real {
-            let client = match real.provider {
-                ProviderKind::Claude => Client::Claude,
-                ProviderKind::Codex => Client::Codex,
-                ProviderKind::Antigravity => Client::Antigravity,
-            };
+            let client = Client::subscription(real.provider);
             let id = real.id.clone();
             return Room::Free(Login { id, client });
         }

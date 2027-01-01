@@ -5,7 +5,7 @@
 //! program without opening a session or reading the person's profile.
 
 use crate::codex::{DECLINED_MODELS, NO_MODEL_NUDGE, NO_UPDATE_QUESTION, STAYS_IN_ITS_FOLDER};
-use crate::{claude_usage::PrivateTempDir, mission_routing::executable, stage::stage_atomic_with};
+use crate::{claude_usage::PrivateTempDir, installation::executable, stage::stage_atomic_with};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;

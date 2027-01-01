@@ -39,8 +39,8 @@ fn starts(dir: &Path, env: &[(&str, &str)]) -> LivePty {
     };
     let login = claude_account("claude:a", dir, AccountReadiness::Ready);
     let size = TermSize { rows: 24, cols: 80 };
-    let pty = LivePty::spawn(&spec, login, ProviderKind::Claude, size, Default::default());
-    let pty = pty.unwrap();
+    let program = SessionProgram::prepare(&login, &spec.program).unwrap();
+    let pty = LivePty::spawn(&spec, program, login, size, Default::default()).unwrap();
     eventually("the client starts", || dir.join("ready").exists());
     pty
 }

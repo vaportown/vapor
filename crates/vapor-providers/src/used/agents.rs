@@ -66,7 +66,7 @@ impl Tracker {
 
     pub(super) fn observe(&mut self, writer: Writer, own: &str, text: &str) {
         let words: &[&str] = match writer {
-            Writer::ClaudeCalls => return,
+            Writer::ClaudeCalls | Writer::Grok => return,
             Writer::Claude => &[
                 "agentId",
                 "resumedAgentId",
@@ -106,7 +106,7 @@ impl Tracker {
             return;
         };
         match writer {
-            Writer::ClaudeCalls => {}
+            Writer::ClaudeCalls | Writer::Grok => {}
             Writer::Claude => self.claude(&row, at),
             Writer::Codex => self.codex(&row, own, at),
             Writer::Antigravity => {

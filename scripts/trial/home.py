@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 MAC = platform.system() == "Darwin"
 TMP = Path("/tmp").resolve()
 PREFIX = "vapor-trial-"
-FOLDERS = {"claude": ".claude", "codex": ".codex", "agy": ".gemini/antigravity-cli"}
+FOLDERS = {"claude": ".claude", "codex": ".codex", "agy": ".gemini/antigravity-cli", "grok": ".grok"}
 
 
 class Miss(Exception):

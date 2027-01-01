@@ -103,7 +103,7 @@ Place flags before `--` if your prompt starts with a hyphen.
 
 ## How monitors behave across switches, restarts, and resets
 
-- **Login and client switches.** Monitors attach to `VAPOR_SESSION_ID`, which stays the same across login switches and handoffs between Claude Code, Codex, and Antigravity. If a GitHub run completes during a switch, `vapord` re-resolves the live wrapper before queueing the wake line.
+- **Login and client switches.** Monitors attach to `VAPOR_SESSION_ID`, which stays the same across login switches and handoffs between Claude Code, Codex, Antigravity, and Grok Build. If a GitHub run completes during a switch, `vapord` re-resolves the live wrapper before queueing the wake line.
 - **Busy sessions and duplicate suppression.** Wake lines use `main` delivery mode, so Vapor waits for an empty foreground prompt and never interrupts while you type or review an approval. While an earlier timer wake is queued or claimed in the inbox, `vapord` skips duplicates and keeps the remaining check count.
 - **Paused missions.** For active mission worker sessions, monitor wakes follow the mission inbox pause rule. While the mission is paused or at its seven-day fuel limit, wakes wait until it resumes or the fuel limit clears.
 - **Conversation resets and session exit.** When Vapor detects `/new` in Codex or Antigravity, or `/clear` in Claude Code, active monitors for that session stop. Stale prompts do not wake an unrelated conversation. When the session exits, `vapord` closes its remaining monitors.

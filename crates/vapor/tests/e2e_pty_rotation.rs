@@ -633,12 +633,392 @@ mod unix_e2e {
         }
     }
 
+    fn grok_login(folder: &Path) -> AccountRecord {
+        let key = vapor_providers::trail::account_key(ProviderKind::Grok, "dev@example.org\n");
+        vapor_providers::import::signed_in(
+            ProviderKind::Grok,
+            Some(folder),
+            "dev@example.org",
+            Some(&key),
+        )
+    }
+
+    // The same executable answers the launch checks and becomes the interactive client.
+    fn grok_program(body: &str) -> String {
+        let checks = r#"#!/bin/sh
+test -d "$GROK_HOME" && test "$CURSOR_CONFIG_DIR" = "$GROK_HOME/.cursor" || exit 15
+test -z "$XAI_API_KEY$CURSOR_API_KEY$GROK_API_KEY" || exit 16
+test "$GROK_DISABLE_API_KEY_AUTH" = 1 || exit 18
+case "$*" in
+--version) echo 'grok 2.0.31 (test) [unified]'; exit 0 ;;
+"whoami --format json") echo '{"isAuthenticated":true,"status":"authenticated","email":"dev@example.org"}'; exit 0 ;;
+"--model grok-5-beta usage --json")
+    if test -f "$GROK_HOME/paid"; then echo '{"status":"apiKey"}'; exit 0; fi
+    echo '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null}'
+    exit 0 ;;
+models) printf 'Available models:\n  * grok-5-beta (default)\n'; exit 0 ;;
+esac
+[ -t 0 ] || exit 17
+"#;
+        format!("{checks}{body}")
+    }
+
+    const GROK_SESSION: &str = "bd5b03e2-be1c-4af0-ba34-7b74e35e9e04";
+
+    // A native session left on the first login. The client publishes the
+    // revision time at the moment it shows the refusal, after startup.
+    fn grok_workspace() -> (TestDir, LocalPoolStore, RunnerConfig) {
+        use vapor_test_support::grok;
+        let dir = unique_temp_dir("grok-session");
+        let mut config = RunnerConfig::new(ProviderKind::Grok, dir.to_string_lossy().as_ref());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        let pool = LocalPoolStore::in_memory();
+        for name in ["a", "b"] {
+            let profile = dir.join(name);
+            fs::create_dir_all(&profile).unwrap();
+            let id = format!("grok:{name}");
+            let mut login = make_claude_account(&id, &id, &profile);
+            login.provider = ProviderKind::Grok;
+            let key = vapor_providers::trail::account_key(
+                login.provider,
+                &format!("{name}@example.org\n"),
+            );
+            vapor_providers::grok::bind(&mut login, &key);
+            pool.upsert_account(login).unwrap();
+        }
+        let meta = grok::snapshot(
+            &dir.join("a"),
+            &dir,
+            GROK_SESSION,
+            0,
+            &[grok::request("Check the guide")],
+        );
+        let ask = grok::ASK;
+        fs::write(
+            meta.with_file_name("usage.json"),
+            serde_json::json!({"sessionId":GROK_SESSION, "turns":[{
+            "turnId":format!("failed:{ask}"),"endedAt":"2027-01-01T00:00:00Z","modelCalls":0}]})
+            .to_string(),
+        )
+        .unwrap();
+        (dir, pool, config)
+    }
+
+    fn grok_client(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(format!("client-{name}"));
+        write_executable_script(
+            &path,
+            &grok_program(body).replace("dev@example.org", &format!("{name}@example.org")),
+        );
+        path.to_string_lossy().into_owned()
+    }
+
+    // [sessions.open]
+    fn real_pty_grok_resumes_on_the_login_with_the_named_workspace() {
+        let (dir, store, mut config) = grok_workspace();
+        config.extra_args = vec!["-r".into(), GROK_SESSION.into()];
+        config.first_login = Some(AccountId("grok:b".into()));
+        let client = grok_client(
+            &dir,
+            "a",
+            &format!(
+                "case \"$*\" in *'--resume {GROK_SESSION}'*) ;; *) exit 2;; esac\ncat '{}'\n",
+                frame_file(&dir, "idle", samples::GROK_IDLE)
+            ),
+        );
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.clone();
+                spec
+            })
+            .run_with_writer(SharedBuf::default(), None)
+            .unwrap();
+        assert_eq!(outcome.active_account_id.0, "grok:a");
+        assert_eq!(outcome.exit_code, 0);
+    }
+
+    // [limit.safe] [sessions.open]
+    fn real_pty_grok_moves_a_failed_request_without_copying_the_database() {
+        let (dir, store, mut config) = grok_workspace();
+        config.extra_args = vec![
+            "--session-id".into(),
+            GROK_SESSION.into(),
+            "--effort".into(),
+            "high".into(),
+        ];
+        config.initial_prompt = Some("Check the guide".into());
+        // Like the Home picker, use the offers read for these logins. A
+        // signed-in Grok login without a beta offer isn't a candidate.
+        use vapor_proto::{
+            dispatch::Started,
+            home::{Effort, Family},
+        };
+        config.started = Some((
+            dir.to_path_buf(),
+            Started::new(Family::Grok, Some(Effort::High)),
+        ));
+        let mut lists = serde_json::json!({});
+        for login in ["grok:a", "grok:b"] {
+            lists[login] = serde_json::json!({
+                "folder":"", "program":"", "asked":1, "read":1, "offers":[{
+                    "login":login, "family":"grok", "release":"grok-5-beta", "efforts":["high"]
+                }]
+            });
+        }
+        let cache = dir.join(".cache/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let original = grok_client(
+            &dir,
+            "a",
+            &format!(
+                r#"
+{WATCHDOG}
+stty raw -echo
+case "$*" in *'--session-id {GROK_SESSION}'*'Check the guide'*) ;; *) exit 2;; esac
+saved="$GROK_HOME/agent-host/sessions/{GROK_SESSION}"
+perl -MTime::HiRes=time -MPOSIX=strftime -pi -e '
+  BEGIN {{ $now = time; $stamp = strftime("%Y-%m-%dT%H:%M:%S", gmtime($now)) . sprintf(".%03dZ", int(1000*$now)%1000); }}
+  s/("updatedAtMs":)0/$1.int(1000*$now)/e;
+  s/2027-01-01T00:00:00Z/$stamp/;
+' "$saved/meta.json" "$saved/usage.json"
+cat '{}'
+read -r key
+exit 3
+"#,
+                frame_file(&dir, "limit", samples::GROK_USAGE_LIMIT)
+            ),
+        );
+        let other = grok_client(
+            &dir,
+            "b",
+            &format!(
+                r#"
+{WATCHDOG}
+case "$*" in *'--resume'*|*'{GROK_SESSION}'*|*'Check the guide'*) exit 2;; *'--effort high'*'--session-id '*) ;; *) exit 3;; esac
+stty raw -echo min 0 time 40
+perl -0777 -e '
+    use strict;
+    $| = 1;
+    my ($idle, $working) = <>;
+    print $idle;
+    {PASTED_LINE}
+    my $draft = join "\r\n",map {{sprintf "  │ %s %-40s │", $_ == 0 ? "❯" : " ", substr($line,$_,40)}} grep {{$_ % 40 == 0}} (0..length($line)-1);
+    $idle =~ s/  │ ❯[ ]+│/$draft/;
+    $idle =~ s/Shift\+Tab:mode/Enter:send/;
+    print $idle;
+    {SEPARATE_ENTER}
+    print $working;
+' '{}' '{}'
+"#,
+                frame_file(&dir, "idle", samples::GROK_IDLE),
+                frame_file(&dir, "working", samples::GROK_WORKING)
+            ),
+        );
+        let screen = SharedBuf::default();
+        let (events, collect) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(collect)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "grok:a" {
+                    original.clone()
+                } else {
+                    other.clone()
+                };
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let captured = screen.as_string();
+        assert_eq!(
+            outcome.active_account_id.0,
+            "grok:b",
+            "{:?} {captured}",
+            events.lock().unwrap()
+        );
+        assert_eq!(outcome.exit_code, 0, "{captured}");
+        assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
+        assert!(!dir.join("b/agent-host").exists());
+        let handoff = fs::read_dir(dir.join("handoffs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            fs::read_to_string(handoff)
+                .unwrap()
+                .contains("Check the guide")
+        );
+    }
+
+    // [sessions.by-hand] [prompt.models]
+    fn real_pty_grok_checks_the_subscription_and_starts_the_named_model() {
+        // Use a short socket path so the offline import gets ENOENT on macOS.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let profile = home.join(".grok");
+        fs::create_dir(&profile).unwrap();
+        let mock = home.join(".local/bin/grok");
+        fs::create_dir_all(mock.parent().unwrap()).unwrap();
+        write_executable_script(
+            &mock,
+            &grok_program(
+                r#"printf '%s\n' "$@" >> "$GROK_HOME/launched"
+"#,
+            ),
+        );
+        // A fresh shell can have the client's standard install outside PATH.
+        let vapor = || {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
+            command
+                .current_dir(home)
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GROK_DISABLE_API_KEY_AUTH", "0")
+                .env("GROK_API_KEY", "unused")
+                .env("CURSOR_API_KEY", "unused")
+                .env("XAI_API_KEY", "unused")
+                .env("DO_NOT_TRACK", "1")
+                .env(
+                    "VAPOR_DAEMON_URL",
+                    format!("unix://{}/absent.sock", home.display()),
+                );
+            command
+        };
+        let imported = vapor().args(["harness", "import"]).output().unwrap();
+        assert!(
+            imported.status.success()
+                && String::from_utf8_lossy(&imported.stdout).contains("dev@example.org"),
+            "{imported:?}"
+        );
+        let launch = |options: &[&str]| {
+            vapor()
+                .args(["grok", "--here", "--approvals", "off"])
+                .args(options)
+                .output()
+                .unwrap()
+        };
+
+        assert!(!launch(&["--model", "grok-5-beta-extra"]).status.success());
+        assert!(!profile.join("launched").exists());
+        let output = launch(&[
+            "--model",
+            "grok-5-beta",
+            "--effort",
+            "high",
+            "--",
+            "one request",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read = || fs::read_to_string(profile.join("launched")).unwrap();
+        let args = read();
+        assert_eq!(args.matches("--model\ngrok-5-beta\n").count(), 1, "{args}");
+        assert!(args.contains("--effort\nhigh\n"), "{args}");
+        assert!(args.contains("--rules\n"), "{args}");
+        assert!(args.ends_with("--\none request\n"), "{args}");
+        assert!(
+            args.lines()
+                .skip_while(|arg| *arg != "--session-id")
+                .nth(1)
+                .is_some_and(vapor_providers::trail::uuid)
+        );
+        for (options, tail) in [
+            (&["--effort", "high"][..], None),
+            (&["Review the changes"], Some("--\nReview the changes\n")),
+            (&["-p", "Print this"], Some("--single\nPrint this\n")),
+        ] {
+            let before = read();
+            let result = launch(options);
+            assert!(
+                result.status.success(),
+                "{options:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let launched = read();
+            let last = launched.strip_prefix(&before).unwrap();
+            assert_eq!(last.matches("--model\ngrok-5-beta\n").count(), 1, "{last}");
+            if let Some(tail) = tail {
+                assert!(last.ends_with(tail), "{last}");
+            } else {
+                assert!(last.contains("--effort\nhigh\n"), "{last}");
+            }
+        }
+        let before = read();
+        fs::write(profile.join("paid"), "").unwrap();
+        assert!(!launch(&[]).status.success());
+        assert_eq!(read(), before);
+
+        // As with invalid arguments, a refused subscription check must not
+        // enroll a session that never started. [sessions.by-hand]
+        let pool = LocalPoolStore::in_memory();
+        pool.upsert_account(grok_login(&profile)).unwrap();
+        let config = RunnerConfig::new(ProviderKind::Grok, home.to_string_lossy());
+        let (events, collect) = event_log();
+        let result = PtySessionRunner::new(config, pool)
+            .with_event_callback(collect)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = mock.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(SharedBuf::default(), None);
+        assert!(result.is_err_and(|reason| reason.contains("pay-as-you-go")));
+        let events = events.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, PoolEvent::SessionStarted { .. })),
+            "{events:?}"
+        );
+        assert_eq!(read(), before);
+    }
+
+    // [sessions.open] Grok puts the delivery action in the editor footer.
+    fn real_pty_grok_delivers_a_message_only_after_the_editor_echo() {
+        let dir = unique_temp_dir("grok-inbox");
+        let text = "Vapor: Check the build.";
+        let draft = samples::GROK_IDLE
+            .replace(
+                &format!("❯ {}", " ".repeat(text.len())),
+                &format!("❯ {text}"),
+            )
+            .replace("Shift+Tab:mode", "Enter:send");
+        let script = grok_program(&format!(
+            "{WATCHDOG}\nstty raw -echo min 0 time 50\ncat '{idle}'\n{READ_TEXT}\n\
+             [ \"$text\" = '{text}' ] || exit 2\ncat '{draft}'\n{READ_ENTER}\n\
+             cat '{working}'\nIFS= read -r ack < inbox-reported.fifo || exit 4\n",
+            idle = frame_file(&dir, "idle", samples::GROK_IDLE),
+            draft = frame_file(&dir, "draft", &draft),
+            working = frame_file(&dir, "working", samples::GROK_WORKING),
+        ));
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Grok, None),
+            50,
+            Duration::from_millis(40),
+            InboxMessage::simple(INBOX_E2E_ID, "Check the build."),
+            None,
+        );
+        assert!(
+            settled.contains(&(INBOX_E2E_ID.to_owned(), InboxSettle::SENT)),
+            "{settled:?}"
+        );
+    }
+
     // A named command starts on that provider. Rotation belongs to a running session.
     fn real_pty_named_command_never_starts_another_provider() {
         for (command, other) in [
             ("codex", ProviderKind::Antigravity),
             ("claude", ProviderKind::Antigravity),
             ("agy", ProviderKind::Claude),
+            ("grok", ProviderKind::Claude),
         ] {
             let home = unique_temp_dir("named-provider");
             let path = home.join(".config/vapor/pool.json");
@@ -7778,6 +8158,9 @@ test -z "$text"
         let mut account =
             make_claude_account(&format!("{}:a", provider.as_str()), "Account A", &cfg);
         account.provider = provider;
+        if provider == ProviderKind::Grok {
+            account = grok_login(&cfg);
+        }
         store.upsert_account(account).unwrap();
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-inbox".to_string());
@@ -8589,6 +8972,7 @@ test -z "$text"
     fn check_inbox_redraw(provider: ProviderKind, synchronized: bool) {
         let dir = unique_temp_dir("inbox-repaint");
         let (idle, mark, working) = match provider {
+            ProviderKind::Grok => (samples::GROK_IDLE, "❯ ", samples::GROK_WORKING),
             ProviderKind::Claude => (samples::CLAUDE_IDLE, "❯ ", samples::CLAUDE_WORKING),
             ProviderKind::Codex => (
                 samples::CODEX_IDLE,
@@ -11840,10 +12224,12 @@ perl -0777 -e '
             match source {
                 ProviderKind::Claude => samples::CLAUDE_LIMIT_MENU,
                 ProviderKind::Codex => samples::CODEX_USAGE_LIMIT,
+                ProviderKind::Grok => samples::GROK_USAGE_LIMIT,
                 ProviderKind::Antigravity => samples::ANTIGRAVITY_USAGE_LIMIT,
             },
         );
         let (idle, mark, working) = match target {
+            ProviderKind::Grok => (samples::GROK_IDLE, "❯ ", samples::GROK_WORKING),
             ProviderKind::Claude => (samples::CLAUDE_IDLE, "❯ ", samples::CLAUDE_WORKING),
             ProviderKind::Codex => (
                 samples::CODEX_IDLE,
@@ -19844,6 +20230,7 @@ exec perl -e '
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_named_command_never_starts_another_provider,
+        real_pty_grok_checks_the_subscription_and_starts_the_named_model,
         real_pty_a_connection_stays_in_its_own_terminal_without_a_subscription,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
@@ -19856,6 +20243,9 @@ exec perl -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_grok_delivers_a_message_only_after_the_editor_echo,
+        real_pty_grok_resumes_on_the_login_with_the_named_workspace,
+        real_pty_grok_moves_a_failed_request_without_copying_the_database,
         real_pty_recovers_a_codex_network_wait_once,
         real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
         real_pty_new_codex_request_after_reconnect_cancels_enter,

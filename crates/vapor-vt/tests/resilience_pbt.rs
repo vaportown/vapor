@@ -1036,6 +1036,7 @@ fn compare_the_whole_composer_even_across_paragraphs_and_indented_prompt_marks()
                 match provider {
                     ProviderKind::Codex => "Check the › guide",
                     ProviderKind::ClaudeCode => "Check the ❯ guide",
+                    ProviderKind::Grok => "Check the ❯ guide",
                     ProviderKind::Antigravity => "Check the > guide",
                 },
                 true,

@@ -7,7 +7,7 @@ $ vapor guide | sed -n '1p'
 # Working in a Vapor session
 ```
 
-In subscription sessions, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
+In subscription sessions, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, Antigravity, and Grok Build at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
 
 For a new terminal session, ask an agent on a subscription to run `vapor connections here --json` in the project. A folder without a binding can have a default for each client. Ask the agent to read the client’s `route` under `clients` and explain what would start. For a login, have the agent distinguish the saved `subscription.preferred_model` from `subscription.available_model`. If `subscription.reason` is `unverified`, check availability in [New sessions](settings.md#pick-a-default-model-for-each-client) yourself. Only you change a [connection or default](connections.md#remember-a-connection-for-one-client) or start a connection session.
 
@@ -38,8 +38,9 @@ The primer travels in each client's own channel for instructions, so your prompt
 | Claude Code | `--append-system-prompt` | Your own `--append-system-prompt` is kept, with the primer after it. With `--append-system-prompt-file`, Vapor sends no primer. |
 | Codex | `-c developer_instructions=...`, read as a developer message | When you set `developer_instructions` on the command line, or in a `config.toml` in your Codex home, the project's `.codex` folders, or `/etc/codex`, Vapor sends no primer and leaves yours alone. |
 | Antigravity | `--add-dir` naming `~/.local/state/vapor/primer/<digest>/`, whose `AGENTS.md` Antigravity loads as an always-on rule | Rules add up, so your own rules stay in force. |
+| [Grok Build](logins.md#use-grok-5-beta) | `--rules` | With `--rules`, `--system-prompt`, `--system-prompt-file`, or `--system-prompt-override`, Vapor keeps your instructions and skips the primer. |
 
-After a switch, Vapor applies the same rules to the next client. It skips the primer if the launch program has a different name from `claude`, `codex`, or `agy`.
+After a switch, Vapor applies the same rules to the next client. It sends the primer to `claude`, `codex`, `agy`, `grok`, or the program you configured for that client.
 
 ## Turn it off
 

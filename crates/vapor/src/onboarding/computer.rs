@@ -14,15 +14,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use vapor_home::first_run::{Computer, Found, Here, LocalState, Program, PullProgress, Startup};
 use vapor_os::paths::Platform;
-use vapor_proto::ProviderKind;
 use vapor_proto::home::{self as wire, Client, HomeReply, HomeRequest, Rex};
 
-/// The clients that can have a login in Vapor, in the order of the list.
-const CLIENTS: [(Client, ProviderKind); 3] = [
-    (Client::Claude, ProviderKind::Claude),
-    (Client::Codex, ProviderKind::Codex),
-    (Client::Antigravity, ProviderKind::Antigravity),
-];
 const REX_PAGE: &str = "https://www.superlogical.com/rex";
 pub(crate) const SILENT: &str =
     "The service started, but Vapor's daemon doesn't answer. Run `vapor doctor` to see why.";
@@ -111,9 +104,8 @@ impl ThisComputer {
         let Ok(pool) = client.snapshot().await else {
             return true;
         };
-        CLIENTS
-            .iter()
-            .any(|(_, client)| !logins::rows(pool.clone(), *client, &self.home).is_empty())
+        Client::subscriptions()
+            .any(|(_, client)| !logins::rows(pool.clone(), client, &self.home).is_empty())
     }
 
     /// Asks each client that is installed who is signed in, all at once.
@@ -191,10 +183,12 @@ impl ThisComputer {
         // subscription discovery or import a login named by the shell.
         let catalog = vapor_providers::connections::read(&self.home);
         let may_sign_in = catalog.as_ref().is_ok_and(|c| !c.policy.connections_only);
-        let programs = CLIENTS.map(|(client, kind)| {
-            let program = logins::program(kind, &self.home);
-            (client, Place::own(kind, &self.home), program)
-        });
+        let programs: Vec<_> = Client::subscriptions()
+            .map(|(client, kind)| {
+                let program = logins::program(kind, &self.home);
+                (client, Place::own(kind, &self.home), program)
+            })
+            .collect();
         let known = wait(async {
             let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
             let has_login = async { may_sign_in && self.has_login().await };
@@ -338,10 +332,9 @@ impl Computer for ThisComputer {
             }
             Program::Rex => REX_PAGE,
             Program::Ollama => vapor_providers::opencode::local::OLLAMA_DOWNLOAD_URL,
-            Program::Client(client) => CLIENTS
-                .iter()
-                .find(|(known, _)| *known == client)
-                .map(|(_, kind)| logins::install_page(*kind))
+            Program::Client(client) => client
+                .provider()
+                .map(logins::install_page)
                 .ok_or_else(|| format!("Vapor knows no page for {}.", client.name()))?,
         };
         open_page(page)
@@ -407,6 +400,7 @@ mod tests {
     use super::*;
     use crate::onboarding::stand_in::{Home, alone, alone_in_rex, alone_in_shell};
     use std::{env, fs, thread};
+    use vapor_proto::ProviderKind;
 
     /// The daemon needs the service, which these stand-ins install and start.
     fn computer(home: &Home) -> ThisComputer {
@@ -506,6 +500,7 @@ mod tests {
                     (Client::Claude, claude),
                     (Client::Codex, codex),
                     (Client::Antigravity, Found::NotInstalled),
+                    (Client::Grok, Found::NotInstalled),
                 ],
             };
             let found = [

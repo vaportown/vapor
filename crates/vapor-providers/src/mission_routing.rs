@@ -3,6 +3,7 @@
 
 //! Asks a login's own client which releases of a model family it offers, for the summaries of
 //! turns. Also knows the client options and programs whose usage Vapor can meter.
+use crate::installation::executable;
 use crate::{adapter_for, antigravity, claude_usage, codex_rpc, trail};
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -107,25 +108,6 @@ impl ModelRoute {
                 && plan.is_some_and(|p| !p.is_empty() && meter.plan.as_deref() == Some(p))
         })
     }
-}
-
-pub(crate) fn executable(name: &str) -> Option<PathBuf> {
-    let path = Path::new(name);
-    let usable = |p: &Path| {
-        p.is_absolute()
-            && p.metadata()
-                .is_ok_and(|m| m.is_file() && vapor_os::process::is_executable(&m) == Some(true))
-    };
-    if path.is_absolute() {
-        return usable(path).then(|| path.to_owned());
-    }
-    if path.components().count() != 1 {
-        return None;
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|p| usable(p))
 }
 
 /// Read an ordinary command or the single requested SDK frame under one deadline.
@@ -348,6 +330,7 @@ fn probe(
             ProviderKind::Codex => {
                 cmd.env("CODEX_HOME", profile);
             }
+            ProviderKind::Grok => crate::grok::set_profile(&mut cmd, profile),
             ProviderKind::Antigravity => {
                 cmd.env_clear()
                     .env("PATH", "/usr/bin:/bin")
@@ -385,6 +368,16 @@ fn probe(
             claude_meter = Some(before);
             claude_offers(&catalog)
         }
+        ProviderKind::Grok => crate::grok::catalog(program, account, deadline)?
+            .into_iter()
+            .filter_map(|(model, levels)| {
+                offer(
+                    account.provider,
+                    &model,
+                    levels.into_iter().map(|e| e.name()),
+                )
+            })
+            .collect(),
         ProviderKind::Antigravity => {
             if profile.canonicalize().ok()
                 != home.join(".gemini/antigravity-cli").canonicalize().ok()
@@ -475,7 +468,9 @@ fn family_limited(account: &AccountRecord, family: ModelFamily, now: u64) -> boo
         ModelFamily::Fable => "fable",
         ModelFamily::Opus => "opus",
         ModelFamily::Sonnet => "sonnet",
-        ModelFamily::Astra | ModelFamily::Sol | ModelFamily::Terra => return false,
+        ModelFamily::Astra | ModelFamily::Sol | ModelFamily::Terra | ModelFamily::Grok => {
+            return false;
+        }
         ModelFamily::Carbon | ModelFamily::Neon | ModelFamily::Hydrogen | ModelFamily::Helium => {
             return account.usage.as_ref().is_some_and(|usage| {
                 let groups = usage.groups.iter();
@@ -582,6 +577,10 @@ pub fn metered_options<'a>(kind: ProviderKind, options: impl Iterator<Item = &'a
         ["--model", _, "--settings", consent] if kind == ProviderKind::Claude => {
             *consent == WORKFLOW_CONSENT
         }
+        ["--model", model] if kind == ProviderKind::Grok => ours(model),
+        ["--model", model, "--effort", effort] if kind == ProviderKind::Grok => {
+            ours(model) && crate::grok::effort(effort)
+        }
         ["--model", model, "--effort", effort] if kind == ProviderKind::Claude => {
             EFFORTS.contains(effort) && ours(model)
         }
@@ -643,11 +642,10 @@ mod catalog;
 
 /// Whether a spawn names the same executable as the host's enrolled provider CLI.
 pub fn metered_program(kind: ProviderKind, program: &Path) -> bool {
-    let name = match kind {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => return false,
-    };
+    if kind == ProviderKind::Antigravity {
+        return false;
+    }
+    let name = kind.command();
     if program == Path::new(name) {
         return true;
     }

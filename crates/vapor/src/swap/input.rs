@@ -563,7 +563,7 @@ impl InputRouter {
     pub(super) fn conversation_resets(&self, provider: ProviderKind) -> u64 {
         match provider {
             ProviderKind::Claude => self.clear_resets.load(Ordering::Relaxed),
-            ProviderKind::Codex | ProviderKind::Antigravity => {
+            ProviderKind::Codex | ProviderKind::Antigravity | ProviderKind::Grok => {
                 self.new_resets.load(Ordering::Relaxed)
             }
         }
@@ -609,10 +609,13 @@ impl InputRouter {
         !self.input_free(true)
     }
 
-    /// Antigravity leaves its live editor under the refusal. It can take
+    /// Antigravity and Grok leave a live editor under the refusal. It can take
     /// text before painting it. Other clients can take keys for the picker.
     pub(super) fn can_leave_limit(&self, provider: ProviderKind) -> bool {
-        self.input_free(provider == ProviderKind::Antigravity)
+        self.input_free(matches!(
+            provider,
+            ProviderKind::Antigravity | ProviderKind::Grok
+        ))
     }
 
     /// A read after which nothing else comes for a while.

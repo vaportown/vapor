@@ -130,9 +130,7 @@ impl DaemonState {
                 state
                     .probe_locked(
                         &state.effective_home_dir(),
-                        &crate::probe::resolve_agy_bin(),
-                        &crate::probe::resolve_claude_bin(),
-                        &crate::probe::resolve_codex_bin(),
+                        &crate::probe::Programs::installed(),
                         guard.as_ref(),
                     )
                     .await
@@ -624,14 +622,22 @@ mod tests {
         replacement.config_dir = Some(home.path().to_str().unwrap().to_owned());
         state.ledger().write().await.upsert_account(replacement);
         state
-            .probe_locked(home.path(), bin, bin, bin, Some(&selected))
+            .probe_locked(
+                home.path(),
+                &crate::probe::programs(bin, bin, bin),
+                Some(&selected),
+            )
             .await
             .unwrap();
         assert!(!home.path().join("probed").exists());
 
         let current = state.rotation_candidates(&req).await;
         state
-            .probe_locked(home.path(), bin, bin, bin, Some(&current))
+            .probe_locked(
+                home.path(),
+                &crate::probe::programs(bin, bin, bin),
+                Some(&current),
+            )
             .await
             .unwrap();
         assert!(home.path().join("probed").exists());
@@ -663,9 +669,7 @@ mod tests {
         state
             .probe_locked(
                 home.path(),
-                bin,
-                bin,
-                bin,
+                &crate::probe::programs(bin, bin, bin),
                 Some(&state.rotation_candidates(&req).await),
             )
             .await

@@ -18,12 +18,7 @@ const CHANGED: &str = "The choices changed. Review New sessions and try again.";
 const HISTORY: &str = "Vapor couldn't save choices.json. Check the file and try again.";
 
 fn provider(client: Client) -> Result<ProviderKind, String> {
-    match client {
-        Client::Claude => Ok(ProviderKind::Claude),
-        Client::Codex => Ok(ProviderKind::Codex),
-        Client::Antigravity => Ok(ProviderKind::Antigravity),
-        Client::OpenCode => Err(CHANGED.into()),
-    }
+    client.provider().ok_or_else(|| CHANGED.into())
 }
 
 fn special(old: &Saved) -> bool {

@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=18` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=19` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 18;
+pub const FORMAT: u32 = 19;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -46,18 +46,34 @@ pub enum Client {
     Claude,
     Codex,
     Antigravity,
+    Grok,
     OpenCode,
 }
 
 impl Client {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Antigravity,
+        Self::Grok,
+        Self::OpenCode,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
             Self::OpenCode => "OpenCode",
+        }
+    }
+
+    /// Full product name in setup and settings. Narrow labels use name().
+    pub const fn product_name(self) -> &'static str {
+        match self.provider() {
+            Some(client) => client.product_name(),
+            None => self.name(),
         }
     }
 
@@ -65,11 +81,29 @@ impl Client {
         Self::subscription(selection.source.provider())
     }
 
+    /// The login choices in setup and Home, in display order. [usage.actions]
+    pub fn subscriptions() -> impl Iterator<Item = (Self, ProviderKind)> {
+        Self::ALL
+            .into_iter()
+            .filter_map(|client| Some((client, client.provider()?)))
+    }
+
     pub const fn subscription(provider: ProviderKind) -> Self {
         match provider {
             crate::ProviderKind::Claude => Self::Claude,
             crate::ProviderKind::Codex => Self::Codex,
             crate::ProviderKind::Antigravity => Self::Antigravity,
+            crate::ProviderKind::Grok => Self::Grok,
+        }
+    }
+
+    pub const fn provider(self) -> Option<ProviderKind> {
+        match self {
+            Self::Claude => Some(ProviderKind::Claude),
+            Self::Codex => Some(ProviderKind::Codex),
+            Self::Antigravity => Some(ProviderKind::Antigravity),
+            Self::Grok => Some(ProviderKind::Grok),
+            Self::OpenCode => None,
         }
     }
 }
@@ -77,23 +111,11 @@ impl Client {
 /// [prompt.default] [limit.other-client] Every subscription client appears
 /// once. A paid connection or an OpenCode model cannot occupy a position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "[ProviderKind; 3]")]
-pub struct SubscriptionOrder([ProviderKind; 3]);
+#[serde(try_from = "Vec<ProviderKind>")]
+pub struct SubscriptionOrder([ProviderKind; ProviderKind::ALL.len()]);
 
 impl SubscriptionOrder {
-    pub const ALL: [Self; 6] = {
-        use ProviderKind::{Antigravity, Claude, Codex};
-        [
-            Self([Codex, Claude, Antigravity]),
-            Self([Codex, Antigravity, Claude]),
-            Self([Claude, Codex, Antigravity]),
-            Self([Claude, Antigravity, Codex]),
-            Self([Antigravity, Codex, Claude]),
-            Self([Antigravity, Claude, Codex]),
-        ]
-    };
-
-    pub fn clients(self) -> [Client; 3] {
+    pub fn clients(self) -> [Client; ProviderKind::ALL.len()] {
         self.0.map(Client::subscription)
     }
 
@@ -101,24 +123,39 @@ impl SubscriptionOrder {
         self.0
             .iter()
             .position(|&p| p == client)
-            .unwrap_or(self.0.len())
+            .expect("every subscription has a position")
+    }
+
+    /// One move preserves every other preference. Repeated moves can reach any
+    /// order without listing a factorial number of choices in Settings.
+    pub fn prefer(mut self, client: ProviderKind) -> Self {
+        let at = self.position(client);
+        self.0[..=at].rotate_right(1);
+        self
     }
 }
 
 impl Default for SubscriptionOrder {
     fn default() -> Self {
-        Self::ALL[0]
+        Self(ProviderKind::ALL)
     }
 }
 
-impl TryFrom<[ProviderKind; 3]> for SubscriptionOrder {
+impl TryFrom<Vec<ProviderKind>> for SubscriptionOrder {
     type Error = &'static str;
 
-    fn try_from(providers: [ProviderKind; 3]) -> Result<Self, Self::Error> {
-        Self::ALL
-            .into_iter()
-            .find(|order| order.0 == providers)
-            .ok_or("List each subscription client once.")
+    fn try_from(mut providers: Vec<ProviderKind>) -> Result<Self, Self::Error> {
+        // Saved orders start with the original three subscriptions. Append
+        // later clients in release order, then reject any gaps or duplicates.
+        if (3..ProviderKind::ALL.len()).contains(&providers.len()) {
+            providers.extend_from_slice(&ProviderKind::ALL[providers.len()..]);
+        }
+        if providers.len() != ProviderKind::ALL.len()
+            || !ProviderKind::ALL.iter().all(|p| providers.contains(p))
+        {
+            return Err("List each subscription client once.");
+        }
+        Ok(Self(providers.try_into().expect("length checked")))
     }
 }
 
@@ -137,6 +174,7 @@ pub enum Family {
     Helium,
     AntigravityOpus,
     AntigravitySonnet,
+    Grok,
     Kimi,
     DeepSeek,
     Glm,
@@ -148,7 +186,7 @@ pub enum Family {
 }
 
 impl Family {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Fable,
         Self::Opus,
         Self::Sonnet,
@@ -160,6 +198,7 @@ impl Family {
         Self::Helium,
         Self::AntigravityOpus,
         Self::AntigravitySonnet,
+        Self::Grok,
         Self::Kimi,
         Self::DeepSeek,
         Self::Glm,
@@ -171,6 +210,7 @@ impl Family {
     pub const fn client(self) -> Client {
         match self {
             Self::Fable | Self::Opus | Self::Sonnet => Client::Claude,
+            Self::Grok => Client::Grok,
             Self::Astra | Self::Sol | Self::Terra => Client::Codex,
             Self::Carbon
             | Self::Neon
@@ -204,6 +244,7 @@ impl Family {
             Self::Helium => "Helium",
             Self::AntigravityOpus => "Claude Opus",
             Self::AntigravitySonnet => "Claude Sonnet",
+            Self::Grok => "Grok 5 Beta",
             Self::Kimi => "Kimi",
             Self::DeepSeek => "DeepSeek",
             Self::Glm => "GLM",
@@ -530,15 +571,10 @@ pub struct Personal {
 
 impl Personal {
     /// Older settings name one client. Keep it first and use the usual
-    /// order for the other two.
+    /// order for the rest.
     pub fn subscription_order(&self) -> SubscriptionOrder {
         self.order
-            .or_else(|| {
-                let first = self.home?;
-                SubscriptionOrder::ALL
-                    .into_iter()
-                    .find(|order| order.clients()[0] == first)
-            })
+            .or_else(|| Some(SubscriptionOrder::default().prefer(self.home?.provider()?)))
             .unwrap_or_default()
     }
 
@@ -3064,6 +3100,21 @@ mod tests {
             serde_json::json!({"id": "s0", "live": [{"changing": "switching"}]})
         );
         assert_eq!(serde_json::from_value::<Now>(encoded).unwrap(), now);
+    }
+
+    // [prompt.default] A saved order from a three-client release keeps its priorities.
+    #[test]
+    fn subscription_order_adds_grok_last_to_earlier_settings() {
+        let read = |raw| serde_json::from_str::<SubscriptionOrder>(raw);
+        let old = read(r#"["claude","antigravity","codex"]"#).unwrap();
+        assert_eq!(
+            old.clients().map(Client::name).as_slice(),
+            ["Claude", "Antigravity", "Codex", "Grok"]
+        );
+        assert!(read(r#"["grok","codex","claude","antigravity"]"#).is_ok());
+        assert!(read(r#"["grok","codex","claude"]"#).is_err());
+        assert!(read(r#"["claude","codex","codex","grok"]"#).is_err());
+        assert!(read(r#"["grok","codex","claude","opencode"]"#).is_err());
     }
 
     #[test]

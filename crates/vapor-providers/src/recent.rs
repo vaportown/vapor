@@ -111,6 +111,7 @@ impl Record {
         let (take, writer): (Take, Writer) = match login.provider {
             ProviderKind::Claude => (claude::take, Writer::Claude),
             ProviderKind::Codex => (codex::take, Writer::Codex),
+            ProviderKind::Grok => (grok, Writer::Grok),
             ProviderKind::Antigravity => {
                 // This one shortens long texts. The one beside it doesn't.
                 path.set_file_name("transcript_full.jsonl");
@@ -191,6 +192,9 @@ impl Record {
     /// The first request, without its words when they come from another conversation.
     fn first(&self) -> io::Result<Option<Option<String>>> {
         let mut shelf = Shelf::default();
+        if matches!(self.shelf.source, Some((Writer::Grok, _))) {
+            return Ok(crate::grok::first_request(&self.tail.path)?.map(Some));
+        }
         let start = open_regular(&self.tail.path)?.take(LINE);
         for line in BufReader::new(start).split(b'\n') {
             let Ok(row) = serde_json::from_slice::<Value>(&line?) else {
@@ -310,6 +314,24 @@ enum Reading {
     Preview,
     Detail,
     Receipt,
+}
+
+fn grok(shelf: &mut Shelf, row: &Value) {
+    let Some(text) = row["text"].as_str() else {
+        return;
+    };
+    match row["role"].as_str() {
+        Some("user") => shelf.words(MomentKind::Asked, text),
+        Some("assistant") => {
+            shelf.words(MomentKind::Said, text);
+            shelf.answered &= row["complete"] == true;
+            if let Some(count) = row["outputTokens"].as_u64().filter(|n| *n > 0) {
+                // This snapshot has only one output count, for the latest request.
+                shelf.output.push_back((0, shelf.now, count));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The moments of a conversation while its record is read.
@@ -433,7 +455,7 @@ impl Shelf {
             }
             Writer::Codex => row["type"] == "token_usage_record",
             Writer::Antigravity => row["output_tokens"].is_number(),
-            Writer::ClaudeCalls => false,
+            Writer::ClaudeCalls | Writer::Grok => false,
         };
         if !reports {
             return;

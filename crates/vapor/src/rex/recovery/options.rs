@@ -6,7 +6,7 @@
 use crate::swap::RunnerConfig;
 use crate::swap::running::Kept;
 use vapor_proto::AccountId;
-use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex, Grok};
 use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
@@ -110,8 +110,10 @@ fn take<'a>(
         .map_or((arg, None), |(key, value)| (key, Some(value)));
     let mut value = || value.or_else(|| args.next());
     match (kind, key) {
-        (_, "--model") | (Codex, "-m") => opts.model = Some(value()?.into()),
-        (Claude | Antigravity, "--effort") => opts.effort = Some(value()?.into()),
+        (_, "--model") | (Codex | Grok, "-m") => opts.model = Some(value()?.into()),
+        (Claude | Antigravity | Grok, "--effort") | (Grok, "--reasoning-effort") => {
+            opts.effort = Some(value()?.into())
+        }
         (Codex, "-c" | "--config") => {
             let (setting, val) = value()?.split_once('=')?;
             if setting != "model_reasoning_effort" {
@@ -121,10 +123,11 @@ fn take<'a>(
         }
         (Codex, "-s" | "--sandbox") => opts.sandbox = Some(value()?.into()),
         (Codex, "-a" | "--ask-for-approval") => opts.approval = Some(value()?.into()),
-        (Claude, "--permission-mode") | (Antigravity, "--mode") => {
+        (Claude | Grok, "--permission-mode") | (Antigravity, "--mode") => {
             opts.mode = Some(value()?.into())
         }
-        (Claude, "--resume" | "--session-id" | "-r")
+        (Claude | Grok, "--resume" | "--session-id" | "-r")
+        | (Grok, "-s")
         | (Antigravity, "--conversation" | "--resume" | "-r")
         | (Codex, "resume") => {
             if !uuid(value()?) {
@@ -164,6 +167,9 @@ fn note(opts: &mut Options, used: Option<&Kept>) {
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
     let mut args = Vec::new();
     if let Some(model) = &opts.model {
+        if kind == Grok && model != vapor_core::mission_routing::GROK_5_BETA {
+            return None;
+        }
         if !model_id(model)
             && !(kind == Antigravity && model.len() <= 160 && model.split(' ').all(model_id))
         {
@@ -172,6 +178,9 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
         args.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &opts.effort {
+        if kind == Grok && !vapor_providers::grok::effort(effort) {
+            return None;
+        }
         if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
             return None;
         }
@@ -200,7 +209,8 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
     }
     if let Some(mode) = &opts.mode {
         let name = match (kind, mode.as_str()) {
-            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto" | "dontAsk") => {
+            (Claude, "manual")
+            | (Claude | Grok, "default" | "plan" | "acceptEdits" | "auto" | "dontAsk") => {
                 "--permission-mode"
             }
             (Antigravity, "plan" | "accept-edits" | "auto") => "--mode",
@@ -221,6 +231,45 @@ mod tests {
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
         let (options, all) = known(&config, kind, &AccountId("a".into()), None);
         all.then_some(options)
+    }
+
+    #[test]
+    fn grok_recovers_the_model_effort_and_mode_without_a_prompt_or_session_id() {
+        let grok = ProviderKind::Grok;
+        let options = saved(
+            grok,
+            &[
+                "-m",
+                "grok-5-beta",
+                "--reasoning-effort=high",
+                "--permission-mode",
+                "plan",
+                "-s",
+                "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b",
+                "--",
+                "private prompt",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            arguments(grok, &options).unwrap(),
+            [
+                "--model",
+                "grok-5-beta",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "plan"
+            ]
+        );
+        for wrong in [
+            "--model=other",
+            "--effort=xhigh",
+            "--permission-mode=bypassPermissions",
+            "--resume=last",
+        ] {
+            assert!(saved(grok, &[wrong]).is_none());
+        }
     }
 
     #[test]

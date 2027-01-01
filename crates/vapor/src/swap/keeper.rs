@@ -60,6 +60,7 @@ impl Receipt {
             // A first turn can create its own log. Check for a newly
             // published file again at the writer lock.
             Self::NoRecordYet => match reader.provider {
+                ProviderKind::Grok => false, // A busy Grok writer can publish late.
                 ProviderKind::Claude => reader.named_claude_path().is_none(),
                 ProviderKind::Antigravity => {
                     reader

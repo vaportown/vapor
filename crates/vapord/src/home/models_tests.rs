@@ -955,7 +955,7 @@ async fn the_order_accepts_each_settings_change_once_and_preserves_the_model() {
             DefaultEdit::Order { order },
         )
     };
-    let order = SubscriptionOrder::ALL[1];
+    let order = SubscriptionOrder::default().prefer(ProviderKind::Grok);
     save(order).await.unwrap();
     assert!(save(SubscriptionOrder::default()).await.is_err());
     let loaded = board(&Place::daemon(&place.0)).1.personal;

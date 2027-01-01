@@ -237,6 +237,7 @@ fn client(client: Client, cx: &Cx) -> &'static str {
         (_, WIDE..) => client.name(),
         (Client::Claude, ..TINY) => "Cld",
         (Client::Codex, ..TINY) => "Cdx",
+        (Client::Grok, ..TINY) => "Grk",
         (Client::Antigravity, ..TINY) => "Agy",
         (Client::OpenCode, ..TINY) => "Opn",
         (Client::Antigravity, _) => "Antgrv",
@@ -377,11 +378,17 @@ impl Chooser {
                 WIDE.. => true,
                 _ => at == 0 && !cx.narrow(),
             };
-            if number {
+            let name = if number {
                 picker::full(m.family, home)
             } else {
                 picker::name(m.family, home)
+            };
+            if !cx.pictures
+                && let Some(short) = picker::without_client(m.family.client(), &name)
+            {
+                return short.to_owned();
             }
+            name
         };
         let rows: Vec<_> = home.models.iter().map(best_first).collect();
         let names: Vec<Vec<_>> = rows
@@ -598,17 +605,13 @@ fn note(words: &str, cx: &Cx) -> Vec<Line> {
 }
 
 fn stale_defaults(home: &Home, cx: &Cx) -> Vec<Line> {
-    use vapor_proto::ProviderKind;
     let mut lines = Vec::new();
     for (provider, default) in &home.choices.connection_policy.defaults {
         if !default.stale {
             continue;
         }
-        let (client, command) = match provider {
-            ProviderKind::Claude => ("Claude", "claude"),
-            ProviderKind::Codex => ("Codex", "codex"),
-            ProviderKind::Antigravity => ("Antigravity", "agy"),
-        };
+        let client = Client::subscription(*provider).name();
+        let command = provider.command();
         if default.admin {
             lines.extend(note(
                 &format!("The {client} default changed. Ask your administrator."),

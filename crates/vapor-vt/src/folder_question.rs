@@ -106,6 +106,7 @@ impl FolderQuestion {
             return None;
         }
         let shows = |name: &str, folder: &S| match self.provider {
+            ProviderKind::Grok => false,
             ProviderKind::Codex => codex_shows(name, folder.as_ref()),
             ProviderKind::ClaudeCode | ProviderKind::Antigravity => {
                 name.trim_end_matches('/') == folder.as_ref().trim_end_matches('/')
@@ -193,6 +194,7 @@ pub fn has_trust_choice(provider: ProviderKind, lines: &[String]) -> bool {
                     || eq_norm_words(choice.label, claude_screen::ACCEPT_REPOSITORY)
             }
             ProviderKind::Codex => eq_norm_words(choice.label, codex_screen::ACCEPT_LABEL),
+            ProviderKind::Grok => false,
             ProviderKind::Antigravity => eq_norm_words(choice.label, antigravity_screen::ACCEPT),
         })
 }
@@ -206,7 +208,7 @@ pub fn trust_can_be_declined(provider: ProviderKind, lines: &[String]) -> bool {
     let declining = match provider {
         ProviderKind::ClaudeCode => "No, continue",
         ProviderKind::Codex => "Open restricted",
-        ProviderKind::Antigravity => return false,
+        ProviderKind::Antigravity | ProviderKind::Grok => return false,
     };
     lines.iter().any(|row| {
         let choice = row.trim_start().trim_start_matches(['❯', '›']).trim_start();
@@ -248,6 +250,7 @@ pub(crate) fn read(
                 choice_count: question.choice_count,
             })
         }
+        ProviderKind::Grok => None,
         ProviderKind::Antigravity => {
             let question = antigravity_screen::folder_question(lines, columns)?;
             Some(FolderQuestion {
@@ -497,6 +500,7 @@ mod tests {
             let clipped = match provider {
                 ProviderKind::Codex => frame.replace(FOLDER, ""),
                 ProviderKind::ClaudeCode => frame.replace(FOLDER, &format!("/{}", "a".repeat(78))),
+                ProviderKind::Grok => unreachable!("no folder dialog"),
                 ProviderKind::Antigravity => frame.replace(FOLDER, &format!("/{}", "a".repeat(79))),
             };
             screen.feed(clipped.as_bytes());

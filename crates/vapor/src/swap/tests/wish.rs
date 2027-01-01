@@ -816,6 +816,19 @@ say COMMAND
     println!("{}", out.text());
 }
 
+// [sessions.open]
+#[test]
+fn a_grok_resume_cannot_open_a_conversation_with_a_live_writer() {
+    let mut config = RunnerConfig::new(ProviderKind::Grok, "/project");
+    config.extra_args = words(&format!("-r {CONVERSATION}"));
+    let mut runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    assert_eq!(runner.opens_it_alone(), Ok(()));
+    runner.open_in = Some(Box::new(|id| {
+        (id == CONVERSATION).then(|| "Test the build".into())
+    }));
+    assert!(runner.opens_it_alone().is_err());
+}
+
 /// `--continue` opens the last conversation of the folder as it ran, whichever login has it. If
 /// the person chose a login, it is the last one there.
 #[test]
@@ -1034,6 +1047,7 @@ impl Walk {
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
             let cwd = self.runner.config.cwd.clone();
             let record = match kind {
+                ProviderKind::Grok => unreachable!("only clients with line-oriented transcripts"),
                 ProviderKind::Claude => {
                     vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION)
                 }

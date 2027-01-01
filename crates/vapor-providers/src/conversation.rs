@@ -39,7 +39,8 @@ pub fn session_conversation(
     let (dir, depth) = match provider {
         ProviderKind::Claude => (config_dir.join("projects").join(slug_for_cwd(cwd)), 0),
         ProviderKind::Codex => (config_dir.join("sessions"), MAX_WALK_DEPTH),
-        ProviderKind::Antigravity => return None,
+        // Grok names the session up front. Never infer its id by time.
+        ProviderKind::Antigravity | ProviderKind::Grok => return None,
     };
     let mut candidate = None;
     let mut ambiguous = false;
@@ -90,6 +91,9 @@ pub fn pinned_conversation(
                 return None;
             }
             Some(id.to_owned())
+        }
+        ProviderKind::Grok => {
+            crate::grok::transcript(config_dir, cwd, space).map(|_| space.to_owned())
         }
         ProviderKind::Antigravity => {
             let mut found = None;

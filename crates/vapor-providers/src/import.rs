@@ -1,14 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Read-only discovery of existing local Claude Code, Codex, and Antigravity
+//! Discover local Claude Code, Codex, Antigravity, and Grok Build
 //! sign-ins for `vapor harness import`.
 //!
 //! Scans standard default CLI locations (never mutating credentials or reading tokens):
 //! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if the person's shell sets it) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
 //! 2. **Codex:** `$CODEX_HOME` (if set) and `<home_dir>/.codex`.
 //! 3. **Antigravity (`agy`):** `<home_dir>/.gemini/antigravity-cli` (or `VAPOR_AGY_BIN` when set).
-//! 4. **Harness configuration folders Vapor manages:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
+//! 4. **Grok Build:** ask the unified CLI about `$GROK_HOME` and `<home_dir>/.grok`.
+//! 5. **Harness configuration folders Vapor manages:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -18,10 +19,56 @@ use std::time::Duration;
 use std::{fs, io};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
 
-/// Discovers existing local accounts under `home_dir` without mutating any files.
+/// Build the same login for interactive setup and native discovery. [usage.actions]
+pub fn signed_in(
+    provider: ProviderKind,
+    folder: Option<&Path>,
+    email: &str,
+    subject: Option<&str>,
+) -> AccountRecord {
+    use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut row = AccountRecord {
+        facets: Default::default(),
+        id: default_harness_id(provider, email)
+            .unwrap_or_else(|| AccountId(format!("{}:login", provider_id_prefix(provider)))),
+        label: email.to_owned(),
+        provider,
+        host_id: None,
+        pinned_host: None,
+        config_dir: folder.map(|folder| folder.to_string_lossy().into_owned()),
+        readiness: AccountReadiness::Ready,
+        usage: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: crate::adapter_for(provider).supports_images(),
+    };
+    if provider == ProviderKind::Grok
+        && let Some(key) = subject
+    {
+        crate::grok::bind(&mut row, key);
+    }
+    if provider == ProviderKind::Antigravity {
+        // Somebody is signed in to it, so this is the login that Antigravity uses.
+        ExclusiveSlotMeta {
+            state: ExclusiveSlotState::Active,
+            email: Some(email.to_ascii_lowercase()),
+            browser_profile: None,
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut row);
+    }
+    row
+}
+
+/// Discover local accounts under `home_dir` through their clients.
 ///
 /// Returns deduplicated [`AccountRecord`] entries sorted deterministically by [`AccountId`].
 pub fn discover_local_accounts(home_dir: &Path) -> Vec<AccountRecord> {
+    discover(home_dir, true)
+}
+
+pub(crate) fn discover(home_dir: &Path, include_grok: bool) -> Vec<AccountRecord> {
     if std::env::var_os("HOME").as_deref().map(Path::new) != Some(home_dir) {
         return discover_local_accounts_with_env(home_dir, None, None, false);
     }
@@ -31,16 +78,60 @@ pub fn discover_local_accounts(home_dir: &Path) -> Vec<AccountRecord> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let agy_env_set = std::env::var("VAPOR_AGY_BIN")
+    let agy_env_set = std::env::var(crate::installation(ProviderKind::Antigravity).binary_env)
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
 
-    discover_local_accounts_with_env(
+    let mut accounts = discover_local_accounts_with_env(
         home_dir,
         claude_env.as_deref(),
         codex_env.as_deref(),
         agy_env_set,
-    )
+    );
+    if include_grok
+        && let Ok(program) = crate::grok::verified_program(&crate::program(ProviderKind::Grok))
+    {
+        let default = home_dir.join(crate::installation(ProviderKind::Grok).folder);
+        let dirs = crate::inherited_profile(ProviderKind::Grok)
+            .into_iter()
+            .chain([default]);
+        discover_grok(&mut accounts, &program, dirs);
+    }
+    accounts
+}
+
+fn discover_grok(
+    accounts: &mut Vec<AccountRecord>,
+    program: &Path,
+    dirs: impl Iterator<Item = PathBuf>,
+) {
+    let mut seen = BTreeSet::new();
+    let mut ids = accounts.iter().map(|row| row.id.clone()).collect();
+    let mut subjects = BTreeSet::new();
+    for folder in dirs {
+        if !folder.is_dir()
+            || !seen.insert(folder.canonicalize().unwrap_or_else(|_| folder.clone()))
+        {
+            continue;
+        }
+        let Ok(Some(person)) = crate::grok::whoami(program, &folder, crate::LOGIN_STATUS_TIMEOUT)
+        else {
+            continue;
+        };
+        if !subjects.insert(person.key.clone()) {
+            continue;
+        }
+        let mut record = signed_in(
+            ProviderKind::Grok,
+            Some(&folder),
+            &person.email,
+            Some(&person.key),
+        );
+        record.id = next_unique_account_id(record.id, &ids);
+        ids.insert(record.id.clone());
+        accounts.push(record);
+    }
+    accounts.sort_by(|a, b| a.id.cmp(&b.id));
 }
 
 /// Deterministic variant of [`discover_local_accounts`] for unit testing with explicit env inputs.
@@ -116,7 +207,7 @@ fn discover_default_claude(
         candidates.push((env_dir.to_path_buf(), true));
     }
 
-    let default_dir = home_dir.join(".claude");
+    let default_dir = home_dir.join(crate::installation(ProviderKind::Claude).folder);
     let default_json = home_dir.join(".claude.json");
     if default_dir.is_dir() || default_json.is_file() {
         candidates.push((default_dir, false));
@@ -173,7 +264,7 @@ fn discover_default_codex(
         candidates.push((env_dir.to_path_buf(), true));
     }
 
-    let default_dir = home_dir.join(".codex");
+    let default_dir = home_dir.join(crate::installation(ProviderKind::Codex).folder);
     if default_dir.is_dir()
         && (default_dir.join("auth.json").is_file()
             || default_dir.join("config.toml").is_file()
@@ -225,7 +316,7 @@ fn discover_local_antigravity(
     seen_ids: &mut BTreeSet<AccountId>,
     seen_dirs: &mut BTreeSet<(ProviderKind, PathBuf)>,
 ) {
-    let agy_dir = home_dir.join(".gemini").join("antigravity-cli");
+    let agy_dir = home_dir.join(crate::installation(ProviderKind::Antigravity).folder);
     if !agy_dir.is_dir() && !agy_env_set {
         return;
     }
@@ -415,14 +506,10 @@ pub fn local_hostname() -> String {
     "local".to_string()
 }
 
-/// Short prefix used in default harness IDs (`claude`, `codex`, `agy`).
+/// Short prefix used in default harness IDs.
 /// Wire/JSON records continue to use [`ProviderKind::as_str`].
 pub const fn provider_id_prefix(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::Claude => "claude",
-        ProviderKind::Codex => "codex",
-        ProviderKind::Antigravity => "agy",
-    }
+    provider.command()
 }
 
 /// Whether `id` is the default or legacy local Antigravity harness ID.

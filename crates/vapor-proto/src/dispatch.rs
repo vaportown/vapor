@@ -107,6 +107,7 @@ pub enum ModelChoice {
     Sol,
     Sonnet,
     Terra,
+    Grok,
     Hydrogen,
 }
 

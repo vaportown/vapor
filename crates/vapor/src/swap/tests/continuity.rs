@@ -982,6 +982,7 @@ fn check_private_echo(provider: ProviderKind) {
     let long = long_text();
     let count = long.chars().count();
     let (idle, placeholder, mark, folded) = match provider {
+        ProviderKind::Grok => unreachable!("only clients with a folded paste label"),
         ProviderKind::Codex => (
             CODEX_IDLE,
             "› Ask Codex to do anything",
@@ -2029,12 +2030,14 @@ fn a_blank_client_after_the_handoff_deadline_says_whether_vapor_pressed_enter() 
         (Codex, 164, true, true),
         (Claude, 80, true, true),
         (Antigravity, 80, true, false),
+        (ProviderKind::Grok, 80, true, false),
     ] {
         let small = format!(
             "\x1b[?1049h{}",
             match provider {
                 Claude => vapor_vt::samples::CLAUDE_IDLE,
                 Codex => vapor_vt::samples::CODEX_IDLE,
+                ProviderKind::Grok => vapor_vt::samples::GROK_IDLE,
                 Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE,
             }
         );
@@ -2117,6 +2120,9 @@ fn a_blank_client_after_the_handoff_deadline_says_whether_vapor_pressed_enter() 
                 vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft")
             }
             Claude => vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ My own draft"),
+            ProviderKind::Grok => vapor_vt::samples::GROK_IDLE
+                .replace("❯             ", "❯ My own draft")
+                .replace("Shift+Tab:mode", "Enter:send"),
             Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE.replace(">", "> My own draft"),
         };
         pty.draw(draft.as_bytes());

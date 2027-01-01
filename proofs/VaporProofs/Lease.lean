@@ -22,6 +22,7 @@ inductive ProviderKind where
   | Claude
   | Codex
   | Antigravity
+  | Grok
 deriving DecidableEq, Repr
 
 /-- Logical model tier for a leased session matching `vapor_proto::ModelTier`. -/

@@ -64,7 +64,7 @@ impl Entry {
                     return Err("Use one line up to 1024 bytes without outer spaces.");
                 }
                 if clients.is_empty()
-                    || clients.len() > 3
+                    || clients.len() > ProviderKind::ALL.len()
                     || clients
                         .iter()
                         .enumerate()

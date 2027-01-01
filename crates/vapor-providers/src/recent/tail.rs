@@ -5,13 +5,13 @@
 
 use super::{Calls, Shelf};
 use crate::antigravity::parse_rfc3339_to_unix_secs;
+use crate::completed_turn::FileStamp;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::slice::Iter;
-use std::time::SystemTime;
-use vapor_os::private_file::{file_identity, open_regular};
+use vapor_os::private_file::open_regular;
 
 /// How far back the first looks go. One is enough when it finds as many moments as [`ENOUGH`].
 /// The first is short, so that each of many sessions soon has its last words on the screen.
@@ -30,13 +30,11 @@ const HEAVY: [&str; 2] = [r#""type":"api-request"#, r#""type":"compacted""#];
 /// Puts what a row says on the shelf.
 pub(super) type Take = fn(&mut Shelf, &Value);
 
-/// What a file was at a look: which one, how long, and from when.
-type Stamp = (Option<(u64, u64)>, u64, Option<SystemTime>);
-
 #[derive(Default)]
 pub(super) struct Tail {
     pub(super) path: PathBuf,
-    seen: Option<Stamp>,
+    seen: Option<FileStamp>,
+    usage: Option<FileStamp>,
     pending: bool,
     /// How far back the next looks go.
     steps: Iter<'static, u64>,
@@ -64,21 +62,48 @@ impl Tail {
 
     /// A partially written line can be the next request.
     pub(super) fn complete(&self) -> bool {
-        !self.inside && self.seen.is_some_and(|(_, len, _)| self.at == len)
+        !self.inside && self.seen.is_some_and(|stamp| self.at == stamp.len)
     }
 
     /// Reads the lines that came since the last time, or goes further back in a `deep` look. The
     /// first look takes one step back, and a file that isn't the same any more starts over.
     pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take, deep: bool) -> io::Result<()> {
-        let meta = std::fs::symlink_metadata(&self.path)?;
-        let seen = (file_identity(&meta), meta.len(), meta.modified().ok());
+        let seen = FileStamp::read(&self.path)?;
+        if matches!(shelf.source, Some((crate::used::Writer::Grok, _))) {
+            let usage = FileStamp::companion(vapor_proto::ProviderKind::Grok, &self.path);
+            if self.seen == Some(seen) && self.usage == usage {
+                return Ok(());
+            }
+            // Grok replaces both files. A failed refresh cannot leave
+            // the previous reply marked complete. [sessions.live]
+            shelf.clear_reply();
+            let rows = crate::grok::rows(&self.path)?;
+            shelf.entries.clear();
+            shelf.output.clear();
+            shelf.changed = true;
+            shelf.now = 0;
+            for row in rows {
+                if let Some(time) = row["timestamp"]
+                    .as_str()
+                    .and_then(parse_rfc3339_to_unix_secs)
+                {
+                    shelf.now = time;
+                }
+                take(shelf, &row);
+            }
+            self.at = seen.len;
+            self.steps = Iter::default();
+            self.seen = Some(seen);
+            self.usage = usage;
+            return Ok(());
+        }
         let deep = deep && self.more();
         if self.seen == Some(seen) && !self.pending && !deep {
             return Ok(());
         }
         let mut file = open_regular(&self.path)?;
         let len = file.metadata()?.len();
-        let mut anew = self.seen.is_none_or(|old| old.0 != seen.0);
+        let mut anew = self.seen.is_none_or(|old| old.id != seen.id);
         if anew || self.at > len || self.before(&mut file)? != self.mark {
             anew = true;
             self.steps = BACK.iter();

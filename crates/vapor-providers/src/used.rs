@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! What each answer of a model used, as Claude Code, Codex, and Antigravity write it down.
+//! What each client records about the tokens a model used.
 //!
 //! A client writes the same answer more than once: on several lines, into the copy that a
 //! subagent starts from, and into the file of another login. So an answer has an ID that stays
@@ -59,6 +59,7 @@ pub enum Writer {
     ClaudeCalls,
     Codex,
     Antigravity,
+    Grok,
 }
 
 /// What a line needs to know of the lines before it.
@@ -123,6 +124,29 @@ impl Place {
         track_agents: bool,
     ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
+        // Grok rewrites a complete JSON object. It can change at the same size,
+        // so only the content identifies a reading. Turn ids survive a resume.
+        if writer == Writer::Grok {
+            if len > 8 << 20 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if limit == 0 {
+                return Ok((Vec::new(), len != 0));
+            }
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            file.take(len + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != len {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let mark = short(&bytes);
+            if (self.at, self.mark) == (len, mark) {
+                return Ok((Vec::new(), false));
+            }
+            let answers = crate::grok::answers(&bytes, own)?;
+            (self.at, self.mark) = (len, mark);
+            return Ok((answers, false));
+        }
         if self.before(file)? != self.mark {
             *self = Self::default();
         }
@@ -181,12 +205,22 @@ impl Place {
 }
 
 impl Writer {
+    pub const fn subscription(kind: ProviderKind) -> Self {
+        match kind {
+            ProviderKind::Claude => Self::Claude,
+            ProviderKind::Codex => Self::Codex,
+            ProviderKind::Antigravity => Self::Antigravity,
+            ProviderKind::Grok => Self::Grok,
+        }
+    }
+
     /// The client, as the sums name it.
     pub const fn client(self) -> &'static str {
         match self {
             Self::Claude | Self::ClaudeCalls => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Grok => "grok",
         }
     }
 
@@ -685,6 +719,16 @@ pub fn of_run(
             let usage = CodexUsage::deserialize(&frame["usage"]).ok()?;
             usage.input_tokens?;
             one(usage.tokens()?)
+        }
+        ProviderKind::Grok => {
+            let usage = &frame["usage"];
+            let input = usage["input_tokens"].as_u64()?;
+            let output = usage["output_tokens"].as_u64()?;
+            one(Tokens {
+                input,
+                output,
+                ..Tokens::default()
+            })
         }
         ProviderKind::Antigravity => {
             let usage = &frame["result"]["usage"];

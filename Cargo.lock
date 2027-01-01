@@ -1516,6 +1516,7 @@ dependencies = [
  "vapor-proto",
  "vapor-providers",
  "vapor-search",
+ "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tls",
@@ -1635,6 +1636,7 @@ dependencies = [
  "vapor-core",
  "vapor-os",
  "vapor-proto",
+ "vapor-store",
  "vapor-test-support",
 ]
 
@@ -1709,7 +1711,9 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "vapor-os",
+ "vapor-store",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use super::git;
 use crate::home::actions::{Ended, ended};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use vapor_core::missions::{Doing, How, SeenSession};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Role, Secs};
@@ -16,7 +16,7 @@ use vapor_proto::{
     AccountId, AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, ProviderKind,
     RESUME_FACET, SessionId, TaskRecord, TaskState,
 };
-use vapor_providers::completed_turn::read_completed_turn;
+use vapor_providers::completed_turn::{TurnStamp, read_completed_turn};
 use vapor_providers::manager_turn::transcript;
 
 /// How long to wait before looking again for a conversation that wasn't there.
@@ -43,9 +43,6 @@ impl Clock {
         }
     }
 }
-
-/// How a file was when it was read last.
-type Stamp = (u64, Option<SystemTime>);
 
 /// A login can have its own copy of the same conversation.
 #[derive(PartialEq, Eq)]
@@ -74,12 +71,12 @@ impl Conversation {
 struct Noted {
     state: (TaskState, bool),
     since: Secs,
-    sign: (Secs, Option<Stamp>),
+    sign: (Secs, Option<TurnStamp>),
     alive: Duration,
     conversation: Option<Conversation>,
     file: Option<Found>,
     /// The conversation when it was read, and whether work in the background still counted.
-    read: Option<(Stamp, bool)>,
+    read: Option<(TurnStamp, bool)>,
     turn: Option<(String, String)>,
     timeout: Option<(SessionId, u32, bool)>,
 }
@@ -128,15 +125,9 @@ impl Eyes {
             noted.alive = clock.awake;
         }
         let file = noted.file(home, login, clock);
-        let stamp = file.as_ref().and_then(|file| {
-            let meta = file.metadata().ok()?;
-            // Antigravity writes each step to a second file, too. An answer counts when both
-            // have it.
-            let full = file.with_file_name("transcript_full.jsonl").metadata().ok();
-            let size = meta.len() + full.as_ref().map_or(0, |full| full.len());
-            let newest = (meta.modified().ok()).max(full.and_then(|full| full.modified().ok()));
-            Some((size, newest))
-        });
+        let stamp = file
+            .as_ref()
+            .and_then(|file| TurnStamp::read(task.provider, file));
         let sign = (task.updated_at_secs, stamp);
         if noted.state != state {
             (noted.state, noted.since) = (state, clock.now);
@@ -542,7 +533,7 @@ mod tests {
                 .write(true)
                 .open(file)
                 .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH)
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
                 .unwrap();
         };
         write("a", "/work/app", "one");
@@ -602,6 +593,7 @@ mod tests {
             ProviderKind::Antigravity,
         ] {
             let (file, request, work, answer) = match provider {
+                ProviderKind::Grok => unreachable!("only clients with line-oriented transcripts"),
                 ProviderKind::Claude => (
                     format!("projects/{}/{ID}.jsonl", slug_for_cwd("/work/app")),
                     vec![claude(
@@ -671,6 +663,28 @@ mod tests {
             let answer = heard(&mut Eyes::default(), provider, &own, Duration::ZERO);
             assert_eq!(answer.as_deref(), Some("Built."), "{provider:?}");
         }
+    }
+
+    // [missions.any-client] The client can publish the outcome after it saves the answer.
+    #[test]
+    fn a_grok_worker_finishes_only_when_the_report_confirms_the_reply() {
+        use vapor_test_support::grok::{self, ASK, answer, request};
+        let home = tempfile::tempdir().unwrap();
+        let own = home.path();
+        let meta = grok::snapshot(
+            own,
+            Path::new("/work/app"),
+            ID,
+            1798814672281,
+            &[request("Build it."), answer("Built.")],
+        );
+        let mut eyes = Eyes::default();
+        let mut read = || heard(&mut eyes, ProviderKind::Grok, own, Duration::ZERO);
+        assert_eq!(read(), None);
+        grok::finish(&meta, ID, ASK, 1, 10);
+        assert_eq!(read().as_deref(), Some("Built."));
+        grok::finish(&meta, ID, &format!("unfinished:{ASK}"), 0, 0);
+        assert_eq!(read(), None);
     }
 
     #[test]

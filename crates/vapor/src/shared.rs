@@ -243,6 +243,11 @@ pub(crate) fn login_blocker(account: &AccountRecord) -> Option<&'static str> {
 /// What the tightest limit of a login leaves, or why no session can use it.
 pub(crate) fn account_room(account: &AccountRecord, now: u64) -> String {
     use vapor_core::ranking::left_at;
+    if let Some(why) =
+        vapor_providers::interrupted::hold_reason(account.provider, &account.readiness)
+    {
+        return why.to_owned();
+    }
     if let Some(why) = login_blocker(account) {
         return why.replace('_', " ");
     }

@@ -4,10 +4,9 @@
 //! Deliver a single handoff while the replacement redraws its editor.
 
 use super::{
-    Allowed, AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace,
-    ProgramStatus, PromptDelivery, ProviderKind, PtyEvent, ScreenClassification, SessionActivity,
-    at_work, classify, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
-    typed_input,
+    Allowed, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus, PromptDelivery,
+    ProviderKind, PtyEvent, ScreenClassification, SessionActivity, at_work, classify,
+    is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider, typed_input,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -351,11 +350,8 @@ impl LivePty {
                 // draft or loss of a confirmed echo ends the wait.
                 || (!saw_our_draft.get()
                     && !shows_draft(provider, &pty.screen)
-                    && matches!(
-                        classify(provider, &pty.screen),
-                        ScreenClassification::Codex(CodexState::Unknown)
-                            | ScreenClassification::Antigravity(AntigravityState::Unknown)
-                    ))
+                    && pty.provider != ProviderKind::Claude
+                    && classify(provider, &pty.screen) == ScreenClassification::unknown(provider))
         };
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
         let ready_to_enter = |pty: &Self| {

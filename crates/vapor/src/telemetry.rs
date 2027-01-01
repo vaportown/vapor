@@ -224,6 +224,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "claude" => "claude",
         "codex" => "codex",
         "agy" | "antigravity" => "agy",
+        "grok" => "grok",
         "harness" | "harnesses" => sub(second, HARNESS, "harness"),
         "daemon" => sub(second, DAEMON, "daemon"),
         "rex" => "rex",

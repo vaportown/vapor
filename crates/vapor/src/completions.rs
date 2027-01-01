@@ -178,6 +178,26 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: PROVIDER_FLAGS,
     },
     CommandSpec {
+        name: "grok",
+        description: "Start a Grok 5 Beta session",
+        subcommands: &[],
+        flags: &[
+            "--subscription",
+            "--here",
+            "--session",
+            "--no-auto-approve",
+            "--no-auto-continue",
+            "--no-auto-followup",
+            "--no-primer",
+            "--approvals",
+            "--model",
+            "--effort",
+            "--resume",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
         name: "connections",
         description: "Set up local API and cloud connections",
         subcommands: &[
@@ -954,6 +974,7 @@ mod tests {
         "claude",
         "codex",
         "agy",
+        "grok",
         "local",
         "opencode",
         "connections",
@@ -1139,7 +1160,10 @@ mod tests {
                     .lines()
                     .any(|line| line.contains("default") && line.contains("forget"))
             );
-            assert_eq!(script.matches(flag).count(), 3);
+            assert_eq!(
+                script.matches(flag).count(),
+                vapor_proto::ProviderKind::ALL.len()
+            );
         }
     }
 

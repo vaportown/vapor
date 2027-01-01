@@ -26,6 +26,30 @@ For Claude Code and Codex, the source build groups logins that point to the same
 | Keep this login’s files and turn off shared preferences and automatic switches | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
 | Share one preference across different clients | [Review the audience for guidance](#share-a-preference-across-clients) |
 
+## Use Grok 5 Beta
+
+Vapor runs the unified `grok` executable. If you use the original Grok CLI or Cursor’s `agent` CLI, follow the [Grok Build update instructions for your client](https://docs.grok.com/build/whats-new). Check the version, then list your logins with a matching Vapor CLI and service built from source.
+
+```sh
+grok --version
+vapor harness ls
+```
+
+Look for `grok 2.` and `[unified]` in the version line. In your own terminal, sign in to a subscription with [Grok 5 Beta access](https://docs.grok.com/build/agents-window/models/grok-5-beta).
+
+```sh
+vapor harness login grok
+vapor harness status
+```
+
+When the client offers both choices, pick **Sign in with Grok Build** for a Cursor account or work SSO. Pick **Sign in with Grok** for a Grok account. A unified account can use either.
+
+Choose **Grok 5 Beta** in Home or run `vapor grok --effort high`. You can use `low`, `medium`, `high`, or `max`. Vapor checks the login, model list, and [usage limit](https://docs.grok.com/build/cli/reference) before starting. If the model is missing, the usage reading is incomplete, or pay-as-you-go is on, the session stops before it sends a prompt.
+
+To use a second subscription, run `vapor harness login grok` again. Each login has its own `GROK_HOME`. Vapor turns off API-key sign-in for the Grok processes it starts. Reopen a saved conversation with the original login in its project folder. At a limit, a different login starts a new conversation with a handoff.
+
+**Ask your agent** “Check whether Vapor can see Grok Build and whether my Grok login has room. Leave sign-in to me and keep my sessions open.”
+
 ## Keep two Antigravity logins ready
 
 With a CLI and service built from the same [source](../README.md), check the client version and find the login marked **standby**.
@@ -71,7 +95,7 @@ vapor guidance --for codex:work
 
 **Who can read it?** Each selected client includes its current and future logins on this computer unless you keep them separate. A login that keeps its own files with **Keep** can read shared preferences. Keep private account details and credentials out.
 
-**Keep separate** appears under **Usage** for Claude Code and Codex when there are files or logins to share. Antigravity logins with a private folder keep their own settings. To leave out an entire client, omit it from the topic’s client list. For example, use `claude,codex` to leave out Antigravity.
+**Keep separate** appears under **Usage** for Claude Code and Codex when there are files or logins to share. Antigravity logins with a private folder keep their own settings. To leave out an entire client, omit it from the topic’s client list. Use `claude,codex` to leave out Antigravity and Grok Build.
 
 **Ask your agent** “Run `vapor guidance` and tell me which instructions you can read for this project. Leave my files and settings alone.”
 
@@ -88,7 +112,7 @@ Project · report.checks · revision 1 · claude,codex,antigravity · Report whi
 
 A session reads guidance for its login and starting project. Linked Git worktrees share one project. Add `--global` to an edit to cover every project on this computer. Your own `vapor guidance` lists both revisions when a topic appears in both scopes. A session and its preview get one instruction per topic.
 
-For example, suppose you share `report.checks` globally with all three clients, then set it for Codex in one project. Codex gets the project instruction there. Claude Code and Antigravity keep the global one. Revoking the project instruction brings the global one back for Codex.
+For example, suppose you share `report.checks` globally with those three clients, then set it for Codex in one project. Codex gets the project instruction there. Claude Code and Antigravity keep the global one. Revoking the project instruction brings the global one back for Codex.
 
 To edit the topic, repeat `set` with the listed revision, the full client list, and the new text. If someone changed it, read again before editing. To withdraw the example at revision 1, run this command.
 
@@ -139,6 +163,7 @@ Both ways also start a session on a login that shows no limits. Each token can c
 | Claude Code | `CLAUDE.md`, `settings.json`, `keybindings.json`, rules, skills, agents, commands, hooks, output styles, themes, workflows, plugins, MCP servers, and memory | Sign-ins, history, memory of subagents, and skills from claude.ai |
 | Codex | `AGENTS.md`, `config.toml` with its MCP servers, profiles, rules, skills, agents, prompts, hooks, and plugins | Sign-ins, history, and memories |
 | Antigravity | Settings and history for logins using the shared sign-in | A private login keeps its sign-in, settings, and conversations in its own folder |
+| Grok Build | Preferences you send with `vapor guidance` | Sign-in, settings, and the conversation database |
 
 A server that needs a sign-in asks for it once on each login.
 

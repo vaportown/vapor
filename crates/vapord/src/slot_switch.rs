@@ -1446,6 +1446,7 @@ mod tests {
         });
         let mut meters = vec![crate::probe::Observation {
             account,
+            catalog: None,
             native: true,
             identity: None,
             subscription: None,

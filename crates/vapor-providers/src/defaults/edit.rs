@@ -15,20 +15,17 @@ fn quoted(name: &str) -> String {
 
 fn fields(prefs: &Personal) -> [Fields; 2] {
     let mut defaults = Vec::new();
-    if let Some((name, _)) = CLIENTS.into_iter().find(|(_, c)| Some(*c) == prefs.home) {
-        defaults.push(("home", quoted(name)));
+    if let Some(provider) = prefs.home.and_then(Client::provider) {
+        defaults.push(("home", quoted(provider.command())));
     }
     if let Some(order) = prefs.order {
-        let names = order.clients().map(|client| {
-            let (name, _) = CLIENTS
-                .into_iter()
-                .find(|(_, c)| *c == client)
-                .expect("every subscription has a settings key");
-            quoted(name)
-        });
+        let names = order
+            .clients()
+            .map(|client| quoted(client.provider().expect("subscription").command()));
         defaults.push(("order", format!("[{}]", names.join(", "))));
     }
-    for (name, client) in CLIENTS {
+    for provider in ProviderKind::ALL {
+        let (name, client) = (provider.command(), Client::subscription(provider));
         if let Some(&model) = prefs.models.iter().find(|f| f.client() == client) {
             defaults.push((name, quoted(model_name(model))));
         }

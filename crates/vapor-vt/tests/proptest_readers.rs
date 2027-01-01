@@ -365,7 +365,8 @@ fn rows(most: usize) -> impl Strategy<Value = Vec<String>> {
         .prop_map(|chunks| chunks.into_iter().flatten().collect())
 }
 
-const PROVIDERS: [ProviderKind; 3] = [
+const PROVIDERS: [ProviderKind; 4] = [
+    ProviderKind::Grok,
     ProviderKind::ClaudeCode,
     ProviderKind::Codex,
     ProviderKind::Antigravity,
@@ -384,6 +385,7 @@ fn composer(provider: ProviderKind, live: Live) -> Vec<&'static str> {
     let draft = live == Live::Draft;
     let mut bottom = Vec::new();
     match provider {
+        ProviderKind::Grok => return vapor_vt::samples::grok_composer(working, draft),
         ProviderKind::ClaudeCode => {
             if working {
                 bottom.extend(["✽ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)", ""]);
@@ -452,6 +454,17 @@ fn read(provider: ProviderKind, lines: &[String]) -> (bool, bool) {
                     CodexState::UsageLimitRefusal | CodexState::RateLimitWarning
                 ),
                 state == CodexState::EmptyInputBox,
+            )
+        }
+        ProviderKind::Grok => {
+            use vapor_vt::{GrokState, ScreenClassification::Grok};
+            let state = vapor_vt::classify_lines(provider, lines, None, None);
+            (
+                matches!(
+                    state,
+                    Grok(GrokState::CommandApprovalPrompt | GrokState::UsageLimitRefusal)
+                ),
+                state == Grok(GrokState::EmptyInputBox),
             )
         }
         ProviderKind::Antigravity => {
@@ -680,7 +693,7 @@ proptest! {
             let mut lines = above.clone();
             match provider {
                 // Claude Code and Antigravity: any rows at all, right above the composer.
-                ProviderKind::ClaudeCode | ProviderKind::Antigravity => {}
+                ProviderKind::ClaudeCode | ProviderKind::Antigravity | ProviderKind::Grok => {}
                 // Codex draws its own refusal from the first column directly above its
                 // editor, and that row there is its limit state by design. Codex indents
                 // everything it quotes, or the client's next block follows.

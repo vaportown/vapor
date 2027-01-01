@@ -163,7 +163,7 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
     let (pointer, lines) = match provider {
         ProviderKind::ClaudeCode => ('❯', above_title_rule(lines)),
         ProviderKind::Codex => ('›', lines),
-        ProviderKind::Antigravity => return false,
+        ProviderKind::Antigravity | ProviderKind::Grok => return false,
     };
     let Some(last) = lines
         .iter()

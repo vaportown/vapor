@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use vapor::completions::{COMMANDS, Shell, generate};
 use vapor_test_support::write_executable;
 
-const CLIENTS: [&str; 3] = ["claude", "codex", "agy"];
+use vapor_proto::ProviderKind;
 
 struct Ran {
     typed: String,
@@ -53,7 +53,11 @@ fn programs() -> TempDir {
     let dir = tempfile::tempdir_in(vapor.parent().unwrap()).unwrap();
     std::fs::hard_link(vapor, dir.path().join("vapor")).unwrap();
     let speaks = "#!/bin/sh\necho \"${0##*/} $*\"\n";
-    for name in CLIENTS.iter().chain([&vapor_providers::trail::EXECUTABLE]) {
+    for name in ProviderKind::ALL
+        .map(ProviderKind::command)
+        .into_iter()
+        .chain([vapor_providers::trail::EXECUTABLE])
+    {
         write_executable(dir.path().join(name), speaks, 0o755);
     }
     let leaves = "#!/bin/sh\necho \"$0 $*\" >> \"$HOME/started\"\n";
@@ -126,7 +130,10 @@ async fn run_all(typed: impl IntoIterator<Item = String>) -> Vec<Ran> {
 /// Every command of Vapor's own with each of its parts, as somebody types it.
 fn commands() -> Vec<String> {
     let mut all = Vec::new();
-    for command in COMMANDS.iter().filter(|c| !CLIENTS.contains(&c.name)) {
+    for command in COMMANDS
+        .iter()
+        .filter(|c| ProviderKind::from_command(c.name).is_none())
+    {
         all.push(command.name.to_owned());
         let parts = command.subcommands.iter();
         all.extend(parts.map(|part| format!("{} {part}", command.name)));
