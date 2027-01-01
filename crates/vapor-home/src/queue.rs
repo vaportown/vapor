@@ -1690,11 +1690,15 @@ impl Queue {
             }
             text
         };
-        // A short question stands on the row of its answers. A request never does, because it
-        // has to stand out.
+        // Keep permissions separate. Typing an Other answer can add Send,
+        // so its buttons must not change the question's review time.
+        let adds_send = !self.below
+            && matches!(need.reply, Reply::One { .. })
+            && shown.choices.contains(&Choice::Write);
         if let [text] = &mut *text
             && need.kind != NeedKind::Permission
             && need.reply != Reply::Text
+            && !adds_send
             && pills(need, &shown.choices, None, self.ticks(need), cx).len() == 1
         {
             let words = text.left.iter().chain(&answers[0].left);

@@ -2152,6 +2152,7 @@ impl Screen {
                         &self.home,
                         &cx,
                     ) {
+                        self.hush();
                         return;
                     }
                 }
@@ -2770,7 +2771,9 @@ impl Screen {
             && let Some(by) = controls::Pages::button(&hit.tap.0)
         {
             let cx = self.cx(Which::Queue);
-            self.parts[Which::Queue as usize].scroll_request(&row.key, by, &self.home, &cx);
+            if self.parts[Which::Queue as usize].scroll_request(&row.key, by, &self.home, &cx) {
+                self.hush();
+            }
             return;
         }
         if row.form == Form::Foot && row.key == tabs::KEY {

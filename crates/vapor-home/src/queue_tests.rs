@@ -2675,6 +2675,41 @@ fn other_sends_the_draft_once_after_reading_wrapped_choices() {
     }
 }
 
+// [queue.answer-once] [screen.guard]
+#[test]
+fn a_new_send_button_does_not_delay_enter_for_a_short_question() {
+    for tap in [true, false] {
+        let short = Need {
+            text: "Which?".into(),
+            ..store()
+        };
+        let mut screen = at_the_queue((80, 30), feed([short]));
+        let (input, reply) = if tap {
+            let (col, row) = place(screen.frame(), "Other…").unwrap();
+            assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+            (Input::Paste("Try both".into()), "Try both")
+        } else {
+            for ms in [3_000, 3_500] {
+                assert_eq!(answered(&mut screen, pressed(Code::Right), ms), NONE);
+            }
+            (pressed(Code::Char('X')), "X")
+        };
+        assert_eq!(answered(&mut screen, input, 4_000), NONE);
+        assert!(place(screen.frame(), "Send").is_some());
+        screen.input(pressed(Code::Enter), 4_050);
+        assert_eq!(
+            asked(&mut screen),
+            [HomeRequest::Answer {
+                need: "store".into(),
+                seen: "1".into(),
+                given: Given::Text(reply.into()),
+            }],
+            "tap={tap}"
+        );
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_100), NONE);
+    }
+}
+
 // [queue.changed] [queue.show-all] [screen.tap]
 #[test]
 fn sending_other_early_shows_the_unread_text_and_keeps_the_draft() {
@@ -2692,7 +2727,9 @@ fn sending_other_early_shows_the_unread_text_and_keeps_the_draft() {
     tap(&mut screen, "Send", 4_500);
     assert!(place(screen.frame(), "Read these rows first.").is_some());
     assert!(in_queue(screen.frame(), "Where should counters live?").is_none());
-    assert_eq!(answered(&mut screen, pressed(Code::Char('.')), 5_000), NONE);
+    tap(&mut screen, "Next", 5_000);
+    assert!(place(screen.frame(), "Read these rows first.").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Char('.')), 5_500), NONE);
     assert!(in_queue(screen.frame(), "Try both.").is_some());
 }
 
