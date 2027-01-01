@@ -22,7 +22,7 @@ walks=()
 if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then walks=(--skip thousands_of); fi
 # With one thread nothing runs beside a measurement. All threads share the lock of musl's allocator.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
-  -p vapor-home --no-fail-fast -- --ignored --nocapture --test-threads=1 ${walks[@]+"${walks[@]}"} |
+  -p vapor-home --features vapor-core/blood --no-fail-fast -- --ignored --nocapture --test-threads=1 ${walks[@]+"${walks[@]}"} |
   python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95 || failed=1
 
 for features in "" test-template; do
@@ -30,7 +30,7 @@ for features in "" test-template; do
     --features "$features" --test sqlite_alloc --quiet || failed=1
 done
 
-PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --test perf_budgets --no-run --message-format=json \
+PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --features vapor-core/blood --test perf_budgets --no-run --message-format=json \
   | python3 -c 'import json, sys
 for line in sys.stdin:
     if line.startswith("{"):

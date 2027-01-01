@@ -1,0 +1,69 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// An abstract history for one request and one seen version.
+/// A new answer is a successful write, a replay only confirms the recorded choice.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Status { Waiting, Yes, No }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CallKind { CommitYes, CommitNo, ConfirmYes, ReadOpen }
+
+@derive(Copy)
+pub struct Record {}
+
+impl verify.Named<CallKind> for Record {
+    fn action_name(_m: Self, a: CallKind) -> str {
+        match a {
+            .CommitYes => "new yes", .CommitNo => "new no",
+            .ConfirmYes => "confirm yes", .ReadOpen => "read open",
+        }
+    }
+}
+
+impl verify.Model<Status, CallKind> for Record {
+    fn init(_m: Self, mut out: Vec<Status>) { out.push(.Waiting) }
+    fn actions(_m: Self, s: Status, mut out: Vec<CallKind>) {
+        if s is Status.Waiting { out.push(.CommitYes); out.push(.CommitNo); out.push(.ReadOpen) }
+        if s is Status.Yes { out.push(.ConfirmYes) }
+    }
+    fn step(_m: Self, s: Status, a: CallKind) -> Option<Status> {
+        match a {
+            .CommitYes => if s is Status.Waiting { .Some(.Yes) } else { .None },
+            .CommitNo => if s is Status.Waiting { .Some(.No) } else { .None },
+            .ConfirmYes => if s is Status.Yes { .Some(.Yes) } else { .None },
+            .ReadOpen => if s is Status.Waiting { .Some(.Waiting) } else { .None },
+        }
+    }
+}
+
+test "a lost answer can commit or be absent while conflicting successes cannot both commit" {
+    let sp = verify.spec<Record, Status, CallKind>(Record {})
+    let took_effect: Vec<verify.Call<CallKind>> = [
+        verify.Call.indeterminate<CallKind>(0, 1, 7, .CommitYes),
+        verify.Call.completed<CallKind>(1, 2, 3, 7, .ReadOpen),
+        verify.Call.completed<CallKind>(1, 4, 5, 7, .ConfirmYes),
+    ]
+    sp.try_linearizable(took_effect, name: "confirmed").assert_proved()
+    let absent: Vec<verify.Call<CallKind>> = [
+        verify.Call.indeterminate<CallKind>(0, 1, 7, .CommitYes),
+        verify.Call.completed<CallKind>(1, 2, 3, 7, .CommitNo),
+    ]
+    sp.try_linearizable(absent, name: "absent").assert_proved()
+    let conflict: Vec<verify.Call<CallKind>> = [
+        verify.Call.completed<CallKind>(2, 0, 1, 7, .ReadOpen),
+        verify.Call.completed<CallKind>(0, 2, 5, 7, .CommitYes),
+        verify.Call.completed<CallKind>(1, 3, 6, 7, .CommitNo),
+    ]
+    let bad = sp.try_linearizable(conflict.clone(), name: "same-version")
+    verify.breaks("two-answers", bad.clone(), op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
+    let assert .Some(token) = bad.token()
+    let decoded: std.tape.Replay = std.tape.decode_token(token)?
+    assert decoded.draws.len() == 3 && decoded.draws[0] == 2
+    assert decoded.draws[1] + decoded.draws[2] == 3
+    let replayed = sp.try_linearizable(conflict, replay: token)
+    let assert .Violated { id, .. } = replayed
+    assert id.kind == verify.FailureKind.Linearizability && id.op == "history"
+}

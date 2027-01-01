@@ -1,0 +1,142 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Design model only. One review, one replacement and a single logical request
+/// whose effect happened but whose reply may have been lost. No real approval.
+namespace vaporpolicy
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Exposure { Hidden, Reading, Ready }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Outcome { Unsent, Uncertain, Known }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Defect { Sound, Early, Stale, Resend }
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct View {
+    pub replaced: bool,
+    pub sight: Exposure,
+    pub result: Outcome,
+    pub bad: Defect,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Event { Idle, Present, Dwell, Hide, Replace, Tap, OldTap, Retry, Lookup }
+
+@derive(Copy)
+pub struct Review { pub variant: Defect }
+
+impl verify.Named<Event> for Review {
+    fn action_name(_m: Self, a: Event) -> str {
+        match a {
+            .Idle => "idle", .Present => "present", .Dwell => "dwell", .Hide => "hide",
+            .Replace => "replace", .Tap => "tap", .OldTap => "old tap", .Retry => "retry",
+            .Lookup => "lookup",
+        }
+    }
+}
+
+impl verify.Model<View, Event> for Review {
+    fn init(_m: Self, mut out: Vec<View>) {
+        out.push(View { replaced: false, sight: .Hidden, result: .Unsent, bad: .Sound })
+    }
+    fn actions(_m: Self, s: View, mut out: Vec<Event>) {
+        out.push(.Idle)
+        if s.sight is Exposure.Hidden { out.push(.Present) } else { out.push(.Hide) }
+        if s.sight is Exposure.Reading { out.push(.Dwell) }
+        if !s.replaced { out.push(.Replace) }
+        if s.result is Outcome.Unsent {
+            out.push(.Tap)
+            if s.replaced { out.push(.OldTap) }
+        }
+        if s.result is Outcome.Uncertain { out.push(.Retry); out.push(.Lookup) }
+    }
+    fn step(m: Self, s: View, a: Event) -> Option<View> {
+        let v = s
+        match a {
+            .Idle => {},
+            .Present => v.sight = .Reading,
+            .Dwell => v.sight = .Ready,
+            .Hide => v.sight = .Hidden,
+            .Replace => { v.replaced = true; v.sight = .Hidden },
+            .Tap => {
+                if s.sight is Exposure.Ready || (m.variant is Defect.Early && s.sight is Exposure.Reading) {
+                    v.result = .Uncertain
+                }
+            },
+            .OldTap => {
+                if m.variant is Defect.Stale && s.sight is Exposure.Ready { v.result = .Uncertain }
+            },
+            .Retry => { if m.variant is Defect.Resend { v.result = .Unsent } },
+            .Lookup => v.result = .Known,
+        }
+        // A monitor records forbidden transitions separately from the enabling conditions.
+        if s.result is Outcome.Unsent && v.result is Outcome.Uncertain {
+            if s.sight != Exposure.Ready { v.bad = .Early }
+            if a is Event.OldTap { v.bad = .Stale }
+        }
+        if s.result != Outcome.Unsent && v.result is Outcome.Unsent { v.bad = .Resend }
+        .Some(v)
+    }
+    fn check(_m: Self, s: View, mut broken: Vec<verify.FailureId>) {
+        match s.bad {
+            .Sound => {},
+            .Early => broken.push(verify.FailureId.invariant("review", .Custom("not-read"))),
+            .Stale => broken.push(verify.FailureId.invariant("review", .Custom("old-revision"))),
+            .Resend => broken.push(verify.FailureId.invariant("review", .Custom("lost-outcome"))),
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum Predicate { Waiting, Settled }
+
+@derive(Eq, Hash, Copy)
+pub enum Law { Answer }
+
+impl verify.Temporal<View, Event, Predicate, Law> for Review {
+    fn holds(_m: Self, p: Predicate, s: View) -> bool {
+        match p { .Waiting => s.result is Outcome.Uncertain, .Settled => s.result is Outcome.Known }
+    }
+    fn law(_m: Self, a: Event) -> Option<Law> {
+        if a is Event.Lookup { .Some(.Answer) } else { .None }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Predicate>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .Waiting, response: .Settled })
+        fair.push(.Weak { law: .Answer })
+    }
+}
+
+test "one logical review stays safe and reconciles if lookup eventually answers" {
+    let sp = verify.spec<Review, View, Event>(Review { variant: .Sound })
+    let graph = sp.try_explore(.{ name: "review", deadlock: true })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = graph.verdict
+    assert states == 18
+    assert edges == 72
+    let live: verify.Proof<Event> = sp.try_liveness(graph.space.clone(), .{ name: "review" })
+    live.assert_proved()
+    let props: Vec<verify.Property<Predicate>> = [.LeadsTo { trigger: .Waiting, response: .Settled }]
+    let no_fairness: Vec<verify.Fairness<Law>> = []
+    let free = sp.try_liveness_of(graph.space.clone(), props, no_fairness, .{ name: "review" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = free
+    assert id.kind == verify.FailureKind.Liveness
+    assert stem.len() >= 3
+    assert cycle.len() > 0
+    for action in cycle { assert !(action is Event.Lookup) }
+}
+
+priv fn catch_review(variant: Defect, label: str, want: Vec<Event>) needs { std.test.Asserts } {
+    let sp = verify.spec<Review, View, Event>(Review { variant })
+    let result = sp.try_explore(.{ name: "review" }).verdict
+    verify.breaks(label, result.clone(), op: .Some("review"), kind: .Some(.Custom(label.clone()))).assert_caught()
+    let assert .Violated { witness: .Trace { steps, .. }, .. } = result
+    assert steps == want
+}
+
+test "refuse an early click, an old review and a reset after a lost reply" {
+    catch_review(.Early, "not-read", [.Present, .Tap])
+    catch_review(.Stale, "old-revision", [.Replace, .Present, .Dwell, .OldTap])
+    catch_review(.Resend, "lost-outcome", [.Present, .Dwell, .Tap, .Retry])
+}

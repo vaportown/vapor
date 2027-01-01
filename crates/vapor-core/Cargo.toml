@@ -6,6 +6,10 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+# Release archives use the pinned Blood policy library. Source builds can use Rust alone.
+blood = []
+
 [dependencies]
 vapor-proto = { workspace = true }
 serde = { workspace = true }
