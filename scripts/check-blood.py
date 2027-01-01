@@ -14,6 +14,8 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[screen.widths] replay a growing prompt", "desktop.blood",
+     "sizes[9] = size(168, zoom)", "sizes[9] = sizes[8]"),
     ("[screen.widths] replay a sidebar collapse", "navigation.blood",
      "if reader && (flags & 32u8)", "if split && (flags & 32u8)"),
     ("[missions.stop] replay a report due at the same time as a poll", "schedule.blood",

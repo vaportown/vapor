@@ -1857,6 +1857,35 @@ impl Queue {
 
 impl Part for Queue {
     #[cfg(feature = "desktop")]
+    fn desktop_inbox<'a>(&self, home: &'a Home, cx: &Cx) -> crate::view::DesktopInbox<'a> {
+        let items = self.items(home, cx);
+        crate::view::DesktopInbox {
+            selected: self.current(&items),
+            items,
+            can_select: !self.open
+                && self.page.is_none()
+                && !self.is_busy()
+                && self.unheard.is_none()
+                && self.waiting(home).is_none()
+                && self.finished.is_empty()
+                && !self.asks(),
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_request(&mut self, home: &Home, cx: &Cx, index: usize) -> bool {
+        let inbox = self.desktop_inbox(home, cx);
+        if !inbox.can_select || index >= inbox.items.len() {
+            return false;
+        }
+        // Moving the highlight never taps a response or opens a form.
+        if !self.is_at(inbox.items[index]) {
+            self.stand(index, home, cx);
+        }
+        true
+    }
+
+    #[cfg(feature = "desktop")]
     fn desktop_question<'a>(&self, home: &'a Home, cx: &Cx) -> Option<&'a Need> {
         if self.writing || self.open || self.page.is_some() || self.asks() {
             return None;

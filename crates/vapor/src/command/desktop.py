@@ -424,6 +424,125 @@ def plain_paths(files):
     return text if len(text.encode()) <= 65536 else None
 
 
+class ChoiceList(Gtk.Box):
+    """Filter local labels without renumbering Home's choices or editing the session search."""
+
+    @staticmethod
+    def fold(text):
+        return "".join(c for c in unicodedata.normalize("NFD", text.casefold())
+                       if not unicodedata.combining(c))
+
+    def __init__(self, popover, heading, choices, pick):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.field = Gtk.SearchEntry()
+        self.field.set_property("placeholder-text", "Filter choices")
+        self.field.update_property([Gtk.AccessibleProperty.LABEL], [heading])
+        self.append(self.field)
+        area = Gtk.ScrolledWindow()
+        area.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller = area
+        area.set_min_content_width(304)
+        area.set_max_content_height(186)
+        area.set_propagate_natural_height(True)
+        self.append(area)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.update_property([Gtk.AccessibleProperty.LABEL], [heading])
+        area.set_child(self.list)
+        self.empty = Gtk.Label(label="No matches. Try another word.", xalign=0)
+        self.append(self.empty)
+        self.entries = []
+        self.pick = pick
+        self.current = 0
+        self.expired = False
+        for index, (title, group, selected) in enumerate(choices):
+            if selected:
+                self.current = index
+            label = ("✓  " if selected else "") + title
+            if group:
+                label += "  ·  " + group
+            line = Gtk.Label(label=label, xalign=0)
+            line.set_wrap(True)
+            line.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            line.set_max_width_chars(34)
+            line.set_margin_start(7)
+            line.set_margin_end(7)
+            line.set_margin_top(6)
+            line.set_margin_bottom(6)
+            row = Gtk.ListBoxRow()
+            row.set_child(line)
+            self.list.append(row)
+            self.entries.append((row, self.fold(label)))
+        self.field.connect("changed", self.filter)
+        self.field.connect("stop-search", lambda *_: popover.popdown())
+        self.field.connect("activate", lambda *_: self.choose(self.list, self.list.get_selected_row()))
+        self.list.connect("row-activated", self.choose)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.navigate)
+        self.field.add_controller(keys)
+        self.field.connect("map", lambda field: field.grab_focus())
+        self.filter(self.field)
+        popover.set_child(self)
+
+    def navigate(self, _, key, code, state):
+        if state & Gtk.accelerator_get_default_mod_mask() or key not in (Gdk.KEY_Down, Gdk.KEY_Up):
+            return False
+        selected = self.list.get_selected_row()
+        if selected is not None:
+            offset = 1 if key == Gdk.KEY_Down else -1
+            index = selected.get_index() + offset
+            while 0 <= index < len(self.entries):
+                row = self.entries[index][0]
+                if row.get_visible():
+                    self.list.select_row(row)
+                    self.reveal()
+                    break
+                index += offset
+        return True
+
+    def reveal(self, *_):
+        row = self.list.get_selected_row()
+        if row is not None and self.list.get_mapped():
+            rect = row.get_allocation()
+            if rect.height == 0:
+                return True
+            self.scroller.get_vadjustment().clamp_page(rect.y, rect.y + rect.height)
+        return False
+
+    def expire(self):
+        # Keep the field as the target of unfinished typing until the user
+        # dismisses the popover. No item from the old frame can be chosen.
+        self.expired = True
+        self.pick = None
+        self.list.unselect_all()
+        self.scroller.set_visible(False)
+        self.empty.set_text("Choices changed. Press Esc and reopen.")
+        self.empty.set_visible(True)
+        self.field.update_property([Gtk.AccessibleProperty.LABEL], [self.empty.get_text()])
+
+    def filter(self, field):
+        if self.expired:
+            return
+        words = self.fold(field.get_text()).split()
+        first = None
+        for index, (row, text) in enumerate(self.entries):
+            matches = all(word in text for word in words)
+            row.set_visible(matches)
+            if matches and (first is None or (not words and index == self.current)):
+                first = row
+        self.empty.set_visible(first is None)
+        if first is None:
+            self.list.unselect_all()
+        else:
+            self.list.select_row(first)
+            self.list.add_tick_callback(self.reveal)
+
+    def choose(self, _, row):
+        if (self.pick is not None and self.get_mapped() and row is not None
+                and row.get_visible() and row.get_parent() == self.list):
+            pick, self.pick = self.pick, None
+            pick(row.get_index())
+
+
 class Overview:
     """One inherited Home connection. GTK owns preedit, scrolling and native text selection."""
 
@@ -453,6 +572,9 @@ class Overview:
         self.reader_key = self.reader_id = None
         self.reader_version = 0
         self.review_key = self.exposure = self.pressed = None
+        self.picker = None
+        self.popovers = ()
+        self.menu_release = None
         self.document = None
         self.path_panel = None
         self.timer = None
@@ -464,9 +586,10 @@ class Overview:
         self.timer = GLib.timeout_add(175, self.resized)
 
     def close(self):
-        for tag in (self.timer, self.report_source, self.commit_source):
+        for tag in (self.timer, self.report_source, self.commit_source, self.menu_release):
             if tag is not None:
                 GLib.source_remove(tag)
+        self.menu_release = None
         self.channel.close()
 
     def reset_reader(self):
@@ -488,7 +611,14 @@ class Overview:
 
     def visibility(self, *_, force=False):
         window = self.app.window
-        active = window.get_mapped() and window.is_active()
+        mapped = window.get_mapped()
+        active = mapped and window.is_active()
+        # A mapped popover can briefly take keyboard focus on X11. Keep
+        # the current surface, with no credit for anything behind the
+        # menu. Never activate a window on the strength of a popup.
+        if (not force and mapped and not active and self.visible and self.view
+                and (self.menu_release is not None or any(menu.get_visible() for menu in self.popovers))):
+            return
         if self.packet is not None and (force or self.visible != active):
             self.visible = active
             self.receipt = self.exposure = None
@@ -497,16 +627,58 @@ class Overview:
             self.enqueue({"op": "visible", "active": active})
             self.schedule_report()
 
+    def menu_visibility(self, menu, *_):
+        if self.menu_release is not None:
+            GLib.source_remove(self.menu_release)
+            self.menu_release = None
+        if menu.get_visible():
+            # Revoke the old area even if the menu closes before the
+            # next idle report. An earlier mouse press cannot follow it.
+            if self.pressed is not None:
+                self.pressed = (object(), None)
+            if self.visible and self.view and self.review_key:
+                self.review.set_sensitive(False)
+                frame = self.packet["frame"]
+                self.exposure = (frame, None)
+                self.write(0, {"op": "exposed", "frame": frame, "key": self.review_key, "area": None})
+        elif self.visible and self.view and not self.app.closing:
+            # Popdown can notify before X11 has released its keyboard
+            # grab. Stay covered until the resulting focus events arrive.
+            self.menu_release = GLib.idle_add(self.sync_menu)
+        self.schedule_report()
+
+    def sync_menu(self):
+        # GTK has finished hiding the popover. Process its queued display
+        # requests, then let GDK deliver focus changes before the next idle.
+        self.app.window.get_display().sync()
+        self.menu_release = GLib.idle_add(self.finish_menu)
+        return False
+
+    def finish_menu(self):
+        self.menu_release = None
+        self.visibility()
+        self.schedule_report()
+        return False
+
+    def window_size(self):
+        # The pipe can open before the first allocation. Use GTK's requested
+        # size to avoid flashing a narrow layout and invalidating that frame.
+        window = self.app.window
+        width, height = window.get_default_size()
+        return max(1, window.get_width() or width), max(1, window.get_height() or height)
+
     def metrics(self, op="resize"):
-        self.width = max(1, self.app.window.get_width())
+        self.width, _ = self.window_size()
         self.enqueue({"op": op, "width": self.width, "zoom": self.zoom, "compact": self.compact})
 
     def resized(self):
         window = self.app.window
         if self.app.closing:
             return False
-        if self.view is not None and window.get_mapped() and self.width != window.get_width():
-            self.metrics()
+        if self.view is not None and window.get_mapped():
+            if window.get_width() and self.width != window.get_width():
+                self.metrics()
+            self.fit_prompt()
         return True
 
     def enqueue(self, intent):
@@ -535,7 +707,7 @@ class Overview:
                 return
             intent["revision"] = self.packet["revision"]
         if intent["op"] == "terminal":
-            intent["frame"] = self.packet["frame"]
+            intent.setdefault("frame", self.packet["frame"])
         self.next += 1
         self.waiting = intent
         self.write(self.next, intent)
@@ -564,7 +736,7 @@ class Overview:
         self.resume.set_sensitive(False)
         self.go.set_sensitive(False)
         self.destination.set_sensitive(False)
-        for button in (self.respond, self.workers, self.missions, self.steer, self.new_prompt):
+        for button in (self.respond, self.item_picker, self.missions, self.steer, self.new_prompt):
             button.set_sensitive(False)
         self.editor.set_editable(False)
         self.review.set_label("Restore saved draft")
@@ -612,7 +784,7 @@ class Overview:
             if previous is None:
                 self.app.stack.set_visible_child(self.root)
                 (self.editor if self.editor.get_editable() else self.reader if self.replying() else self.find).grab_focus()
-            elif before != after and self.editor.get_editable():
+            elif before != after and self.editor.get_editable() and not self.picker:
                 self.editor.grab_focus()
         elif self.unsaved() and self.root:
             self.waiting = None
@@ -664,11 +836,11 @@ class Overview:
         bar.append(self.filter)
         self.back = button(bar, "Sessions", self.sessions)
         self.home = button(bar, "Summary", self.summary)
-        self.workers = Gtk.MenuButton(label="Workers")
-        workers = Gtk.Popover()
-        workers.connect("show", self.show_workers)
-        self.workers.set_popover(workers)
-        bar.append(self.workers)
+        self.item_picker = Gtk.MenuButton(label="Workers")
+        items = Gtk.Popover()
+        items.connect("show", self.show_items)
+        self.item_picker.set_popover(items)
+        bar.append(self.item_picker)
         self.missions = button(bar, "Missions", lambda: self.browse(None, self.packet["frame"], 4),
                                "Back to Missions")
         self.respond = button(bar, "Reply…", lambda: self.change_document(True), "Reply to this session")
@@ -749,9 +921,23 @@ class Overview:
         if hasattr(buffer, "set_enable_undo"):
             buffer.set_enable_undo(False)
         buffer.connect("changed", self.changed)
-        self.compose = scroll(self.editor, self.root)
-        self.compose.set_size_request(-1, 90)
+        self.compose = Gtk.Overlay()
+        self.compose.add_css_class("draft")
+        self.compose.set_child(scroll(self.editor, None))
+        self.hint = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START)
+        self.hint.add_css_class("dim-label")
+        self.hint.add_css_class("composer")
+        self.hint.set_margin_start(12)
+        self.hint.set_margin_top(8)
+        self.hint.set_can_target(False)
+        self.hint.set_ellipsize(Pango.EllipsizeMode.END)
+        self.compose.add_overlay(self.hint)
+        self.root.append(self.compose)
+        self.fit_key = None
         self.answers = Gtk.MenuButton(label="Choose an answer")
+        answers = Gtk.Popover()
+        answers.connect("show", self.show_answers)
+        self.answers.set_popover(answers)
         self.root.append(self.answers)
         foot = Gtk.Box(spacing=6)
         self.root.append(foot)
@@ -769,6 +955,10 @@ class Overview:
         self.destinations = Gtk.Popover()
         self.destinations.connect("show", self.show_destinations)
         self.destination.set_popover(self.destinations)
+        self.popovers = (answers, choices, self.destinations, items, sections)
+        for popover in self.popovers:
+            popover.connect("notify::visible", self.menu_visibility)
+            popover.connect("closed", self.choices_closed)
         foot.append(self.destination)
         self.info = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
         foot.append(self.info)
@@ -873,12 +1063,38 @@ class Overview:
             return
         self.enqueue({"op": "read", "frame": self.packet["frame"], "session": selected})
 
+    def fit_prompt(self):
+        if not self.view or not self.compose.get_visible():
+            return
+        buffer = self.editor.get_buffer()
+        count = buffer.get_char_count()
+        self.hint.set_visible(not count and not self.marked and self.editor.get_editable())
+        _, height = self.window_size()
+        low, high = self.view.get("composer", (54, 162))
+        key = (self.editor.get_width(), height, low, high, self.view["style"][1])
+        if key == self.fit_key or self.marked:
+            return
+        self.fit_key = key
+        cap = min(high, int(height * (0.23 if height < 430 else 0.32)))
+        if count >= 8192:
+            needed = cap
+        elif count and self.editor.get_mapped():
+            end = self.editor.get_iter_location(buffer.get_end_iter())
+            needed = end.y + end.height + self.editor.get_top_margin() + self.editor.get_bottom_margin() + 2
+        else:
+            needed = low
+        self.compose.set_size_request(-1, max(1, min(cap, max(low, needed))))
+
     def preedit(self, _, marked):
         self.marked = bool(marked)
+        self.fit_key = None
+        self.hint.set_visible(False)
         if not self.marked:
             self.changed()
 
     def changed(self, *_):
+        self.fit_key = None
+        self.hint.set_visible(False)
         if not self.refreshing and not self.marked and self.commit_source is None:
             self.commit_source = GLib.idle_add(self.commit)
 
@@ -1081,58 +1297,73 @@ class Overview:
             return
         self.terminal(route)
 
+    def choice_source(self):
+        # A covered review changes frame as it loses its visibility
+        # receipt. Only the same question and answers can survive that.
+        panel = self.view.get("review")
+        if self.picker == self.answers.get_popover() and panel:
+            return self.packet["epoch"], panel["key"], panel["options"]
+        return self.packet["epoch"], self.packet["frame"]
+
+    def show_choices(self, popover, heading, choices, pick):
+        self.picker = popover
+        self.choice_version = self.choice_source()
+        ChoiceList(popover, heading, choices, pick)
+
+    def choices_closed(self, popover):
+        if self.picker == popover:
+            self.picker = None
+            if self.view and popover.get_child().expired:
+                self.refresh()
+
+    def choosing(self, button):
+        return self.picker == button.get_popover()
+
     def show_destinations(self, popover):
         if not self.view or self.unsaved():
             return
-        # Bind every menu item to this opening, including across a feed refresh.
-        frame = self.packet["frame"]
-        menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_width(220)
-        scroll.set_max_content_height(360)
-        scroll.set_propagate_natural_height(True)
-        scroll.set_child(menu)
-        popover.set_child(scroll)
-        group = None
-        for index, option in enumerate(self.view.get("destinations", [])):
-            if option["group"] != group:
-                group = option["group"]
-                caption = Gtk.Label(label=group, xalign=0)
-                caption.add_css_class("heading")
-                menu.append(caption)
-            label = option["label"]
-            title = ("✓ " if option["selected"] else "") + label
-            row = Gtk.Button(label=title)
-            row.add_css_class("flat")
-            row.set_tooltip_text(label)
-            row.get_child().set_max_width_chars(40)
-            row.get_child().set_wrap(True)
-            row.get_child().set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            row.get_child().set_xalign(0)
-            row.connect("clicked", self.pick, frame, index)
-            menu.append(row)
-        all_options = Gtk.Button(label="All choices in terminal")
-        all_options.connect("clicked", lambda _: (popover.popdown(), self.terminal("prompt")))
-        menu.append(all_options)
+        epoch, frame = self.packet["epoch"], self.packet["frame"]
+        choices = [(o["label"], o["group"], o["selected"]) for o in self.view.get("destinations", [])]
+        count = len(choices)
+        choices.append(("All choices in terminal", "", False))
 
-    def pick(self, _button, frame, index):
-        self.destinations.popdown()
-        if not self.view or self.unsaved() or self.packet["frame"] != frame:
-            self.info.set_text("Reopen the menu to see the latest choices.")
-            return
-        self.enqueue({"op": "pick", "frame": frame, "revision": self.packet["revision"], "index": index})
-        self.editor.grab_focus()
+        def pick(index):
+            popover.popdown()
+            if (not self.view or self.unsaved() or self.packet["epoch"] != epoch
+                    or self.packet["frame"] != frame or self.switching()):
+                self.info.set_text("Reopen the menu to see the latest choices.")
+                return
+            if index == count:
+                self.terminal("prompt")
+                return
+            self.enqueue({"op": "pick", "frame": frame, "revision": self.packet["revision"], "index": index})
+            self.editor.grab_focus()
+
+        self.show_choices(popover, "Prompt settings", choices, pick)
 
     def cancel_review(self):
         if self.view and (panel := self.view.get("review")):
             self.enqueue({"op": "cancel", "key": panel["key"]})
 
-    def choose(self, _button, key, index):
-        self.answers.popdown()
-        if self.view and (panel := self.view.get("review")) and panel["key"] == key:
-            self.review.set_sensitive(False)
-            self.enqueue({"op": "choose", "key": key, "frame": self.packet["frame"], "index": index})
+    def show_answers(self, popover):
+        if not self.view or not (panel := self.view.get("review")):
+            return
+        epoch, key = self.packet["epoch"], panel["key"]
+        options = panel["options"]
+        choices = [(label, f"Option {index + 1}", index == panel["picked"])
+                   for index, label in enumerate(options)]
+
+        def pick(index):
+            popover.popdown()
+            if (self.view and not self.refused and self.packet["epoch"] == epoch
+                    and (current := self.view.get("review"))
+                    and current["key"] == key and current["options"] == options):
+                self.review.set_sensitive(False)
+                self.enqueue({"op": "choose", "key": key, "frame": self.packet["frame"], "index": index})
+
+        self.review.set_sensitive(False)
+        self.schedule_report()
+        self.show_choices(popover, "Choose an answer", choices, pick)
 
     def show_terminal(self):
         if not self.view:
@@ -1157,15 +1388,26 @@ class Overview:
         def offset(mark):
             return len(before[:buffer.get_iter_at_mark(mark).get_offset()].encode())
 
-        self.enqueue({"op": "terminal", "before": before, "route": route,
-                      "anchor": offset(buffer.get_selection_bound()), "caret": offset(buffer.get_insert())})
+        intent = {"op": "terminal", "before": before, "route": route,
+                  "anchor": offset(buffer.get_selection_bound()), "caret": offset(buffer.get_insert())}
+        # Home must check the target seen at the click, even if an earlier
+        # edit or resize is still waiting for its acknowledgement.
+        if route in ("requests", "session"):
+            intent["frame"] = self.packet["frame"]
+        self.enqueue(intent)
 
     def finish_edit(self):
         if self.commit_source is not None:
             GLib.source_remove(self.commit_source)
             self.commit()
 
+    def covered(self):
+        return (self.menu_release is not None or self.picker is not None
+                or any(menu.get_visible() for menu in self.popovers))
+
     def shortcut(self, controller, key, code, state):
+        if self.root and self.covered():
+            return False
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
         shift = Gdk.ModifierType.SHIFT_MASK
@@ -1225,26 +1467,27 @@ class Overview:
             self.flow()
             self.reader_find.open()
 
-    def show_workers(self, popover):
-        options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        area = Gtk.ScrolledWindow()
-        area.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        area.set_max_content_height(230)
-        area.set_propagate_natural_height(True)
-        area.set_child(options)
-        popover.set_child(area)
+    def show_items(self, popover):
         if not self.current_results():
             return
-        for index, entry in enumerate(self.view.get("workers", [])):
-            option = Gtk.Button(label=entry["label"])
-            option.get_child().set_max_width_chars(36)
-            option.get_child().set_ellipsize(Pango.EllipsizeMode.END)
-            option.set_tooltip_text(entry["label"])
-            option.connect("clicked", self.inspect_worker, self.packet["epoch"], self.packet["frame"], index)
-            options.append(option)
+        epoch, frame = self.packet["epoch"], self.packet["frame"]
+        if self.view.get("requests"):
+            choices = [(item["label"], "", item["selected"]) for item in self.view["requests"]]
+            self.show_choices(popover, "Requests", choices, lambda i: self.select_request(epoch, frame, i))
+            return
+        choices = [(item["label"], "", False) for item in self.view.get("workers", [])]
+        self.show_choices(popover, "Mission workers", choices, lambda i: self.inspect_worker(None, epoch, frame, i))
+
+    def select_request(self, epoch, frame, index):
+        self.item_picker.popdown()
+        if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
+                or not self.view["connected"] or self.view.get("controls", {}).get("page") != 3
+                or not 0 <= index < len(self.view.get("requests", []))):
+            return
+        self.open_reader({"op": "request", "frame": frame, "index": index})
 
     def inspect_worker(self, _, epoch, frame, index):
-        self.workers.popdown()
+        self.item_picker.popdown()
         if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
                 or not self.view["connected"] or self.view.get("controls", {}).get("page") != 4
                 or not 0 <= index < len(self.view.get("workers", []))):
@@ -1255,33 +1498,39 @@ class Overview:
         if not self.view or self.marked or self.refused:
             return
         controls = self.view.get("controls", {})
-        frame = self.packet["frame"]
-        options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        popover.set_child(options)
+        epoch, frame = self.packet["epoch"], self.packet["frame"]
+        entries = []
+
+        def add(title, action, group="", selected=False):
+            entries.append(((title, group, selected), action))
+
         for entry in controls.get("choices", []):
             here = controls["page"] == entry["page"]
             returning = here and self.view.get("worker")
-            option = Gtk.Button(label="Back to Missions" if returning else ("✓ " if here else "") + entry["label"])
-            option.connect("clicked", self.browse, frame, entry["page"], self.packet["epoch"])
-            options.append(option)
-        options.append(Gtk.Separator())
-        find = Gtk.Button(label="Find in reader…")
-        find.connect("clicked", self.find_in_reader)
-        options.append(find)
+            add("Back to Missions" if returning else entry["label"],
+                lambda p=entry["page"]: self.browse(None, frame, p, epoch), selected=here and not returning)
+        for index, entry in enumerate(self.view.get("requests", [])):
+            add(entry["label"], lambda i=index: self.select_request(epoch, frame, i), "Request", entry["selected"])
+        for index, entry in enumerate(self.view.get("workers", [])):
+            add(entry["label"], lambda i=index: self.inspect_worker(None, epoch, frame, i), "Worker")
+        add("Find in reader…", self.find_in_reader)
         if not self.view["style"][6]:
-            options.append(Gtk.Separator())
-            for label, change, enabled in (
-                    ("Larger text", 10, self.zoom < 200), ("Smaller text", -10, self.zoom > 100),
-                    ("Roomier rows" if self.compact else "Compact rows", 0, True)):
-                button = Gtk.Button(label=label, sensitive=enabled)
-                button.connect("clicked", self.change_reading, change)
-                options.append(button)
+            if self.zoom < 200:
+                add("Larger text", lambda: self.change_reading(None, 10))
+            if self.zoom > 100:
+                add("Smaller text", lambda: self.change_reading(None, -10))
+            add("Roomier rows" if self.compact else "Compact rows", lambda: self.change_reading(None, 0))
         if self.insertion():
-            options.append(Gtk.Separator())
-            for folder, label in enumerate(("Insert file paths…", "Insert folder paths…")):
-                button = Gtk.Button(label=label)
-                button.connect("clicked", self.pick_paths, bool(folder))
-                options.append(button)
+            add("Insert file paths…", lambda: self.pick_paths(None, False))
+            add("Insert folder paths…", lambda: self.pick_paths(None, True))
+
+        def pick(index):
+            popover.popdown()
+            if (self.view and not self.marked and not self.refused and self.packet["epoch"] == epoch
+                    and self.packet["frame"] == frame and not self.switching()):
+                entries[index][1]()
+
+        self.show_choices(popover, "Go to", [choice for choice, _ in entries], pick)
 
     def change_reading(self, _, change):
         self.go.popdown()
@@ -1330,9 +1579,10 @@ class Overview:
         detail = not panes["list"]
         browsing = not reviewing and not replying
         split = panes["list"] and panes["reader"]
-        workers = panes["workers"]
-        self.workers.set_visible(workers and not self.view.get("worker"))
-        self.missions.set_visible(workers and bool(self.view.get("worker")))
+        self.item_picker.set_label("Requests" if self.view.get("requests") else "Workers")
+        picker = panes.get("picker", panes.get("workers", False))
+        self.item_picker.set_visible(self.choosing(self.item_picker) or (picker and not self.view.get("worker")))
+        self.missions.set_visible(picker and bool(self.view.get("worker")))
         self.respond.set_visible(panes["reply"])
         self.steer.set_visible(not reviewing and bool(buttons.get("steer")))
         self.new_prompt.set_visible(replying and not reviewing)
@@ -1343,11 +1593,11 @@ class Overview:
         self.smaller.set_visible(not narrow)
         self.larger.set_visible(not narrow)
         self.compose.set_visible(panes["editor"])
-        self.go.set_visible(browsing)
-        self.destination.set_visible(not reviewing and bool(self.view.get("destinations")))
+        self.go.set_visible(self.choosing(self.go) or browsing)
+        self.destination.set_visible(self.choosing(self.destination) or (not reviewing and bool(self.view.get("destinations"))))
         self.cancel.set_visible(reviewing)
         self.unread.set_visible(reviewing and not panel["complete"])
-        self.answers.set_visible(reviewing and bool(panel["options"]))
+        self.answers.set_visible(self.choosing(self.answers) or (reviewing and bool(panel["options"])))
         self.sidebar.set_visible(panes["list"])
         if not panes["reader"]:
             self.reader_find.close()
@@ -1491,7 +1741,8 @@ class Overview:
     def render_reader(self):
         view = self.view
         section = view.get("controls", {}).get("page")
-        selected = self.review_key or (section, self.reading_session())
+        request = next((i for i, item in enumerate(view.get("requests", [])) if item["selected"]), None)
+        selected = self.review_key or (section, self.reading_session(), request)
         key = (view["style"], selected, view["reader"])
         if key == self.reader_key:
             return
@@ -1541,6 +1792,8 @@ class Overview:
         buffer.connect("mark-set", self.block_changed)
         self.block_changed(buffer)
         scroll.set_value(offset)
+        # Re-measure before GTK snapshots the scrollbar for a shorter page.
+        self.reader.queue_resize()
 
     def review_panel(self, panel):
         key = panel["key"] if panel else None
@@ -1549,18 +1802,9 @@ class Overview:
             self.exposure = None
             self.review_key = key
         if panel and panel["options"]:
-            if changed:
-                options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-                popover = Gtk.Popover()
-                popover.set_child(options)
-                for index, text in enumerate(panel["options"]):
-                    choice = Gtk.Button(label=f"{index + 1}. {text}")
-                    choice.connect("clicked", self.choose, key, index)
-                    options.append(choice)
-                self.answers.set_popover(popover)
             n = panel["picked"]
             self.answers.set_label("Choose an answer" if n is None else f"Answer {n + 1}")
-        if changed:
+        if changed and not self.picker:
             self.flow()
             if panel:
                 self.reader.grab_focus()
@@ -1568,6 +1812,8 @@ class Overview:
                 self.editor.grab_focus()
 
     def review_area(self):
+        if self.covered():
+            return None
         if not self.visible or not self.reader.get_mapped() or not self.app.window.is_active():
             return None
         across = self.transcript.get_hadjustment()
@@ -1635,12 +1881,16 @@ class Overview:
                 .vapor-home .session-title {{ font-size: {title}pt; font-weight: 600; }}
                 .vapor-home .session-meta {{ font-size: {meta}pt; }}
                 .vapor-home .composer {{ font-size: {body}pt; }}
+                .vapor-home .draft {{ border: 2px solid alpha(@theme_fg_color, 0.22); border-radius: 8px; }}
+                .vapor-home .draft:focus-within {{ border-color: @theme_selected_bg_color; }}
                 """
                 self.style.load_from_data(css.encode())
             self.smaller.set_sensitive(self.zoom > 100)
             self.larger.set_sensitive(self.zoom < 200)
             self.spacing.set_label("Roomier" if self.compact else "Compact")
             panel = view.get("review")
+            if self.picker and (self.refused or self.choice_version != self.choice_source()):
+                self.picker.get_child().expire()
             self.review_panel(panel)
             self.flow()
             self.render_rows()
@@ -1693,11 +1943,12 @@ class Overview:
                 self.find.set_text(view["query"])
             available = not self.switching() and not self.refused
             self.editor.set_editable(not panel and draft["editable"] and available)
+            self.hint.set_text("Write a reply…" if replying else "Describe a new task…")
             label = draft["model"] if replying else "New session prompt"
             self.editor.set_tooltip_text(label)
             self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.new_prompt.set_sensitive(available and bool(buttons.get("back")))
-            self.workers.set_sensitive(available and view["connected"])
+            self.item_picker.set_sensitive(self.choosing(self.item_picker) or (available and view["connected"]))
             self.missions.set_sensitive(available and view["connected"])
             self.respond.set_sensitive(available and bool(buttons.get("enter")))
             self.steer.set_sensitive(available and bool(buttons.get("steer")))
@@ -1707,7 +1958,7 @@ class Overview:
             can_review = buttons["send"] or buttons["queue"] if replying else action != 0
             self.review.set_sensitive(self.refused or (available and enabled and not panel and can_review))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
-                     4: "Open requests"}.get(action, "Review")
+                     4: "Open in terminal"}.get(action, "Review prompt…")
             if replying:
                 label = "Review queue…" if buttons["queue"] else "Review reply…"
                 if not draft["editable"]:
@@ -1715,9 +1966,9 @@ class Overview:
             if panel:
                 label = panel["confirm"]
             self.review.set_label("Restore saved draft" if self.refused else label)
-            self.go.set_sensitive(bool(controls.get("choices")) and not self.refused)
+            self.go.set_sensitive(self.choosing(self.go) or (bool(controls.get("choices")) and not self.refused))
             self.home.set_sensitive(self.go.get_sensitive())
-            self.destination.set_sensitive(enabled and not self.unsaved())
+            self.destination.set_sensitive(self.choosing(self.destination) or (enabled and not self.unsaved()))
             self.resume.set_sensitive(not self.refused)
             if not (self.editing() or self.marked or self.refused or self.commit_source is not None):
                 buffer = self.editor.get_buffer()
@@ -1732,6 +1983,7 @@ class Overview:
                         return buffer.get_iter_at_offset(len(text.encode()[:draft[key]].decode()))
                     buffer.select_range(point("caret"), point("anchor"))
                     self.editor.scroll_mark_onscreen(buffer.get_insert())
+            self.fit_prompt()
         finally:
             self.refreshing = False
         self.schedule_report()
@@ -1752,7 +2004,9 @@ class Overview:
                                       and panel["ready"] and not self.waiting)
             self.unread.set_sensitive(area is not None and
                                       not area["top"] <= panel["through"] < area["bottom"])
-            if area is None:
+            if self.covered():
+                message = "Close the menu to review"
+            elif area is None:
                 message = "Enlarge the window or use Terminal"
             elif panel["complete"]:
                 message = "Review before sending"
@@ -1764,7 +2018,7 @@ class Overview:
                 self.exposure = (frame, area)
                 self.write(0, {"op": "exposed", "frame": frame, "key": panel["key"], "area": area})
         seen = []
-        if not panel and self.sidebar.get_mapped():
+        if not panel and not self.covered() and self.sidebar.get_mapped():
             scroll = self.sidebar.get_vadjustment()
             lo = scroll.get_value()
             hi = lo + scroll.get_page_size()
@@ -1774,7 +2028,7 @@ class Overview:
                     break
                 if area.y + area.height > lo:
                     seen.append(data["id"])
-        reader = self.reading_session() if self.transcript.get_mapped() else None
+        reader = self.reading_session() if not self.covered() and self.transcript.get_mapped() else None
         receipt = (self.packet["frame"], seen, reader)
         if self.receipt != receipt:
             self.receipt = receipt

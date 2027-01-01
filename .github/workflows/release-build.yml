@@ -76,16 +76,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       # F2 and setup guides need these. Vapor carries them inside, and the archive test compares the bytes.
-      - name: Build macOS helpers
+      - name: Prepare macOS helpers and the Blood compiler
         if: endsWith(matrix.target, '-apple-darwin')
-        run: |
-          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
-          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
-          sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
-          echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
+        run: bash scripts/prepare-mac.sh
 
       - &blood
         name: Prepare the Blood compiler and locked packages
+        if: ${{ !endsWith(matrix.target, '-apple-darwin') }}
         run: bash scripts/setup-blood.sh
       - &remap
         name: Shorten crates.io source paths in release binaries

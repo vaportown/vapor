@@ -847,6 +847,10 @@ final class DesktopTests: XCTestCase {
             return
         }
         try checkpoint("overview")
+        desktop.choosePage(nil)
+        XCTAssertFalse(desktop.palette.isHidden)
+        try checkpoint("go-to")
+        desktop.palette.dismiss()
         let balances = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSStackView }.first {
             !$0.isHidden && $0.arrangedSubviews.count == 3
         })
@@ -878,6 +882,10 @@ final class DesktopTests: XCTestCase {
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
+        let reviewButton = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSButton }.first {
+            !$0.isHidden && $0.title == "Review prompt…"
+        })
+        XCTAssertFalse(reviewButton.isEnabled)
         let phrase = "draft 123 👩🏽‍💻\ncafé 更新"
         pasteboard.setString(phrase, forType: .string)
         desktop.editor.paste(nil)
@@ -911,6 +919,29 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(index, 0)
         XCTAssertTrue(desktop.control(desktop.search, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
         try wait("read") { model.packet?.overview?.selected == session.id }
+        let beforeRequests = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: beforeRequests.frame, page: 3))
+        try wait("matching request list") { model.packet?.overview?.requests?.count == 4 }
+        let inbox = try XCTUnwrap(model.packet)
+        let requests = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSButton }.first {
+            !$0.isHidden && $0.isEnabled && $0.title == "Requests…"
+        })
+        XCTAssertFalse(model.selectRequest(epoch: "expired", frame: inbox.frame, index: 1))
+        XCTAssertFalse(model.selectRequest(epoch: inbox.epoch, frame: beforeRequests.frame, index: 1))
+        XCTAssertFalse(model.selectRequest(epoch: inbox.epoch, frame: inbox.frame, index: 4))
+        requests.performClick(nil)
+        desktop.palette.search.stringValue = "counters"
+        desktop.palette.filter()
+        XCTAssertEqual(desktop.palette.visible.map(\.target), [.request(1)])
+        XCTAssertTrue(desktop.palette.control(desktop.palette.search, textView: NSTextView(),
+                                             doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        try wait("second request selected") { model.packet?.overview?.currentRequest == 1 }
+        XCTAssertEqual(model.packet?.overview?.selected, session.id)
+        XCTAssertEqual(model.packet?.revision, beforeRequests.revision)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        XCTAssertNil(model.packet?.overview?.review)
+        XCTAssertTrue(desktop.reader.string.contains("Which store should hold the counters?"))
+        try checkpoint("requests")
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
@@ -951,7 +982,11 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(desktop.reader))
         desktop.reader.copyDestination = pasteboard
         let copyBlock = try XCTUnwrap(VaporMainMenu.edit().item(withTitle: "Copy Text Block"))
-        desktop.reader.setSelectedRange(NSRange(location: 4, length: 3))
+        let partial = NSRange(location: 4, length: 3)
+        desktop.reader.setSelectedRange(partial)
+        host.showWindow()
+        XCTAssertTrue(window.firstResponder === desktop.reader)
+        XCTAssertEqual(desktop.reader.selectedRange(), partial)
         XCTAssertTrue(desktop.validateMenuItem(copyBlock))
         desktop.copyTextBlock(copyBlock)
         XCTAssertEqual(pasteboard.string(forType: .string), title)
@@ -967,6 +1002,13 @@ final class DesktopTests: XCTestCase {
         window.setContentSize(NSSize(width: max(480, window.contentMinSize.width), height: 320))
         window.contentView?.layoutSubtreeIfNeeded()
         try wait("compact reader") { model.packet?.overview?.style[6] == 0 }
+        desktop.choosePage(nil)
+        XCTAssertFalse(desktop.palette.isHidden)
+        desktop.palette.search.stringValue = "mis"
+        desktop.palette.filter()
+        XCTAssertEqual(desktop.palette.visible.first?.target, .section(4))
+        try checkpoint("compact-picker")
+        desktop.palette.dismiss()
         desktop.showList()
         XCTAssertEqual(desktop.table.selectedRow, -1)
         XCTAssertFalse(desktop.table.isHiddenOrHasHiddenAncestor)
@@ -993,6 +1035,28 @@ final class DesktopTests: XCTestCase {
         desktop.showOverview()
         try wait("return to overview") { model.packet?.overview?.draft.text == phrase }
         XCTAssertEqual(desktop.editor.selectedRange(), emoji)
+
+        // Cmd-Tab, reopening and changing hosts should keep Copy on the reader.
+        XCTAssertTrue(window.makeFirstResponder(desktop.reader))
+        desktop.reader.setSelectedRange(partial)
+        host.showPopover()
+        XCTAssertTrue(compact.firstResponder === desktop.reader)
+        host.showPopover()
+        XCTAssertTrue(compact.firstResponder === desktop.reader)
+        XCTAssertEqual(desktop.reader.selectedRange(), partial)
+        desktop.findInReader(nil)
+        let find = desktop.findBar.field
+        let fieldEditor = try XCTUnwrap(find.currentEditor())
+        fieldEditor.string = "flaky"
+        let subrange = NSRange(location: 1, length: 2)
+        fieldEditor.selectedRange = subrange
+        host.showPopover()
+        XCTAssertTrue(compact.firstResponder === fieldEditor)
+        host.showWindow()
+        let moved = try XCTUnwrap(find.currentEditor())
+        XCTAssertTrue(host.window?.firstResponder === moved)
+        XCTAssertEqual(moved.string, "flaky")
+        XCTAssertEqual(moved.selectedRange, subrange)
         XCTAssertEqual(owner.pty?.pid, pid)
         XCTAssertTrue(owner.engine === engine)
     }
