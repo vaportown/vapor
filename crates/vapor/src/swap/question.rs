@@ -81,6 +81,27 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
     actions
 }
 
+// Codex identifies its final write-in by a hint in the description
+// column. The label alone can also be an ordinary answer. Use the
+// same evidence to offer this control and acknowledge its editor.
+fn notes_row(panel: &Question, n: usize) -> Option<usize> {
+    if panel.kind != Kind::Request {
+        return None;
+    }
+    let number = format!("{n}. ");
+    let row = panel.body.lines().position(|s| s.starts_with(&number))?;
+    let hint = "None of the above Optionally, add details in notes (tab)";
+    panel
+        .body
+        .lines()
+        .skip(row)
+        .flat_map(str::split_whitespace)
+        .skip(1)
+        .take(hint.split_whitespace().count())
+        .eq(hint.split_whitespace())
+        .then_some(row)
+}
+
 impl Questions {
     pub(super) fn is_quiet(&self) -> bool {
         self.live.is_none() && self.freeform.is_none()
@@ -128,6 +149,13 @@ impl Questions {
                     Input::WithOther(labels[..labels.len() - 1].to_vec())
                 }
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
+                // The confirmation can go back to a skipped question.
+                // A notes editor needs its own, separate submission.
+                Control::Choices { labels, .. }
+                    if panel.kind == Kind::Confirm || notes_row(panel, labels.len()).is_some() =>
+                {
+                    Input::Choices(labels.clone())
+                }
                 Control::Choices { labels, .. } => Input::Answers(labels.clone()),
                 Control::Window { selected, total } => Input::Choices(
                     window(panel, *selected, *total)
@@ -697,28 +725,10 @@ impl Offered {
             &current.control,
             self.answer.as_ref().map(|a| &a.value),
         ) {
-            let row = format!("{n}. ");
-            let through = |q: &Question| q.body.lines().position(|s| s.starts_with(&row));
-            let other_hint = |panel: &Question| {
-                through(panel).is_some_and(|i| {
-                    panel
-                        .body
-                        .lines()
-                        .skip(i)
-                        .flat_map(str::split_whitespace)
-                        .skip(1)
-                        .take(10)
-                        .eq("None of the above Optionally, add details in notes (tab)"
-                            .split_whitespace())
-                })
-            };
-            return old.kind == Kind::Request
-                && n == selected
+            return n == selected
                 && *n == labels.len()
-                && other_hint(old)
-                && other_hint(current)
-                && through(old).is_some_and(|i| {
-                    through(current) == Some(i)
+                && notes_row(old, *n).is_some_and(|i| {
+                    notes_row(current, *n) == Some(i)
                         && old
                             .body
                             .lines()
@@ -1217,6 +1227,36 @@ mod tests {
             choose.step(Some(&choose.panel), Codex, &[]),
             Step::Enter
         ));
+    }
+
+    // [queue.first] An option can be a second step, even in a menu
+    // that fits in full and has no scroll buttons.
+    #[test]
+    fn a_codex_menu_that_can_open_an_editor_or_go_back_is_not_answer_only() {
+        let input = |text: &str| {
+            let live = offer(text, Value::Choice(1));
+            Questions::form(1, live.owner.size, &live.panel)
+                .unwrap()
+                .input
+        };
+        for label in ["None of the above", "Go back", "Show question"] {
+            assert!(matches!(
+                input(&Q.replace("Phone", label)),
+                Input::Answers(_)
+            ));
+        }
+        let notes = Q.replace(
+            "Phone",
+            "None of the above  Optionally, add details in notes (tab)",
+        );
+        let confirm = "Submit with unanswered questions?\n› 1. Submit\n  2. Go back\nPress enter to confirm or esc to go back";
+        for text in [
+            &notes[..],
+            &notes.replace("add details", "add\n                         details"),
+            confirm,
+        ] {
+            assert!(matches!(input(text), Input::Choices(_)), "{text}");
+        }
     }
 
     #[test]

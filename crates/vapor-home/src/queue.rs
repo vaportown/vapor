@@ -48,6 +48,7 @@ const LAST: Secs = 10;
 const LOW: u16 = 12;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
+const WAITING: &str = "Waiting for the client";
 const FULL: &str = "The field is full, and the last words aren't in it.";
 pub(crate) const FINISHED: &str = "finished";
 pub(crate) const NOTICE: &str = "It no longer waits for an answer. Esc closes this.";
@@ -1198,6 +1199,10 @@ impl Queue {
         (cx.now < until && cx.now + CLEAR >= until).then_some(rows)
     }
 
+    fn redrawing(&self, cx: &Cx) -> bool {
+        self.redraw.as_ref().is_some_and(|r| cx.now < r.until)
+    }
+
     fn is_sent(&self, need: &Need, action: Action, cx: &Cx) -> bool {
         self.sent
             .iter()
@@ -1264,7 +1269,7 @@ impl Queue {
             cut: false,
             choices: choices(need, None, home, cx),
             pending: self.is_sent(need, Action::Control, cx)
-                || (self.is_at(need) && self.redraw.as_ref().is_some_and(|r| cx.now < r.until))
+                || (self.is_at(need) && self.redrawing(cx))
                 || (need.seen.starts_with("question-")
                     && matches!(&need.reply, Reply::One { answers } if answers.is_empty())),
             on: None,
@@ -1454,6 +1459,12 @@ impl Queue {
         };
         // [queue.first] A reveal or scroll changes this form. Until the
         // client redraws it, another Enter belongs to the same control.
+        // A tap has already put the highlight on the button. A repeat
+        // must leave the highlight free to follow the editor.
+        let redraw = action == Action::Control && self.is_at(need);
+        if redraw {
+            self.on = None;
+        }
         if action != Action::Answer && self.is_sent(need, action, cx) {
             return Did::Done;
         }
@@ -1478,8 +1489,7 @@ impl Queue {
             taken: false,
             field: None,
         });
-        if action == Action::Control && self.is_at(need) {
-            self.on = None;
+        if redraw {
             self.redraw = need.session.clone().map(|session| Redraw {
                 session,
                 until: cx.now + HIDE,
@@ -1934,6 +1944,11 @@ impl Part for Queue {
         let items = self.items(home, cx);
         let at = self.current(&items);
         let Some(need) = items.get(at) else {
+            // [queue.changed] Keep the queue visible and focused until
+            // the editor arrives. There is no button to press in this gap.
+            if self.redrawing(cx) {
+                return Line::flow("waiting", Tone::Dim, WAITING, cx.width.into());
+            }
             // What stands below moves up only once, together with these words.
             let row = Line {
                 key: HEAD.into(),
@@ -1979,7 +1994,7 @@ impl Part for Queue {
         // An answer to an earlier question is still there, and closes before anything else.
         let ended = self.finished().is_some();
         if items.is_empty() {
-            if ended || self.waiting(home).is_some() {
+            if ended || self.waiting(home).is_some() || self.redrawing(cx) {
                 return Some(head);
             }
             self.clear(cx)?;
@@ -2087,7 +2102,7 @@ impl Part for Queue {
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
-            None if shown.pending => ("Waiting for the client".into(), self.first(&shown, cx).0),
+            None if shown.pending => (WAITING.into(), self.first(&shown, cx).0),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);
@@ -2234,6 +2249,9 @@ impl Part for Queue {
         let items = self.items(home, cx);
         let index = self.current(&items);
         let Some(need) = items.get(index).copied() else {
+            if cx.focused && self.redrawing(cx) && key.code == Code::Enter {
+                return Did::Done;
+            }
             return Did::Pass;
         };
         if !cx.focused {

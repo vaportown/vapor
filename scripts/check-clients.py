@@ -408,18 +408,33 @@ class Service(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
 
 
+def codex_dialog(pending, request):
+    """Reserve the fixture for the actual prompt, even if Codex asks for a title first."""
+    if (request.get("text", {}).get("format") or {}).get("type") == "json_schema":
+        return None
+    for item in reversed(request.get("input", [])):
+        if item.get("role") == "user":
+            content = item.get("content", [])
+            if isinstance(content, str):
+                return pending.pop(content, None)
+            if len(content) == 1:
+                return pending.pop(content[0].get("text"), None)
+            break
+    return None
+
+
 class Responses(Service):
     """Keep Codex working while it shows the queue above its editor."""
     def do_POST(self):
         if not self.path.endswith("/responses"):
             return self.send_error(404)
-        self.rfile.read(int(self.headers["content-length"]))
-        if self.server.sent:
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        dialog = codex_dialog(self.server.pending, request)
+        if dialog is None:
             # A completed turn would close the queue. The test ends this process after the dialog.
             time.sleep(30)
             return
-        self.server.sent = True
-        tool, given = self.server.use
+        tool, given = dialog
         item = dict(type="function_call", name=tool, arguments=json.dumps(given), id="fc_1", call_id="call_1", status="completed")
         response = dict(id="resp_1", object="response", output=[], status="in_progress")
         self.send_response(200)
@@ -561,10 +576,10 @@ def found_dialog(home, key, name):
         session = pathlib.Path(path).resolve()
         if key == "claude":
             server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(session / "work")))
+        elif key == "codex":
+            server.pending = {dialogs[name].typed: dialogs[name].use}
         else:
-            server.use = dialogs[name].use
-        server.sent = False
-        if key == "agy":
+            server.sent = False
             server.answers, server.fields = [], dialogs[name].use[1]["questions"]
         # The exception could quote the client.
         server.handle_error = lambda *_: print("The service couldn't answer a request.", flush=True)

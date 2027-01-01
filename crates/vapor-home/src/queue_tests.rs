@@ -2527,6 +2527,55 @@ fn hidden_question() -> Need {
     }
 }
 
+// [queue.changed] The last request disappears altogether while Codex
+// opens the editor. Enter must stay out of the start prompt.
+#[test]
+fn a_redraw_can_leave_the_queue_empty() {
+    for width in [40, 61, 80] {
+        let mut screen = at_the_queue((width, 30), feed([hidden_question()]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), ["name"]);
+        screen.daemon(feed([]), 3_100);
+        screen.settle(3_600);
+        screen.frame();
+        screen.input(pressed(Code::Enter), 4_600);
+        screen.frame();
+        let editor = Need {
+            id: "editor".into(),
+            seen: "question-2-2".into(),
+            ..client_question()
+        };
+        screen.daemon(feed([editor]), 5_000);
+        screen.settle(5_500);
+        screen.frame();
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 6_600), NONE);
+        screen.input(pressed(Code::Char('A')), 7_000);
+        screen.frame();
+        assert_eq!(
+            answered(&mut screen, pressed(Code::Enter), 8_000),
+            ["editor"],
+            "{width}"
+        );
+    }
+}
+
+#[test]
+fn a_redraw_survives_a_repeat_tap_on_the_same_control() {
+    let first = home([hidden_question(), store()]);
+    let mut queue = entered(&first);
+    press(&mut queue, &first, &[Code::Enter]);
+    assert_eq!(tap(&mut queue, &first, "Show question"), Did::Done);
+    let gap = home([store()]);
+    queue.changed(&gap, &cx(WIDE));
+    assert_eq!(press(&mut queue, &gap, &[Code::Enter]), Did::Done);
+    let editor = Need {
+        id: "editor".into(),
+        seen: "question-2-2".into(),
+        ..client_question()
+    };
+    queue.changed(&home([store(), editor.clone()]), &cx(WIDE));
+    assert!(queue.is_at(&editor));
+}
+
 #[test]
 fn a_redraw_can_replace_the_notification_before_or_after_a_gap() {
     let hidden = hidden_question();

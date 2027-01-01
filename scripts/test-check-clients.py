@@ -9,6 +9,19 @@ spec = importlib.util.spec_from_file_location("check", pathlib.Path(__file__).re
 check = sys.modules["check"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
+# Codex can ask for a session title before its first turn. Even a title
+# request that repeats the prompt must leave the dialog for that turn.
+for dialog in check.CLIENTS["codex"].dialogs.values():
+    pending = {dialog.typed: dialog.use}
+    user = dict(role="user", content=[dict(type="input_text", text=dialog.typed)])
+    turn = dict(input=[user, dict(role="developer", content=[])])
+    title = dict(turn, text={"format": {"type": "json_schema"}})
+    assert check.codex_dialog(pending, title) is None
+    other = dict(role="user", content=[dict(type="input_text", text="Title for " + dialog.typed)])
+    assert check.codex_dialog(pending, dict(input=[user, other])) is None
+    assert check.codex_dialog(pending, turn) == dialog.use
+    assert check.codex_dialog(pending, turn) is None
+
 # The words of our source.
 source = r"""
 // "a comment" /* "another" */
