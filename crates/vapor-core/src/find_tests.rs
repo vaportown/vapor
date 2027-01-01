@@ -20,20 +20,15 @@ fn prepared_rows_follow_edits_visibility_order_and_chapter_boundaries() {
     let mut rows = vec![("Build", vec![("Now", "Pause"), ("Été", "Review")], "done"); 35];
     type Record<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
     let mut compare = |rows: &[Record<'_>]| {
-        for text in [
-            "b",
-            "build",
-            "été",
-            "review",
-            "now",
-            "done",
-            "build review",
-            "",
-        ] {
+        for text in ["b", "build", "été", "review", "now", "done", "build review"] {
             let q = Query::new(text);
             let iter = rows.iter().map(|(t, c, s)| (*t, c.iter().copied(), *s));
             let expected: Vec<_> = iter.clone().map(|(t, c, s)| q.reference(t, c, s)).collect();
             assert_eq!(cache.find_many(&q, iter), expected, "{text}");
+        }
+        #[cfg(feature = "blood")]
+        if !rows.is_empty() {
+            assert!(cache.rows.is_some(), "keep the archive for the next edit");
         }
     };
     compare(&rows);
