@@ -12,11 +12,16 @@ import tempfile
 
 POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 TESTS = {
+    "vaporpolicy.[screen.guard] only steady views can extend the uninterrupted review",
+    "vaporpolicy.[sessions.open] queueing never implies steering or a new session",
+    "vaporpolicy.[screen.guard] navigation never promotes an answer or a draft on its own",
     "vaporpolicy.[screen.guard] a control belongs to its displayed version and active host",
     "vaporpolicy.overview keeps usage and active missions above long pending questions",
     "vaporpolicy.reader keeps prose proportional and reserves fixed width for code and paths",
     "vaporpolicy.replace a reversed selection without splitting emoji or an accent",
     "vaporpolicy.density preserves text size and zoom protects the reader width",
+    "vaporpolicy.search ranks the current chapter above the summary and initials below both",
+    "vaporpolicy.search preserves each matched Unicode scalar and refuses incomplete marks",
     "vaporpolicy.[screen.guard] pending rows and backward time cannot arm a click",
     "vaporpolicy.[screen.guard] presented boundary",
     "vaporpolicy.[shepherd.disk] both sides of the watch threshold must be exercised",

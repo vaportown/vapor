@@ -1,0 +1,49 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+priv fn needle(chars: [u64]) -> Vec<u64> {
+    let data: Vec<u64> = []
+    data.push(chars.len())
+    let at = 0u64
+    while at < 128 { data.push(0); at += 1 }
+    at = 0
+    while at < chars.len() {
+        let ch = chars[at]
+        if ch < 128 && at < 64 { data[ch + 1] |= 1u64 << at }
+        data.push(ch)
+        at += 1
+    }
+    data
+}
+
+test "search ranks the current chapter above the summary and initials below both" {
+    let ab = needle([97u64, 98u64][..])
+    let a = FIRST | 97u32
+    let b = FIRST | 98u32
+    let lines: Vec<u32> = [
+        2, 2, a, 98, 0,
+        4, 3, a, 32, b, 0, 2, a, 98, 2, a, 98,
+        6, 0, 0, 0, 2, a, 98, 2, a, 98, 0,
+        6, 0, 0, 0, 0, 3, a, 32, b, 0,
+        2, 0, 3, a, 32, b,
+    ]
+    let hits: Vec<u64> = [0,0,0,0,0]
+    assert search(ab[..], lines[..], mut hits[..]) > 0
+    assert hits[0] == 2 && hits[1] == 6 && hits[2] == 10 && hits[3] == 16 && hits[4] == 1
+    assert search(ab[..], lines[0..8], mut hits[..]) == 0
+    assert search(ab[1..], lines[..], mut hits[..]) == 0
+}
+
+test "search preserves each matched Unicode scalar and refuses incomplete marks" {
+    let word = needle([97u64, 233u64][..])
+    let line: Vec<u32> = [FIRST | 97u32, 120, 233, 97]
+    let trail: Vec<u64> = [0,0,0,0]
+    let marks: Vec<u8> = [0,0,0,0]
+    assert highlight(word[..], line[..], 3, mut trail[..], mut marks[..]) == 1
+    assert marks[0] == 1 && marks[1] == 0 && marks[2] == 1 && marks[3] == 0
+    assert highlight(word[..], line[..], 1, mut trail[..], mut marks[..]) == 1
+    assert marks[0] == 0 && marks[2] == 0
+    assert highlight(word[..], line[..], 3, mut trail[..], mut marks[1..]) == 0
+}

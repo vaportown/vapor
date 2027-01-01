@@ -1,0 +1,204 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Search all the chapters of a session before comparing it with another.
+/// The adapter supplies Unicode lowercase scalars. Bit 31 starts a word.
+/// A query carries its ASCII masks once per batch, plus the original scalars
+/// for matching other scripts and the part of an identifier beyond bit 63.
+namespace vaporpolicy
+
+priv const FIRST: u32 = 0x80000000u32
+priv const SCALAR: u32 = 0x7fffffffu32
+priv const LETTERS: u64 = 129
+
+@derive(Copy)
+priv struct Span {
+    how: u64     // 0 absent, 1 word start, 2 inside, 3 apart
+    start: u64
+    end: u64
+    looked: u64
+}
+
+priv fn mask(word: [u64], letter: u64) -> u64 {
+    if letter < 128 { return word[1 + letter] }
+    let result = 0u64
+    let i = 0u64
+    while i < 64 && i < word[0] {
+        if word[LETTERS + i] == letter { result |= 1u64 << i }
+        i += 1
+    }
+    result
+}
+
+priv fn rest(word: [u64], line: [u32], pos: u64) -> bool {
+    if word[0] <= 64 { return true }
+    if word[0] - 64 > line.len() - pos { return false }
+    let i = 64u64
+    while i < word[0] {
+        if word[LETTERS + i] != (line[pos + i - 64] & SCALAR).to_u64() { return false }
+        i += 1
+    }
+    true
+}
+
+/// In titles a later word can pick up where an earlier one left off.
+/// In a summary an abbreviation must fit in one word and have four letters.
+priv fn scan(word: [u64], line: [u32], title: bool, mut trail: [u64]) -> Span {
+    let length = word[0]
+    let prefix = if length < 64 { length } else { 64u64 }
+    let full = 1u64 << (prefix - 1)
+    let start = 0u64
+    let inside = 0u64
+    let here = 0u64
+    let seen = 0u64
+    let middle = 0u64
+    let apart = 0u64
+    let n = 0u64
+    while n < line.len() {
+        let raw = line[n]
+        let fits = mask(word, (raw & SCALAR).to_u64())
+        let initial = (raw & FIRST) != 0
+        let begins = if initial { 1u64 } else { 0u64 }
+        start = ((start << 1) | begins) & fits
+        inside = ((inside << 1) | 1u64) & fits
+        let next = if !initial { here << 1 } else if title { (seen << 1) | 1u64 } else { 1u64 }
+        if initial { here = 0 }
+        let extends = next & fits
+        here |= extends
+        seen |= extends
+        if trail.len() > 0 { trail[n] = extends }
+        n += 1
+        if (inside & full) != 0 && rest(word, line, n) {
+            if (start & full) != 0 {
+                return Span { how: 1, start: n - prefix, end: n - prefix + length, looked: n }
+            }
+            if middle == 0 { middle = n }
+        }
+        if apart == 0 && (extends & full) != 0 { apart = n }
+    }
+    if middle != 0 {
+        return Span { how: 2, start: middle - prefix, end: middle - prefix + length, looked: n }
+    }
+    if apart != 0 && length <= 64 && (title || length >= 4) {
+        return Span { how: 3, start: 0, end: apart, looked: n }
+    }
+    Span { how: 0, start: 0, end: 0, looked: n }
+}
+
+priv fn rank(place: u64, how: u64) -> u64 {
+    let group = if place < 3 { place } else { 3u64 }
+    let kind = if how == 3 { 8u64 } else if how == 2 { 1u64 } else { 0u64 }
+    group * 2 + kind
+}
+
+priv fn query_ok(query: [u64]) -> bool {
+    let q = 0u64
+    while q < query.len() {
+        if query.len() - q < LETTERS || query[q] == 0 || query[q] > query.len() - q - LETTERS {
+            return false
+        }
+        q += LETTERS + query[q]
+    }
+    true
+}
+
+/// Consecutive sessions each have a field count, then length-prefixed lines.
+/// Order is title, current chapter (if any), last activity, older chapters.
+/// Answers are 1 for no match, otherwise 2 + four times the place + the kind
+/// minus one. Return the number of inspected letters plus one. Zero refuses.
+@export("vapor_search_v1")
+pub fn search(query: [u64], lines: [u32], mut hits: [u64]) -> u64 {
+    if !query_ok(query) || hits.len() > 16 { return 0 }
+    let pos = 0u64
+    let count = 0u64
+    let inspected = 1u64
+    let unused: [u64; 1] = [0u64; 1]
+    while count < hits.len() {
+        if pos >= lines.len() { return 0 }
+        let fields = lines[pos].to_u64()
+        if fields < 2 || fields % 2 != 0 { return 0 }
+        pos += 1
+        let base = pos
+        let f = 0u64
+        while f < fields {
+            if pos >= lines.len() { return 0 }
+            let len = lines[pos].to_u64()
+            pos += 1
+            if len > lines.len() - pos { return 0 }
+            pos += len
+            f += 1
+        }
+        let worst = 0u64
+        let answer = 2u64
+        let q = 0u64
+        while q < query.len() {
+            let end = q + LETTERS + query[q]
+            let best = 16u64
+            let found = 1u64
+            let i = base
+            f = 0
+            while f < fields {
+                let summary = f == (if fields == 2 { 1u64 } else { 3u64 })
+                let title = !summary && (f == 0 || f == 1 || f % 2 == 0 && f >= 4)
+                let place = if f == 0 { 0u64 } else if summary { 2u64 } else if f < 3 { 1u64 } else { 1 + f / 2 }
+                if best <= rank(place, 1) { break }
+                let limit = i + 1 + lines[i].to_u64()
+                let span = scan(query[q..end], lines[i + 1..limit], title, mut unused[0..0])
+                inspected += span.looked
+                if span.how != 0 {
+                    let key = rank(place, span.how)
+                    if key < best {
+                        best = key
+                        found = 1 + place * 4 + span.how
+                    }
+                }
+                i = limit
+                f += 1
+            }
+            if found == 1 {
+                answer = 1
+                break
+            }
+            if best > worst || (best == worst && found > answer) {
+                worst = best
+                answer = found
+            }
+            q = end
+        }
+        hits[count] = answer
+        count += 1
+    }
+    if pos == lines.len() { inspected } else { 0 }
+}
+
+/// Mark scalar positions once. Overlapping or adjacent matches then form a
+/// single UTF-8 range when the host maps these flags back to the original line.
+@export("vapor_marks_v1")
+pub fn highlight(query: [u64], line: [u32], flags: u8, mut trail: [u64], mut marks: [u8]) -> u8 {
+    if flags > 3 || !query_ok(query) || line.len() != marks.len() || line.len() != trail.len() {
+        return 0
+    }
+    let n = 0u64
+    while n < marks.len() { marks[n] = 0; n += 1 }
+    let q = 0u64
+    while q < query.len() {
+        let end = q + LETTERS + query[q]
+        let hit = scan(query[q..end], line, (flags & 1u8) != 0, mut trail)
+        if hit.how == 1 || hit.how == 2 {
+            let at = hit.start
+            while at < hit.end { marks[at] = 1; at += 1 }
+        } else if hit.how == 3 && (flags & 2u8) != 0 {
+            let want = 1u64 << (query[q] - 1)
+            let at = hit.end
+            while at > 0 && want != 0 {
+                at -= 1
+                if (trail[at] & want) != 0 {
+                    marks[at] = 1
+                    want >>= 1
+                }
+            }
+        }
+        q = end
+    }
+    1
+}

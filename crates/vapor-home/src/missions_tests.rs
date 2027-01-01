@@ -2369,6 +2369,52 @@ fn mission_summary_shows_both_reports_and_the_managers_next_step() {
     }
 }
 
+// [missions.list] A worker's report may be redacted, shortened or
+// labeled differently in the summary. The log tab keeps the originals.
+#[test]
+fn mission_summary_keeps_diagnostics_out_of_the_recent_preview() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Check the docs", MissionState::Resting);
+    row.status = "Checking the revision.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "latest":{"by":"w2","kind":"result","seq":8,"at":NOW - 20,"text":"Draft passed."},
+        "earlier":{"by":"w1","kind":"problem","seq":6,"at":NOW - 60,"text":"See log entry 6."}
+    }))
+    .unwrap();
+    row.log = vec![
+        LogLine {
+            at: NOW - 20,
+            kind: LogKind::Result,
+            by: "Worker 2".into(),
+            text: "Draft passed.".into(),
+        },
+        LogLine {
+            at: NOW - 60,
+            kind: LogKind::Decision,
+            by: "Manager".into(),
+            text: "Start w3.".into(),
+        },
+        LogLine {
+            at: NOW - 60,
+            kind: LogKind::Problem,
+            by: "Worker 1".into(),
+            text: "Diagnostics in full.".into(),
+        },
+    ];
+    home.missions.push(row);
+    let row = &home.missions[0];
+    for width in [40, 60, 80] {
+        let shown = text(&Missions::default().details(row, &home, &cx(width)));
+        assert_eq!(shown.matches("Draft passed.").count(), 1, "{shown}");
+        assert!(
+            shown.contains("Start w3.") && shown.contains("See log entry 6."),
+            "{shown}"
+        );
+        assert!(!shown.contains("Diagnostics"), "{shown}");
+    }
+    assert!(row.log[2].text.contains("Diagnostics"));
+}
+
 // [missions.list] Copying a sample card must leave its reports with the original mission.
 #[test]
 fn mission_summary_keeps_demo_reports_with_their_mission() {

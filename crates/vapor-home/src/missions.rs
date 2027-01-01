@@ -173,7 +173,7 @@ impl Action {
 
 /// What needs the person, then what works, then what Vapor looks at next, and at last what is
 /// paused. Of the archived ones, the newest comes first.
-fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
+pub(crate) fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
     let place = |m: &Mission| match m.state {
         MissionState::NeedsYou => (0, 0),
         MissionState::Working => (1, 0),
@@ -243,10 +243,10 @@ pub const fn request_status(active: bool) -> &'static str {
 pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) -> Option<String> {
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
-        MissionState::WaitingForUsage { until: Some(at) } => {
+        MissionState::WaitingForUsage { until: Some(at) } if at > now => {
             format!("waits {}", until(at, now, utc_offset))
         }
-        MissionState::WaitingForUsage { until: None } => "waits for usage".into(),
+        MissionState::WaitingForUsage { .. } => "waits for usage".into(),
         MissionState::Working => match workers {
             0 => "working".into(),
             1 => "1 worker".into(),
@@ -287,7 +287,7 @@ fn close(mission: &Mission) -> Option<u64> {
 }
 
 /// `118 fuel in 7 days`, and `940 in all`.
-fn used(mission: &Mission) -> Option<(String, String)> {
+pub(crate) fn used(mission: &Mission) -> Option<(String, String)> {
     let (week, fuel) = (week(mission)?, mission.fuel?);
     let least = |more| if more { "at least " } else { "" };
     let week = format!(
@@ -365,7 +365,15 @@ fn pause(mission: &Mission, now: Secs) -> &'static str {
 
 /// The session reader has room for both the state and the next check.
 pub(crate) fn session_status(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
-    let state = match mission.state {
+    let state = session_state(mission, needs_you, cx);
+    match check(mission, cx) {
+        Some(next) => format!("{state} · {next}"),
+        None => state,
+    }
+}
+
+pub(crate) fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
+    match mission.state {
         MissionState::Resting => mission
             .summary
             .activity
@@ -378,10 +386,6 @@ pub(crate) fn session_status(mission: &Mission, needs_you: bool, cx: &Cx) -> Str
         }
         MissionState::Paused => pause(mission, cx.now).into(),
         state => doing(state, mission.workers.len(), cx.now, cx.utc_offset).unwrap_or_default(),
-    };
-    match check(mission, cx) {
-        Some(next) => format!("{state} · {next}"),
-        None => state,
     }
 }
 
@@ -848,6 +852,28 @@ pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
     lines
 }
 
+/// [missions.list] The full log uses display names and longer excerpts.
+/// Keep a report’s short version in previews, including its log pointer
+/// when the worker’s diagnostics belong only in the log.
+pub(crate) fn covered(mission: &Mission, entry: &LogLine) -> bool {
+    use vapor_proto::home::LogKind;
+    let kind = match entry.kind {
+        LogKind::Result => EntryKind::Result,
+        LogKind::Problem => EntryKind::Problem,
+        _ => return false,
+    };
+    mission.summary.incomplete
+        || mission.summary.reports().any(|report| {
+            report.at == entry.at
+                && report.kind == kind
+                && (entry.by.eq_ignore_ascii_case(&report.by)
+                    || entry
+                        .by
+                        .strip_prefix("Worker ")
+                        .is_some_and(|id| report.by.strip_prefix('w') == Some(id)))
+        })
+}
+
 pub(crate) fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
     let mut lines = Vec::new();
     if mission.summary.status_first {
@@ -1194,7 +1220,13 @@ impl Missions {
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
         let known = newest.is_some_and(|text| text == one_line(status));
-        for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
+        for entry in mission
+            .log
+            .iter()
+            .skip(known.into())
+            .filter(|entry| !covered(mission, entry))
+            .take(NEWEST)
+        {
             let mut head = format!("{:<4} ", age(cx.now, entry.at));
             // In a narrow pane, the words need all the room.
             if cx.width >= ROOMY {

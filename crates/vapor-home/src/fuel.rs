@@ -24,6 +24,42 @@ fn whole(value: u128) -> String {
     grouped(u32::try_from(value.div_ceil(SCALE)).unwrap_or(u32::MAX))
 }
 
+/// A copyable, interval summary for the native session reader.
+#[cfg(feature = "desktop")]
+pub(crate) fn summary(history: &FuelHistory) -> Option<String> {
+    if history.step == 0 || history.microfuel.is_empty() {
+        return None;
+    }
+    let total: u128 = history.microfuel.iter().copied().map(u128::from).sum();
+    if total == 0 {
+        return history.partial.then(|| "Fuel unavailable.".into());
+    }
+    let least = if history.partial { "At least " } else { "" };
+    let (points, step) = bars(history, 12);
+    let values = points
+        .iter()
+        .map(|bar| {
+            let mut value = peak_label(bar.amount);
+            if bar.amount == 0 {
+                value = "0".into();
+            }
+            if bar.switched {
+                value.push_str(" (switched login)");
+            }
+            if bar.asked {
+                value.push_str(" (needs you)");
+            }
+            value
+        })
+        .collect::<Vec<_>>()
+        .join("   ");
+    Some(format!(
+        "{least}{} fuel  ·  {}\n{values}\n{PRICE}",
+        whole(total),
+        interval(step).replace("per bar", "per reading")
+    ))
+}
+
 fn peak_label(value: u128) -> String {
     if value < SCALE {
         "<1".into()

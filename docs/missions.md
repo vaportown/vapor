@@ -235,6 +235,8 @@ When a check fails and someone reruns it, the mission log shows the latest resul
 
 A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Details keep the latest unread result and problem in log order. One worker’s result can leave another worker’s problem unresolved. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
 
+In the desktop overview on macOS or Linux, choose **Go to**, then **Missions**. You can compare both reports with the manager’s earlier status, see which objectives still need work and check when the manager last reviewed them. Open **Needs you** to read a request.
+
 On a Mac, open **Mission checks** from the menu bar to see that evidence alongside the required checks you pinned. Choose **Open in Rex** for the full mission. The window lists only missions with pinned checks.
 
 If a warning needs the space, the row keeps the warning and you can read the new report in the details. In JSON, `summary.status_first` tells you when a warning takes priority. A completed brief can still show fresh results while checks continue.

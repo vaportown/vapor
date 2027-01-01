@@ -63,6 +63,19 @@ struct Listed<'a> {
     outside: Vec<&'a Session>,
 }
 
+/// The terminal and the desktop read the same search. They never rescore
+/// results, open extra subscriptions, or start a session by browsing.
+#[cfg(feature = "desktop")]
+pub struct DesktopList<'a> {
+    pub(crate) rows: Vec<&'a Session>,
+    pub(crate) total: usize,
+    pub(crate) words: &'a str,
+    pub(crate) query: &'a Query,
+    pub(crate) chapters: Chapters<'a>,
+    pub(crate) found: &'a HashMap<String, Found>,
+    pub(crate) waiting: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Sessions {
     projects: projects::Projects,
@@ -359,8 +372,13 @@ impl Sessions {
         let mut found = HashMap::new();
         if !query.is_empty() {
             let chapters = self.chapters(home);
-            let all = self.all(home);
-            found.extend(all.filter_map(|s| Some((s.id.clone(), chapters.find(&query, s)?))));
+            let all: Vec<_> = self.all(home).collect();
+            let hits = chapters.find_many(&query, &all);
+            found.extend(
+                all.into_iter()
+                    .zip(hits)
+                    .filter_map(|(s, hit)| Some((s.id.clone(), hit?))),
+            );
         }
         (self.query, self.found) = (query, found);
     }
@@ -576,9 +594,40 @@ impl Sessions {
 
 impl Part for Sessions {
     #[cfg(feature = "desktop")]
-    fn desktop_sessions<'a>(&'a self, home: &'a Home) -> Vec<&'a Session> {
+    fn desktop_sessions<'a>(&'a self, home: &'a Home) -> Option<DesktopList<'a>> {
         let list = self.listed(home);
-        list.main.into_iter().chain(list.outside).collect()
+        let rows: Vec<_> = list.main.into_iter().chain(list.outside).collect();
+        let total = if self.searches() {
+            self.all(home).count()
+        } else {
+            rows.len()
+        };
+        Some(DesktopList {
+            rows,
+            total,
+            words: self.field.text(),
+            query: &self.query,
+            chapters: self.chapters(home),
+            found: &self.found,
+            waiting: self.searches() && !self.answered() && !self.unanswered,
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_search(&mut self, words: &str, home: &Home, cx: &Cx) -> bool {
+        if words.is_empty() {
+            self.close(home, cx);
+            return true;
+        }
+        if !self.open {
+            self.start(home, cx);
+        }
+        if !self.field.set(words) {
+            return false;
+        }
+        self.show = Show::All;
+        self.typed(home, cx);
+        true
     }
 
     fn head(&self, home: &Home, _cx: &Cx) -> Option<Head> {

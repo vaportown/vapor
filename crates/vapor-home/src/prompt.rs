@@ -39,6 +39,9 @@ use vapor_proto::home::{
 
 pub(crate) mod paid;
 
+#[cfg(feature = "desktop")]
+pub mod destinations;
+
 const HINT: &str = "Describe the work";
 /// This name opens a search and chooses nothing yet.
 const SEARCH: Word = Word::Target(Target::Model(Family::OpenRouter));
@@ -1948,7 +1951,92 @@ impl Part for Prompt {
     #[cfg(feature = "desktop")]
     fn desktop_choice(&self, home: &Home) -> (String, String) {
         let choice = self.shown(home).choice(home);
-        (named(&choice), choice.folder.unwrap_or_default())
+        let mut label = named(&choice);
+        if matches!(choice.target, Target::Model(_))
+            && let Some(login) = self.pick.named(home)
+        {
+            label.push_str(" · ");
+            label.push_str(&login.name);
+        }
+        (label, choice.folder.unwrap_or_default())
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_destinations(&self, home: &Home, cx: &Cx) -> Vec<destinations::Destination> {
+        self.destinations(home, cx)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_pick(&mut self, item: &destinations::Destination, home: &Home, cx: &Cx) -> bool {
+        self.apply_destination(item, home, cx)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_start(&self, home: &Home, cx: &Cx) -> Option<Choice> {
+        let field = self.desktop_prompt()?;
+        // Keep project verification, substitutions, commands, and billing
+        // reviews on their existing screens. Never reinterpret a name as text.
+        if field.text().trim().is_empty()
+            || field.text().len() > 8192
+            || self.asked(home).is_some()
+            || self.unknown(field, &self.pick, home).is_some()
+            || self.lit(home).is_some()
+            || self.pick.instead(home).is_some()
+            || self.pick.project(home).is_some()
+            || self.pick.unselected(home)
+            || field.session().is_some()
+            || picker::refusal(&self.pick, home, cx).is_some()
+        {
+            return None;
+        }
+        let choice = self.pick.choice(home);
+        let Target::Model(family) = choice.target else {
+            return None;
+        };
+        let model = home
+            .models
+            .iter()
+            .flat_map(|row| &row.models)
+            .find(|m| m.family == family)?;
+        (Cost::for_family(family) == Cost::Included
+            && model.cost == Some(Cost::Included)
+            && choice.openrouter_model.is_none()
+            && self.paid_choice(&choice, home).is_none()
+            && !picker::needs_connection(&choice, home)
+            && choice
+                .folder
+                .as_deref()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute()))
+        .then_some(choice)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_launch(&mut self, home: &Home, cx: &Cx, choice: &Choice) -> Option<Did> {
+        if &self.desktop_start(home, cx)? != choice {
+            return None;
+        }
+        // The existing prompt owns operation identity and recovery. Commit only
+        // if it produces precisely the subscription start the person reviewed.
+        let mut next = self.clone();
+        let did = next.start(home, cx, None);
+        let Did::And(Then::Ask(HomeRequest::Start {
+            key,
+            choice: actual,
+            prompt,
+            from: None,
+            instead_of: None,
+        })) = &did
+        else {
+            return None;
+        };
+        if key.is_empty()
+            || actual != choice
+            || prompt != self.field.text().trim_end().trim_start_matches('\n')
+        {
+            return None;
+        }
+        *self = next;
+        Some(did)
     }
 
     #[cfg(feature = "desktop")]
