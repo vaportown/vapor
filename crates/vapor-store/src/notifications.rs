@@ -1708,15 +1708,57 @@ mod tests {
         db.open_notification(w(t(950), None), "n2", "k/2", update)
             .unwrap()
             .unwrap();
-        assert!(db.fuel_events(now + 1, now + 10).unwrap().is_empty());
+        db.fuel_events(now + 1, now + 10, |_| panic!("outside the window"))
+            .unwrap();
+        let mut events = Vec::new();
+        db.fuel_events(now, now, |page| events.extend(page))
+            .unwrap();
         assert_eq!(
-            db.fuel_events(now, now).unwrap(),
+            events,
             [crate::used::FuelMark::Request {
                 task: Some("s1".into()),
                 mission: Some("job".into()),
                 at: now
             }]
         );
+    }
+
+    // [sessions.live] More than four thousand unrelated newer requests
+    // can share a timestamp. Reach both ends without repeating a page.
+    #[test]
+    fn a_busy_archive_cannot_hide_an_earlier_request() {
+        let db = store();
+        let now = t(0).millis() / 1_000;
+        db.open_notification(w(t(0), None), "first", "k/1", asked("selected"))
+            .unwrap()
+            .unwrap();
+        db.write_tx(|conn| conn.exec_batch(
+            "WITH RECURSIVE many(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM many WHERE n<4096)
+             INSERT INTO notifications
+                (id,key,kind,origin,signal,urgency,session,title,refs,state,count,round,opened,updated,changed)
+             SELECT 'more-'||n,'other-'||n,kind,origin,signal,urgency,'other',title,refs,
+                    state,count,round,opened+1,updated+1,changed+1
+             FROM many,notifications WHERE id='first'"
+        )).unwrap();
+        db.open_notification(w(t(2), None), "last", "k/2", asked("final"))
+            .unwrap()
+            .unwrap();
+        let mut pages = 0;
+        let mut tasks = Vec::new();
+        db.fuel_events(now, now, |page| {
+            pages += 1;
+            for mark in page {
+                let crate::used::FuelMark::Request { task: Some(id), .. } = mark else {
+                    panic!("expected a session request")
+                };
+                tasks.push(id);
+            }
+        })
+        .unwrap();
+        assert!(pages > 1);
+        assert_eq!(tasks.len(), 4098);
+        assert_eq!(tasks[0], "selected");
+        assert_eq!(tasks[4097], "final");
     }
 
     #[test]

@@ -1100,7 +1100,7 @@ fn the_chart_names_the_combined_balance_and_shows_limits_on_switching() {
         assert!(before.contains(label), "missing {label} in {before}");
     }
     let codex = &home.usage.clients[0];
-    let own = format!("Codex {}% left, empty ~Sat 11am", codex.left.unwrap());
+    let own = format!("Codex {}% left, limit ~Sat 11am", codex.left.unwrap());
     assert!(heading(&part, &home, 130).contains(&own));
     let mut single = home.clone();
     single.usage.clients.drain(..2);
@@ -1113,6 +1113,8 @@ fn the_chart_names_the_combined_balance_and_shows_limits_on_switching() {
             off.contains("Combined weekly quota left · No client switches"),
             "{off}"
         );
+        let compact = text(&part.compact(&home, &Cx { rows: 3, ..cx(80) }));
+        assert!(compact.contains("No client switches"), "{compact}");
         set(&mut home, switch, true);
     }
     for rows in 1..=3 {
@@ -1333,7 +1335,7 @@ fn the_heading_keeps_balances_when_a_limit_is_due_and_the_chart_names_the_wait()
             }
             assert!(header.to_lowercase().contains("left"), "{width}: {header}");
             if header.contains('~') {
-                assert!(header.contains("empty ~"), "{width}: {header}");
+                assert!(header.contains("limit ~"), "{width}: {header}");
             }
             let panel = text(&part.lines(&home, &pane));
             for word in ["Sessions may pause", "Sun 12am–1am", "Combined"] {
@@ -1476,7 +1478,7 @@ fn the_heading_keeps_each_clients_balance_before_its_estimate() {
     for (width, words) in [
         (
             130,
-            "Codex 32% left, empty ~Sat 11am · Claude 38% left, empty ~Sat 10pm · Antigravity 87% left",
+            "Codex 32% left, limit ~Sat 11am · Claude 38% left, limit ~Sat 10pm · Antigravity 87% left",
         ),
         (
             80,
@@ -1514,10 +1516,10 @@ fn the_heading_keeps_each_clients_balance_before_its_estimate() {
         resets,
         to_claim: 0,
     };
-    assert_eq!(says(runs_out(1), Some(3)), ["3% left, empty in 30m", "3%"]);
+    assert_eq!(says(runs_out(1), Some(3)), ["3% left, limit in 30m", "3%"]);
     assert_eq!(
         says(runs_out(13), Some(30)),
-        ["30% left, empty ~10pm", "30%"]
+        ["30% left, limit ~10pm", "30%"]
     );
     assert_eq!(
         says(empty(Some(NOW + 66 * HOUR)), Some(0)),
@@ -1551,7 +1553,7 @@ fn one_client_keeps_its_name_and_balance_with_the_wait_beside_the_curve() {
     let mut home = busy();
     home.usage.clients.truncate(1);
     let shown = |home: &Home, width| heading(&Usage::default(), home, width);
-    let full = "◔ Usage  Codex 32% left, empty ~Sat 11am";
+    let full = "◔ Usage  Codex 32% left, limit ~Sat 11am";
     assert_eq!(shown(&home, 70), full);
     assert_eq!(shown(&home, 45), full);
     assert_eq!(shown(&home, 33), "◔ Usage  Codex 32% left");
@@ -1747,6 +1749,37 @@ fn a_login_with_two_empty_limits_is_back_after_the_later_reset() {
 
 // [usage.line]
 #[test]
+fn a_client_can_reach_a_limit_with_most_of_its_week_left() {
+    let mut home = one(|login| {
+        login.windows[0].left = 80;
+        login.windows[1].left = 10;
+        login.day = Some(Curve {
+            refills: Vec::new(),
+            read: NOW,
+            step: HOUR / 2,
+            past: vec![100],
+            ahead: vec![0],
+        });
+    });
+    let login = &home.usage.logins[0];
+    home.usage.clients.retain(|c| c.client == login.client);
+    home.usage.outlook = Outlook::Depleted {
+        at: NOW + HOUR / 2,
+        resets: login.windows[1].resets,
+        to_claim: 0,
+    };
+    home.usage.clients[0].left = Some(login.windows[0].left);
+    home.usage.clients[0].outlook = home.usage.outlook;
+    let part = Usage::default();
+    assert_eq!(
+        heading(&part, &home, 76),
+        "◔ Usage  Claude 80% left, limit in 30m"
+    );
+    assert!(text(&part.lines(&home, &cx(48))).contains("↳5h [10%] empty in 30m"));
+}
+
+// [usage.line]
+#[test]
 fn a_five_hour_pause_does_not_say_that_the_week_is_empty() {
     let mut home = one(|login| {
         login.windows[1].left = 0;
@@ -1849,7 +1882,7 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
     for (width, words) in [
         (
             130,
-            "Codex 23% left, empty ~10pm · Antigravity 94% left, empty ~Fri 6am · Claude 0% left, ready Mon 1pm",
+            "Codex 23% left, limit ~10pm · Antigravity 94% left, limit ~Fri 6am · Claude 0% left, ready Mon 1pm",
         ),
         (80, "Codex 23% left · Antigravity 94% left · Claude 0% left"),
         (50, "Left  Cdx 23% · Agy 94% · Cld 0%"),
@@ -3826,6 +3859,48 @@ fn metered() -> Home {
         },
     ]);
     home
+}
+
+// [usage.line]
+#[test]
+fn compact_usage_shows_the_wait_beside_the_chart() {
+    use crate::link::FromDaemon;
+    use crate::paint::Canvas;
+    use crate::screen::{Screen, parts};
+    use crate::theme::Theme;
+    use vapor_proto::home::HomeEvent;
+
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(NOW, 0);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(metered()))), 0);
+    for (width, label) in [
+        (40, "Left"),
+        (60, "Total left"),
+        (80, "Combined weekly quota left"),
+    ] {
+        screen.resize(width, 30);
+        let shown = Canvas::new(screen.frame(), 30, &Theme::default())
+            .grid
+            .text();
+        let (_, usage) = shown.split_once("USAGE").unwrap();
+        for word in [
+            label, "32%", "38%", "87%", "43%", "tok/hr", "tok/day", "tok/wk",
+        ] {
+            assert!(usage.contains(word), "{width}: missing {word} in {usage}");
+        }
+        assert!(!usage.contains("Login "), "{usage}");
+        for word in ["Sessions may pause", "Sat 10pm–Sun 5am"] {
+            assert_eq!(usage.contains(word), width == 80, "{width}: {usage}");
+        }
+    }
+    let mut home = metered();
+    home.usage.logins[0].state = LoginState::Empty;
+    home.usage.outlook = Outlook::Empty {
+        resets: Some(NOW + HOUR / 2),
+        to_claim: 0,
+    };
+    let shown = text(&Usage::default().compact(&home, &Cx { rows: 3, ..cx(80) }));
+    assert!(shown.contains("At limit, retry in 30m"), "{shown}");
 }
 
 // [usage.line]

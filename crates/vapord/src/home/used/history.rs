@@ -46,9 +46,31 @@ pub(super) fn mission(id: &str, week: &Week, now: Secs) -> FuelHistory {
 #[derive(Default)]
 pub(super) struct Session {
     files: HashMap<PathBuf, Cursor>,
+    past: Option<Past>,
     answers: HashMap<u64, UsedAnswer>,
     partial: bool,
     truncated: bool,
+}
+
+/// The token meter only follows recent Codex rollouts. An older session
+/// can still show the week leading up to its last prompt. Search just that
+/// week, keeping the extra files private to the open reader.
+#[derive(Default)]
+struct Past {
+    sources: Sources,
+    files: Vec<Followed>,
+}
+
+impl Past {
+    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, since: Secs, through: Secs) {
+        self.sources.watch(task, at, &mut self.files);
+        self.sources.rollouts(self.files.iter(), through, since);
+        let mut next = 0;
+        while next < self.files.len() {
+            self.sources.follow_helpers(&mut self.files, next);
+            next += 1;
+        }
+    }
 }
 
 struct Cursor {
@@ -90,7 +112,8 @@ impl Session {
             }
         }
         let mut missing = roots.clone();
-        for file in files {
+        let older = self.past.iter().flat_map(|p| &p.files);
+        for file in files.iter().chain(older) {
             let Some(owner) = &file.owner else { continue };
             let key = (owner.root.as_str(), owner.login.0.as_str());
             if !roots.contains(&key) {
@@ -99,7 +122,7 @@ impl Session {
             if owner.root == file.reader.own {
                 missing.remove(&key);
             }
-            let Ok(meta) = file.path.metadata() else {
+            let Some(meta) = file.path.metadata().ok().filter(|m| m.is_file()) else {
                 self.partial = true;
                 continue;
             };
@@ -294,6 +317,9 @@ impl Books {
         }
         let readers = state.home_signal().looks.readers();
         self.readers.retain(|id, _| readers.contains(id));
+        if readers.is_empty() {
+            self.chart_prices.clear();
+        }
         let mut budget = MOST;
         let mut more = false;
         let mut prices = true;
@@ -304,7 +330,8 @@ impl Books {
             else {
                 continue;
             };
-            let files = match mission_of(&task) {
+            let mission = mission_of(&task);
+            let files = match mission {
                 Some((mission, _)) => self
                     .files
                     .get(mission)
@@ -322,7 +349,20 @@ impl Books {
             // Read the week before the prompt as well as anything the helper
             // added since. Only then do we know when the chart should end.
             let idle = !closed && state == wire::SessionState::Done;
-            let since = if idle { last } else { through }.saturating_sub(WEEK);
+            let since = if idle { last } else { through }
+                .saturating_sub(WEEK)
+                .max(task.created_at_secs);
+            let cutoff = at.now.saturating_sub(vapor_store::token_rates::HISTORY);
+            if mission.is_none() && since < cutoff {
+                reader.past.get_or_insert_with(Past::default).watch(
+                    &task,
+                    at,
+                    since,
+                    last.min(cutoff),
+                );
+            } else {
+                reader.past = None;
+            }
             more |= reader.read(files, &task, since..=through, &mut budget);
             let end = if idle {
                 reader
@@ -334,20 +374,28 @@ impl Books {
                 through
             };
             let chart = reader.chart(&id, task.created_at_secs, end, |row| {
-                self.price(row, at.now, &mut prices, ask)
+                Price::lookup(
+                    &mut self.chart_prices,
+                    Some(&self.prices),
+                    row,
+                    at.now,
+                    &mut prices,
+                    ask,
+                )
             });
             if let Some(chart) = chart {
                 charts.sessions.insert(id.clone(), chart);
             }
             self.readers.insert(id, reader);
         }
-        if let Some(since) = charts.since() {
-            let marks = db.fuel_events(since, at.now).unwrap_or_default();
-            // A bar of the mission is a calendar day. Put its marks on
-            // the same day as the answers when the clocks have changed.
-            let today = i64::from((at.offset)(at.now));
-            charts.mark(state, marks, |time| {
-                time.saturating_add_signed(i64::from((at.offset)(time)) - today)
+        for (since, through) in charts.windows(at.now) {
+            let _ = db.fuel_events(since, through, |marks| {
+                // A mission bar is a local day. Its marks follow the
+                // answers onto that day even when the clocks changed.
+                let today = i64::from((at.offset)(at.now));
+                charts.mark(state, marks, |time| {
+                    time.saturating_add_signed(i64::from((at.offset)(time)) - today)
+                });
             });
         }
         let mut old = state
@@ -365,14 +413,40 @@ impl Books {
 }
 
 impl Charts {
-    /// An older session can have ended long before today. Allow for a
-    /// change of clock at the first local midnight of the mission chart.
-    fn since(&self) -> Option<Secs> {
-        self.sessions
+    /// Read only the visible weeks. Don't scan the months between a long
+    /// finished session and today. Allow for a change of clock at the first
+    /// local midnight of a mission.
+    fn windows(&self, now: Secs) -> Vec<(Secs, Secs)> {
+        let missions = self
+            .missions
             .values()
             .map(|h| h.start)
-            .chain(self.missions.values().map(|h| h.start.saturating_sub(DAY)))
             .min()
+            .map(|start| (start.saturating_sub(DAY), now));
+        let mut spans = self
+            .sessions
+            .values()
+            .map(|h| {
+                let width = h.step * h.microfuel.len() as u64;
+                (
+                    h.start,
+                    h.start.saturating_add(width.saturating_sub(1)).min(now),
+                )
+            })
+            .chain(missions)
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut windows = Vec::<(Secs, Secs)>::new();
+        for (start, end) in spans {
+            if let Some((_, until)) = windows.last_mut()
+                && start <= until.saturating_add(1)
+            {
+                *until = end.max(*until);
+            } else {
+                windows.push((start, end));
+            }
+        }
+        windows
     }
 
     fn mark(&mut self, state: &DaemonState, marks: Vec<FuelMark>, local: impl Fn(Secs) -> Secs) {
@@ -445,6 +519,36 @@ impl Charts {
 mod tests {
     use super::*;
     use vapor_proto::missions::{FACET, facet};
+
+    // [sessions.live] A transcript can be replaced after discovery. Never
+    // try to read a directory or a pipe on the shared meter thread.
+    #[test]
+    fn a_non_file_cannot_open_a_chart_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = crate::missions::bench::task("worker");
+        task.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            serde_json::json!({
+                "id": "root", "account_id": "login"
+            }),
+        );
+        let file = Followed {
+            path: dir.path().into(),
+            owner: Some(Owner {
+                login: AccountId("login".into()),
+                root: "root".into(),
+            }),
+            since: 0,
+            reader: Reader::new(Writer::Codex, "root"),
+            done: None,
+        };
+        let mut budget = MOST;
+        let mut reader = Session::default();
+        assert!(!reader.read(&[file], &task, 0..=DAY, &mut budget));
+        assert!(reader.partial);
+        assert!(reader.files.is_empty());
+        assert_eq!(budget, MOST);
+    }
 
     // [missions.fuel] [sessions.live] The total must agree with the meter
     // when fractions in adjacent bars add up to exactly one fuel.
@@ -527,8 +631,14 @@ mod tests {
             charts.missions["job"].events.last(),
             Some(&(start + 2 * DAY + 2700, FuelEvent::Switched))
         );
-        charts.sessions.get_mut("worker").unwrap().start -= 5 * DAY;
-        assert_eq!(charts.since(), Some(start - 5 * DAY));
+        let now = start + 6 * DAY;
+        assert_eq!(charts.windows(now), [(start - DAY, now)]);
+        let old = start - 5 * DAY;
+        charts.sessions.get_mut("worker").unwrap().start = old;
+        assert_eq!(
+            charts.windows(now),
+            [(old, old + 7 * 60 - 1), (start - DAY, now)]
+        );
     }
 
     // [sessions.live] Use the longest input on the model for the price

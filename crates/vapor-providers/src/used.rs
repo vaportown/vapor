@@ -115,6 +115,21 @@ impl Place {
         if self.before(file)? != self.mark {
             *self = Self::default();
         }
+        // Older cursors passed the rollout header before they tracked agents.
+        // Recover just the child's identity when new lines arrive. Leave the
+        // answers, running totals, and position exactly where they were.
+        if writer == Writer::Codex && !self.agents.checked_header && self.at < len && limit > 0 {
+            if self.at != 0 {
+                file.rewind()?;
+                let line = files::first_line(file.by_ref().take(self.at))?;
+                if line.ends_with(b"\n")
+                    && let Ok(row) = serde_json::from_slice(&line)
+                {
+                    self.agents.codex_header(&row, own);
+                }
+            }
+            self.agents.checked_header = true;
+        }
         file.seek(SeekFrom::Start(self.at))?;
         let (from, mut answers, mut line) = (self.at, Vec::new(), Vec::new());
         let mut input = BufReader::with_capacity(1 << 16, file.by_ref().take(len - from));

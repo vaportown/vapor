@@ -205,7 +205,7 @@ impl Status {
             // The last reading says so before the client itself does.
             Some(Lasts::Empty(Some(at))) => Self::new(Tone::Text, returns(at, cx)),
             Some(Lasts::Empty(None)) => Self::new(Tone::Low, same("empty")),
-            Some(Lasts::Until(at)) if works => Self::new(Tone::Text, empties(at, cx)),
+            Some(Lasts::Until(at)) if works => Self::new(Tone::Text, estimate("empty", at, cx)),
             Some(Lasts::PastReset) if works => Self::new(Tone::Quiet, reaches(resets, cx)),
             _ if is_next(login, clients) => Self::new(Tone::Text, same("next up")),
             _ => Self::none(),
@@ -215,7 +215,7 @@ impl Status {
     /// The same for the five hours of a login. Their reset is so close that it needs no day.
     fn of_five(five: &Limit<'_>, cx: &Cx) -> Self {
         if let Lasts::Until(at) = five.lasts {
-            return Self::new(Tone::Text, empties(at, cx));
+            return Self::new(Tone::Text, estimate("empty", at, cx));
         }
         let resets = five.window.resets.filter(|at| *at > cx.now);
         resets.map_or_else(Self::none, |at| {
@@ -245,17 +245,17 @@ fn roughly(at: Secs, cx: &Cx) -> String {
 }
 
 /// Keep the event even when the day and hour don't both fit.
-pub(super) fn empties(at: Secs, cx: &Cx) -> [String; 2] {
+pub(super) fn estimate(event: &str, at: Secs, cx: &Cx) -> [String; 2] {
     let time = roughly(at, cx);
     match time.strip_prefix("in ") {
-        Some(minutes) => [format!("empty {time}"), format!("empty {minutes}")],
+        Some(minutes) => [format!("{event} {time}"), format!("{event} {minutes}")],
         None => {
             let short = if at.saturating_sub(cx.now) >= WEEK {
                 format!("{} left", forecast::roughly(at - cx.now))
             } else {
-                format!("empty {}", half(without_hour(&time)))
+                format!("{event} {}", half(without_hour(&time)))
             };
-            [format!("empty ~{time}"), short]
+            [format!("{event} ~{time}"), short]
         }
     }
 }

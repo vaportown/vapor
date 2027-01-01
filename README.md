@@ -212,7 +212,9 @@ Drag over an answer, a mission, or a row of a list to copy its text. A command t
 
 Under **Usage**, **Agents** counts who’s working on each login. It includes active mission workers, managers, and the subagents Vapor can see. An idle session can stay open with no agents working. Select a login to see its open sessions. After three hours of continuous readings, the forecast gives more weight to the last hour when the number of working agents and the rate of use rise or fall together.
 
-The percentage beside each client is its quota left. **Empty** estimates when it may run out. **Ready** tells you when a login can take work again. **Resets** gives the next scheduled reset for a login expected to last.
+The percentage beside each client tells you how much quota its logins have left. **Limit** estimates when sessions may hit a limit on that client. A five-hour limit can interrupt work even with plenty of the week left.
+
+On a login’s row, **empty** estimates when that allowance may run out. **Ready** tells you when the login can take work again. **Resets** gives the next scheduled reset for a login expected to last.
 
 The curve shows how much quota the logins have left together. **Sessions may pause** marks the time when sessions may run out of logins they can use. The range ends when the first login can take work again. A later rise on the curve means more quota becomes available then. The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused.
 

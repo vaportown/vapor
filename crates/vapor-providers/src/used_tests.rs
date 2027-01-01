@@ -488,6 +488,25 @@ fn a_line_that_is_too_long_is_passed_over() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rollout_replaced_by_a_directory_keeps_its_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout.jsonl");
+    let link = dir.path().join("link.jsonl");
+    let first = codex_record(OWN, "first", 100, 20, 10);
+    std::fs::write(&path, format!("{first}\n")).unwrap();
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let mut reader = Reader::new(Writer::Codex, OWN);
+    assert_eq!(reader.read(&link, u64::MAX).unwrap().0.len(), 1);
+    let before = reader.clone();
+    std::fs::rename(&path, dir.path().join("original")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = reader.read(&link, u64::MAX).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(reader, before);
+}
+
 const WRITERS: [Writer; 4] = [
     Writer::Claude,
     Writer::ClaudeCalls,
@@ -898,6 +917,69 @@ fn working_agents_follow_the_child_without_inheriting_its_parent() {
     observe(&mut side, &start);
     observe(&mut side, &usage);
     assert!(side.latest.is_empty());
+}
+
+// [usage.login] Older cursors counted answers but saved no helper state.
+#[test]
+fn working_agents_recover_only_the_child_header_from_an_older_cursor() {
+    let name = "child";
+    let child = codex_meta(name, Some(OWN));
+    let mut side = child.clone();
+    side["payload"]["thread_source"] = json!("tui_side_chat");
+    let event = |kind, at| json!({"type":"event_msg","timestamp":at,"payload":{"type":kind}});
+    for (header, is_child) in [
+        (child, true),
+        (side, false),
+        (codex_meta(name, None), false),
+        (codex_meta("other", Some(OWN)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut reader = Reader::new(Writer::Codex, name);
+        let old = codex_record(name, "old", 100, 20, 10);
+        writeln!(file, "{header}\n{old}").unwrap();
+        assert_eq!(reader.read(&path, u64::MAX).unwrap().0.len(), 1);
+        let mut saved = serde_json::to_value(&reader).unwrap();
+        saved["place"].as_object_mut().unwrap().remove("agents");
+        let mut reader: Reader = serde_json::from_value(saved).unwrap();
+
+        let earlier = event("task_started", "2026-12-20T11:59:59Z");
+        let parent = codex_record(OWN, "parent", 100, 20, 10);
+        writeln!(file, "{earlier}\n{parent}").unwrap();
+        assert_eq!(reader.read(&path, u64::MAX).unwrap(), (vec![], false));
+        assert_eq!(reader.agents().count(), 0);
+
+        writeln!(file, "{}", event("task_started", NOON)).unwrap();
+        reader.read(&path, u64::MAX).unwrap();
+        let running = |r: &Reader| {
+            r.agents()
+                .filter(|a| a.running)
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        };
+        let expected = if is_child {
+            vec![id("codex", name)]
+        } else {
+            vec![]
+        };
+        assert_eq!(running(&reader), expected);
+
+        let mut reader: Reader =
+            serde_json::from_value(serde_json::to_value(&reader).unwrap()).unwrap();
+        let mut usage = codex_record(name, "new", 200, 40, 20);
+        usage["timestamp"] = json!("2026-12-20T12:20:00Z");
+        writeln!(file, "{usage}").unwrap();
+        let (answers, _) = reader.read(&path, u64::MAX).unwrap();
+        assert_eq!(ids(&answers), [id("codex", "new")]);
+        assert_eq!(running(&reader), expected);
+        if is_child {
+            assert_eq!(reader.agents().next().unwrap().at_ms, answers[0].at * 1_000);
+        }
+        writeln!(file, "{}", event("task_complete", "2026-12-20T12:21:00Z")).unwrap();
+        reader.read(&path, u64::MAX).unwrap();
+        assert!(running(&reader).is_empty());
+    }
 }
 
 #[test]

@@ -29,5 +29,5 @@ CREATE INDEX IF NOT EXISTS idx_session_limit_unanswered
     ON session_limit_history(moved_at_secs) WHERE outcome IS NULL;
 -- Charts include completed switches as well as those awaiting an answer.
 CREATE INDEX IF NOT EXISTS idx_session_limit_fuel
-    ON session_limit_history(moved_at_secs DESC, session_id)
+    ON session_limit_history(moved_at_secs, session_id)
     WHERE action IN ('moved','changed_client');

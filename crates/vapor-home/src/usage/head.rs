@@ -97,8 +97,9 @@ fn balance(client: &ClientUse, usage: &Usage, cx: &Cx) -> Token {
             to_claim,
         } if at <= cx.now => limited(resets, to_claim),
         Outlook::Depleted { at, .. } => {
-            let [empty, _] = rows::empties(at, cx);
-            Token::new(Tone::Text, format!("{full}, {empty}"))
+            // A five-hour limit can stop sessions with most of the week left.
+            let [limit, _] = rows::estimate("limit", at, cx);
+            Token::new(Tone::Text, format!("{full}, {limit}"))
                 .cells(26)
                 .or(ESTIMATE, full)
                 .cells(9)

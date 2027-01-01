@@ -88,37 +88,62 @@ fn tokens(row: &SqlRow, from: usize) -> Tokens {
 
 impl VaporStore {
     /// [sessions.live] [missions.fuel] Include resolved requests at the time
-    /// they opened. Bound each read independently of the size of the archive.
-    pub fn fuel_events(&self, since: Secs, now: Secs) -> Result<Vec<FuelMark>, String> {
-        self.read(|conn| {
-            let switches = conn.query_cached(
-                "SELECT session_id,moved_at_secs FROM session_limit_history
-                 WHERE action IN ('moved','changed_client') AND moved_at_secs BETWEEN ?1 AND ?2
-                 ORDER BY moved_at_secs DESC, session_id LIMIT 4096",
-                &[since.into(), now.into()],
-            )?;
-            let requests = conn.query_cached(
-                "SELECT session,mission,opened FROM notifications
-                 WHERE kind='needs_you' AND urgency<>'passive'
-                   AND (session IS NOT NULL OR mission IS NOT NULL)
-                   AND opened BETWEEN ?1 AND ?2
-                 ORDER BY opened DESC, id LIMIT 4096",
-                &[
-                    since.saturating_mul(1000).into(),
-                    now.saturating_mul(1000).saturating_add(999).into(),
-                ],
-            )?;
-            let moved = switches.iter().map(|r| FuelMark::Switch {
-                wrapper: r.get_string(0),
-                at: r.get_u64(1),
-            });
-            let needs = requests.iter().map(|r| FuelMark::Request {
-                task: r.get_opt_string(0),
-                mission: r.get_opt_string(1),
-                at: r.get_u64(2) / 1000,
-            });
-            Ok(moved.chain(needs).collect())
-        })
+    /// they opened. Page by time and owner or id so unrelated records, even
+    /// at the same instant, can never crowd a marker out. Release the store
+    /// lock before the caller looks up the owners of the events.
+    pub fn fuel_events(
+        &self,
+        since: Secs,
+        now: Secs,
+        mut visit: impl FnMut(Vec<FuelMark>),
+    ) -> Result<(), String> {
+        const PAGE: u64 = 1024;
+        let mut page = |sql: &str, first: u64, last: u64, mark: fn(&SqlRow) -> FuelMark| {
+            let mut time = first;
+            let mut id = String::new();
+            loop {
+                let rows = self.read(|conn| {
+                    conn.query_cached(
+                        sql,
+                        &[time.into(), id.as_str().into(), last.into(), PAGE.into()],
+                    )
+                })?;
+                let Some(end) = rows.last() else { break };
+                visit(rows.iter().map(mark).collect());
+                if rows.len() < PAGE as usize {
+                    break;
+                }
+                time = end.get_u64(0);
+                id = end.get_string(1);
+            }
+            Ok::<_, String>(())
+        };
+        page(
+            "SELECT DISTINCT moved_at_secs,session_id FROM session_limit_history
+             WHERE action IN ('moved','changed_client')
+               AND (moved_at_secs,session_id) > (?1,?2) AND moved_at_secs <= ?3
+             ORDER BY moved_at_secs,session_id LIMIT ?4",
+            since,
+            now,
+            |r| FuelMark::Switch {
+                wrapper: r.get_string(1),
+                at: r.get_u64(0),
+            },
+        )?;
+        page(
+            "SELECT opened,id,session,mission FROM notifications
+             WHERE kind='needs_you' AND urgency<>'passive'
+               AND (session IS NOT NULL OR mission IS NOT NULL)
+               AND (opened,id) > (?1,?2) AND opened <= ?3
+             ORDER BY opened,id LIMIT ?4",
+            since.saturating_mul(1000),
+            now.saturating_mul(1000).saturating_add(999),
+            |r| FuelMark::Request {
+                task: r.get_opt_string(2),
+                mission: r.get_opt_string(3),
+                at: r.get_u64(0) / 1000,
+            },
+        )
     }
 
     /// Every mission, the oldest first, and since when this computer counts what they use.

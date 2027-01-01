@@ -20,17 +20,27 @@ pub struct Agent {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Tracker {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) latest: Vec<Agent>,
     /// Only an interaction that answers one of these calls wakes a Codex agent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     calls: Vec<u64>,
+    /// Remember checking the header even for a parent or a side chat.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) checked_header: bool,
     /// A helper's own rollout may start with a copy of its parent's earlier turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
     child_since: Option<u64>,
 }
 
 impl Tracker {
     pub(super) fn empty(&self) -> bool {
-        self.latest.is_empty() && self.calls.is_empty() && self.child_since.is_none()
+        !self.checked_header
+            && self.latest.is_empty()
+            && self.calls.is_empty()
+            && self.child_since.is_none()
     }
 
     fn note(&mut self, writer: Writer, name: &str, at_ms: u64, running: bool) {
@@ -138,7 +148,7 @@ impl Tracker {
         }
     }
 
-    fn codex(&mut self, row: &Value, own: &str, at: u64) {
+    pub(super) fn codex_header(&mut self, row: &Value, own: &str) {
         let payload = &row["payload"];
         if row["type"] == "session_meta"
             && payload["id"] == own
@@ -146,12 +156,18 @@ impl Tracker {
             && payload["parent_thread_id"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
+            && let Some(at) = record_ms(&row["timestamp"])
         {
             self.child_since = Some(at);
         }
+    }
+
+    fn codex(&mut self, row: &Value, own: &str, at: u64) {
+        self.codex_header(row, own);
         if self.child_since.is_some_and(|since| at < since) {
             return;
         }
+        let payload = &row["payload"];
         match (row["type"].as_str(), payload["type"].as_str()) {
             (Some("event_msg"), Some("task_started" | "turn_started"))
                 if self.child_since.is_some() =>

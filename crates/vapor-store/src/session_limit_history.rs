@@ -485,9 +485,13 @@ mod tests {
         let db = VaporStore::open_in_memory("test").unwrap();
         refused(&db, &SessionId("waiting".into()), false);
         moved(&db, &SessionId("worker".into()));
-        assert!(db.fuel_events(NOW, NOW + 9).unwrap().is_empty());
+        db.fuel_events(NOW, NOW + 9, |_| panic!("outside the window"))
+            .unwrap();
+        let mut events = Vec::new();
+        db.fuel_events(NOW + 10, NOW + 10, |page| events.extend(page))
+            .unwrap();
         assert_eq!(
-            db.fuel_events(NOW + 10, NOW + 10).unwrap(),
+            events,
             [crate::used::FuelMark::Switch {
                 wrapper: "worker".into(),
                 at: NOW + 10

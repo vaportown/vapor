@@ -2030,32 +2030,29 @@ impl Part for Usage {
             Some(curve) if high > 1 && cells >= CHART => {
                 let refill = forecast::refill(usage, cx.now);
                 // The curve keeps at least half of the available width.
-                let room = usize::from((cells / 2).min(cells - CHART));
-                let [title, switches] = chart_labels(home, room.saturating_sub(2));
-                let switches = if switches.width() + 2 <= room {
-                    switches
-                } else {
-                    String::new()
-                };
-                let labels = [title, switches, String::new()];
-                let span = labels
+                let room = (cells / 2).min(cells - CHART).saturating_sub(2);
+                let mut labels: Vec<_> = chart_labels(home, room.into())
+                    .into_iter()
+                    .filter(|s| !s.is_empty() && s.width() <= usize::from(room))
+                    .map(|s| Line::new("", vec![Piece::new(Tone::Quiet, s)]))
+                    .collect();
+                // Keep the quota and switching rules. Use spare rows for the wait.
+                if has_wait(home) && labels.len() < high {
+                    labels.extend(dates(home, (room, high - labels.len()), cx));
+                }
+                let width = labels
                     .iter()
-                    .take(high)
-                    .map(|s| s.width())
+                    .map(|line| picker::width(&line.left))
                     .max()
-                    .unwrap_or(0)
-                    + 2;
-                let width = if span <= room { span } else { 0 };
-                let rows = curve::all(curve, (cells - width as u16, 2), cx.utc_offset, refill);
+                    .map_or(0, |w| w as u16 + 2);
+                labels.resize_with(high, Line::blank);
+                let rows = curve::all(curve, (cells - width, 2), cx.utc_offset, refill);
                 rows.into_iter()
                     .zip(labels)
-                    .take(high)
                     .map(|(row, label)| {
-                        if width == 0 {
-                            vec![row]
-                        } else {
-                            vec![Piece::new(Tone::Quiet, format!("{label:<width$}")), row]
-                        }
+                        let mut pieces = padded(label.left, width);
+                        pieces.push(row);
+                        pieces
                     })
                     .collect()
             }

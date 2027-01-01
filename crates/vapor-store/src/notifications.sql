@@ -39,7 +39,7 @@ CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session, key) 
 CREATE INDEX IF NOT EXISTS notifications_resolved ON notifications(changed) WHERE state = 'resolved';
 CREATE INDEX IF NOT EXISTS notifications_key_opened ON notifications(key, opened DESC);
 -- Requests on the fuel chart include resolved ones, without their text.
-CREATE INDEX IF NOT EXISTS notifications_fuel ON notifications(opened DESC, id)
+CREATE INDEX IF NOT EXISTS notifications_fuel ON notifications(opened, id)
     WHERE kind='needs_you' AND urgency<>'passive' AND (session IS NOT NULL OR mission IS NOT NULL);
 -- Native answer forms page eligible records in stable creation order.
 CREATE INDEX IF NOT EXISTS notifications_mailbox_opened ON notifications(opened DESC, id)

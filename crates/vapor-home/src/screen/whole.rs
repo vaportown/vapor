@@ -358,6 +358,22 @@ fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
     walk(16, ways());
 }
 
+// [screen.fast] [screen.rows] The first feed has live updates even for
+// offscreen sessions. The scrollbar must be settled before timing a key.
+#[test]
+fn the_first_live_frame_already_has_the_final_scrollbar() {
+    let mut screen = opened(sample::many(40), false, 220, 60);
+    // As in the terminal loop, dispatch effects before painting.
+    screen.prepare();
+    while !screen.effects().is_empty() {
+        screen.prepare();
+    }
+    let first = screen.frame().thumbs.clone();
+    assert!(!first.is_empty());
+    screen.settle(1);
+    assert_eq!(screen.frame().thumbs, first);
+}
+
 // [screen.guard] [screen.rows] Dropping an unseen update on the first
 // request used to leave the scrollbar at the old height.
 #[test]

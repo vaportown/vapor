@@ -563,9 +563,16 @@ impl Screen {
     }
 
     pub fn effects(&mut self) -> Vec<Effect> {
-        // Dispatch an explicit selection in this turn. Pruning the old live
-        // rows inside prepare() would change the data under the frame being drawn.
-        if self.look.wanted.detail {
+        // The first feed includes updates for offscreen cards. Pruning
+        // them can change a wrapped card's height and move the scrollbar.
+        // The terminal can settle that request before the first paint.
+        // Once shown, leave the grid intact through the person's action.
+        let first_grid = self.live_needs != LiveNeeds::Waiting
+            && self.look.sent.is_none()
+            && self.shown_at.is_none()
+            && !self.stale
+            && !self.tiles.wall.places.is_empty();
+        if self.look.wanted.detail || first_grid {
             self.send_look();
         }
         std::mem::take(&mut self.effects)

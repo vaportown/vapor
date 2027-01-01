@@ -1269,19 +1269,71 @@ fn a_known_time_keeps_its_minutes_when_about_an_hour_is_left() {
     assert_eq!(until(now + HOUR - 30, now, 0), "until 4:47pm");
 }
 
+fn last_three_hours(id: &str, used: [f64; 4]) -> Meter {
+    meter(
+        id,
+        used.into_iter()
+            .enumerate()
+            .map(|(i, used)| reading(NOW - (3 - i as u64) * HOUR, used, NOW + DAY))
+            .collect(),
+    )
+}
+
+// [usage.forecast] Claude averaged 4 points per hour and used none in the last hour.
+// Codex spent 6 points per hour throughout and has 18 left.
+#[test]
+fn clients_sharing_work_give_the_last_hour_the_same_weight() {
+    let activity = |last_hour, previous_two| {
+        Some(AgentMinutes {
+            last_hour,
+            previous_two,
+        })
+    };
+    let a = Meter {
+        agents: activity(0, 120),
+        ..last_three_hours("Claude", [0.0, 6.0, 12.0, 12.0])
+    };
+    let mut b = Meter {
+        client: Client::Codex,
+        ..last_three_hours("Codex", [64.0, 70.0, 76.0, 82.0])
+    };
+    for (agents, claude) in [
+        (None, 4.0),              // Incomplete activity.
+        (activity(60, 0), 4.0),   // The same number worked across both clients.
+        (activity(120, 0), 4.0),  // More worked, but usage fell.
+        (activity(60, 180), 2.0), // Half as many worked as the three-hour average.
+        (activity(0, 0), 0.0),    // Nobody worked in the last hour.
+    ] {
+        b.agents = agents;
+        let pair = [a.clone(), b.clone()];
+        let work = demands(&pair, NOW, true).unwrap();
+        assert_eq!(work.len(), 2);
+        for demand in work {
+            let expected = if demand.client == a.client {
+                claude
+            } else {
+                6.0
+            };
+            assert!(
+                (demand.recent * HOUR as f64 - expected).abs() < NOTHING,
+                "{agents:?}"
+            );
+        }
+        let said = forecast(&pair, NOW, false, true);
+        assert_eq!(
+            said.clients[&b.client],
+            depleted(NOW + 3 * HOUR, NOW + DAY),
+            "{agents:?}"
+        );
+    }
+}
+
 // [usage.forecast] The last hour used 4% after two hours at 1%.
 // When the number of agents doubles relative to the three-hour average,
 // use the midpoint of the measured rates. Nothing changes the meter.
 #[test]
 fn working_agents_can_shift_the_estimate_only_toward_measured_use() {
-    let mut login = meter(
-        "active",
-        [74.0, 75.0, 76.0, 80.0]
-            .into_iter()
-            .enumerate()
-            .map(|(i, used)| reading(NOW - (3 - i as u64) * HOUR, used, NOW + DAY))
-            .collect(),
-    );
+    let mut login = last_three_hours("active", [74.0, 75.0, 76.0, 80.0]);
     let pace = |m: &Meter| {
         let single = from_ref(m);
         let week = curves::week(m, NOW).unwrap();
@@ -1473,7 +1525,7 @@ proptest! {
         if let Some(work) = &shared {
             let (recent, usual) = speeds(&meters, NOW).unwrap();
             let sum = |of: fn(&Demand) -> f64| work.iter().map(of).sum::<f64>();
-            prop_assert!((sum(|work| work.recent) - recent).abs() < NOTHING);
+            prop_assert!((sum(|work| work.recent) - recent.total()).abs() < NOTHING);
             prop_assert!((sum(|work| work.usual) - usual).abs() < NOTHING);
         }
 

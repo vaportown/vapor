@@ -465,6 +465,121 @@ fn the_session_chart_follows_the_selected_reader_only() {
     assert_eq!(bed.fuel(), exactly(ALL + 10));
 }
 
+// [sessions.live] Looking back at the last week of an older session must
+// neither advance the token cursors nor drop a helper after a restart.
+#[test]
+fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
+    use crate::home::recent::View;
+    use crate::home::sessions::tests::shown;
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let db = bed.db();
+    let mut task = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "w1")
+        .unwrap();
+    task.facets.remove(FACET);
+    task.state = vapor_proto::TaskState::Idle;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec![task.id.clone()],
+            ..View::default()
+        },
+        None,
+    );
+    let logins = bed.logins();
+    let now = bed.now + 17 * DAY;
+    let at = At {
+        home: bed.dir.path(),
+        logins: &logins,
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    assert_eq!(books.sessions.len(), 1);
+    let file = bed.path(&rollout(4));
+    let helper = || db.token_reader(&file.to_string_lossy()).unwrap();
+    assert!(helper().is_none());
+    for _ in 0..2 {
+        assert!(
+            !books.charts(&state, &db, &at, &mut |provider, model, tokens| {
+                let (rates, _) = prices(provider, model).unwrap();
+                Ok(Some(
+                    tokens.iter().zip(rates).map(|(n, p)| n * p * 10).sum(),
+                ))
+            })
+        );
+        let charts = state.used().charts(&[], &[shown("w1")]);
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
+        assert!(!charts[0].partial);
+        assert!(books.prices.is_empty());
+        assert_eq!(books.sessions.len(), 1);
+        assert!(helper().is_none());
+    }
+    looks.update(None, View::default(), None);
+    assert!(!books.charts(&state, &db, &at, &mut |_, _, _| unreachable!()));
+    assert!(books.readers.is_empty());
+}
+
+// [missions.fuel] A chart can encounter a new model before its price is
+// known. A mission using it immediately afterwards gets a fresh quote.
+#[test]
+fn a_missing_chart_price_never_delays_a_mission_price() {
+    use crate::home::recent::View;
+    let mut bed = Bed::whole();
+    let db = bed.db();
+    let mut task = db
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == "w1")
+        .unwrap();
+    task.facets.remove(FACET);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let looks = &state.home_signal().looks;
+    let _feed = looks.open(None, "test".into());
+    looks.update(
+        None,
+        View {
+            detail: true,
+            tiles: vec![task.id.clone()],
+            ..View::default()
+        },
+        None,
+    );
+    let logins = bed.logins();
+    let now = bed.now;
+    let at = At {
+        home: bed.dir.path(),
+        logins: &logins,
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    assert!(!bed.books.count_sessions(&db, &at, &[task]).unwrap());
+    let mut asked = 0;
+    for _ in 0..2 {
+        assert!(!bed.books.charts(&state, &db, &at, &mut |_, _, _| {
+            asked += 1;
+            Ok(None)
+        }));
+    }
+    assert_eq!(asked, 5);
+    assert_eq!(bed.fuel(), exactly(ALL));
+}
+
 // [missions.fuel] Display the same seven local days and fractional amounts
 // that govern the mission, without rounding each day up to a whole fuel.
 #[test]

@@ -57,7 +57,7 @@ impl Reader {
 
     /// Reads on, for about `limit` bytes. Says what models answered, and whether more is left.
     pub fn read(&mut self, path: &Path, limit: u64) -> io::Result<(Vec<Answer>, bool)> {
-        let mut file = File::open(path)?;
+        let mut file = open_record(path)?;
         let (mut answers, more) = self.place.read(&mut file, self.writer, &self.own, limit)?;
         // Only an older Claude Code leaves out the calls that shorten a conversation.
         let shortened = |a: &Answer| a.tokens.is_none() && a.model.is_empty();
@@ -70,6 +70,23 @@ impl Reader {
         }
         Ok((answers, more))
     }
+}
+
+/// A pipe can replace a transcript after discovery. Open without waiting for
+/// a writer, then check the file we actually opened.
+fn open_record(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// The file with the calls that shorten a conversation of Claude Code.
@@ -198,12 +215,17 @@ struct Meta<'a> {
     thread_source: Option<serde_json::Value>,
 }
 
+pub(super) fn first_line(file: impl Read) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut file = BufReader::with_capacity(1 << 16, file.take(HEAD));
+    file.read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
 /// The conversation that a rollout is for, and its own ID. They are the same unless it is a
 /// helper, or a side chat, which only says where it was opened.
 fn head(path: &Path) -> Option<(String, String)> {
-    let (mut line, file) = (Vec::new(), File::open(path).ok()?);
-    let mut file = BufReader::with_capacity(1 << 16, file.take(HEAD));
-    file.read_until(b'\n', &mut line).ok()?;
+    let line = first_line(open_record(path).ok()?).ok()?;
     let Head { payload: meta } = serde_json::from_slice(&line).ok()?;
     let side = meta
         .thread_source

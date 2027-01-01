@@ -278,7 +278,8 @@ struct Books {
     sessions: Vec<Followed>,
     pruned: Option<Secs>,
     catching_up: bool,
-    prices: HashMap<(&'static str, String), Price>,
+    prices: Prices,
+    chart_prices: Prices,
     shown: HashMap<String, Shown>,
     today: Option<i64>,
     /// Everything was read once since the daemon started.
@@ -471,7 +472,9 @@ impl Books {
                 continue;
             }
             let days = db.used_days(&mission.id)?;
-            let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
+            let mut price = |day: &UsedDay| {
+                Price::lookup(&mut self.prices, None, day, at.now, &mut answers, ask)
+            };
             let (mut fuel, mut week) = fuel(&days, at, &mut price);
             if partly.contains(&mission.id) {
                 week.at_least = true;
@@ -650,6 +653,18 @@ impl Sources {
         }
     }
 
+    fn follow_helpers(&mut self, files: &mut Vec<Followed>, next: usize) {
+        let file = &files[next];
+        let since = file.since;
+        let helpers = self.helpers.of(&file.path, &file.reader);
+        if !helpers.is_empty() {
+            let owner = file.owner.clone();
+            for (path, reader) in helpers {
+                Self::follow(files, path, reader, since, owner.clone());
+            }
+        }
+    }
+
     /// Keep counting other files if one disappears. Retry the missing file from
     /// its saved cursor so its return can restore the exact total.
     fn count(
@@ -663,15 +678,8 @@ impl Sources {
         let mut next = 0;
         let mut quiet = true;
         let mut partial = false;
-        while let Some(file) = files.get(next) {
-            let since = file.since;
-            let helpers = self.helpers.of(&file.path, &file.reader);
-            if !helpers.is_empty() {
-                let owner = file.owner.clone();
-                for (path, reader) in helpers {
-                    Self::follow(files, path, reader, since, owner.clone());
-                }
-            }
+        while next < files.len() {
+            self.follow_helpers(files, next);
             let file = &mut files[next];
             if mission.is_none()
                 && file.done.is_none()
@@ -715,13 +723,30 @@ impl Sources {
     }
 }
 
-impl Books {
-    /// What this model costs. Trail knows it, and is asked once a day.
-    fn price(&mut self, day: &UsedDay, now: Secs, answers: &mut bool, ask: &mut Ask<'_>) -> Price {
+type Prices = HashMap<(&'static str, String), Price>;
+
+impl Price {
+    /// A session chart may use a known mission price. Its own quotes,
+    /// including missing prices, can never affect a mission's limit.
+    fn lookup(
+        prices: &mut Prices,
+        known: Option<&Prices>,
+        day: &UsedDay,
+        now: Secs,
+        answers: &mut bool,
+        ask: &mut Ask<'_>,
+    ) -> Price {
         let Some((provider, model)) = listed(&day.client, &day.model) else {
             return Price::default();
         };
-        let price = self.prices.entry((provider, model.to_owned())).or_default();
+        let entry = prices.entry((provider, model.to_owned()));
+        let known = known.and_then(|rates| rates.get(entry.key()));
+        let price = entry.or_default();
+        if let Some(known) = known
+            && known.asked > price.asked
+        {
+            *price = known.clone();
+        }
         // The list learns a new model's price within hours.
         let good = if price.rates == [None; 5] {
             DAY / 24

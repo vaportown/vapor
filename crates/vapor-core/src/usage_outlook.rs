@@ -267,9 +267,32 @@ pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
     }
 }
 
+/// Keep the two weighted contributions separate until each client gets
+/// its share of the work measured over each interval.
+struct Recent {
+    three_hours: f64,
+    last_hour: f64,
+}
+
+impl Recent {
+    fn measured(rate: f64) -> Self {
+        Self {
+            three_hours: rate,
+            last_hour: 0.0,
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.three_hours + self.last_hour
+    }
+}
+
 /// Points a second over the last hours and over the last days, or nothing while the history is
 /// too short.
-fn speeds<'a>(meters: impl IntoIterator<Item = &'a Meter> + Clone, now: u64) -> Option<(f64, f64)> {
+fn speeds<'a>(
+    meters: impl IntoIterator<Item = &'a Meter> + Clone,
+    now: u64,
+) -> Option<(Recent, f64)> {
     let (used, open) = used_and_open(meters.clone(), now, USUAL);
     if open < ENOUGH {
         return None;
@@ -282,7 +305,7 @@ fn speeds<'a>(meters: impl IntoIterator<Item = &'a Meter> + Clone, now: u64) -> 
     let recent = if open >= HOUR {
         recent_rate(meters, now, used, open)
     } else {
-        usual
+        Recent::measured(usual)
     };
     Some((recent, usual))
 }
@@ -296,29 +319,33 @@ fn recent_rate<'a>(
     now: Secs,
     used: f64,
     open: Secs,
-) -> f64 {
+) -> Recent {
     let rate = used / open.max(HOUR) as f64;
     if open < RECENT {
-        return rate;
+        return Recent::measured(rate);
     }
     let (mut hour, mut earlier) = (0.0, 0.0);
     for meter in meters.clone() {
         let Some(minutes) = meter.agents else {
-            return rate;
+            return Recent::measured(rate);
         };
         hour += minutes.last_hour as f64;
         earlier += minutes.previous_two as f64;
     }
     let mean = (hour + earlier) / 3.0;
     if hour == mean {
-        return rate;
+        return Recent::measured(rate);
     }
     let (latest, elapsed) = used_and_open(meters, now, HOUR);
     let latest = latest / HOUR as f64;
     if elapsed < HOUR || (latest - rate) * (hour - mean) <= 0.0 {
-        return rate;
+        return Recent::measured(rate);
     }
-    rate + (latest - rate) * ((hour - mean).abs() / hour.max(mean))
+    let weight = (hour - mean).abs() / hour.max(mean);
+    Recent {
+        three_hours: rate * (1.0 - weight),
+        last_hour: latest * weight,
+    }
 }
 
 /// The work of the sessions that one client has now, in points a second.
@@ -344,12 +371,8 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
     let shares = |look| {
         let own = clients.iter().map(|client| {
             let own = shared().filter(|m| m.client == *client);
-            let (used, open) = used_and_open(own.clone(), now, look);
-            if look == RECENT {
-                recent_rate(own, now, used, open)
-            } else {
-                used / open.max(HOUR) as f64
-            }
+            let (used, open) = used_and_open(own, now, look);
+            used / open.max(HOUR) as f64
         });
         let own: Vec<f64> = own.collect();
         let all: f64 = own.iter().sum();
@@ -358,13 +381,20 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
     let mut work = Vec::new();
     if let Some((recent, usual)) = speeds(shared(), now) {
         let of_days = shares(USUAL).unwrap_or_else(|| vec![0.0; clients.len()]);
-        let of_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
-        let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
-        work.extend(each.map(|(client, (of_hours, of_days))| Demand {
+        let of_three_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
+        // Only the group can change the weight of the last hour.
+        // Each client keeps its measured share of each interval.
+        let of_last_hour = if recent.last_hour > 0.0 {
+            shares(HOUR)
+        } else {
+            None
+        };
+        let of_last_hour = of_last_hour.as_deref().unwrap_or(&of_three_hours);
+        work.extend(clients.iter().enumerate().map(|(i, client)| Demand {
             client: *client,
             stays: false,
-            recent: recent * of_hours,
-            usual: usual * of_days,
+            recent: recent.three_hours * of_three_hours[i] + recent.last_hour * of_last_hour[i],
+            usual: usual * of_days[i],
         }));
     }
     for client in separate {
@@ -374,7 +404,7 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
         work.push(Demand {
             client,
             stays: true,
-            recent,
+            recent: recent.total(),
             usual,
         });
     }
@@ -399,7 +429,7 @@ fn hourly(meter: &Meter, now: Secs, look: Secs, projected: bool) -> Option<f64> 
     }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     if projected && look == RECENT {
-        return Some(recent_rate(meters, now, used, open) * HOUR as f64 / meter.size);
+        return Some(recent_rate(meters, now, used, open).total() * HOUR as f64 / meter.size);
     }
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
