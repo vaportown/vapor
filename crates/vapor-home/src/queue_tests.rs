@@ -2952,6 +2952,94 @@ fn an_answer_named_after_a_button_has_its_own_label_and_tap() {
     }
 }
 
+// [queue.person-answers] [queue.show-all] Reserve each page label on its own,
+// even if the pane is now too wide for the arrow version.
+#[test]
+fn page_buttons_cannot_answer_a_question() {
+    let pages = Pages::new(24, 4, 0).unwrap();
+    let buttons = [6, 22]
+        .into_iter()
+        .flat_map(|w| pages.controls(w).unwrap().left);
+    let text: String = (0..24).map(|n| format!("Step {n:02}\n")).collect();
+    for button in buttons {
+        let Piece::Text {
+            text: name,
+            tap: Some(_),
+            ..
+        } = button
+        else {
+            continue;
+        };
+        let name = name.trim();
+        let reply = Reply::One {
+            answers: answers(&[("go", name), ("stay", "Stay")]),
+        };
+        let mut item = need("form", "Release", &text, reply);
+        item.seen = "question-1".into();
+        let answer = format!("1. {name}");
+        for client in Client::ALL {
+            item.client = Some(client);
+            let mut screen = at_the_queue((40, 20), feed([item.clone()]));
+            let mut ms = 3_000;
+            for _ in 0..24 {
+                let frame = screen.frame();
+                assert!(place(frame, &answer).is_some(), "{client:?} {answer}");
+                if in_queue(frame, "Step 23").is_some() {
+                    break;
+                }
+                let (col, row) = place(frame, "Next").unwrap();
+                assert_eq!(answered(&mut screen, Input::Tap { col, row }, ms), NONE);
+                ms += 500;
+            }
+            assert!(in_queue(screen.frame(), "Step 23").is_some());
+            let (col, row) = place(screen.frame(), &answer).unwrap();
+            screen.input(Input::Tap { col, row }, ms);
+            assert_eq!(
+                asked(&mut screen),
+                [HomeRequest::Answer {
+                    need: "form".into(),
+                    seen: "question-1".into(),
+                    given: Given::One("go".into()),
+                }],
+                "{client:?} {answer}"
+            );
+        }
+    }
+}
+
+// [queue.person-answers] Send appears beside Other only after typing.
+#[test]
+fn an_answer_named_send_stays_distinct_from_sending_the_draft() {
+    let item = Need {
+        reply: Reply::One {
+            answers: answers(&[("now", "Send"), ("other", "Other…")]),
+        },
+        seen: "question-1".into(),
+        text: "When should we send it?".into(),
+        ..store()
+    };
+    for (label, given) in [
+        ("1. Send", Given::One("now".into())),
+        ("Send", Given::Text("After lunch".into())),
+    ] {
+        let mut screen = at_the_queue((40, 20), feed([item.clone()]));
+        let (col, row) = place(screen.frame(), "Other…").unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+        let draft = Input::Paste("After lunch".into());
+        assert_eq!(answered(&mut screen, draft, 3_500), NONE);
+        let (col, row) = place(screen.frame(), label).unwrap();
+        screen.input(Input::Tap { col, row }, 4_000);
+        assert_eq!(
+            asked(&mut screen),
+            [HomeRequest::Answer {
+                need: item.id.clone(),
+                seen: item.seen.clone(),
+                given,
+            }]
+        );
+    }
+}
+
 // [queue.first] [screen.tap] A long question that fits should take one click.
 #[test]
 fn inline_answers_are_available_before_focusing_the_only_request() {

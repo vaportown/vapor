@@ -647,7 +647,7 @@ impl Offered {
         if action == Recovery::ClearLine {
             return new.control == Control::Text;
         }
-        if Self::title(&self.panel) != Self::title(new) {
+        if !self.same_prompt(new) {
             return false;
         }
         match action {
@@ -668,7 +668,7 @@ impl Offered {
         };
         self.panel.kind == new.kind
             && self.panel.submit == new.submit
-            && Self::title(&self.panel) == Self::title(new)
+            && self.same_prompt(new)
             && match &new.control {
                 Control::Window { selected, total: n } => *selected == target && *n == total,
                 Control::Choices { labels, selected } => {
@@ -677,14 +677,13 @@ impl Offered {
                 _ => false,
             }
     }
-    fn title(q: &Question) -> String {
-        q.body
-            .lines()
-            .take_while(|s| {
-                !s.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !s.contains(". ")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    // [queue.changed] Only the parser knows where the choices start.
+    // A date or a version in the prompt can also end in a full stop.
+    fn same_prompt(&self, new: &Question) -> bool {
+        self.panel
+            .choice_prompt()
+            .zip(new.choice_prompt())
+            .is_some_and(|(old, new)| old == new)
     }
     fn advanced(&self, current: &Question) -> bool {
         let old = &self.panel;
@@ -1212,6 +1211,42 @@ mod tests {
         let numbered = last.replace("What date?", "2027 or later?");
         let numbered = read_question(Codex, &rows(&numbered)).unwrap();
         assert!(!offer(last, Value::Text("Today".into())).advanced(&numbered));
+    }
+
+    // [queue.changed] A year and a full stop do not start the options.
+    #[test]
+    fn a_scroll_checks_the_rest_of_a_numbered_prompt() {
+        for (header, footer) in [
+            ("2 of 2", "enter submit ⌃] skip option 1/4 ⇧→ prev question"),
+            (
+                "Question 1/1 (1 unanswered)",
+                "option 1/4 | tab to add notes | enter to submit answer | esc to interrupt",
+            ),
+        ] {
+            let list =
+                format!("{header}\n2027 release. Which color?\n› 1. Red\n  2. Blue\n{footer}");
+            let live = offer(&list, Value::Choice(2));
+            let next = list
+                .replace("› 1.", "  1.")
+                .replace("  2.", "› 2.")
+                .replace("1/4", "2/4");
+            let arrived = |s: &str| live.scrolled(&read_question(Codex, &rows(s)).unwrap(), 2);
+            assert!(arrived(&next), "{header}");
+            assert!(!arrived(&next.replace("color", "target")), "{header}");
+        }
+    }
+
+    // [queue.changed] Returning from a write-in must land on the same prompt.
+    #[test]
+    fn returning_to_choices_checks_the_rest_of_a_numbered_prompt() {
+        let draft = "2027 release. Which size?\n\n    1. Large\n  › 2. private\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let live = offer(draft, Value::Choice(1));
+        let next = draft
+            .replace("    1.", "  › 1.")
+            .replace("  › 2.", "    2.");
+        let arrived = |s: &str| live.recovered(&read_question(Codex, &rows(s)).unwrap());
+        assert!(arrived(&next));
+        assert!(!arrived(&next.replace("size", "target")));
     }
 
     #[test]

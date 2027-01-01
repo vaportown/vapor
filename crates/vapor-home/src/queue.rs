@@ -603,16 +603,18 @@ fn pills(
         .iter()
         .map(|&choice| (choice, label(choice, need, ticked)))
         .collect();
-    // [queue.person-answers] A client can offer "Now" and "Later".
-    // Number all its answers on a collision, since another answer
-    // could already say "2. Later". Keep the original tap targets.
+    // [queue.person-answers] A client can offer "Next" or "Later".
+    // Reserve page labels even before a resize adds them. Number every
+    // answer on a collision since one could already say "2. Later".
     if matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
-        && buttons.iter().any(|(choice, command)| {
-            !matches!(choice, Choice::Answer(_))
-                && buttons.iter().any(|(choice, answer)| {
-                    matches!(choice, Choice::Answer(_))
-                        && answer.split_whitespace().eq(command.split_whitespace())
-                })
+        && buttons.iter().any(|(choice, words)| {
+            if matches!(choice, Choice::Answer(_)) {
+                return Pages::has_label(words.trim());
+            }
+            buttons.iter().any(|(choice, answer)| {
+                matches!(choice, Choice::Answer(_))
+                    && answer.split_whitespace().eq(words.split_whitespace())
+            })
         })
     {
         for (choice, words) in &mut buttons {

@@ -49,7 +49,7 @@ impl Question {
         }
     }
 
-    /// The public prompt above a menu with a write-in field.
+    /// The public prompt above the first visible option.
     #[must_use]
     pub fn choice_prompt(&self) -> Option<&str> {
         self.original.get(..self.choices_at?)
@@ -982,13 +982,14 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 ambiguous_rows = true;
                 valid = false;
             }
+            if labels.is_empty() {
+                // Each row before the last contributes one newline.
+                choices_at = original
+                    .iter()
+                    .rposition(|s| !s.is_empty())
+                    .map(|last| last + original[..=last].iter().map(|s| s.len()).sum::<usize>());
+            }
             if kind == Kind::Async {
-                if labels.is_empty() {
-                    // Each row before the last contributes one newline.
-                    choices_at = original.iter().rposition(|s| !s.is_empty()).map(|last| {
-                        last + original[..=last].iter().map(|s| s.len()).sum::<usize>()
-                    });
-                }
                 // Only a following option proves the preceding label
                 // isn't a write-in field. Keep wrapped actions distinct.
                 if !ambiguous_rows
