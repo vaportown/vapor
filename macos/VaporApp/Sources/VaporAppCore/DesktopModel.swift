@@ -16,16 +16,76 @@ struct DesktopPacket: Decodable {
         let connected: Bool
         let draft: Draft
         let query: String
+        let waiting: Bool?
         let rows: [Row]
         let selected: String?
         let total: Int
         let reader: [Paragraph]
+        let launch, question: Bool?
+        let controls: Controls?
+        let destinations: [Destination]?
+        let review: Review?
+        let conversation: Conversation?
+        let balances: [Balance]?
+
+        var showingSession: Bool {
+            selected != nil && (controls.map { $0.page == 1 || $0.page == 2 } ?? true)
+        }
+    }
+
+    struct Balance: Decodable, Equatable {
+        let client, label: String
+        let left: Int?
+
+        var valid: Bool { !client.isEmpty && !label.isEmpty && (left.map { (0...100).contains($0) } ?? true) }
+    }
+
+    struct Conversation: Decodable {
+        let enter, back, send, queue, steer: Bool
+        let status: String
+    }
+
+    struct Page: Decodable {
+        let page: Int
+        let label: String
+    }
+
+    struct Controls: Decodable {
+        let page, action: Int
+        let choices: [Page]
+        let terminal: String
+
+        var valid: Bool {
+            (0...7).contains(page) && (0...4).contains(action)
+                && ["resume", "session", "requests", "missions", "usage", "setup", "keys"].contains(terminal)
+                && choices.allSatisfy { (0...7).contains($0.page) && !$0.label.isEmpty }
+        }
+    }
+
+    struct Destination: Decodable, Equatable {
+        let group, label: String
+        let selected: Bool
+    }
+
+    struct Review: Decodable {
+        let key, confirm: String
+        let ready, complete: Bool
+        let through: Int
+        let options: [String]
+        let picked: Int?
+
+        var valid: Bool {
+            !key.isEmpty && !confirm.isEmpty && (picked.map { options.indices.contains($0) } ?? true)
+                && (0...Int(UInt32.max)).contains(through) && (!complete || through > 0)
+                && (!ready || (complete && (options.isEmpty || picked != nil)))
+        }
     }
 
     struct Draft: Decodable {
         let text, model, folder: String
         let anchor, caret: Int
         let editable: Bool
+        let reply: String?
 
         var selection: NSRange? {
             let bytes = text.utf8
@@ -40,6 +100,25 @@ struct DesktopPacket: Decodable {
 
     struct Row: Decodable, Equatable {
         let id, title, status, client, folder, summary: String
+        let marks: [[Int]]?
+        let excerpt: Excerpt?
+    }
+
+    struct Excerpt: Decodable, Equatable {
+        let text: String
+        let ranges: [[Int]]
+
+        /// A malformed range should never split a character or crash the list.
+        var highlights: [NSRange] {
+            let bytes = text.utf8
+            return ranges.compactMap { pair in
+                guard pair.count == 2, pair[0] >= 0, pair[0] < pair[1], pair[1] <= bytes.count,
+                      let a = String.Index(bytes.index(bytes.startIndex, offsetBy: pair[0]), within: text),
+                      let b = String.Index(bytes.index(bytes.startIndex, offsetBy: pair[1]), within: text)
+                else { return nil }
+                return NSRange(a..<b, in: text)
+            }
+        }
     }
 
     struct Paragraph: Decodable, Equatable {
@@ -108,6 +187,11 @@ final class DesktopModel {
     private var queue: [Action] = []
     private var lastText = ""
 
+    var switching: Bool {
+        if case let .intent(action)? = waiting { return action["op"] as? String == "compose" }
+        return false
+    }
+
     var canRefreshEditor: Bool {
         !refused && waiting?.edits != true && !queue.contains(where: \.edits)
     }
@@ -127,7 +211,8 @@ final class DesktopModel {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
-                  view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
+                  (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
+                  view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
                       view.reader.allSatisfy { (0...4).contains($0.role) && (0...32).contains($0.gap) }
               }) ?? true else { return }
         let fresh = packet?.epoch != update.epoch
@@ -137,6 +222,13 @@ final class DesktopModel {
             refused = recover
         } else if update.frame < (packet?.frame ?? 0) || update.ack < (packet?.ack ?? 0) {
             return
+        }
+        // A matching string is insufficient when the document changed.
+        // Keep any provisional edits available for copying in that case.
+        if packet?.overview?.draft.reply != update.overview?.draft.reply && unsaved {
+            refused = true
+            waiting = nil
+            queue.removeAll()
         }
         packet = update
         if let action = waiting, update.ack == next {
@@ -168,7 +260,7 @@ final class DesktopModel {
     }
 
     func edit(_ text: String, typing: Bool) {
-        guard packet?.overview?.draft.editable == true,
+        guard !switching, packet?.overview?.draft.editable == true,
               !text.utf8.elementsEqual(lastText.utf8), !refused else { return }
         let before = lastText
         lastText = text
@@ -181,14 +273,87 @@ final class DesktopModel {
     }
 
     func history(redo: Bool) {
-        guard !refused, packet?.overview?.draft.editable == true else { return }
+        guard !switching, !refused, packet?.overview?.draft.editable == true else { return }
         enqueue(.history(redo: redo))
     }
 
     func terminal(route: String, text: String, selection: NSRange) {
-        guard !refused, let range = Range(selection, in: text) else { return }
+        guard !switching, !refused, let range = Range(selection, in: text) else { return }
         enqueue(.terminal(route: route, text: text, anchor: text[..<range.lowerBound].utf8.count,
                           caret: text[..<range.upperBound].utf8.count))
+    }
+
+    @discardableResult
+    func pick(frame: UInt64, index: Int) -> Bool {
+        guard let packet, packet.frame == frame, let view = packet.overview,
+              view.connected, view.draft.editable, view.draft.reply == nil, view.review == nil, canRefreshEditor,
+              view.destinations?.indices.contains(index) == true else { return false }
+        request(["op": "pick", "frame": frame, "revision": packet.revision, "index": index])
+        return true
+    }
+
+    @discardableResult
+    func browse(frame: UInt64, page: Int) -> Bool {
+        guard let packet, packet.frame == frame, let view = packet.overview, view.connected,
+              view.review == nil, view.draft.reply == nil, !refused, view.controls?.choices.contains(where: { $0.page == page }) == true
+        else { return false }
+        request(["op": "browse", "frame": frame, "page": page])
+        return true
+    }
+
+    @discardableResult
+    func compose(replying: Bool, text: String, selection: NSRange) -> Bool {
+        guard let packet, canRefreshEditor, waiting == nil, queue.isEmpty,
+              let view = packet.overview, view.review == nil, let buttons = view.conversation,
+              (replying ? buttons.enter : buttons.back), view.draft.text.utf8.elementsEqual(text.utf8),
+              let range = Range(selection, in: text) else { return false }
+        request(["op": "compose", "frame": packet.frame, "revision": packet.revision,
+                 "replying": replying, "anchor": text[..<range.lowerBound].utf8.count,
+                 "caret": text[..<range.upperBound].utf8.count])
+        render?()
+        return true
+    }
+
+    func reviewReply(text: String, steer: Bool) {
+        guard let packet, canRefreshEditor, !switching, let view = packet.overview, view.review == nil,
+              view.connected, view.draft.reply != nil, view.draft.text.utf8.elementsEqual(text.utf8),
+              let buttons = view.conversation, steer ? buttons.steer : (buttons.queue || buttons.send)
+        else { return }
+        request(["op": "review", "kind": steer ? "steer" : "reply", "frame": packet.frame,
+                 "revision": packet.revision])
+    }
+
+    func beginReview(prompt: Bool, text: String) {
+        guard let packet, canRefreshEditor, let view = packet.overview, view.review == nil,
+              view.connected, view.draft.reply == nil, view.draft.text.utf8.elementsEqual(text.utf8),
+              (prompt ? view.launch : view.question) == true else { return }
+        request(["op": "review", "kind": prompt ? "prompt" : "question", "frame": packet.frame,
+                 "revision": packet.revision])
+    }
+
+    func exposeReview(_ area: ReviewArea?) {
+        guard let packet, let panel = packet.overview?.review else { return }
+        var intent: Intent = ["op": "exposed", "frame": packet.frame, "key": panel.key]
+        if let area { intent["area"] = area.fields }
+        write(intent, id: 0)
+    }
+
+    func choose(_ index: Int) {
+        guard let packet, let panel = packet.overview?.review, panel.options.indices.contains(index) else { return }
+        request(["op": "choose", "key": panel.key, "frame": packet.frame, "index": index])
+    }
+
+    func cancelReview() {
+        guard let panel = packet?.overview?.review else { return }
+        request(["op": "cancel", "key": panel.key])
+    }
+
+    /// A confirmation is never queued behind another choice or rebound to
+    /// a newer frame. A second click waits for a genuinely new decision.
+    func confirmReview() {
+        guard let packet, let panel = packet.overview?.review, panel.ready,
+              waiting == nil, queue.isEmpty, !refused else { return }
+        request(["op": "confirm", "key": panel.key, "frame": packet.frame])
     }
 
     func presented(frame: UInt64, rows: [String], reader: String?) {

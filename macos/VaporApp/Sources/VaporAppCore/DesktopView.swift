@@ -3,11 +3,69 @@
 
 import AppKit
 
+/// Interior logical points only. Rounding a partly visible edge outward
+/// would give credit for text that is still below or above the viewport.
+struct ReviewArea: Equatable {
+    let width, height, top, bottom: Int
+
+    init?(text: NSRect, visible: NSRect) {
+        guard !text.isEmpty, !visible.isEmpty,
+              visible.minX <= text.minX, visible.maxX >= text.maxX,
+              text.intersects(visible),
+              let w = Int(exactly: visible.width.rounded(.down)),
+              let h = Int(exactly: text.height.rounded(.up)), w > 0, h > 0,
+              w <= Int(UInt32.max), h <= Int(UInt32.max) else { return nil }
+        let start = Int(ceil(max(0, visible.minY - text.minY)))
+        let end = visible.maxY >= text.maxY ? h : Int(floor(visible.maxY - text.minY))
+        guard end > start else { return nil }
+        (width, height, top, bottom) = (w, h, start, end)
+    }
+
+    var fields: [String: Int] {
+        ["width": width, "height": height, "top": top, "bottom": bottom]
+    }
+}
+
+/// Tracking an AppKit button runs a nested event loop. The row, layout or
+/// action may have changed by the time the button sends its selector.
+final class DesktopActionButton: NSButton {
+    struct Target: Equatable {
+        let epoch: String
+        let frame: UInt64
+        let key: String?
+        let label: String
+        let bounds: NSRect
+        let area: ReviewArea?
+    }
+
+    var current: (() -> Target?)?
+    private var pressed: Target?
+
+    func trackPress(_ body: () -> Void) {
+        guard pressed == nil, isEnabled, let target = current?() else { return }
+        pressed = target
+        defer { pressed = nil }
+        body()
+    }
+
+    var stillCurrent: Bool { pressed == nil || pressed == current?() }
+
+    override func mouseDown(with event: NSEvent) {
+        trackPress { super.mouseDown(with: event) }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard !event.isARepeat else { return }
+        trackPress { super.keyDown(with: event) }
+    }
+}
+
 /// AppKit interprets the input method and owns the clipboard. The committed
 /// document, selection boundaries and undo history belong to Home.
 final class DesktopEditor: NSTextView {
     var onCommit: ((Bool) -> Void)?
     var onHistory: ((Bool) -> Void)?
+    var onPaths: (([URL]) -> Bool)?
     private var pasting = false
     var pasteSource: NSPasteboard = .general
 
@@ -38,12 +96,48 @@ final class DesktopEditor: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        guard isEditable, let text = pasteSource.string(forType: .string) else { return }
+        guard isEditable else { return }
+        if let urls = DesktopPaths.read(pasteSource) {
+            if hasMarkedText() || onPaths?(urls) != true { NSSound.beep() }
+            return
+        }
+        guard let text = pasteSource.string(forType: .string) else { return }
+        insertPlainText(text)
+    }
+
+    func insertPlainText(_ text: String) {
+        guard isEditable else { return }
         pasting = true
         defer { pasting = false }
         let clean = text.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         insertText(clean, replacementRange: selectedRange())
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingPasteboard.types?.contains(.fileURL) == true {
+            return isEditable && !hasMarkedText() ? .copy : []
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingPasteboard.types?.contains(.fileURL) == true {
+            return isEditable && !hasMarkedText() ? .copy : []
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if sender.draggingPasteboard.types?.contains(.fileURL) == true { return isEditable && !hasMarkedText() }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let urls = DesktopPaths.read(sender.draggingPasteboard) {
+            return isEditable && !hasMarkedText() && onPaths?(urls) == true
+        }
+        return super.performDragOperation(sender)
     }
 
     @objc func undo(_ sender: Any?) {
@@ -66,9 +160,29 @@ final class DesktopEditor: NSTextView {
     }
 }
 
+private final class SidebarDivider: NSView {
+    var resize: ((CGFloat?) -> Void)?
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { resize?(nil) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let host = superview {
+            resize?(host.convert(event.locationInWindow, from: nil).x)
+        }
+    }
+}
+
 private final class SessionCell: NSTableCellView {
     let title = NSTextField(labelWithString: "")
     let detail = NSTextField(labelWithString: "")
+    private let badge = NSImageView()
+    private var tint: NSColor = .secondaryLabelColor
     var dense = false
 
     override init(frame: NSRect) {
@@ -79,32 +193,65 @@ private final class SessionCell: NSTableCellView {
             addSubview(item)
         }
         textField = title
+        badge.setAccessibilityElement(false)
+        addSubview(badge)
+    }
+
+    func showState(_ state: String, size: CGFloat) {
+        let symbol: String
+        switch state {
+        case "Needs you": (symbol, tint) = ("questionmark.circle.fill", .systemOrange)
+        case "Working": (symbol, tint) = ("bolt.circle.fill", .controlAccentColor)
+        case "Landing": (symbol, tint) = ("arrow.triangle.merge", .controlAccentColor)
+        case "Done": (symbol, tint) = ("checkmark.circle", .systemGreen)
+        case "Closed": (symbol, tint) = ("archivebox", .secondaryLabelColor)
+        default: (symbol, tint) = ("pause.circle", .secondaryLabelColor)
+        }
+        badge.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        badge.symbolConfiguration = .init(pointSize: size, weight: .medium)
+        applyColors()
     }
 
     required init?(coder: NSCoder) { return nil }
 
-    override var backgroundStyle: NSView.BackgroundStyle {
-        didSet {
-            title.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .labelColor
-            detail.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor
+    func highlight(_ part: DesktopPacket.Excerpt, in field: NSTextField, font: NSFont) {
+        let styled = NSMutableAttributedString(string: part.text, attributes: [.font: font])
+        for span in part.highlights {
+            styled.addAttributes([.underlineStyle: NSUnderlineStyle.single.rawValue,
+                                  .font: NSFont.systemFont(ofSize: font.pointSize, weight: .bold)], range: span)
         }
+        field.attributedStringValue = styled
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    private func applyColors() {
+        let selected = backgroundStyle == .emphasized
+        title.textColor = selected ? .alternateSelectedControlTextColor : .labelColor
+        detail.textColor = selected ? .alternateSelectedControlTextColor : .secondaryLabelColor
+        badge.contentTintColor = selected ? .alternateSelectedControlTextColor : tint
     }
 
     override func layout() {
         super.layout()
         let line = ceil(title.intrinsicContentSize.height)
         let second = ceil(detail.intrinsicContentSize.height)
-        let width = max(0, bounds.width - 24)
+        let icon = max(16, line)
+        badge.frame = NSRect(x: 9, y: (bounds.height-icon)/2, width: icon, height: icon)
+        let left = badge.frame.maxX + 6
+        let width = max(0, bounds.width - left - 10)
         if dense {
             let tail = min(width * 0.42, ceil(detail.attributedStringValue.size().width) + 20)
             detail.alignment = .right
-            detail.frame = NSRect(x: 12 + width - tail, y: (bounds.height-second)/2, width: tail, height: second)
-            title.frame = NSRect(x: 12, y: (bounds.height-line)/2, width: max(0, width-tail-8), height: line)
+            detail.frame = NSRect(x: left + width - tail, y: (bounds.height-second)/2, width: tail, height: second)
+            title.frame = NSRect(x: left, y: (bounds.height-line)/2, width: max(0, width-tail-8), height: line)
         } else {
             detail.alignment = .natural
             let pad = max(0, (bounds.height-line-second)/2)
-            title.frame = NSRect(x: 12, y: pad+second, width: width, height: line)
-            detail.frame = NSRect(x: 12, y: pad, width: width, height: second)
+            title.frame = NSRect(x: left, y: pad+second, width: width, height: line)
+            detail.frame = NSRect(x: left, y: pad, width: width, height: second)
         }
     }
 }
@@ -119,6 +266,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     let table = NSTableView()
     let search = NSSearchField()
     private let sidebar = NSScrollView()
+    private let divider = SidebarDivider()
+    private let collapse = NSButton(title: "Hide", target: nil, action: nil)
+    private var collapsed = false
+    private var preferredWidth: CGFloat?
+    private let balances = NSStackView()
+    private var readings: [DesktopPacket.Balance] = []
     private let transcript = NSScrollView()
     private let compose = NSScrollView()
     private let info = NSTextField(labelWithString: "")
@@ -127,10 +280,21 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let larger = NSButton(title: "A+", target: nil, action: nil)
     private let density = NSButton(title: "Compact", target: nil, action: nil)
     private let open = NSButton(title: "Terminal", target: nil, action: nil)
-    private let action = NSButton(title: "Review in terminal", target: nil, action: nil)
+    private let action = DesktopActionButton(title: "Review in terminal", target: nil, action: nil)
+    private let unread = NSButton(title: "Show unread text", target: nil, action: nil)
+    private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
+    private let answers = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var document: String?
+    private let respond = NSButton(title: "Reply…", target: nil, action: nil)
+    private let steer = NSButton(title: "Steer…", target: nil, action: nil)
+    private var reviewing: String?
+    private var exposure: (UInt64, ReviewArea?)?
     private let back = NSButton(title: "Sessions", target: nil, action: nil)
-    private let section = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let destination = NSButton(title: "Model…", target: nil, action: nil)
+    private let section = NSButton(title: "Go to…", target: nil, action: nil)
     private var rows: [DesktopPacket.Row] = []
+    private var listQuery = ""
+    private var unfilteredPosition: (String, CGFloat)?
     private var updating = false
     private var narrowReader = false
     private var editorEpoch: String?
@@ -157,14 +321,20 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
         NSColor.separatorColor.setFill()
         NSRect(x: 0, y: sidebar.frame.minY - 1, width: bounds.width, height: 1).fill()
+        if !balances.isHidden {
+            NSRect(x: transcript.frame.minX, y: transcript.frame.minY - 1, width: transcript.frame.width, height: 1).fill()
+        }
         if !sidebar.isHidden && !transcript.isHidden {
-            NSRect(x: sidebar.frame.maxX - 1, y: sidebar.frame.minY,
+            NSRect(x: divider.frame.midX.rounded(), y: sidebar.frame.minY,
                    width: 1, height: sidebar.frame.height).fill()
         }
     }
 
     var hasComposition: Bool { editor.hasMarkedText() || (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
-    var preferredResponder: NSResponder { editor.isEditable ? editor : search }
+    var preferredResponder: NSResponder {
+        if reviewing != nil || (document != nil && !editor.isEditable) { return reader }
+        return editor.isEditable ? editor : search
+    }
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -174,6 +344,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         isHidden = true
         setAccessibilityLabel("Vapor overview")
 
+        if let icon = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil) {
+            collapse.image = icon
+            collapse.imagePosition = .imageOnly
+        }
+        divider.resize = { [weak self] width in self?.resizeSidebar(to: width) }
+        divider.toolTip = "Drag to resize the sidebar. Double-click to reset."
         search.placeholderString = "Find sessions"
         search.setAccessibilityLabel("Find sessions")
         search.delegate = self
@@ -213,11 +389,14 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             scroll.documentView = text
             scroll.drawsBackground = false
         }
+        transcript.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(visibleBoundsChanged(_:)),
+            name: NSView.boundsDidChangeNotification, object: transcript.contentView)
         reader.isEditable = false
         reader.usesFindBar = true
         reader.setAccessibilityLabel("Session reader")
         editor.setAccessibilityLabel("New session prompt")
-        editor.setAccessibilityHelp("Return adds a line. Review the draft in the terminal to start.")
+        editor.setAccessibilityHelp("Return adds a line. Review the draft before you start a session.")
         editor.isRichText = false
         editor.allowsUndo = false
         editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -229,6 +408,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             guard let self, !updating, !editor.hasMarkedText() else { return }
             model.edit(editor.string, typing: typing)
         }
+        editor.registerForDraggedTypes([.fileURL, .string])
+        editor.onPaths = { [weak self] urls in self?.receivePaths(urls) == true }
         editor.onHistory = { [weak self] in self?.model.history(redo: $0) }
         compose.borderType = .bezelBorder
         compose.drawsBackground = true
@@ -236,9 +417,15 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for (button, selector, label) in [
             (smaller, #selector(decrease), "Decrease text size"),
             (larger, #selector(increase), "Increase text size"),
+            (collapse, #selector(toggleSessions(_:)), "Hide sidebar"),
             (density, #selector(toggleDensity), "Change row spacing"),
             (open, #selector(terminal), "Show terminal"),
-            (action, #selector(review), "Review the prompt in the terminal"),
+            (action, #selector(review), "Review the prompt"),
+            (destination, #selector(chooseDestination), "Choose a model, effort, login, or folder"),
+            (respond, #selector(beginReply), "Reply to this session"),
+            (steer, #selector(reviewSteer), "Review a change to the current turn"),
+            (cancel, #selector(cancelReview), "Cancel review"),
+            (unread, #selector(showUnread), "Show the first unread part of the review"),
             (back, #selector(showList), "Show sessions")
         ] {
             button.target = self
@@ -247,18 +434,38 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             button.setAccessibilityLabel(label)
             button.toolTip = label
         }
-        section.addItems(withTitles: ["Go to", "Needs you", "Missions", "Usage", "Selected session", "Summary"])
+        unread.isHidden = true
+        action.current = { [weak self] in
+            guard let self, active, action.isEnabled, let window, let packet = model.packet else { return nil }
+            let rect = window.convertToScreen(action.convert(action.bounds, to: nil))
+            return .init(epoch: packet.epoch, frame: packet.frame, key: packet.overview?.review?.key,
+                         label: action.title, bounds: rect, area: reviewing == nil ? nil : reviewArea)
+        }
+        respond.isHidden = true
+        steer.isHidden = true
+        cancel.isHidden = true
+        answers.isHidden = true
+        answers.target = self
+        answers.action = #selector(chooseAnswer)
+        answers.setAccessibilityLabel("Choose an answer")
+        section.bezelStyle = .rounded
         section.target = self
         section.action = #selector(chooseRoute)
-        section.setAccessibilityLabel("Open in the terminal")
+        section.setAccessibilityLabel("Go to")
         status.textColor = .secondaryLabelColor
         for label in [info, status] {
             label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingMiddle
             label.isSelectable = true
         }
-        for item: NSView in [sidebar, transcript, compose, search, section, smaller, larger, density,
-                            open, back, action, info, status] { addSubview(item) }
+        balances.orientation = .horizontal
+        balances.distribution = .fillEqually
+        balances.spacing = 18
+        balances.alignment = .top
+        balances.setAccessibilityLabel("Weekly usage remaining")
+        for item: NSView in [sidebar, divider, collapse, balances, transcript, compose, search, section, destination,
+                            smaller, larger, density,
+                            open, back, action, info, status, cancel, answers, respond, steer, unread] { addSubview(item) }
         model.render = { [weak self] in self?.refresh() }
         model.onConnect = { [weak self] in self?.connected() }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
@@ -301,6 +508,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         action.isEnabled = true
         open.isEnabled = false
         section.isEnabled = false
+        respond.isEnabled = false
+        steer.isEnabled = false
+        destination.isEnabled = false
         search.isEnabled = false
     }
 
@@ -328,6 +538,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard model.packet != nil, force || lastActive != active else { return }
         lastActive = active
         receipt = nil
+        exposure = nil
+        if !active, reviewing != nil { action.isEnabled = false }
         model.request(["op": "visible", "active": active])
         if active { reportVisible() }
     }
@@ -359,18 +571,62 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         requestMetrics()
     }
 
+    private func changeDocument(replying: Bool) {
+        guard !hasComposition, model.compose(replying: replying, text: editor.string,
+                                           selection: editor.selectedRange()) else { NSSound.beep(); return }
+    }
+
+    @objc private func beginReply() { changeDocument(replying: true) }
+
+    @objc private func reviewSteer() {
+        guard !hasComposition else { NSSound.beep(); return }
+        model.reviewReply(text: editor.string, steer: true)
+    }
+
     @objc private func terminal() {
-        defaults.set(true, forKey: "VaporShowTerminal")
-        handOff("resume")
+        if document != nil { handOff("resume"); return }
+        if let panel = model.packet?.overview?.review {
+            handOff(panel.options.isEmpty ? "prompt" : "requests")
+            return
+        }
+        let route = model.packet?.overview?.controls?.terminal ?? "resume"
+        if route == "resume" { defaults.set(true, forKey: "VaporShowTerminal") }
+        handOff(route)
     }
 
     @objc func review() {
+        guard action.stillCurrent else { return }
         if model.refused {
             model.restore()
             if model.packet == nil { onPresentation?(false) }
             return
         }
-        handOff("prompt")
+        guard !hasComposition else { NSSound.beep(); return }
+        if let packet = model.packet, let panel = packet.overview?.review {
+            guard panel.ready, exposure?.0 == packet.frame, let area = reviewArea, exposure?.1 == area,
+                  active, panel.through == area.height else { return }
+            model.confirmReview()
+        } else if let view = model.packet?.overview {
+            if view.draft.reply != nil {
+                model.reviewReply(text: editor.string, steer: false)
+                return
+            }
+            switch view.controls?.action ?? (view.launch == true ? 2 : 1) {
+            case 1: handOff("prompt")
+            case 2: model.beginReview(prompt: true, text: editor.string)
+            case 3: model.beginReview(prompt: false, text: editor.string)
+            case 4: handOff("requests")
+            default: break
+            }
+        }
+    }
+
+    @objc private func cancelReview() { model.cancelReview() }
+
+    @objc private func chooseAnswer() {
+        guard !updating, answers.indexOfSelectedItem > 0 else { return }
+        action.isEnabled = false
+        model.choose(answers.indexOfSelectedItem - 1)
     }
 
     private func handOff(_ route: String) {
@@ -378,21 +634,133 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         model.terminal(route: route, text: editor.string, selection: editor.selectedRange())
     }
 
+    private struct MenuChoice {
+        let frame: UInt64
+        let index: Int
+    }
+
+    @objc private func chooseDestination() {
+        guard !hasComposition, model.canRefreshEditor, let packet = model.packet,
+              let items = packet.overview?.destinations, !items.isEmpty else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var previous: String?
+        var submenu = menu
+        for (index, option) in items.enumerated() {
+            if option.group != previous {
+                let item = NSMenuItem(title: option.group, action: nil, keyEquivalent: "")
+                submenu = NSMenu(title: option.group)
+                submenu.autoenablesItems = false
+                item.submenu = submenu
+                menu.addItem(item)
+                previous = option.group
+            }
+            let item = NSMenuItem(title: option.label, action: #selector(pickDestination(_:)), keyEquivalent: "")
+            item.target = self
+            item.toolTip = option.label
+            item.state = option.selected ? .on : .off
+            item.representedObject = MenuChoice(frame: packet.frame, index: index)
+            submenu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let all = menu.addItem(withTitle: "All choices in terminal", action: #selector(allDestinations), keyEquivalent: "")
+        all.target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: destination.bounds.height), in: destination)
+    }
+
+    @objc private func allDestinations() { handOff("prompt") }
+
+    @objc private func pickDestination(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? MenuChoice, !hasComposition,
+              model.pick(frame: choice.frame, index: choice.index) else {
+            info.stringValue = "Reopen the menu to see the latest choices."
+            return
+        }
+        window?.makeFirstResponder(editor)
+    }
+
     @objc private func chooseRoute() {
-        let routes = ["", "requests", "missions", "usage", "session"]
-        let chosen = section.indexOfSelectedItem
-        section.selectItem(at: 0)
-        if chosen == routes.count { showSummary(nil); return }
-        guard chosen > 0, chosen < routes.count else { return }
-        handOff(routes[chosen])
+        if document != nil { changeDocument(replying: false); return }
+        guard !hasComposition, let packet = model.packet, let controls = packet.overview?.controls else { return }
+        let menu = NSMenu()
+        for entry in controls.choices {
+            let item = menu.addItem(withTitle: entry.label, action: #selector(visit(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = MenuChoice(frame: packet.frame, index: entry.page)
+            item.state = controls.page == entry.page ? .on : .off
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: section.bounds.height), in: section)
+    }
+
+    @objc private func visit(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? MenuChoice, !hasComposition,
+              model.browse(frame: item.frame, page: item.index) else { return }
+        showReader()
+    }
+
+    private func showReader() {
+        narrowReader = true
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        window?.makeFirstResponder(reader)
+    }
+
+    private var canSplit: Bool { style[6] > 0 && reviewing == nil && document == nil }
+    private func boundedWidth(_ width: CGFloat) -> CGFloat {
+        min(max(250, width), max(250, bounds.width - 440)).rounded()
+    }
+
+    func resizeSidebar(to width: CGFloat?) {
+        guard canSplit, !collapsed else { return }
+        preferredWidth = width.map(boundedWidth)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    @objc func narrowerSidebar(_ sender: Any?) { resizeSidebar(to: divider.frame.maxX - 40) }
+    @objc func widerSidebar(_ sender: Any?) { resizeSidebar(to: divider.frame.maxX + 40) }
+    @objc func resetSidebar(_ sender: Any?) { resizeSidebar(to: nil) }
+
+    @objc func toggleSessions(_ sender: Any?) {
+        guard canSplit, !hasComposition else { return }
+        if collapsed { showList(); return }
+        let focus = window?.firstResponder
+        let inList = focus === table || focus === search || search.currentEditor() != nil
+        collapsed = true
+        narrowReader = true
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        if inList { window?.makeFirstResponder(reader) }
     }
 
     @objc func showList() {
+        collapsed = false
         narrowReader = false
         if style[6] == 0 { table.deselectAll(nil) }
         needsLayout = true
         layoutSubtreeIfNeeded()
         window?.makeFirstResponder(table)
+    }
+
+    func insertReviewedPaths(_ paths: DesktopPaths) {
+        sendVisibility(force: true)
+        editor.insertPlainText(paths.text)
+    }
+
+    @objc func choosePage(_ sender: Any?) { if section.isEnabled { chooseRoute() } }
+    @objc func chooseTarget(_ sender: Any?) { if destination.isEnabled { chooseDestination() } }
+    @objc func replyToSelection(_ sender: Any?) { if respond.isEnabled { beginReply() } }
+    @objc func returnToPrompt(_ sender: Any?) { if document != nil { changeDocument(replying: false) } }
+
+    /// A shortcut may open review, never confirm it, including on key repeat.
+    @objc func previewDraft(_ sender: Any?) {
+        guard reviewing == nil, action.isEnabled, !model.refused, !hasComposition,
+              let view = model.packet?.overview else { return }
+        if document != nil {
+            model.reviewReply(text: editor.string, steer: false)
+        } else if view.launch == true {
+            model.beginReview(prompt: true, text: editor.string)
+        }
     }
 
     @objc func findSessions(_ sender: Any?) { focusSearch() }
@@ -408,13 +776,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     @objc func showSummary(_ sender: Any?) {
         guard !hasComposition, let packet = model.packet else { return }
-        narrowReader = true
-        if packet.overview?.selected != nil {
+        if packet.overview?.controls != nil {
+            guard model.browse(frame: packet.frame, page: 0) else { return }
+        } else if packet.overview?.selected != nil {
             model.request(["op": "read", "frame": packet.frame, "session": NSNull()])
         }
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-        window?.makeFirstResponder(reader)
+        showReader()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -424,16 +791,32 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(shrinkText(_:)): return zoom > 100
         case #selector(actualSize(_:)): return zoom != 100
         case #selector(focusPrompt(_:)): return editor.isEditable
+        case #selector(insertPaths(_:)): return canInsertPaths
+        case #selector(choosePage(_:)): return reviewing == nil && document == nil && section.isEnabled
+        case #selector(chooseTarget(_:)): return !destination.isHidden && destination.isEnabled
+        case #selector(replyToSelection(_:)): return !respond.isHidden && respond.isEnabled
+        case #selector(returnToPrompt(_:)): return reviewing == nil && document != nil && section.isEnabled
+        case #selector(previewDraft(_:)):
+            return reviewing == nil && action.isEnabled && !model.refused
+                && (document != nil || model.packet?.overview?.launch == true)
         case #selector(changeDensity(_:)): menuItem.state = compact ? .on : .off
         case #selector(showTerminal(_:)): return !model.refused
-        case #selector(showSummary(_:)): return model.packet?.overview?.connected == true
+        case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
+        case #selector(findSessions(_:)): return document == nil && reviewing == nil
+        case #selector(toggleSessions(_:)):
+            menuItem.title = collapsed ? "Show Sidebar" : "Hide Sidebar"
+            return canSplit && !hasComposition
+        case #selector(resetSidebar(_:)): return canSplit && !collapsed && preferredWidth != nil
+        case #selector(narrowerSidebar(_:)): return canSplit && !collapsed && divider.frame.maxX > 250
+        case #selector(widerSidebar(_:)): return canSplit && !collapsed && divider.frame.maxX < bounds.width - 440
         default: break
         }
         return true
     }
 
     func focusSearch() {
-        guard !hasComposition else { return }
+        guard document == nil, reviewing == nil, !hasComposition else { return }
+        collapsed = false
         narrowReader = false
         if style[6] == 0 { table.deselectAll(nil) }
         needsLayout = true
@@ -444,6 +827,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !isHidden, reviewing != nil, flags.isEmpty, event.keyCode == 53, !hasComposition {
+            cancelReview()
+            return true
+        }
         guard !isHidden, !hasComposition, flags == [.command] || flags == [.command, .shift] ||
                 (flags == [.command, .option] && event.charactersIgnoringModifiers == "0") else {
             return super.performKeyEquivalent(with: event)
@@ -463,38 +850,74 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         super.layout()
         guard !isHidden, bounds.width > 0, bounds.height > 0 else { return }
         let w = bounds.width, h = bounds.height
-        let split = style[6] > 0
-        let side = min(w * 0.46, style[6])
+        let panel = model.packet?.overview?.review
+        let reviewing = panel != nil
+        let replying = document != nil
+        let split = canSplit && !collapsed
+        let side = boundedWidth(preferredWidth ?? min(w * 0.46, style[6]))
         let pad = max(8, style[5])
         let top: CGFloat = 42
-        let footer: CGFloat = h < 430 ? 97 : min(h * 0.31, 162)
+        let hasChoices = panel?.options.isEmpty == false
+        let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44) : (h < 430 ? 97 : min(h * 0.31, 162))
         let contentWidth = split ? w-side : w
         let origin = split ? side : 0
-        let listOnly = !split && !narrowReader
+        let listOnly = !split && !narrowReader && !reviewing && !replying
         let showList = split || listOnly
+        divider.isHidden = !split
+        collapse.isHidden = !split
         sidebar.isHidden = !showList
         transcript.isHidden = listOnly
         search.isHidden = !showList
-        back.isHidden = showList
+        back.isHidden = showList || reviewing || replying
+        compose.isHidden = reviewing
+        section.isHidden = reviewing
+        let canPick = !reviewing && model.packet?.overview?.destinations?.isEmpty == false
+        destination.isHidden = !canPick
+        cancel.isHidden = !reviewing
+        unread.isHidden = panel?.complete != false
+        let canReply = !listOnly && !reviewing && model.packet?.overview?.conversation?.enter == true
+        let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
+        respond.isHidden = !canReply
+        steer.isHidden = !canSteer
+        density.isHidden = reviewing || canReply || replying
+        answers.isHidden = !hasChoices
         let lineup = (split ? side : w - 270) - 2 * pad
-        search.frame = NSRect(x: pad, y: 8, width: max(90, lineup), height: 26)
+        let space: CGFloat = split ? 42 : 0
+        collapse.frame = NSRect(x: pad, y: 7, width: 39, height: 28)
+        search.frame = NSRect(x: pad + space, y: 8, width: max(90, lineup - space), height: 26)
         back.frame = NSRect(x: pad, y: 7, width: 96, height: 28)
         open.frame = NSRect(x: w-89, y: 7, width: 82, height: 28)
         density.frame = NSRect(x: w-190, y: 7, width: 98, height: 28)
+        respond.frame = density.frame
         larger.frame = NSRect(x: w-230, y: 7, width: 39, height: 28)
         smaller.frame = NSRect(x: w-270, y: 7, width: 39, height: 28)
-        status.isHidden = !split
+        status.isHidden = !split && !reviewing && !replying
         status.frame = NSRect(x: origin+14, y: 11, width: max(0, w-origin-288), height: 23)
-        sidebar.frame = NSRect(x: 0, y: top, width: split ? side : w,
-                              height: max(1, h-top-(split ? 0 : footer)))
+        sidebar.frame = NSRect(x: 0, y: top, width: split ? side - 7 : w,
+                               height: max(1, h-top-(split ? 0 : footer)))
+        divider.frame = NSRect(x: side - 7, y: top, width: 7, height: sidebar.frame.height)
         if table.tableColumns.first?.width != sidebar.contentSize.width, sidebar.contentSize.width > 0 {
             table.sizeLastColumnToFit()
         }
-        transcript.frame = NSRect(x: origin, y: top, width: contentWidth, height: max(1,h-top-footer))
+        let bar: CGFloat = readings.isEmpty || reviewing || !split ? 0 : ceil(3.2 * style[3] + 30)
+        balances.isHidden = bar == 0
+        balances.frame = NSRect(x: origin+18, y: top+9, width: max(1, contentWidth-36), height: max(0, bar-9))
+        transcript.frame = NSRect(x: origin, y: top+bar, width: contentWidth, height: max(1,h-top-bar-footer))
         compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: max(1,contentWidth-2*pad), height: footer-44)
-        section.frame = NSRect(x: origin+pad, y: h-36, width: 85, height: 30)
+        section.frame = NSRect(x: origin+pad, y: h-36, width: replying ? 114 : 85, height: 30)
         action.frame = NSRect(x: w-165, y: h-36, width: 158, height: 30)
-        info.frame = NSRect(x: origin+pad+88, y: h-31, width: max(1,contentWidth-pad-262), height: 25)
+        destination.frame = NSRect(x: section.frame.maxX+2, y: h-36, width: 92, height: 30)
+        steer.frame = destination.frame
+        let labelX = (canPick || canSteer ? destination.frame.maxX : section.frame.maxX) + 5
+        info.frame = NSRect(x: labelX, y: h-31, width: max(1, action.frame.minX-labelX-5), height: 25)
+        info.isHidden = false
+        if reviewing {
+            cancel.frame = section.frame
+            unread.frame = NSRect(x: cancel.frame.maxX + 6, y: h-36,
+                                  width: min(166, max(1, action.frame.minX - cancel.frame.maxX - 12)), height: 30)
+            info.isHidden = !unread.isHidden || info.frame.width < 140
+            answers.frame = NSRect(x: pad, y: h-footer+4, width: max(1, w-2*pad), height: 30)
+        }
         editor.textContainerInset = NSSize(width: 10, height: h < 430 ? 3 : 8)
         needsDisplay = true
         if Int(w.rounded()) != lastWidth { requestMetrics() }
@@ -503,15 +926,59 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     @objc private func visibleBoundsChanged(_ note: Notification) { reportVisible() }
 
+    private var reviewTextBounds: NSRect? {
+        guard !transcript.isHidden, !reader.string.isEmpty,
+              let manager = reader.layoutManager, let container = reader.textContainer else { return nil }
+        manager.ensureLayout(for: container)
+        return manager.usedRect(for: container).offsetBy(dx: reader.textContainerOrigin.x,
+                                                         dy: reader.textContainerOrigin.y)
+    }
+
+    var reviewArea: ReviewArea? {
+        guard let bounds = reviewTextBounds else { return nil }
+        return ReviewArea(text: bounds, visible: reader.visibleRect)
+    }
+
+    @objc func showUnread() {
+        guard let panel = model.packet?.overview?.review, !panel.complete,
+              let text = reviewTextBounds else { return }
+        let overlap = min(32, reader.visibleRect.height / 4)
+        let y = max(0, text.minY + CGFloat(panel.through) - overlap)
+        let clip = transcript.contentView
+        var bounds = clip.bounds
+        bounds.origin.y = y
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        transcript.reflectScrolledClipView(clip)
+        window?.makeFirstResponder(reader)
+        reportVisible()
+    }
+
     private func reportVisible() {
         guard !isHidden, active, !updating, let packet = model.packet, let view = packet.overview,
               view.connected, view.rows == rows else { return }
+        if let panel = view.review {
+            let area = reviewArea
+            if exposure?.0 != packet.frame || exposure?.1 != area {
+                exposure = (packet.frame, area)
+                model.exposeReview(area)
+            }
+            action.isEnabled = panel.ready && area?.height == panel.through
+            if let area {
+                unread.isEnabled = !panel.complete && (area.top > panel.through || area.bottom <= panel.through)
+                status.stringValue = panel.complete ? "Review before sending" :
+                    "\(100 * min(panel.through, area.height) / area.height)% shown"
+            } else {
+                unread.isEnabled = false
+                status.stringValue = "Enlarge the window or use Terminal"
+            }
+            status.toolTip = status.stringValue
+        }
         let range = table.rows(in: table.visibleRect)
         var ids: [String] = []
         if !sidebar.isHidden, range.location != NSNotFound, NSMaxRange(range) <= rows.count {
             ids = rows[range.location..<NSMaxRange(range)].prefix(512).map(\.id)
         }
-        let selected = transcript.isHidden ? nil : view.selected
+        let selected = transcript.isHidden || view.review != nil || !view.showingSession ? nil : view.selected
         if let old = receipt, old.0 == packet.frame, old.1 == ids, old.2 == selected { return }
         receipt = (packet.frame, ids, selected)
         model.presented(frame: packet.frame, rows: ids, reader: selected)
@@ -531,13 +998,16 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let name = NSUserInterfaceItemIdentifier("Session")
         let cell = table.makeView(withIdentifier: name, owner: self) as? SessionCell ?? SessionCell(frame: .zero)
         cell.identifier = name
-        cell.dense = compact
-        cell.title.stringValue = item.title
-        cell.detail.stringValue = compact ? item.status : "\(item.client)  ·  \(item.status)"
-        cell.title.font = .systemFont(ofSize: style[2], weight: .medium)
-        cell.detail.font = .systemFont(ofSize: style[3])
-        cell.toolTip = [item.title, item.folder, item.summary].joined(separator: "\n")
-        cell.setAccessibilityLabel("\(item.title), \(item.status), \(item.client)")
+        cell.showState(item.status, size: style[3])
+        cell.dense = compact && item.excerpt == nil
+        let title = DesktopPacket.Excerpt(text: item.title, ranges: item.marks ?? [])
+        let detail = cell.dense ? item.status : "\(item.client)  ·  \(item.status)"
+        cell.highlight(title, in: cell.title, font: .systemFont(ofSize: style[2], weight: .medium))
+        let second = item.excerpt ?? DesktopPacket.Excerpt(text: detail, ranges: [])
+        cell.highlight(second, in: cell.detail, font: .systemFont(ofSize: style[3]))
+        let description = [item.title, item.status, item.client, item.excerpt?.text].compactMap { $0 }
+        cell.toolTip = (description + [item.folder, item.summary]).joined(separator: "\n")
+        cell.setAccessibilityLabel(description.joined(separator: ", "))
         cell.needsLayout = true
         return cell
     }
@@ -546,7 +1016,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         guard !updating, !hasComposition, let packet = model.packet, rows.indices.contains(table.selectedRow) else { return }
         let selected = rows[table.selectedRow].id
         narrowReader = true
-        if packet.overview?.selected == selected {
+        if packet.overview?.showingSession == true, packet.overview?.selected == selected {
             needsLayout = true
             layoutSubtreeIfNeeded()
             if style[6] == 0 { window?.makeFirstResponder(reader) }
@@ -569,6 +1039,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 }
             }
         }
+        let changedReview = reviewing != packet.overview?.review?.key
+        reviewing = packet.overview?.review?.key
+        if changedReview { exposure = nil }
         guard let view = packet.overview else { return }
         updating = true
         defer { updating = false }
@@ -576,49 +1049,101 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let reflow = style != newStyle
         style = newStyle
         let draft = view.draft
-        if reflow || rows != view.rows {
+        let changedDocument = document != draft.reply
+        let replying = draft.reply != nil
+        document = draft.reply
+        let buttons = view.conversation
+        if reflow || rows != view.rows || listQuery != view.query {
             let top = table.rows(in: table.visibleRect).location
-            let anchor = rows.indices.contains(top) ? rows[top].id : nil
-            let offset = anchor == nil ? 0 : table.visibleRect.minY - table.rect(ofRow: top).minY
+            var position = rows.indices.contains(top)
+                ? (rows[top].id, table.visibleRect.minY - table.rect(ofRow: top).minY) : nil
+            let filtering = listQuery != view.query
+            if filtering {
+                if listQuery.isEmpty { unfilteredPosition = position }
+                listQuery = view.query
+                position = listQuery.isEmpty ? unfilteredPosition : nil
+                if listQuery.isEmpty { unfilteredPosition = nil }
+            }
             rows = view.rows
-            table.rowHeight = style[7]
+            let twoLines = ceil(1.35 * (style[2] + style[3])) + 6
+            table.rowHeight = rows.contains { $0.excerpt != nil } ? max(style[7], twoLines) : style[7]
             table.reloadData()
-            if let anchor, let at = rows.firstIndex(where: { $0.id == anchor }) {
-                sidebar.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: at).minY+offset))
+            if let (anchor, offset) = position, let at = rows.firstIndex(where: { $0.id == anchor }) {
+                let y = table.rect(ofRow: at).minY + min(offset, table.rowHeight - 1)
+                sidebar.contentView.scroll(to: NSPoint(x: 0, y: y))
+            } else if filtering && !rows.isEmpty {
+                table.scrollRowToVisible(0)
             }
         }
-        if style[6] > 0 || narrowReader, let id = view.selected,
+        if style[6] > 0 || narrowReader, view.showingSession, let id = view.selected,
            let index = rows.firstIndex(where: { $0.id == id }) {
             if table.selectedRow != index { table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
         } else {
             table.deselectAll(nil)
         }
-        search.isEnabled = !model.refused
+        search.isEnabled = !model.refused && reviewing == nil && !replying
         if search.currentEditor() == nil { search.stringValue = view.query }
-        let summary = view.query.isEmpty ? "\(rows.count) sessions" : "\(rows.count) of \(view.total) sessions"
+        let unit = view.query.isEmpty ? (rows.count == 1 ? "session" : "sessions") : (rows.count == 1 ? "match" : "matches")
+        var summary = "\(rows.count) \(unit)"
+        if view.waiting == true { summary += " · Searching history…" }
         status.stringValue = view.connected ? summary : "Offline · Saved view"
+        if view.connected {
+            if view.review != nil { status.stringValue = "Review before sending" }
+            else if replying { status.stringValue = draft.model }
+        }
+        status.toolTip = status.stringValue
         status.font = .systemFont(ofSize: min(style[3], 16), weight: .medium)
         info.font = .systemFont(ofSize: min(style[3], 16))
         let route = [draft.model, draft.folder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         info.stringValue = view.connected ? route : "Offline · \(route)"
+        if let note = buttons?.status, !note.isEmpty { info.stringValue = note }
         if packet.error != nil { info.stringValue = "The view changed. Try again." }
         if model.refused { info.stringValue = "Unsaved. Copy the draft before restoring." }
         info.toolTip = info.stringValue
         info.textColor = model.refused || packet.error != nil ? .systemRed : .secondaryLabelColor
-        action.title = model.refused ? "Restore saved draft" : "Review in terminal"
+        if let panel = view.review {
+            action.title = panel.confirm
+            info.stringValue = replying ? "Review your message" : (panel.options.isEmpty ? "Review your prompt" : "Review your answer")
+            info.toolTip = info.stringValue
+            if changedReview {
+                answers.removeAllItems()
+                answers.addItem(withTitle: "Choose an answer")
+                answers.lastItem?.isEnabled = false
+                for (n, title) in panel.options.enumerated() {
+                    answers.addItem(withTitle: "\(n + 1). \(title)")
+                }
+            }
+            answers.selectItem(at: (panel.picked ?? -1) + 1)
+        } else {
+            let names = ["Review", "Review in terminal", "Review prompt…", "Review answer…", "Open requests"]
+            action.title = model.refused ? "Restore saved draft" : names[view.controls?.action ?? (view.launch == true ? 2 : 1)]
+        }
+        if replying && reviewing == nil && !model.refused {
+            action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")
+        }
+        action.toolTip = action.title
         action.setAccessibilityLabel(action.title)
-        action.isEnabled = model.refused || (draft.editable && view.connected)
-        section.isEnabled = draft.editable && view.connected && !model.refused
-        section.item(at: 4)?.isEnabled = view.selected != nil
+        let available = !model.refused && !model.switching
+        let canReview = replying ? (buttons?.send == true || buttons?.queue == true) : view.controls?.action != 0
+        action.isEnabled = reviewing == nil && (model.refused || (available && draft.editable && view.connected && canReview))
+        section.title = replying ? "New prompt" : "Go to…"
+        section.setAccessibilityLabel(replying ? "Return to the new prompt" : "Go to")
+        section.isEnabled = available && (replying ? buttons?.back == true : view.controls?.choices.isEmpty == false)
+        respond.isEnabled = available && buttons?.enter == true
+        steer.isEnabled = available && buttons?.steer == true
+        destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && !hasComposition
+        destination.toolTip = route.isEmpty ? "Choose a destination" : route
         smaller.isEnabled = zoom > 100
         larger.isEnabled = zoom < 200
         density.title = compact ? "Roomier" : "Compact"
         density.setAccessibilityLabel(compact ? "Use comfortable spacing" : "Use compact spacing")
         open.isEnabled = !model.refused
 
-        editor.isEditable = draft.editable && !model.refused
+        editor.isEditable = reviewing == nil && draft.editable && available
+        editor.hint = replying ? "Write a reply…" : "Describe a new task…"
+        editor.setAccessibilityLabel(replying ? draft.model : "Prompt")
         if !editor.hasMarkedText() {
-            let restore = changed || editorEpoch != packet.epoch
+            let restore = changed || editorEpoch != packet.epoch || changedDocument
             if model.canRefreshEditor && (restore || !editor.string.utf8.elementsEqual(draft.text.utf8)) {
                 editorEpoch = packet.epoch
                 editor.string = draft.text
@@ -631,9 +1156,42 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             editor.textColor = .textColor
             editor.typingAttributes = [.font: NSFont.systemFont(ofSize: style[1]), .foregroundColor: NSColor.textColor]
         }
+        if readings != (view.balances ?? []) || reflow { setBalances(view.balances ?? []) }
         populateReader(view)
         needsLayout = true
-        if changed { window?.makeFirstResponder(preferredResponder) }
+        if changed || changedReview || changedDocument { window?.makeFirstResponder(preferredResponder) }
+    }
+
+    private func setBalances(_ values: [DesktopPacket.Balance]) {
+        readings = values
+        for group in balances.arrangedSubviews {
+            balances.removeArrangedSubview(group)
+            group.removeFromSuperview()
+        }
+        for value in values {
+            let title = NSTextField(labelWithString: value.client)
+            title.font = .systemFont(ofSize: style[3], weight: .medium)
+            title.textColor = .secondaryLabelColor
+            let amount = NSTextField(labelWithString: value.label)
+            amount.font = .systemFont(ofSize: style[2], weight: .semibold)
+            let column = NSStackView(views: [title, amount])
+            column.orientation = .vertical
+            column.spacing = 2
+            column.alignment = .leading
+            column.toolTip = "\(value.client)  ·  \(value.label)"
+            if let remaining = value.left {
+                let gauge = NSProgressIndicator()
+                gauge.controlSize = .small
+                gauge.isIndeterminate = false
+                gauge.minValue = 0
+                gauge.maxValue = 100
+                gauge.doubleValue = Double(remaining)
+                gauge.setAccessibilityLabel("\(value.client) weekly usage remaining")
+                column.addArrangedSubview(gauge)
+                gauge.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            }
+            balances.addArrangedSubview(column)
+        }
     }
 
     private func populateReader(_ view: DesktopPacket.Overview) {
@@ -658,8 +1216,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for item in view.reader {
             line(item.text, fonts[item.role], secondary: item.role == 3, gap: CGFloat(item.gap))
         }
-        let changed = previousReader != view.selected
-        previousReader = view.selected
+        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.showingSession ? view.selected ?? "" : "")"
+        let changed = previousReader != identity
+        previousReader = identity
         if !changed, reader.attributedString().isEqual(to: body) { return }
         let old = reader.string as NSString
         let selection = reader.selectedRange()

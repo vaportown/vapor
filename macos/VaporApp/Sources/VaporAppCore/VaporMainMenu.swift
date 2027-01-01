@@ -26,15 +26,34 @@ struct VaporMainMenu {
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
-        for menu in [app, Self.edit(), Self.reading(), window] {
+        for menu in [app, Self.edit(), Self.session(), Self.reading(), window] {
             main.addItem(withTitle: menu.title, action: nil, keyEquivalent: "").submenu = menu
         }
+    }
+
+    static func session() -> NSMenu {
+        let menu = NSMenu(title: "Session")
+        menu.addItem(withTitle: "Go To…", action: #selector(DesktopView.choosePage(_:)), keyEquivalent: "k")
+        menu.addItem(withTitle: "Reply to Session", action: #selector(DesktopView.replyToSelection(_:)), keyEquivalent: "r")
+        menu.addItem(withTitle: "Return to Prompt", action: #selector(DesktopView.returnToPrompt(_:)), keyEquivalent: "n")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Choose Destination…", action: #selector(DesktopView.chooseTarget(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Insert File or Folder Paths…", action: #selector(DesktopView.insertPaths(_:)), keyEquivalent: "o")
+            .keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(withTitle: "Review Draft…", action: #selector(DesktopView.previewDraft(_:)), keyEquivalent: "\r")
+            .keyEquivalentModifierMask = [.command, .shift]
+        return menu
     }
 
     /// Target the window's responder chain, including its editor and search field.
     static func reading() -> NSMenu {
         let view = NSMenu(title: "View")
         view.addItem(withTitle: "Find Sessions…", action: #selector(DesktopView.findSessions(_:)), keyEquivalent: "f")
+        view.addItem(withTitle: "Hide Sidebar", action: #selector(DesktopView.toggleSessions(_:)), keyEquivalent: "s")
+            .keyEquivalentModifierMask = [.control, .command]
+        view.addItem(withTitle: "Narrower Sidebar", action: #selector(DesktopView.narrowerSidebar(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Wider Sidebar", action: #selector(DesktopView.widerSidebar(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Reset Sidebar Width", action: #selector(DesktopView.resetSidebar(_:)), keyEquivalent: "")
         view.addItem(withTitle: "Show Summary", action: #selector(DesktopView.showSummary(_:)), keyEquivalent: "")
         view.addItem(withTitle: "Focus Prompt", action: #selector(DesktopView.focusPrompt(_:)), keyEquivalent: "l")
         view.addItem(.separator())

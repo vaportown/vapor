@@ -104,7 +104,7 @@ In the project, `vapor work stats 7` shows the person open work, review and rece
 
 A brief light under the selected title means the client reported fresh output. The sign beside it shows the session state even with motion off. Run `VAPOR_REDUCE_MOTION=1 vapor --here` to keep the screen still. The desktop window also follows the system motion setting.
 
-Use `vapor desktop --protocol` to check the installed program without opening a window. It prints `1` for a native overview or `0` for the terminal view alone. The overview and `vapor --here` share the same Home screen. A person can select text in the reader, paste into the prompt, and choose **Review in terminal** to continue with that draft. Return in the native prompt adds a line.
+Use `vapor desktop --protocol` to check the installed program without opening a window. It prints `1` for a native overview or `0` for the terminal view alone. The overview and `vapor --here` share the same Home screen. A person can search sessions, copy text, paste into the prompt, and review an eligible prompt or reply before sending. Return adds a line. **Review in terminal** takes the same draft to the terminal for any additional checks. **Go to** opens the available pages, including **Keyboard shortcuts**.
 
 ## Check what changed in Vapor
 

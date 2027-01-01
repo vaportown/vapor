@@ -1,0 +1,75 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// The same navigation and action strip for both native hosts.
+/// Sections in display order: overview, answer, activity, requests,
+/// missions, usage, settings, shortcuts. A retired selection returns
+/// to the overview. Switching to a section never activates its action.
+namespace vaporpolicy
+
+@budget(max_heap_allocs: 0)
+@export("vapor_navigation_v1")
+pub fn navigation(section: u8, caps: u8) -> u32 {
+    if section > 7 || caps > 63 { return 0 }
+    let selected = (caps & 1u8) != 0
+    let online = (caps & 2u8) != 0
+    let editable = (caps & 4u8) != 0
+    let launch = (caps & 8u8) != 0
+    let answer = (caps & 16u8) != 0
+    let reviewing = (caps & 32u8) != 0
+    let page = if !selected && (section == 1 || section == 2) { 0u8 } else { section }
+    let menu = if !online || reviewing { 0u32 } else if selected { 255u32 } else { 249u32 }
+    // Main control: disabled, prompt in terminal, review draft, review
+    // answer, or handle requests in terminal. Only a separate confirmation
+    // against a current, exposed review can publish either kind of action.
+    let action = if !online || !editable || reviewing { 0u32 }
+        else if page == 3 { if answer { 3u32 } else { 4u32 } }
+        else if launch { 2u32 } else { 1u32 }
+    // Terminal route: resume, session, requests, missions, usage, setup, or keys.
+    let route = if reviewing || !online || !editable { 0u32 } else {
+        match page {
+            0 => 0u32,
+            1 | 2 => 1u32,
+            _ => page.to_u32() - 1,
+        }
+    }
+    1 + page.to_u32() | (menu << 8) | (action << 16) | (route << 24)
+}
+
+/// A reply has its own editor and can never be a new-session prompt.
+/// Control bits: compose, back to prompt, review reply, review queued
+/// message, review steering. Starting an edit only needs a readable
+/// session. Dispatch always requires a fresh offer from the daemon.
+@budget(max_heap_allocs: 0)
+@export("vapor_correspond_v1")
+pub fn correspond(flags: u8) -> u8 {
+    if flags > 127 { return 0 }
+    let writing = (flags & 1u8) != 0
+    let connected = (flags & 2u8) != 0
+    let editable = (flags & 4u8) != 0
+    let reviewing = (flags & 8u8) != 0
+    let offered = (flags & 16u8) != 0
+    let working = (flags & 32u8) != 0
+    let steer = (flags & 64u8) != 0
+    let buttons = if reviewing { 0u8 }
+        else if !writing { if connected && editable { 1u8 } else { 0u8 } }
+        else if !connected || !editable || !offered { 2u8 }
+        else if !working { 6u8 }
+        else if steer { 26u8 }
+        else { 10u8 }
+    128u8 | buttons
+}
+
+/// Coverage is a prefix of the current layout, in logical points. An
+/// isolated view of the end never entitles the caller to send. The
+/// extra one distinguishes a valid empty prefix from an invalid report.
+@budget(max_heap_allocs: 0)
+@export("vapor_read_v1")
+pub fn read_to(seen: u32, top: u32, bottom: u32, height: u32,
+               since: u64, now: u64) -> u64 {
+    if top >= bottom || bottom > height || seen > height { return 0 }
+    if top <= seen && bottom > seen && held(.Shown(since), now) {
+        return bottom.to_u64() + 1
+    }
+    seen.to_u64() + 1
+}

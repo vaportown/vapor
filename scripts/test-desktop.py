@@ -372,13 +372,19 @@ def reopen(binary):
 
 
 
-def native(binary):
+def native(binary, reviewing=False):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
-    os.environ["VAPOR_HOME_TEST_ROLE"] = "busy"
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "busy"
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]
+    from gi.repository import Gio
+    refs = [Gio.File.new_for_path(path) for path in ("/demo/spaced folder", "/demo/写真.png")]
+    assert host["plain_paths"](refs) == "/demo/spaced folder\n/demo/写真.png"
+    assert host["plain_paths"](refs + [Gio.File.new_for_uri("https://example.test/demo")]) is None
+    assert host["plain_paths"](refs + [Gio.File.new_for_path("/demo/bad\nname")]) is None
+    assert host["plain_paths"](refs * 17) is None
     snippet = "draft 123 👩🏽‍💻\ncafé 更新"
 
     def focus(app):
@@ -413,6 +419,7 @@ def native(binary):
         assert app.home.shortcut(None, key, 0, Gdk.ModifierType.CONTROL_MASK)
 
     def select_result(app):
+        assert app.home.info.get_text().startswith("1 match") and "matches" not in app.home.info.get_text()
         row = app.home.row_widgets[0][0]
         app.home.list.select_row(row)
 
@@ -432,11 +439,81 @@ def native(binary):
 
     def verify_zoom(app):
         assert app.home.reader.get_buffer().get_selection_bounds()
+        if app.home.view["style"][6] > 0:
+            app.home.toggle_sidebar()
+            assert not app.home.sidebar.get_visible()
+            assert app.home.shortcut(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+            assert app.home.sidebar.get_visible()
+            assert app.home.reader.get_buffer().get_selection_bounds()
         app.home.refresh()
         bounds = app.home.editor.get_buffer().get_selection_bounds()
         assert tuple(p.get_offset() for p in bounds) == (snippet.index("👩"), snippet.index("\n"))
         assert app.home.receipt is not None
-        app.home.review.emit("clicked")
+        app.home.terminal("prompt")
+
+    if reviewing:
+        draft = "\n".join(f"Line {n} · Check the next item" for n in range(1, 76))
+        effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
+
+        def paste_long(app):
+            app.window.get_clipboard().set(draft)
+            app.home.editor.get_buffer().paste_clipboard(app.window.get_clipboard(), None, True)
+
+        def open_review(app):
+            assert app.home.view["launch"] and app.home.review.get_sensitive()
+            app.home.review.emit("clicked")
+
+        def jump(app):
+            scroll = app.home.transcript.get_vadjustment()
+            assert scroll.get_upper() > 2 * scroll.get_page_size()
+            scroll.set_value(scroll.get_upper())
+
+        def missing(app):
+            panel = app.home.view["review"]
+            assert not panel["ready"] and not panel["complete"]
+            assert not app.home.review.get_sensitive() and not effects.exists()
+            assert app.home.review_area()["top"] > panel["through"]
+            app.home.unread.emit("clicked")
+
+        def presented(app, _):
+            panel = app.home.view["review"]
+            if panel["ready"]:
+                return app.home.review.get_sensitive()
+            if app.home.unread.get_sensitive():
+                app.home.unread.emit("clicked")
+            return False
+
+        def moved(app):
+            # Change the layout after a pointer press. The old release must
+            # not send, including after the new display finishes its hold.
+            app.home.start_press()
+            app.home.scale(10)
+
+        def cancel(app):
+            app.home.end_press()
+            app.home.review.emit("clicked")
+            assert not app.home.waiting and not app.home.queue and not effects.exists()
+            app.home.cancel.emit("clicked")
+
+        def restored(app):
+            assert app.home.editor.get_editable()
+            assert not effects.exists()
+            app.quit()
+
+        journey(
+            [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+            [
+                (lambda app, _: app.window.get_mapped(), focus),
+                (lambda app, _: app.home.visible and app.home.view and app.home.editor.get_editable(), paste_long),
+                (has_text(draft), open_review),
+                (lambda app, _: app.home.review_key and app.home.review_area(), jump, 140),
+                (lambda app, _: app.home.unread.get_sensitive(), missing, 550),
+                (presented, moved),
+                (lambda app, text: app.home.view["style"][1] > 15 and presented(app, text), cancel),
+                (lambda app, text: not app.home.review_key and has_text(draft)(app, text), restored),
+            ],
+        )
+        return
 
     def verify_selection(app):
         draft = app.home.view["draft"]
@@ -481,7 +558,11 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home
         if sys.argv[1:2] == ["--native"]:
-            native(str(Path(sys.argv[2]).resolve()))
+            binary = str(Path(sys.argv[2]).resolve())
+            native(binary)
+            subprocess.run([*THIS, "--native-review", binary], check=True, timeout=55)
+        elif sys.argv[1:2] == ["--native-review"]:
+            native(str(Path(sys.argv[2]).resolve()), reviewing=True)
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))
         else:

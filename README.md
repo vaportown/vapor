@@ -374,7 +374,7 @@ cargo build --locked --features vapor-home/desktop --bin vapor --bin vapord
 The last command prints `1` for the native overview and `0` for a terminal-only build. Both use the same Home screen for your sessions and drafts.
 
 - On macOS, install the matching [Mac app](docs/mac-app.md#build-and-install). Press Command+Return to move the running screen between the menu bar and a full window.
-- On Linux, use GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`. In the overview, press Ctrl+F to find a session. Use Ctrl+C and Ctrl+V in text fields. Choose **Review in terminal** to check and send your draft. In the terminal, hold Shift while dragging to select text, then press Ctrl+Shift+C to copy. Ctrl+Shift+V pastes. After an update, reopen the window to use the updated desktop controls.
+- On Linux, use GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`. In the overview, press Ctrl+F to find a session. Use Ctrl+C and Ctrl+V in text fields. Press Ctrl+K to open **Go to** or Ctrl+Shift+S to hide the sidebar. Check your draft with **Review prompt**. If Vapor offers **Review in terminal**, finish there. In the terminal, hold Shift while dragging to select text, then press Ctrl+Shift+C to copy. Ctrl+Shift+V pastes. After an update, reopen the window to use the updated desktop controls.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 
