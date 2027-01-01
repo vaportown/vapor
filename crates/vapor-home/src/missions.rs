@@ -1,17 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Each mission tile shows its title, project, and state above the current
-//! update. The detail shows the reports, usage, and limits.
-//!
-//! Tap a mission or press Enter to read its brief and log. Opening the
-//! detail puts actions and worker links above the updates.
+//! Each mission tile shows its title, project, and state above the latest
+//! update. Open a card to see the report and any decision it
+//! needs before the actions, workers, brief, log, and usage.
 
 use crate::controls::{ChoiceRows, pill_rows};
 use crate::fit::{self, Token};
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, From, Group, HEAD, Head, Join, Key, Line, Part, Piece, Tap,
-    Then, Tiles, Tone, Which, age, cut, flow,
+    CellWidth, Code, Cx, Did, Foot, From, Ground, Group, HEAD, Head, Join, Key, Line, Part, Piece,
+    Tap, Then, Tiles, Tone, Which, age, cut, flow,
 };
 use crate::{markdown, queue, tiles};
 use vapor_core::missions::grouped as exact;
@@ -43,9 +41,6 @@ const STATE: usize = 9;
 const CLOSE: u64 = 80;
 const WEEK: Secs = 7 * 86_400;
 
-/// Rows in the preview for the only worker, and for each of several. All of them together get
-/// half of the column at most, so that the log stays in view.
-const WORKER: (u16, u16) = (20, 14);
 /// Cells before the words of the log, and those of them for who wrote it.
 const LOG: u16 = 21;
 const NAME: usize = 10;
@@ -211,7 +206,7 @@ fn any(home: &Home, now: Secs) -> bool {
 }
 
 // [missions.stop] A pause can leave a question open. Its answer does not resume work.
-fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
+pub(crate) fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
     mission.request(&home.needs)
 }
 
@@ -403,28 +398,35 @@ fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
 /// [missions.list] The native reader gives an estimate its own line only
 /// while connected. A saved time cannot tell us that usage has returned.
 #[cfg(feature = "desktop")]
-pub(crate) fn desktop_title(mission: &Mission, home: &Home, cx: &Cx) -> String {
-    let state = match mission.state {
+pub(crate) fn desktop_status(mission: &Mission, home: &Home, cx: &Cx) -> String {
+    match mission.state {
         MissionState::WaitingForUsage { .. } => "waits for usage".into(),
         _ => session_state(mission, request(mission, home).is_some(), cx),
-    };
-    format!("{}  ·  {state}", mission.title)
+    }
 }
 
 /// The overview has room for one update. Leave the full reports and the
 /// manager's review on the Missions page.
 #[cfg(feature = "desktop")]
-pub(crate) fn overview(home: &Home, cx: &Cx, connected: bool) -> Vec<(String, String)> {
+pub(crate) fn overview<'a>(
+    home: &'a Home,
+    cx: &Cx,
+    connected: bool,
+) -> Vec<(&'a Mission, String, String)> {
     in_order(home, false)
         .into_iter()
         .map(|mission| {
-            let mut title = desktop_title(mission, home, cx);
+            let mut title = format!(
+                "{}  ·  {}",
+                mission.title,
+                desktop_status(mission, home, cx)
+            );
             if connected && let Some(next) = check(mission, cx) {
                 title.push_str(" · ");
                 title.push_str(&next);
             }
             let update = list_status(mission, cx);
-            (title, cut(&update, vapor_core::missions::HEADLINE))
+            (mission, title, cut(&update, vapor_core::missions::HEADLINE))
         })
         .collect()
 }
@@ -579,11 +581,19 @@ fn card(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
         words = mission.every.map(every).unwrap_or_default();
     }
     let height = usize::from(cx.rows);
-    let wrap = height > 1 + usize::from(!words.is_empty());
-    let mut rows = tiles::card_title(sign(mission, home), &title, Tone::Title, right, cx, wrap);
     let width = usize::from(cx.width.saturating_sub(2));
-    let room = height.saturating_sub(rows.len()).min(2);
-    let update = tiles::begin(&words, width, room, 0);
+    let question = request(mission, home);
+    let ask = question
+        .map(|n| tiles::begin(&n.text, width, height.saturating_sub(1).min(2), 0))
+        .unwrap_or_default();
+    let wrap = height > 1 + ask.len().max(usize::from(!words.is_empty()));
+    let mut rows = tiles::card_title(sign(mission, home), &title, Tone::Title, right, cx, wrap);
+    rows.extend(words_in(Tone::Text, ask));
+    let room = height
+        .saturating_sub(rows.len())
+        .min(if question.is_some() { 1 } else { 2 });
+    let words = question.map_or(words.as_str(), |need| tiles::beside_request(&words, need));
+    let update = tiles::begin(words, width, room, 0);
     let mut update: Vec<_> = words_in(Tone::Dim, update).collect();
     // The next check is useful when the update leaves room. A resting
     // mission already shows that time in place of the state.
@@ -595,6 +605,14 @@ fn card(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
         last.right.push(Piece::new(Tone::Dim, next));
     }
     rows.extend(update);
+    let ground = match mission.state {
+        _ if question.is_some() => Ground::Alarm,
+        MissionState::Working => Ground::Soft,
+        _ => Ground::None,
+    };
+    for row in &mut rows {
+        row.ground = ground;
+    }
     rows
 }
 
@@ -649,11 +667,22 @@ pub(crate) fn facts(
     width: usize,
     cx: &Cx,
 ) -> Vec<Line> {
+    metadata(mission, histories, width, cx, true)
+}
+
+fn metadata(
+    mission: &Mission,
+    histories: &[FuelHistory],
+    width: usize,
+    cx: &Cx,
+    include_check: bool,
+) -> Vec<Line> {
     let folder = tiles::folder(&mission.folder);
-    let often = often(mission, cx).into_iter().flatten();
+    let [every, check] = often(mission, cx);
+    let schedule = every.into_iter().chain(check.filter(|_| include_check));
     let facts = [folder]
         .into_iter()
-        .chain(often)
+        .chain(schedule)
         .chain(auto_stop(mission, cx));
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
     if let Some(checks) = &mission.checks {
@@ -702,6 +731,7 @@ fn finding_lines<'a>(
     mission: &'a Mission,
     home: &'a Home,
     width: usize,
+    counts_shown: bool,
 ) -> impl Iterator<Item = Line> + 'a {
     mission.findings.iter().flat_map(move |entry| {
         let to = entry
@@ -713,7 +743,13 @@ fn finding_lines<'a>(
         } else {
             Tone::Text
         };
-        words_in(tone, flow(&entry.text, width, 0)).map(move |mut line| {
+        let duplicate = counts_shown && to.is_none() && entry.text == report(mission);
+        let rows = if duplicate {
+            Vec::new()
+        } else {
+            flow(&entry.text, width, 0)
+        };
+        words_in(tone, rows).map(move |mut line| {
             line.tap = to.map(|id| Tap(format!("reveal {id}")));
             line
         })
@@ -742,13 +778,29 @@ fn voice(entry: &LogLine) -> Tone {
     }
 }
 
-/// The log for the preview: when, who, and what.
+/// [missions.list] Unlike the short preview, the activity log can show
+/// diagnostics. Skip exact repeats and unverified results. A report with
+/// only a log reference leaves the full entry here.
+pub(crate) fn activity(mission: &Mission) -> impl Iterator<Item = &LogLine> {
+    let mut first = true;
+    mission.log.iter().filter(move |entry| {
+        if covered(mission, entry) {
+            return !mission.summary.incomplete
+                && !mission
+                    .summary
+                    .reports()
+                    .any(|r| r.at == entry.at && tiles::same_words(&r.text, &entry.text));
+        }
+        !std::mem::take(&mut first) || !tiles::same_words(&entry.text, &mission.status)
+    })
+}
+
 fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
     // On a phone, the time and author would leave only a few cells for the entry.
     let column = if cx.tiles && cx.narrow() { 2 } else { LOG };
     let width = usize::from(cx.width.saturating_sub(column));
     let mut lines = Vec::new();
-    for entry in &mission.log {
+    for entry in activity(mission) {
         let time = tiles::time(entry.at, cx.now, cx.utc_offset);
         // A narrow preview has no room for times that end in one line. The time is a piece of
         // its own, because the layout moves a row that begins with a space on each side of its
@@ -925,49 +977,93 @@ pub(crate) fn covered(mission: &Mission, entry: &LogLine) -> bool {
         })
 }
 
-pub(crate) fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
-    let mut lines = Vec::new();
-    if mission.summary.status_first {
-        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
-    }
-    for report in mission.summary.reports() {
-        let tone = if report.kind == EntryKind::Problem {
-            Tone::Caution
-        } else {
-            Tone::Dim
-        };
-        lines.push(under(vec![Piece::new(
-            tone,
-            cut(&report_heading(report, now), width),
-        )]));
-        lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
-    }
-    if !mission.summary.status_first {
-        if mission.summary.latest.is_some() && !mission.status.is_empty() {
-            lines.extend(words_in(
-                Tone::Dim,
-                flow(status_heading(&mission.summary), width, 0),
-            ));
+/// [missions.list] Preserve the order of the worker reports and the manager's
+/// last review in every reader. A newer warning can precede unread reports.
+pub(crate) enum Update<'a> {
+    Report(&'a MissionReport),
+    Status(Option<&'static str>, &'a str),
+    Progress(String),
+}
+
+pub(crate) fn updates<'a>(
+    mission: &'a Mission,
+    status: &'a str,
+    home: Option<&Home>,
+    now: Secs,
+) -> Vec<Update<'a>> {
+    let summary = &mission.summary;
+    let mut updates = Vec::new();
+    if !summary.incomplete {
+        let status = status.trim();
+        if summary.status_first && !status.is_empty() {
+            updates.push(Update::Status(None, status));
         }
-        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+        updates.extend(summary.reports().map(Update::Report));
+        if !summary.status_first && !status.is_empty() {
+            let heading = (summary.latest.is_some() && !mission.status.is_empty())
+                .then(|| status_heading(summary));
+            updates.push(Update::Status(heading, status));
+        }
     }
-    for text in progress_lines(&mission.summary, now) {
-        lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
+    updates.extend(
+        progress_lines(summary, now)
+            .into_iter()
+            .map(Update::Progress),
+    );
+    if let Some(home) = home
+        && summary.scalable.is_some_and(|offer| offer.current(now))
+    {
+        updates.push(Update::Progress(scaling_forecast(home, now)));
+    }
+    updates
+}
+
+fn update_lines(update: Update<'_>, width: usize, now: Secs) -> Vec<Line> {
+    let mut lines = Vec::new();
+    match update {
+        Update::Status(heading, status) => {
+            if let Some(title) = heading {
+                lines.extend(words_in(Tone::Dim, flow(title, width, 0)));
+            }
+            lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+        }
+        Update::Report(report) => {
+            let tone = if report.kind == EntryKind::Problem {
+                Tone::Caution
+            } else {
+                Tone::Dim
+            };
+            lines.push(under(vec![Piece::new(
+                tone,
+                cut(&report_heading(report, now), width),
+            )]));
+            lines.extend(tiles::prose(&report.text, width, usize::MAX, Tone::Text));
+        }
+        Update::Progress(text) => lines.extend(words_in(Tone::Dim, flow(&text, width, 0))),
     }
     lines
 }
 
+pub(crate) fn status_lines(
+    mission: &Mission,
+    status: &str,
+    home: Option<&Home>,
+    width: usize,
+    now: Secs,
+) -> Vec<Line> {
+    updates(mission, status, home, now)
+        .into_iter()
+        .flat_map(|update| update_lines(update, width, now))
+        .collect()
+}
+
 // [missions.reserve] This is the same pool forecast as Usage. It cannot
 // say whether the proposed model and login will pass their own checks.
-fn with_usage(mission: &Mission, status: &str, home: &Home, width: usize, now: Secs) -> Vec<Line> {
+fn scaling_forecast(home: &Home, now: Secs) -> String {
     use vapor_proto::home::Outlook;
     use vapor_proto::settings::Setting;
 
-    let mut lines = status_lines(mission, status, width, now);
-    if !mission.summary.scalable.is_some_and(|s| s.current(now)) {
-        return lines;
-    }
-    let text = match home.settings.row(Setting::MissionScaling) {
+    match home.settings.row(Setting::MissionScaling) {
         None => "This service has no setting for extra work.".into(),
         Some(row) if !row.on => "Scale missions is off. No extra work will start.".into(),
         Some(_) if !home.settings.confirmed => {
@@ -989,9 +1085,7 @@ fn with_usage(mission: &Mission, status: &str, home: &Home, width: usize, now: S
             }
             _ => "Extra work needs a current usage forecast.".into(),
         },
-    };
-    lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
-    lines
+    }
 }
 
 /// [missions.stop] A receiving mission can verify a repair after the
@@ -1066,8 +1160,23 @@ fn status(mission: &Mission) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn updated_findings(m: &Mission) -> bool {
+    m.state == MissionState::Done && !active(m) && !m.findings.is_empty() && !m.summary.incomplete
+}
+
+/// The last manager report, or the reconciled counts after a mission ends.
+pub(crate) fn report(m: &Mission) -> &str {
+    if updated_findings(m) {
+        &m.findings[0].text
+    } else if m.status.trim().is_empty() && m.summary.latest.is_none() && !m.summary.incomplete {
+        brief(m)
+    } else {
+        &m.status
+    }
+}
+
 /// The brief. The title of a new mission is its first line, which isn't here again.
-fn brief(mission: &Mission) -> &str {
+pub(crate) fn brief(mission: &Mission) -> &str {
     let text = mission.brief.trim_start();
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     let bare = |line: &str| one_line(line.trim_start_matches(['#', '-', '*', ' ', '\t']));
@@ -1272,22 +1381,50 @@ impl Missions {
         usize::from(cx.width).saturating_sub(2).min(LONGEST)
     }
 
+    fn review(&mut self, home: &Home, revision: Option<&str>) -> Did {
+        let Some(need) = self
+            .inspected()
+            .and_then(|id| by_id(home, id))
+            .and_then(|mission| request(mission, home))
+        else {
+            return Did::Done;
+        };
+        if revision.is_some_and(|v| v != queue::key(need)) {
+            return Did::Done;
+        }
+        self.more = false;
+        Did::And(Then::Tap(Which::Queue, queue::item(need)))
+    }
+
+    /// [queue.changed] The queue owns the full request and its answer controls.
+    fn question(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
+        let Some(need) = request(mission, home) else {
+            return Vec::new();
+        };
+        let mut label = under(vec![Piece::new(Tone::Caution, "Needs you")]);
+        if self.shows_more(mission) {
+            label
+                .right
+                .push(tiles::review(need, cx.width.saturating_sub(2)));
+        }
+        let mut lines = vec![label];
+        let words = tiles::begin(&need.text, Self::detail_width(cx), 2, 0);
+        lines.extend(words_in(Tone::Text, words));
+        lines
+    }
+
     fn details(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
         let width = Self::detail_width(cx);
-        let findings = finding_lines(mission, home, width);
-        if cx.tiles {
-            let mut lines = self.actions(mission, cx, home);
-            lines.extend(findings);
-            lines.extend(self.workers(mission, home, cx));
-            return lines;
-        }
+        let findings = finding_lines(mission, home, width, false);
         let brief = brief(mission);
         let (status, brief) = if one_line(&mission.status).is_empty() {
             brief.split_once('\n').unwrap_or((brief, ""))
         } else {
             (mission.status.as_str(), brief)
         };
-        let mut lines = with_usage(mission, status, home, width, cx.now);
+        let mut lines = self.question(mission, home, cx);
+        let status = request(mission, home).map_or(status, |n| tiles::beside_request(status, n));
+        lines.extend(status_lines(mission, status, Some(home), width, cx.now));
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -1600,6 +1737,9 @@ impl Part for Missions {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if self.more && key.ctrl && !key.alt && key.code == Code::Char('g') {
+            return self.review(home, None);
+        }
         if key.ctrl || key.alt || !any(home, cx.now) {
             return Did::Pass;
         }
@@ -1712,6 +1852,7 @@ impl Part for Missions {
                 self.go_to(Row::Mission(id.into()), home, cx);
                 self.more = !self.more;
             }
+            ("review", version) => return self.review(home, Some(version)),
             ("open", id) => return open_session(id),
             ("action", of) => {
                 let (key, id) = of.split_once(' ').unwrap_or_default();
@@ -1782,66 +1923,114 @@ impl Part for Missions {
         let Some(mission) = by_id(home, key) else {
             return Vec::new();
         };
-        let width = usize::from(cx.width).saturating_sub(2);
-        let workers = open_workers(mission, home);
+        let width = Self::detail_width(cx);
+        let opened = self.shows_more(mission);
         let mut lines = Vec::new();
-        if cx.tiles && self.shows_more(mission) {
-            lines = self.details(mission, home, cx);
-            for row in &mut lines {
-                row.marked |= row
-                    .left
-                    .iter()
-                    .any(|piece| matches!(piece, Piece::Text { tone: Tone::On, .. }));
-            }
-            lines.push(Line::blank());
+        let heading = |title| under(vec![Piece::new(Tone::Name, title)]);
+        let brief = brief(mission);
+        let has_report = updated_findings(mission)
+            || !mission.status.trim().is_empty()
+            || mission.summary.latest.is_some()
+            || mission.summary.incomplete;
+        let report = report(mission);
+        let report = request(mission, home).map_or(report, |n| tiles::beside_request(report, n));
+        let mut latest = heading(if has_report { "Latest" } else { "Brief" });
+        if let Some(check) = check(mission, cx) {
+            latest
+                .right
+                .push(Piece::new(Tone::Dim, format!("next {check}")));
         }
-        // The list and the heading cut a long title, so here is the place to read it.
+        let status = if updated_findings(mission) {
+            &mission.status
+        } else {
+            report
+        };
+        let mut updates = updates(mission, status, Some(home), cx.now).into_iter();
+        let summary = if updated_findings(mission) {
+            tiles::prose(report, width, usize::MAX, Tone::Text)
+        } else {
+            updates
+                .next()
+                .map(|update| update_lines(update, width, cx.now))
+                .unwrap_or_default()
+        };
+        let question = self.question(mission, home, cx);
+        // Leave a long report intact when copying text. The request and
+        // actions can precede it in a short pane.
+        let long = summary.len() > usize::from(cx.rows / 3).clamp(2, 6);
+        let mut actions = if opened {
+            self.actions(mission, cx, home)
+        } else {
+            Vec::new()
+        };
+        for row in &mut actions {
+            row.marked = row
+                .left
+                .iter()
+                .any(|piece| matches!(piece, Piece::Text { tone: Tone::On, .. }));
+        }
+        let mut controls = question;
+        controls.extend(actions);
+        if long {
+            lines.append(&mut controls);
+        }
+        if !summary.is_empty() || !latest.right.is_empty() {
+            lines.push(latest);
+        }
+        lines.extend(summary);
+        lines.extend(controls);
+        if updated_findings(mission) && !mission.status.trim().is_empty() {
+            lines.push(heading("Manager report"));
+        }
+        lines.extend(updates.flat_map(|update| update_lines(update, width, cx.now)));
+        lines.extend(finding_lines(
+            mission,
+            home,
+            width,
+            updated_findings(mission),
+        ));
+        lines.extend(work(mission, home, width));
+
+        // Keep a worker at two rows while its output changes. Open its title
+        // for the full answer and tools.
+        let workers = open_workers(mission, home);
+        if !workers.is_empty() || !mission.waiting.is_empty() {
+            lines.push(heading("Workers"));
+        }
+        for (worker, title) in workers.into_iter().zip(self.workers(mission, home, cx)) {
+            lines.push(title);
+            let activity = tiles::worker(worker, home, cx, width.saturating_sub(2));
+            lines.push(Line {
+                indent: 4,
+                ..activity
+            });
+        }
+        for waiting in &mission.waiting {
+            lines.push(under(vec![waits(&cut(waiting, width.saturating_sub(2)))]));
+        }
+        // The heading can cut a long title. Keep the full title by the brief.
         let title = Piece::new(Tone::Title, one_line(&mission.title));
         let head = self.preview_head(key, home, cx);
         let head = head.map(|head| head.rows(cx.width, false, false));
-        if head.is_some_and(|rows| !rows[0].left.contains(&title)) {
+        if !brief.starts_with(mission.title.as_str())
+            && head.is_some_and(|rows| !rows[0].left.contains(&title))
+        {
             lines.extend(words_in(
                 Tone::Title,
                 tiles::begin(&mission.title, width, 3, 0),
             ));
         }
-        let status = with_usage(mission, &mission.status, home, width, cx.now);
-        if !status.is_empty() {
-            lines.extend(status);
-            lines.push(Line::blank());
+        if has_report && !brief.is_empty() && !tiles::same_words(brief, report) {
+            lines.push(heading("Brief"));
+            lines.extend(tiles::prose(brief, width, usize::MAX, Tone::Dim));
         }
-        if !(cx.tiles && self.shows_more(mission)) {
-            lines.extend(finding_lines(mission, home, width));
+        let log = log(mission, cx);
+        if !log.is_empty() {
+            lines.push(heading("Activity"));
+            lines.extend(log);
         }
-        lines.extend(work(mission, home, width));
-        lines.extend(facts(mission, &home.fuel, width, cx));
-        lines.push(Line::blank());
-        let brief = tiles::prose(brief(mission), width, usize::from(cx.rows / 3), Tone::Dim);
-        if !brief.is_empty() {
-            lines.extend(brief);
-            lines.push(Line::blank());
-        }
-        let most = if workers.len() > 1 {
-            WORKER.1
-        } else {
-            WORKER.0
-        };
-        let rows = (cx.rows / 2 / workers.len().max(1) as u16).min(most);
-        for worker in workers {
-            let from = lines.len();
-            let cx = Cx { rows, ..*cx };
-            let recent = home.recent(&worker.id);
-            lines.extend(tiles::preview(worker, recent, &[], home, &cx));
-            // What a worker does changes all the time, and nothing below it may move.
-            lines.resize(from + usize::from(rows) + 2, Line::blank());
-        }
-        for waiting in &mission.waiting {
-            lines.push(Line::new("", vec![waits(&cut(waiting, width))]));
-        }
-        if !mission.waiting.is_empty() {
-            lines.push(Line::blank());
-        }
-        lines.extend(log(mission, cx));
+        lines.push(heading("Details"));
+        lines.extend(metadata(mission, &home.fuel, width, cx, false));
         for line in &mut lines {
             line.key = key.into();
         }

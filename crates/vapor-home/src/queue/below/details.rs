@@ -588,6 +588,15 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
             if matches!(s.state, SessionState::WaitingForUsage { .. }) {
                 add(&mut lines, Tone::Caution, &tiles::doing(s, home, cx));
             }
+            // [sessions.live] Only a verified answer takes priority over
+            // activity. A digest or chapter can belong to a previous turn.
+            if data.answered && s.summary != s.title && !s.summary.trim().is_empty() {
+                lines.push(Line::blank());
+                add(&mut lines, Tone::Text, &s.summary);
+                if !data.live.is_empty() {
+                    lines.push(Line::blank());
+                }
+            }
             for item in &data.live {
                 let words = match item {
                     Live::Changing(change) => doing::changing(change, home),
@@ -602,9 +611,10 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                 };
                 add(&mut lines, Tone::Changed, &words);
             }
-            if let Some(text) = std::iter::once(s.summary.as_str())
-                .chain(data.chapters.first().map(|c| c.summary.as_str()))
-                .find(|text| !text.trim().is_empty() && *text != s.title)
+            if !data.answered
+                && let Some(text) = std::iter::once(s.summary.as_str())
+                    .chain(data.chapters.first().map(|c| c.summary.as_str()))
+                    .find(|text| !text.trim().is_empty() && *text != s.title)
             {
                 lines.push(Line::blank());
                 add(&mut lines, Tone::Text, text);
@@ -688,24 +698,38 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &mut lines,
                     Tone::Dim,
                     &format!(
-                        "{} · {} · Updated {}",
-                        m.id,
+                        "{} · Updated {}",
                         missions::session_status(m, data.mission_needs_you, cx),
                         time(m.updated)
                     ),
                 );
+                // [missions.stop] A repair can be verified after the
+                // manager's last report. Show that result once, first.
+                let updated = missions::updated_findings(m);
+                if updated {
+                    add(&mut lines, Tone::Text, missions::report(m));
+                    if !m.status.trim().is_empty() {
+                        lines.push(Line::heading("manager", "Manager report"));
+                    }
+                }
                 lines.extend(missions::status_lines(
                     m,
                     &m.status,
+                    // This pane has the mission but no pool forecast.
+                    None,
                     width.saturating_sub(2),
                     cx.now,
                 ));
-                for line in &m.findings {
+                for line in m.findings.iter().skip(usize::from(updated)) {
                     add(&mut lines, Tone::Text, &line.text);
                 }
-                lines.push(Line::heading("brief", "Brief"));
-                add(&mut lines, Tone::Text, &m.brief);
+                let brief = missions::brief(m);
+                if !brief.is_empty() && !tiles::same_words(brief, &m.status) {
+                    lines.push(Line::heading("brief", "Brief"));
+                    add(&mut lines, Tone::Text, brief);
+                }
                 lines.push(Line::blank());
+                add(&mut lines, Tone::Dim, &format!("Mission · {}", m.id));
                 lines.extend(missions::facts(m, &data.fuel, width.saturating_sub(2), cx));
             }
         }

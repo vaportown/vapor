@@ -237,6 +237,36 @@ async fn the_feed_closes_a_command_even_when_it_prints_nothing() {
     assert_eq!(screen.home.recent("a").unwrap().moments.last(), Some(&step));
 }
 
+// [sessions.live] Retire a summary even when the client hides the next prompt.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_request_retires_only_the_tiles_summary() {
+    let bed = Bed::new().await;
+    let say = |text: &str| {
+        bed.append(
+            &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+            &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+                "content":[{"type":"text","text":text}]}}),
+        );
+    };
+    say("Tests passed.");
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Tests passed."]);
+    bed.asks(TALK, "Vapor: Session messages are waiting.");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Tests passed."]);
+    let preview = |s: &Screen| s.home.recent("a").unwrap().turn.unwrap();
+    assert_eq!(preview(&screen).start, 2);
+    assert!(!preview(&screen).answered);
+    assert!(!screen.next().await);
+    say("Build failed.");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a").last(), Some(&"Build failed."));
+    assert_eq!(preview(&screen).start, 2);
+    assert!(preview(&screen).answered);
+}
+
 // [sessions.live] A pane missing a generated summary can use its own
 // saved answer. A new request, command, or login must hide that answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2172,6 +2202,11 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     assert!(row().finished());
     assert_eq!(row().updated, 23);
     let mut screen = Screen::open(&bed, None).await;
+    // A visible card can show only the opening of the verified answer.
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let short = format!("{}…", &reply[..Recent::PREVIEW]);
+    assert_eq!(screen.words("a"), [short.as_str()]);
     let mut detail = view(&["a"], &[]);
     detail.detail = true;
     bed.state
@@ -2183,6 +2218,9 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     bed.state.home_signal().looks.update(None, detail, None);
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), [reply.as_str()]);
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [short.as_str()]);
     assert!(finish::archive(&bed.state, "a", 22).await.is_err());
     assert!(row().finished());
     assert!(matches!(
@@ -2193,6 +2231,90 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     assert_eq!(actions::ended(&archived), Some(actions::Ended::Closed));
     assert_eq!(sessions::state_of(&archived), SessionState::Closed);
     assert!(sessions::read(&bed.state, &[]).1.is_empty());
+}
+
+// [sessions.open] Words can race the session refresh in either direction.
+// The card must receive the saved answer after its old preview is retired,
+// even when the screen keeps the same tiles in view.
+#[tokio::test(start_paused = true)]
+async fn a_saved_answer_follows_its_finished_session_in_both_orders() {
+    use crate::home::finish;
+    use sha2::{Digest, Sha256};
+    for early in [true, false] {
+        let bed = Bed::new().await;
+        let mut eyes = Eyes::new(&bed.state, None);
+        eyes.sessions(&sessions::read(&bed.state, &[]).1);
+        bed.look(None, &["a"]);
+        assert_eq!(eyes.news().await.recent[0].moments[0].text, "One");
+        let answer = "The build failed.";
+        bed.append(
+            &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+            &json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"text","text":answer}
+            ]}}),
+        );
+        let mut done = bed.state.get_task("a").unwrap();
+        done.state = TaskState::Idle;
+        finish::mark(&mut done, 150, Sha256::digest(answer.as_bytes()).into());
+        if early {
+            // The receipt is in the store while the feed waits to send Done.
+            bed.put(done);
+            assert!(eyes.news().await.recent.is_empty());
+            eyes.sessions(&sessions::read(&bed.state, &[]).1);
+        } else {
+            // The old live read completes after the screen switched to Done.
+            let release = eyes.hold_read().await;
+            bed.put(done);
+            eyes.sessions(&sessions::read(&bed.state, &[]).1);
+            release.send(()).unwrap();
+            assert!(eyes.news().await.recent.is_empty());
+        }
+        assert!(eyes.all().is_empty());
+        let saved = eyes.news().await.recent;
+        assert_eq!(saved[0].moments.len(), 1);
+        assert_eq!(saved[0].moments[0].text, answer);
+        assert!(eyes.news().await.recent.is_empty());
+    }
+}
+
+// [sessions.open] A finished card never borrows another answer from the same file.
+#[tokio::test(start_paused = true)]
+async fn a_finished_card_refuses_an_unrelated_answer_and_rechecks_a_new_receipt() {
+    use crate::home::finish;
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let path = format!(".claude/projects/-work-api/{TALK}.jsonl");
+    bed.append(
+        &path,
+        &json!({"type":"user","timestamp":vapor_update::rfc3339(120),
+        "message":{"role":"user","content":"Test in CI."}}),
+    );
+    let answer = "Tests failed.";
+    bed.append(
+        &path,
+        &json!({"type":"assistant","timestamp":vapor_update::rfc3339(130),
+        "message":{"role":"assistant","content":[{"type":"text","text":answer}]}}),
+    );
+    let mut done = bed.state.get_task("a").unwrap();
+    done.state = vapor_proto::TaskState::Idle;
+    finish::mark(&mut done, 150, [0; 32]);
+    bed.put(done.clone());
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(screen.words("a").is_empty());
+    finish::mark(&mut done, 151, Sha256::digest(answer.as_bytes()).into());
+    bed.put(done);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.session("a").unwrap().updated, 151);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [answer]);
+    assert_eq!(
+        screen.home.recent("a").unwrap().turn.unwrap().asked_at,
+        Some(120)
+    );
+    assert!(!screen.next().await);
 }
 
 // [sessions.open] A busy client or a newer request cannot be closed on an older reply.

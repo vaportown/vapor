@@ -11,6 +11,11 @@ struct DesktopPacket: Decodable {
     let error: String?
     let overview: Overview?
 
+    struct ReaderLink: Decodable {
+        let paragraph: Int
+        let label: String
+    }
+
     struct Overview: Decodable {
         let style: [Int]
         let composer: [Int]?
@@ -40,6 +45,17 @@ struct DesktopPacket: Decodable {
         let requests: [RequestChoice]?
         let workers: [WorkerChoice]?
         let worker: Worker?
+        let mission: String?
+        let links: [ReaderLink]?
+
+        var validLinks: Bool {
+            guard let links, !links.isEmpty else { return true }
+            return connected && review == nil && draft.reply == nil &&
+                controls.map { [0, 1, 2, 4].contains($0.page) } == true &&
+                Set(links.map(\.paragraph)).count == links.count &&
+                links.allSatisfy { reader.indices.contains($0.paragraph) &&
+                    !reader[$0.paragraph].text.isEmpty && !$0.label.isEmpty }
+        }
 
         var reading: String? {
             guard review == nil else { return nil }
@@ -313,7 +329,8 @@ final class DesktopModel {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
-                  view.validComposer && view.validRequests && view.validWorkers && view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
+                  view.validComposer && view.validRequests && view.validWorkers && view.validSections && view.validLinks &&
+                  (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
                   view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
                       view.reader.allSatisfy { (0...4).contains($0.role) && (0...32).contains($0.gap) }
               }) ?? true else { return }
@@ -416,6 +433,14 @@ final class DesktopModel {
         guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
               let view = packet.overview, view.connected, view.rows.contains(where: { $0.id == id }) else { return false }
         request(["op": "read", "frame": frame, "session": id])
+        return true
+    }
+
+    @discardableResult
+    func follow(epoch: String, frame: UInt64, index: Int) -> Bool {
+        guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
+              packet.overview?.links?.indices.contains(index) == true else { return false }
+        request(["op": "follow", "frame": frame, "index": index])
         return true
     }
 

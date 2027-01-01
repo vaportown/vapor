@@ -152,8 +152,6 @@ pub struct Row {
     /// The rows out of view that its line goes on in. They have a number, but no place.
     pub beyond: Vec<Row>,
     pub ground: Ground,
-    /// The ground lies behind the whole tile, also behind its marks.
-    pub wide: bool,
     /// The preview shows more about what the row belongs to.
     pub shown: bool,
     pub cut: Cut,
@@ -203,30 +201,10 @@ impl Row {
         self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_settings_offer())
     }
 
-    /// The cells of the shade behind the highlight and behind what the pointer is on. In the
-    /// lists it runs from edge to edge. A tile with the highlight begins at the mark.
-    pub fn shaded(&self, lit: bool) -> Range<u16> {
-        match self.wide {
-            true if lit => self.margins.mark()..self.around().end,
-            true => self.around(),
-            false => self.margins.across(),
-        }
-    }
-
-    /// The cells of a tile. They go one cell beyond the words, as pills do.
-    pub const fn around(&self) -> Range<u16> {
-        let Margins { left, width, .. } = self.margins;
-        left - 1..left + width + 1
-    }
-
-    /// The cells of the ground that a row brings. The words on it stand one cell further in
-    /// on a tile, and two in the preview.
+    /// A preview can shade a block separately from the rest of the reader.
     pub const fn on_ground(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
-        match self.region {
-            Region::Tiles => left + 1..left + width,
-            Region::Main | Region::Side => left..left + width,
-        }
+        left..left + width
     }
 }
 
@@ -362,18 +340,17 @@ impl Frame {
         scroll: &mut Scroll,
         mut tile: impl FnMut(&str, u16) -> Vec<Line>,
     ) {
-        let mut put = |margins, y, line, wide, cut| {
+        let mut put = |margins, y, line, cut| {
             let row = fit(which, line, margins);
             self.rows.push(Row {
                 region: Region::Tiles,
                 y,
-                wide,
                 cut,
                 ..row
             });
         };
         for (y, (margins, line)) in (area..rows.start.min(rows.end)).zip(above) {
-            put(margins, y, line, false, Cut::default());
+            put(margins, y, line, Cut::default());
         }
         let room = rows.len();
         if !scroll.free
@@ -393,13 +370,7 @@ impl Frame {
         };
         for (column, row, name) in &wall.names {
             if let Some(y) = y(*row) {
-                put(
-                    first.column(*column),
-                    y,
-                    name.clone(),
-                    false,
-                    Cut::default(),
-                );
+                put(first.column(*column), y, name.clone(), Cut::default());
             }
         }
         for place in &wall.places {
@@ -435,7 +406,7 @@ impl Frame {
             complete(lines.get_mut(shown).into_iter().flatten(), ends);
             for (row, line) in (place.top..).zip(lines) {
                 if let Some(y) = y(row) {
-                    put(first.column(place.column), y, line, place.rows <= LOW, cut);
+                    put(first.column(place.column), y, line, cut);
                 }
             }
         }
@@ -473,9 +444,6 @@ impl Frame {
         })
     }
 }
-
-/// A tile with at most this many rows has no room for a ground of its own under the title.
-const LOW: usize = 4;
 
 /// Words to press, or chosen ones, with one space on each side are the inside of a pill. The
 /// space hangs into the margin, so that the words line up with the rows around them.
@@ -653,7 +621,6 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
                 .map(|line| fit(which, line, margins)),
         ),
         ground: line.ground,
-        wide: false,
         shown: false,
         cut: Cut::default(),
     }
@@ -1627,13 +1594,13 @@ mod tests {
             items: ["a", "b", "c"].map(String::from).into(),
             ..Group::default()
         };
-        let wall = Wall::new(vec![group], 2, 6, Height::Three);
+        let wall = Wall::new(vec![group], 2, 5, Height::Three);
         let first = Margins::around(60, 10);
         let mut frame = Frame::empty(90);
         let above = [(first.over(2), "count"), (first, "find")];
         let above = above.map(|(margins, words)| (margins, lines("", &[words]).remove(0)));
         frame.tiles(
-            (Which::Sessions, first, 0, 2..8),
+            (Which::Sessions, first, 0, 2..7),
             (above.into(), &wall),
             at,
             scroll,
@@ -1699,10 +1666,10 @@ mod tests {
             (74, 3, "b0"),
             (74, 4, "b1"),
             (74, 5, "b2"),
-            (60, 7, "c0"),
+            (60, 6, "c0"),
         ];
         assert_eq!(places(&frame), at(&first));
-        assert_eq!(frame.thumbs, [(89, 2..6)]);
+        assert_eq!(frame.thumbs, [(89, 2..5)]);
         // The heading runs across both columns.
         let across = |row: usize| frame.rows[row].margins.across();
         assert_eq!((across(0), across(1)), (60..88, 60..74));
@@ -1719,11 +1686,11 @@ mod tests {
 
         // It scrolls as far as it must, and says where the whole of a tile is in view.
         let frame = tiles(Some("c"), &mut scroll);
-        let last = [(60, 5, "c0"), (60, 6, "c1"), (60, 7, "c2")];
+        let last = [(60, 4, "c0"), (60, 5, "c1"), (60, 6, "c2")];
         assert_eq!(places(&frame)[6..], at(&last));
         assert_eq!(places(&frame)[2], (60, 2, "a1".into()));
         assert_eq!((scroll.offset, frame.rows[2].cut.above), (2, Some(0)));
-        assert_eq!(frame.thumbs, [(89, 4..8)]);
+        assert_eq!(frame.thumbs, [(89, 4..7)]);
         tiles(Some("a"), &mut scroll);
         assert_eq!(scroll.offset, 0);
         // The wheel can go anywhere but beyond the end.

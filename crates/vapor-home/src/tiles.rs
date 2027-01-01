@@ -8,8 +8,7 @@
 //!
 //! A tile answers one question before anyone reads it. A red ground needs the person, a lit
 //! one works, and one without a ground is done. The mark before the title says the same
-//! without colors. A lower tile first loses what the session did, then what it said, and then
-//! its summary.
+//! without colors. A short tile leads with the request, the step in progress, or the result.
 
 use crate::ends;
 use crate::find::{self, Marked};
@@ -35,8 +34,7 @@ pub(crate) mod activity;
 
 /// Rows above the transcript for the title, activity, and summary.
 const HEAD: usize = 4;
-/// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
-/// its head, and the ground lies behind that.
+/// A transcript needs at least one line of activity and room to separate it from the title.
 const LOWEST: usize = HEAD + 3;
 /// The verbs stand in a column of their own, so that what they are about lines up.
 const VERB: usize = 8;
@@ -79,33 +77,45 @@ pub(crate) fn in_group(
     // [sessions.live] Reserve the actual lines of a request. A short question
     // can leave a second line for the title even on a three-row card.
     let room = height.min(HEAD);
-    let needs = current_subtitle(session) || (height == 2 && local_reply(session, home).is_some());
-    let request =
-        needs.then(|| subtitle(session, home, cx, room.saturating_sub(1).min(2), Tone::Dim));
+    let request = current_subtitle(session)
+        .then(|| subtitle(session, home, cx, room.saturating_sub(1).min(2), Tone::Dim));
     let needed = request.as_ref().map_or(0, Vec::len);
     let now = (room > 1 + needed)
         .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
         .flatten();
-    let summary = !session.summary.is_empty();
+    let summary = !report(session, recent).is_empty() || local_reply(session, recent).is_some();
     let reserve = needed.max(usize::from(summary || now.is_some()));
     let name = Marked::default().plain(&session.title);
     let mut rows = label(session, name, home, cx, labels, tone, room > 1 + reserve);
-    // A token count on its own should not displace the only line of the summary.
-    if let Some(line) = now
-        && room > rows.len() + needed.max(usize::from(summary && line.left.is_empty()))
-    {
-        rows.push(Line { indent: 2, ..line });
-    }
+    let mut live = now.map(|line| Line { indent: 2, ..line });
     if let Some(request) = request {
         rows.extend(request);
-    } else if room > rows.len() {
-        rows.extend(subtitle(
-            session,
-            home,
-            cx,
-            (room - rows.len()).min(2),
-            Tone::Dim,
-        ));
+        if rows.len() < room {
+            rows.extend(excerpt(context(session, home), cx, 1, Tone::Dim));
+        }
+        if rows.len() < room {
+            rows.extend(live);
+        }
+    } else {
+        // Once work stops the result comes before a pull request. A token
+        // count alone should never displace the only line of the result.
+        let working = session.state == SessionState::Working;
+        let step = working && live.as_ref().is_some_and(|line| !line.left.is_empty());
+        if working && (step || room > rows.len() + usize::from(summary)) {
+            rows.extend(live.take());
+        }
+        if (!step || height >= LOWEST) && rows.len() < room {
+            rows.extend(subtitle(
+                session,
+                home,
+                cx,
+                (room - rows.len()).min(2),
+                Tone::Dim,
+            ));
+        }
+        if rows.len() < room {
+            rows.extend(live);
+        }
     }
     if height < LOWEST {
         return low(session, rows, cx);
@@ -113,7 +123,7 @@ pub(crate) fn in_group(
     let head = rows.len().max(3);
     rows.resize(head, Line::blank());
     rows.extend(body(session, past(session, recent), cx, height - head));
-    whole(session, rows, height)
+    low(session, rows, cx)
 }
 
 /// Keep the client visible even on terminals without pictures.
@@ -185,10 +195,10 @@ pub(crate) fn card_title(
     rows
 }
 
-/// A tile that has room for its title and what stands under it, and for nothing else.
+/// The background starts at the title, including when activity appears below.
 pub(crate) fn low(session: &Session, mut rows: Vec<Line>, cx: &Cx) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    if height > 2 {
+    if height >= 2 {
         for row in &mut rows {
             row.ground = ground(session);
         }
@@ -296,6 +306,137 @@ fn current_subtitle(session: &Session) -> bool {
     }
 }
 
+/// The current question or wait can leave room for the outcome that led to it.
+/// A landing line belongs only to its own decision, even during a handoff.
+pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
+    let summary = report(session, home.recent(&session.id));
+    if summary.is_empty() || session.turn_end == Some(TurnEnd::Landing) {
+        return "";
+    }
+    if session.turn_end.is_some()
+        && home
+            .live(&session.id)
+            .iter()
+            .any(|l| matches!(l, Live::Pull { .. }))
+    {
+        return "";
+    }
+    if session.state == SessionState::NeedsYou {
+        return need(session, home).map_or("", |n| beside_request(summary, n));
+    }
+    summary
+}
+
+/// Prefer the actual request over a paraphrase. A report can continue
+/// after the same opening sentence, for instance after "Signed out."
+pub(crate) fn beside_request<'a>(summary: &'a str, need: &Need) -> &'a str {
+    fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let tail = text.strip_prefix(prefix)?;
+        let tail = tail.strip_prefix('.').unwrap_or(tail);
+        (tail.is_empty() || tail.starts_with(char::is_whitespace)).then(|| tail.trim_start())
+    }
+
+    let text = need.text.trim();
+    let summary = summary.trim();
+    if !text.is_empty()
+        && let Some(rest) = after(summary, text)
+    {
+        return rest;
+    }
+    // A command can contain a period followed by a space inside an argument.
+    if let Some(command) = text.strip_prefix("Run ")
+        && let Some(proposed) = summary.strip_prefix("Wants to run ")
+    {
+        return after(proposed, command).unwrap_or(summary);
+    }
+    let (first, rest) = summary.split_once(". ").unwrap_or((summary, ""));
+    if (need.kind == NeedKind::Question && summary.starts_with("Asks "))
+        || (!rest.is_empty()
+            && !text.starts_with("Run ")
+            && text
+                .split_once(". ")
+                .is_some_and(|(start, _)| start == first))
+    {
+        return rest;
+    }
+    if same_words(summary, text) {
+        ""
+    } else {
+        summary
+    }
+}
+
+pub(crate) fn same_words(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len().max(b.len()) <= a.len().min(b.len()).saturating_mul(4).saturating_add(256)
+            && plain(a).split_whitespace().eq(plain(b).split_whitespace()))
+}
+
+/// [sessions.open] When the first paragraph already says it, the reader
+/// can start with the answer. Never parse a whole log to compare a heading.
+pub(crate) fn opens_with(answer: &str, summary: &str) -> bool {
+    if summary.is_empty() {
+        return true;
+    }
+    let first = answer.trim_start().lines().next().unwrap_or_default();
+    same_words(first, summary)
+}
+
+/// The latest exchange in both the terminal and desktop readers. The last
+/// answer may belong to a previous request. Only later progress is current.
+pub(crate) struct Latest<'a> {
+    pub summary: &'a str,
+    pub ask: Option<&'a Moment>,
+    pub answer: Option<&'a Moment>,
+    pub previous: bool,
+    pub update: Option<&'a Moment>,
+}
+
+impl<'a> Latest<'a> {
+    pub fn new(session: &'a Session, home: &'a Home) -> Self {
+        let recent = home.recent(&session.id);
+        let moments = conversation(session, recent);
+        let last = |kind| {
+            moments
+                .iter()
+                .rposition(|m| m.kind == kind && !m.text.trim().is_empty())
+        };
+        let first = first_in_turn(recent).min(moments.len());
+        let asked = last(MomentKind::Asked).filter(|&i| i >= first);
+        let said = last(MomentKind::Said);
+        let start = first.max(asked.max(said).map_or(0, |i| i + 1));
+        let update = moments[start..]
+            .iter()
+            .rfind(|m| m.kind == MomentKind::Update && !m.text.trim().is_empty());
+        let answer = said.map(|i| &moments[i]);
+        let previous = asked > said || said.is_some_and(|i| i < first);
+        let summary = context(session, home);
+        let repeats = update
+            .or(answer)
+            .is_some_and(|m| opens_with(&m.text, summary));
+        let superseded = previous && (said.is_some() || update.is_some());
+        Self {
+            summary: if repeats || superseded { "" } else { summary },
+            ask: asked.map(|i| &moments[i]),
+            answer,
+            previous,
+            update,
+        }
+    }
+}
+
+/// [queue.changed] Selecting a request opens the queue at that revision.
+pub(crate) fn review(need: &Need, width: u16) -> Piece {
+    let label = if width < 30 {
+        " Review "
+    } else if width < 46 {
+        " Review request "
+    } else {
+        " Ctrl+G Review request "
+    };
+    Piece::tap(Tone::Changed, label, format!("review {}", queue::key(need)))
+}
+
 /// Adds everything that stands under the title.
 fn about(
     mut rows: Vec<Line>,
@@ -332,15 +473,15 @@ fn about(
         [] => did,
         _ => {
             let mut chapter = contents(session, chapters, at, &space, mark);
+            let summary = report(session, recent);
             if compact
                 && at == 0
                 && session.state != SessionState::NeedsYou
-                && !session.summary.is_empty()
-                && (chapters[0].summary.is_empty()
-                    || !session.summary.ends_with(&chapters[0].summary))
+                && !summary.is_empty()
+                && (chapters[0].summary.is_empty() || !summary.ends_with(&chapters[0].summary))
             {
                 chapter.push(Line::heading("", "Latest summary"));
-                chapter.extend(prose(&session.summary, under(cx), 2, Tone::Text));
+                chapter.extend(prose(summary, under(cx), 2, Tone::Text));
             }
             chapter
         }
@@ -467,7 +608,7 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
         SessionState::NeedsYou => {
             let Some(need) = need(session, home) else {
-                return plain(&session.summary);
+                return plain(report(session, home.recent(&session.id)));
             };
             let text = &need.text;
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -489,28 +630,101 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     }
 }
 
-/// [sessions.live] Only visible rows that need a local summary request words.
-pub(crate) fn needs_excerpt(session: &Session) -> bool {
-    session.client == Client::OpenCode
-        && matches!(session.state, SessionState::Done | SessionState::Closed)
-        && session.turn_end.is_none()
-        && session.summary.is_empty()
+/// [sessions.open] Only the answer matching a finished session's receipt
+/// belongs on its card or in its reader.
+pub(crate) fn finished_answer(recent: &Recent) -> Option<&Moment> {
+    match recent.moments.as_slice() {
+        [answer]
+            if !recent.more
+                && recent.turn.is_none_or(|t| t.answered && t.start == 0)
+                && answer.kind == MomentKind::Said
+                && !answer.open
+                && !answer.text.trim().is_empty() =>
+        {
+            Some(answer)
+        }
+        _ => None,
+    }
 }
 
-fn local_reply<'a>(session: &Session, home: &'a Home) -> Option<&'a str> {
-    if !needs_excerpt(session) {
+/// [sessions.live] Only visible rows that need a local summary request words.
+pub(crate) fn needs_excerpt(session: &Session) -> bool {
+    session.finished() || can_use_reply(session)
+}
+
+fn can_use_reply(session: &Session) -> bool {
+    matches!(session.state, SessionState::Done | SessionState::Closed)
+        && !session.cut_off
+        && session.turn_end.is_none()
+        && (session.summary.is_empty() || session.summary_at.is_some())
+}
+
+/// [sessions.chapters] A digest can lag behind the conversation. Compare
+/// request times, since a reply may take hours to arrive. When the request
+/// isn't in the preview, prefer a complete newer answer over an uncertain lead.
+pub(crate) fn report<'a>(session: &'a Session, recent: Option<&Recent>) -> &'a str {
+    // The digest can describe an older success even after a failed
+    // result closed the pane. Wait for the matching answer in both views.
+    if session.finished() && recent.and_then(finished_answer).is_none() {
+        return "";
+    }
+    let (Some(at), Some(r)) = (session.summary_at, recent) else {
+        return &session.summary;
+    };
+    let asked = match r.turn {
+        Some(t) => t.asked_at,
+        None => r
+            .moments
+            .iter()
+            .rev()
+            .find(|m| m.kind == MomentKind::Asked)
+            .map(|m| m.at),
+    };
+    let stale = if let Some(asked) = asked {
+        at < asked || (session.finished() && at != asked)
+    } else {
+        session.finished()
+            || r.turn.is_some_and(|t| t.start > 0)
+            || r.moments
+                .last()
+                .is_some_and(|m| m.kind == MomentKind::Said && m.at > at)
+    };
+    if stale { "" } else { &session.summary }
+}
+
+fn local_reply<'a>(session: &Session, recent: Option<&'a Recent>) -> Option<&'a str> {
+    let recent = recent?;
+    if !can_use_reply(session)
+        || !report(session, Some(recent)).is_empty()
+        || recent
+            .turn
+            .is_some_and(|t| !t.answered || t.start >= recent.moments.len())
+    {
         return None;
     }
-    let last = home.recent(&session.id)?.moments.last()?;
-    matches!(last.kind, MomentKind::Said | MomentKind::Update).then_some(last.text.as_str())
+    if session.finished() {
+        return finished_answer(recent).map(|m| m.text.as_str());
+    }
+    final_words(session, recent.moments.last()?)
+}
+
+fn final_words<'a>(session: &Session, last: &'a Moment) -> Option<&'a str> {
+    let final_reply = last.kind == MomentKind::Said
+        || (session.client == Client::OpenCode && last.kind == MomentKind::Update);
+    (final_reply && !last.open).then_some(last.text.as_str())
 }
 
 /// [sessions.chapters] Keep the excerpt out of the saved session and search index.
 pub(crate) fn summary<'a>(session: &'a Session, home: &Home) -> Cow<'a, str> {
-    match local_reply(session, home) {
+    let recent = home.recent(&session.id);
+    match local_reply(session, recent) {
         Some(text) => Cow::Owned(vapor_core::activity::shorten_message(text)),
-        None => Cow::Borrowed(&session.summary),
+        None => Cow::Borrowed(report(session, recent)),
     }
+}
+
+fn first_in_turn(recent: Option<&Recent>) -> usize {
+    recent.and_then(|r| r.turn).map_or(0, |turn| turn.start)
 }
 
 /// The full history can outlive the reader while the preview request travels.
@@ -520,11 +734,15 @@ pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Mo
         return turn(session, recent);
     }
     conversation(session, recent)
+        .get(first_in_turn(recent)..)
+        .unwrap_or_default()
 }
 
 /// A new request supersedes any question from the preceding turn.
 pub(crate) fn turn<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
-    let moments = conversation(session, recent);
+    let moments = conversation(session, recent)
+        .get(first_in_turn(recent)..)
+        .unwrap_or_default();
     if let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Asked) {
         return &moments[at..];
     }
@@ -729,6 +947,13 @@ fn on(ground: Ground, edge: usize, room: usize, mut rows: Vec<Line>) -> Vec<Line
     rows
 }
 
+fn excerpt(text: &str, cx: &Cx, most: usize, tone: Tone) -> Vec<Line> {
+    markdown::excerpt(text, under(cx), most, tone)
+        .into_iter()
+        .map(|line| Line { indent: 2, ..line })
+        .collect()
+}
+
 /// The rows under a title. A command keeps its lines, and one that is too long goes on further
 /// in, as in the queue.
 pub(crate) fn subtitle(
@@ -740,10 +965,7 @@ pub(crate) fn subtitle(
 ) -> Vec<Line> {
     let need = need(session, home).filter(|need| need.kind == NeedKind::Permission);
     if !current_subtitle(session) {
-        return markdown::excerpt(&summary(session, home), under(cx), most, tone)
-            .into_iter()
-            .map(|line| Line { indent: 2, ..line })
-            .collect();
+        return excerpt(&summary(session, home), cx, most, tone);
     }
     let rows = match need {
         Some(need) if session.state == SessionState::NeedsYou => {
@@ -883,6 +1105,41 @@ fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
             assert_eq!(preview[1].text(), expected);
         }
     }
+}
+
+/// The single line under a worker link in mission detail. Keep command
+/// output in the session. A settled worker leads with its result.
+pub(crate) fn worker(session: &Session, home: &Home, cx: &Cx, width: usize) -> Line {
+    let live = home.live(&session.id);
+    if session.state == SessionState::Working {
+        if let Some(step) = doing::above(session, home, width as u16)
+            && (!step.left.is_empty() || session.summary.is_empty())
+        {
+            return step;
+        }
+        if session.summary.is_empty()
+            && let Some(m) = turn(session, home.recent(&session.id)).last()
+            && m.kind != MomentKind::Asked
+        {
+            let step = one_row(m, width, Tone::Dim);
+            return Line::new("", vec![Piece::new(Tone::Dim, cut(&step.text(), width))]);
+        }
+    }
+    if let Some(line) = subtitle(
+        session,
+        home,
+        &Cx {
+            width: width as u16 + 2,
+            ..*cx
+        },
+        1,
+        Tone::Dim,
+    )
+    .pop()
+    {
+        return line;
+    }
+    doing::line(session, live, home, cx, width as u16)
 }
 
 /// A moment in one row.

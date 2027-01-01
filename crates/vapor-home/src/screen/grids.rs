@@ -5,33 +5,53 @@
 //! own viewport, including when both lists share the prompt's column.
 
 use super::*;
+use crate::columns::Anchor;
 
 impl Grid {
-    fn hide(&mut self) -> Wall {
+    fn hide(&mut self) {
+        // A tab or a reader may hide the grid for several frames. Keep
+        // its position without retaining the cards or their hit targets.
+        let offset = self.scroll.offset;
+        if offset == 0 {
+            self.first = None;
+        } else if !self.wall.places.is_empty() {
+            let places = &self.wall.places;
+            let index = places
+                .iter()
+                .position(|p| p.top + p.rows > offset)
+                .unwrap_or(places.len());
+            self.first = Some((index, places.get(index).map_or(self.wall.rows, |p| p.top)));
+        }
         self.area = 0..0;
         self.body = 0..0;
-        std::mem::take(&mut self.wall)
+        self.wall = Wall::default();
     }
 
-    // [screen.rows] A live update may change the height of a shelf above
-    // the wheel position. Keep the first card on the same line if it still
-    // occupies the same place in the list.
-    fn keep_line(&mut self, previous: &Wall, wall: &Wall) {
+    // [screen.rows] A card above the selection can shrink while the reader
+    // is open. Keep the highlight on the same line on return. A wheel
+    // scroll follows the first visible card instead.
+    fn keep_line(&mut self, wall: &Wall, selected: Option<&str>) {
         let offset = self.scroll.offset;
-        if self.scroll.free
-            && offset > 0
-            && let Some((before, after)) = previous
-                .places
-                .iter()
-                .zip(&wall.places)
-                .find(|(p, _)| p.top + p.rows > offset)
-            && before.key == after.key
-            && before.column == after.column
+        if !self.scroll.free
+            && let Some((key, column, top)) = &self.at
+            && Some(key.as_str()) == selected
+            && let Some(after) = wall.find(key)
+            && *column == after.column
+            && offset <= *top
         {
-            self.scroll.offset = if offset < before.top {
-                after.top.saturating_sub(before.top - offset)
+            self.scroll.offset = after.top.saturating_sub(top - offset);
+        }
+        if (self.scroll.free || selected.is_none())
+            && let Some((index, top)) = self.first
+        {
+            let Some(after) = wall.places.get(index) else {
+                self.scroll.offset = wall.rows;
+                return;
+            };
+            self.scroll.offset = if offset < top {
+                after.top.saturating_sub(top - offset)
             } else {
-                after.top + (offset - before.top).min(after.rows.saturating_sub(1))
+                after.top + (offset - top).min(after.rows.saturating_sub(1))
             };
         }
     }
@@ -98,13 +118,13 @@ impl Screen {
     }
 
     pub(super) fn draw_grids(&mut self) {
-        let last_sessions = self.tiles.hide();
-        let last_missions = self.missions.hide();
+        self.tiles.hide();
+        self.missions.hide();
         if !self.known {
             return;
         }
         let (first, across, space) = if let Some((first, across)) = self.columns.tiles {
-            (first, across, 0..self.high().saturating_sub(1))
+            (first, across, 0..self.high())
         } else if self.in_grid(Which::Sessions)
             && !self.has_tiles()
             && !self.mission_detail()
@@ -150,10 +170,9 @@ impl Screen {
             let selected = cx.focused && (folded || which == Which::Missions && tiles.at.is_none());
             let middle = above.len() / 2;
             above[middle].marked = selected;
-            let mut header = above.len() + tiles.field.len();
-            if which == Which::Sessions && self.has_tiles() && !folded && tiles.field.is_empty() {
-                // Opening the search field should not move the tiles.
-                header += 1;
+            // Give search the bottom rule of a tall heading while it is open.
+            if !tiles.field.is_empty() && above.len() == 3 {
+                above.pop();
             }
             // Folded groups can share a last row. Their hidden contents
             // should not take space away from the other section.
@@ -165,8 +184,7 @@ impl Screen {
                 .filter(|g| !g.last)
                 .map(|g| g.items.len().div_ceil(across) * 2 + usize::from(g.name.is_some()))
                 .sum::<usize>()
-                + last.div_ceil(across)
-                + usize::from(last > 0);
+                + last.div_ceil(across);
             let above = above
                 .into_iter()
                 .map(|line| (margins, line))
@@ -175,7 +193,6 @@ impl Screen {
             Section {
                 tiles,
                 above,
-                header,
                 shelves,
             }
         };
@@ -183,30 +200,15 @@ impl Screen {
         let missions = section(Which::Missions);
         let split = sessions.split(&missions, space.len(), self.focus);
         let mut mid = space.start.saturating_add(split as u16);
-        self.draw_section(
-            Which::Sessions,
-            first,
-            across,
-            space.start..mid,
-            sessions,
-            &last_sessions,
-        );
-        // Short cards can leave much of a tall pane empty. Let missions
-        // follow the last session, with at most a row of space between them.
+        self.draw_section(Which::Sessions, first, across, space.start..mid, sessions);
+        // Let missions follow the last session even when both lists fit.
         let used = self.tiles.wall.rows;
         if !missions.above.is_empty() && used < self.tiles.body.len() {
-            mid = self.tiles.body.start + used as u16 + u16::from(used > 0);
+            mid = self.tiles.body.start + used as u16;
             self.tiles.area.end = mid;
             self.tiles.body.end = mid;
         }
-        self.draw_section(
-            Which::Missions,
-            first,
-            across,
-            mid..space.end,
-            missions,
-            &last_missions,
-        );
+        self.draw_section(Which::Missions, first, across, mid..space.end, missions);
     }
 
     fn draw_section(
@@ -216,14 +218,13 @@ impl Screen {
         across: u16,
         area: Range<u16>,
         section: Section,
-        previous: &Wall,
     ) {
         if area.is_empty() || section.above.is_empty() {
             return;
         }
         let rows = area
             .start
-            .saturating_add(section.header as u16)
+            .saturating_add(section.above.len() as u16)
             .min(area.end)..area.end;
         let height = if section.tiles.low {
             Height::Three
@@ -238,11 +239,25 @@ impl Screen {
             Height::Low
         };
         let cx = self.cx(which);
-        let place = |groups, part: &dyn Part| {
-            // Keep the lines used to size a compact shelf for the paint pass.
+        let focused = cx.focused && !self.mission_detail();
+        let scroll = &self.grid(which).scroll;
+        let anchor = section
+            .tiles
+            .at
+            .as_deref()
+            .filter(|_| focused && !scroll.free)
+            .map(Anchor::Selected)
+            .or_else(|| {
+                // [screen.rows] Measure the visible positions in the new
+                // list. The first key in the old one could be a folded
+                // group which has moved to the end of the new one.
+                self.grid(which).first.map(|(i, _)| Anchor::Position(i))
+            });
+        let place = |groups, part: &dyn Part, anchor: Option<Anchor<'_>>| {
+            // Reuse the measured lines for the paint pass.
             let mut cards = HashMap::new();
-            let wall = Wall::measured(groups, across, rows.len(), height, |key, rows| {
-                let lines = part.tile(
+            let wall = Wall::measured(groups, across, rows.len(), height, anchor, |key, rows| {
+                let mut lines = part.tile(
                     key,
                     &self.home,
                     &Cx {
@@ -250,20 +265,25 @@ impl Screen {
                         ..cx
                     },
                 );
+                while lines
+                    .last()
+                    .is_some_and(|line| line.left.is_empty() && line.right.is_empty())
+                {
+                    lines.pop();
+                }
                 let count = lines.len();
                 cards.insert(key.to_owned(), lines);
                 count
             });
             (wall, cards)
         };
-        let focused = cx.focused && !self.mission_detail();
         let grid = if which == Which::Missions {
             &mut self.missions
         } else {
             &mut self.tiles
         };
         let part = self.parts[which as usize].as_mut();
-        let (mut wall, mut cards) = place(section.tiles.groups, part);
+        let (mut wall, mut cards) = place(section.tiles.groups, part, anchor);
         let mut at = section.tiles.at.filter(|key| wall.find(key).is_some());
         if focused && at.is_none() && which == Which::Sessions {
             let (column, top) = grid
@@ -273,20 +293,37 @@ impl Screen {
             if let Some(key) = wall.near(column, top).map(|near| near.key.clone()) {
                 part.go_to(&key, &self.home, &cx);
                 // A folded group with the highlight stands among the others, so the tiles can move.
-                (wall, cards) = place(part.tiles(&self.home, &cx).groups, part);
+                (wall, cards) = place(
+                    part.tiles(&self.home, &cx).groups,
+                    part,
+                    Some(Anchor::Selected(&key)),
+                );
                 at = Some(key);
             }
         }
         let at = at.filter(|_| focused);
-        grid.keep_line(previous, &wall);
+        grid.keep_line(&wall, at.as_deref());
         grid.at = at
             .as_ref()
             .and_then(|key| wall.find(key))
             .map(|p| (p.key.clone(), p.column, p.top));
         let tile = |key: &str, rows| {
-            cards
+            let mut lines = cards
                 .remove(key)
-                .unwrap_or_else(|| part.tile(key, &self.home, &Cx { rows, ..cx }))
+                .unwrap_or_else(|| part.tile(key, &self.home, &Cx { rows, ..cx }));
+            // Measure the words first. Only then extend a short card's ground
+            // and hit area to its neighbor's height. Group labels stay one row.
+            if let Some(first) = lines
+                .first()
+                .filter(|line| line.key == key && line.tap.is_some())
+            {
+                let ground = first.ground;
+                lines.resize_with(usize::from(rows), || Line {
+                    ground,
+                    ..Line::blank()
+                });
+            }
+            lines
         };
         self.frame.tiles(
             (which, first, area.start, rows.clone()),
@@ -361,7 +398,6 @@ impl Screen {
 struct Section {
     tiles: Tiles,
     above: Vec<(Margins, Line)>,
-    header: usize,
     shelves: usize,
 }
 
@@ -375,12 +411,11 @@ impl Section {
         if missions.above.is_empty() {
             return room;
         }
-        let rows = room.saturating_sub(self.header + missions.header);
+        let rows = room.saturating_sub(self.above.len() + missions.above.len());
         if rows < 4 && matches!(focus, Which::Missions | Which::Sessions) {
             return if focus == Which::Missions { 0 } else { room };
         }
-        // A shelf of missions needs both its title and its update. Spend a
-        // spare row on the update, then add gaps only when both lists fit.
+        // A shelf of missions needs both its title and its update.
         let share = rows.div_ceil(6) * 2;
         let shelves = self.shelves + missions.shelves;
         let mission_rows = if self.shelves == 0 {
@@ -398,13 +433,12 @@ impl Section {
             } else {
                 share / shelves
             };
-            let gaps = (missions.shelves / 2).saturating_sub(1);
-            missions.shelves + extra.min(missions.shelves + gaps)
+            missions.shelves + extra.min(missions.shelves)
         } else {
             missions
                 .shelves
                 .min(share.max(rows.saturating_sub(self.shelves)))
         };
-        room.saturating_sub(missions.header + mission_rows)
+        room.saturating_sub(missions.above.len() + mission_rows)
     }
 }
