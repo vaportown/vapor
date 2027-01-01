@@ -79,7 +79,7 @@ if [[ $app_only == 0 && -z "$runtime" ]]; then
     # Mac archives. Allow a terminal-only source build without the compiler.
     features=()
     if [[ -n "${VAPOR_MAC_BUILD:-}" || "${VAPOR_BLOOD_DESKTOP:-0}" == 1 ]]; then
-      features=(--features vapor-home/desktop)
+      features=(--features "vapor-home/desktop,vapor-notify/blood")
     fi
     VAPOR_VOICE="$stage_dir/vapor-voice" VAPOR_GUIDE="$stage_dir/vapor-guide" \
       cargo build --locked --release --target aarch64-apple-darwin \

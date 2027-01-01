@@ -30,7 +30,7 @@ for features in "" test-template; do
     --features "$features" --test sqlite_alloc --quiet || failed=1
 done
 
-PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --features vapor-core/blood --test perf_budgets --no-run --message-format=json \
+PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --features vapor-core/blood,vapor-store/blood --test perf_budgets --no-run --message-format=json \
   | python3 -c 'import json, sys
 for line in sys.stdin:
     if line.startswith("{"):

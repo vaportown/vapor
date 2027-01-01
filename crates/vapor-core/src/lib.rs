@@ -5,6 +5,8 @@ pub mod activity;
 pub mod approval;
 #[cfg(feature = "blood")]
 mod blood;
+#[cfg(feature = "blood")]
+pub use blood::notification_step;
 pub mod capacity;
 pub mod choice;
 pub mod codes;
