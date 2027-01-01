@@ -1238,16 +1238,12 @@ impl Queue {
         if !self.below
             && matches!(need.reply, Reply::One { .. })
             && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
+            && let Some(field) = self.written.get(&version(need))
         {
-            // Return to Other even while dictation finishes. Wait for
-            // the last words before offering Send.
-            let hears = self.hears(need);
-            let written = self
-                .written
-                .get(&version(need))
-                .is_some_and(|field| !field.text().trim().is_empty());
-            resume |= hears || written;
-            if written && !hears {
+            // Keep Other selected even if dictation retracts its last
+            // words between drawing the choices and pressing Enter.
+            resume = true;
+            if !self.hears(need) && !field.text().trim().is_empty() {
                 shown.choices.insert(i + 1, Choice::Send);
             }
         }
@@ -2648,8 +2644,13 @@ impl Part for Queue {
             if self.hears(need) && self.voice.sends() {
                 return Did::Done;
             }
-            let field = self.written.entry(version(need)).or_default();
+            // Buttons share this suffix. A tap on Later must not create
+            // an empty draft to select when the person comes back.
+            let revision = version(need);
+            let mut blank = Field::default();
+            let field = self.written.get_mut(&revision).unwrap_or(&mut blank);
             if field.tap(&Tap(place.into()), cell, &drawn) {
+                self.written.entry(revision).or_insert(blank);
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
