@@ -21,7 +21,9 @@ use vapor_proto::home::{
     ReportPause, Secs, Session, SessionState,
 };
 
-use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport, MissionSummary};
+use vapor_proto::missions::{
+    EntryKind, MissionActivity, MissionReport, MissionSummary, ScaleBy, Scaling,
+};
 
 /// From this width on, the log in the list says who wrote each line.
 const ROOMY: u16 = 52;
@@ -512,7 +514,12 @@ fn table(missions: &[&Mission], home: &Home, cx: &Cx) -> Vec<Line> {
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
         ];
-        (left, vec![state(mission, home, cx).cells(STATE).ends()])
+        let mut right = Vec::new();
+        if mission.summary.scalable.is_some_and(|s| s.current(cx.now)) {
+            right.push(Token::new(Tone::Dim, "scalable").or(1, ""));
+        }
+        right.push(state(mission, home, cx).cells(STATE).ends());
+        (left, right)
     };
     fit::table(missions.iter().map(row).collect(), cx.width)
 }
@@ -530,7 +537,12 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     }
     let title = Token::title(Tone::Title, title, least).gap(" ");
     let left = vec![Token::of(sign(mission, home)), title];
-    fit::line(left, vec![state], cx.width)
+    let mut right = Vec::new();
+    if mission.summary.scalable.is_some_and(|s| s.current(cx.now)) {
+        right.push(Token::new(Tone::Dim, "scalable").or(1, ""));
+    }
+    right.push(state);
+    fit::line(left, right, cx.width)
 }
 
 /// A mission may have workers on several clients. A single logo only
@@ -830,6 +842,26 @@ pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
             ));
         }
     }
+    if let Some(s) = summary.scalable.filter(|s| s.current(now)) {
+        let pass = |by| match by {
+            ScaleBy::Parallel => "another worker",
+            ScaleBy::Earlier => "an earlier pass",
+        };
+        lines.push(match s {
+            Scaling::Possible { parallel } => {
+                let what = if parallel { "another worker or an earlier pass" } else { "an earlier pass" };
+                format!("Scalable · the manager can propose {what}.")
+            }
+            Scaling::Offered { by, until } => {
+                let minutes = (until - now).div_ceil(60);
+                let left = if minutes > 60 { format!("{}h", minutes.div_ceil(60)) }
+                    else { format!("{minutes}m") };
+                format!("Scalable · the manager proposed {} if there’s spare weekly quota. The offer expires in {left}.", pass(by))
+            }
+            Scaling::Working { by, worker } =>
+                format!("Scalable · w{worker} has spare weekly usage for {}.", pass(by)),
+        });
+    }
     let Some(p) = &summary.objectives else {
         return lines;
     };
@@ -922,6 +954,43 @@ pub(crate) fn status_lines(mission: &Mission, status: &str, width: usize, now: S
     for text in progress_lines(&mission.summary, now) {
         lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
     }
+    lines
+}
+
+// [missions.reserve] This is the same pool forecast as Usage. It cannot
+// say whether the proposed model and login will pass their own checks.
+fn with_usage(mission: &Mission, status: &str, home: &Home, width: usize, now: Secs) -> Vec<Line> {
+    use vapor_proto::home::Outlook;
+    use vapor_proto::settings::Setting;
+
+    let mut lines = status_lines(mission, status, width, now);
+    if !mission.summary.scalable.is_some_and(|s| s.current(now)) {
+        return lines;
+    }
+    let text = match home.settings.row(Setting::MissionScaling) {
+        None => "This service has no setting for extra work.".into(),
+        Some(row) if !row.on => "Scale missions is off. No extra work will start.".into(),
+        Some(_) if !home.settings.confirmed => {
+            "Review Settings before extra work can start.".into()
+        }
+        Some(_) => match home.usage.outlook {
+            Outlook::Spare {
+                percent, expires, ..
+            } if (1..=100).contains(&percent) && expires > now => {
+                format!(
+                    "Vapor expects {percent}% of the weekly quota to expire unused. Each start still needs room on an eligible login."
+                )
+            }
+            Outlook::OnPace { .. } | Outlook::Depleted { .. } | Outlook::Empty { .. } => {
+                "Regular work could use the remaining quota. No extra work will start.".into()
+            }
+            Outlook::NoneUsable | Outlook::NotSetUp => {
+                "Extra work needs an available subscription login.".into()
+            }
+            _ => "Extra work needs a current usage forecast.".into(),
+        },
+    };
+    lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
     lines
 }
 
@@ -1218,7 +1287,7 @@ impl Missions {
         } else {
             (mission.status.as_str(), brief)
         };
-        let mut lines = status_lines(mission, status, width, cx.now);
+        let mut lines = with_usage(mission, status, home, width, cx.now);
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -1736,7 +1805,7 @@ impl Part for Missions {
                 tiles::begin(&mission.title, width, 3, 0),
             ));
         }
-        let status = status_lines(mission, &mission.status, width, cx.now);
+        let status = with_usage(mission, &mission.status, home, width, cx.now);
         if !status.is_empty() {
             lines.extend(status);
             lines.push(Line::blank());

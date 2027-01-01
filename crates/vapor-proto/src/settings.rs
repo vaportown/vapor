@@ -48,6 +48,7 @@ pub enum Setting {
     FocusNeeds,
     SessionQuestions,
     SessionDetails,
+    MissionScaling,
     QuestionHints,
     LocalSummaries,
     /// Default Shepherd health and session-sweep mission.
@@ -60,7 +61,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -75,16 +76,18 @@ impl Setting {
         Self::QuestionHints,
         Self::CloseFinished,
         Self::SessionDetails,
+        Self::MissionScaling,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
     /// or sends their text, and a careful person may not want that.
-    pub const FIRST_RUN: [Self; 7] = [
+    pub const FIRST_RUN: [Self; 8] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
         Self::SwitchLogins,
         Self::Shepherd,
+        Self::MissionScaling,
         Self::QuestionHints,
         Self::SummarizeSessions,
     ];
@@ -115,6 +118,7 @@ impl Setting {
             Self::FocusNeeds => "focus-needs",
             Self::SessionQuestions => "session-questions",
             Self::SessionDetails => "session-details",
+            Self::MissionScaling => "mission-scaling",
             Self::QuestionHints => "question-hints",
             Self::LocalSummaries => "local-summaries",
             Self::Shepherd => "shepherd",
@@ -141,6 +145,7 @@ impl Setting {
             Self::FocusNeeds => "Focus Needs you when idle",
             Self::SessionQuestions => "Questions below their session",
             Self::SessionDetails => "Session details in Rex",
+            Self::MissionScaling => "Scale missions",
             Self::QuestionHints => "Local question hints",
             Self::LocalSummaries => "Local session summaries",
             Self::Shepherd => "Run Vapor Shepherd",
@@ -168,6 +173,7 @@ impl Setting {
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
             Self::SessionQuestions => "You can answer there or in Needs you.",
             Self::SessionDetails => "F6 opens the summary and brief.",
+            Self::MissionScaling => "Use spare weekly quota for extra work.",
             Self::QuestionHints => {
                 "Send question lines to local Ollama. Uses Muse Glimmer 1.5 or your chosen local model."
             }
@@ -318,6 +324,68 @@ pub struct Settings {
     pub local_model: Option<String>,
 }
 
+// [missions.reserve] A screen that predates a switch rejects the entire
+// feed on an unknown row. Send the new switch beside the original rows.
+// CLI JSON and the in-memory list still contain one row per setting.
+pub(crate) mod feed {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct List {
+        #[serde(flatten)]
+        known: Settings,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scaling: Option<Row>,
+    }
+
+    impl List {
+        fn split(settings: &Settings) -> Self {
+            let mut known = settings.clone();
+            let scaling = known
+                .rows
+                .iter()
+                .position(|r| r.setting == Setting::MissionScaling)
+                .map(|i| known.rows.remove(i));
+            Self { known, scaling }
+        }
+
+        fn join(mut self) -> Settings {
+            if let Some(row) = self.scaling
+                && row.setting == Setting::MissionScaling
+                && self.known.row(row.setting).is_none()
+            {
+                self.known.rows.push(row);
+            }
+            self.known
+        }
+    }
+
+    pub fn serialize<S: serde::Serializer>(settings: &Settings, s: S) -> Result<S::Ok, S::Error> {
+        List::split(settings).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Settings, D::Error> {
+        List::deserialize(d).map(List::join)
+    }
+
+    pub mod change {
+        use super::*;
+
+        pub fn serialize<S: serde::Serializer>(
+            settings: &Option<Settings>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            settings.as_ref().map(List::split).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Settings>, D::Error> {
+            Option::<List>::deserialize(d).map(|settings| settings.map(List::join))
+        }
+    }
+}
+
 impl Default for Settings {
     /// What a screen knows before the daemon answers. It asks nothing then.
     fn default() -> Self {
@@ -358,6 +426,8 @@ pub struct Saved {
     pub session_questions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_details: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mission_scaling: Option<bool>,
     /// An explicit choice takes precedence over the service's launch default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_hints: Option<bool>,
@@ -409,6 +479,7 @@ impl Saved {
             focus_needs: Some(false),
             session_questions: Some(false),
             session_details: Some(false),
+            mission_scaling: Some(false),
             close_finished: Some(false),
             ..Self::default()
         }
@@ -440,6 +511,7 @@ impl Saved {
             Setting::FocusNeeds => self.focus_needs,
             Setting::SessionQuestions => self.session_questions,
             Setting::SessionDetails => self.session_details,
+            Setting::MissionScaling => self.mission_scaling,
             Setting::QuestionHints => self.question_hints,
             Setting::CloseFinished => self.close_finished,
             Setting::LocalSummaries => self.local_summaries,
@@ -467,6 +539,7 @@ impl Saved {
             Setting::FocusNeeds => &mut self.focus_needs,
             Setting::SessionQuestions => &mut self.session_questions,
             Setting::SessionDetails => &mut self.session_details,
+            Setting::MissionScaling => &mut self.mission_scaling,
             Setting::QuestionHints => &mut self.question_hints,
             Setting::LocalSummaries => &mut self.local_summaries,
             Setting::CloseFinished => &mut self.close_finished,
@@ -486,6 +559,50 @@ impl Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [missions.reserve] The reply and a later change both work with an older screen.
+    #[test]
+    fn mission_scaling_keeps_earlier_settings_readable() {
+        #[derive(Serialize, Deserialize)]
+        struct Screen {
+            #[serde(with = "feed")]
+            list: Settings,
+            #[serde(with = "feed::change")]
+            delta: Option<Settings>,
+        }
+        let mut rows = Settings::default();
+        for setting in Setting::ALL {
+            rows.rows.push(Row {
+                setting,
+                on: true,
+                note: None,
+                fixed: None,
+            });
+        }
+        let mut off = rows.clone();
+        off.rows.last_mut().unwrap().on = false;
+        let screen = Screen {
+            list: rows.clone(),
+            delta: Some(off.clone()),
+        };
+        let wire = serde_json::to_value(screen).unwrap();
+        for part in ["list", "delta"] {
+            let legacy: Settings = serde_json::from_value(wire[part].clone()).unwrap();
+            assert!(legacy.row(Setting::MissionScaling).is_none());
+            assert_eq!(legacy.rows.len() + 1, rows.rows.len());
+        }
+        let current: Screen = serde_json::from_value(wire).unwrap();
+        assert_eq!(current.list, rows);
+        assert_eq!(current.delta, Some(off));
+        let mut saved = Saved::default();
+        assert_eq!(saved.is_on(Setting::MissionScaling), Some(true));
+        assert!(saved.set(Setting::MissionScaling, false));
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["mission-scaling"],
+            false
+        );
+        assert_eq!(Saved::careful().is_on(Setting::MissionScaling), Some(false));
+    }
 
     #[test]
     fn each_name_is_the_same_everywhere() {

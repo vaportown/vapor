@@ -296,6 +296,138 @@ fn mission_cards_use_two_title_and_two_summary_lines_before_clipping() {
     }
 }
 
+// [missions.reserve] A mission can keep its offer while a change in
+// regular use, the setting or the age of the forecast prevents a start.
+#[test]
+fn a_mission_explains_why_its_offer_might_wait() {
+    use vapor_proto::home::Outlook;
+    use vapor_proto::settings::{Row, Setting};
+    let mut m = mission("study", "Study", MissionState::Resting);
+    let mut home = home();
+    home.settings.rows.clear();
+    home.settings.confirmed = true;
+    m.summary.scalable = Some(Scaling::Offered {
+        by: ScaleBy::Earlier,
+        until: NOW + 600,
+    });
+    let show = |home: &Home, now| {
+        text(&with_usage(&m, "", home, 44, now))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(show(&home, NOW).contains("no setting"));
+    home.settings.rows.push(Row {
+        setting: Setting::MissionScaling,
+        on: true,
+        note: None,
+        fixed: None,
+    });
+    let reset = NOW + 86_400;
+    for (outlook, phrase) in [
+        (
+            Outlook::Spare {
+                percent: 23,
+                expires: reset,
+                several: true,
+            },
+            "23% of the weekly quota",
+        ),
+        (
+            Outlook::Spare {
+                percent: 23,
+                expires: NOW,
+                several: false,
+            },
+            "current usage forecast",
+        ),
+        (Outlook::OnPace { resets: reset }, "Regular work"),
+        (
+            Outlook::Depleted {
+                at: NOW,
+                resets: Some(reset),
+                to_claim: 1,
+            },
+            "Regular work",
+        ),
+        (Outlook::Stale { read: NOW - 600 }, "current usage forecast"),
+        (Outlook::NoneUsable, "available subscription login"),
+    ] {
+        home.usage.outlook = outlook;
+        let shown = show(&home, NOW);
+        assert!(
+            shown.contains(phrase) && shown.contains("earlier pass"),
+            "{shown}"
+        );
+        assert!(!show(&home, NOW + 600).contains(phrase));
+    }
+    home.settings.confirmed = false;
+    assert!(show(&home, NOW).contains("Review Settings"));
+    home.settings.rows[0].on = false;
+    assert!(show(&home, NOW).contains("Scale missions is off"));
+}
+
+// [missions.reserve] [missions.list]
+#[test]
+fn identify_extra_work_without_displacing_the_state_or_promising_a_start() {
+    let mut row = mission("study", "Study", MissionState::Working);
+    let home = home();
+    for (scalable, note) in [
+        (
+            Scaling::Possible { parallel: true },
+            "another worker or an earlier pass",
+        ),
+        (
+            Scaling::Possible { parallel: false },
+            "propose an earlier pass",
+        ),
+        (
+            Scaling::Offered {
+                by: ScaleBy::Parallel,
+                until: NOW + 59,
+            },
+            "proposed another worker",
+        ),
+        (
+            Scaling::Offered {
+                by: ScaleBy::Earlier,
+                until: NOW + 7200,
+            },
+            "expires in 2h",
+        ),
+        (
+            Scaling::Working {
+                by: ScaleBy::Earlier,
+                worker: 31,
+            },
+            "w31",
+        ),
+    ] {
+        row.summary.scalable = Some(scalable);
+        let progress = progress_lines(&row.summary, NOW).join(" ");
+        assert!(
+            progress.contains("Scalable") && progress.contains(note),
+            "{progress}"
+        );
+        for width in 27..=140 {
+            let p = cx(width);
+            for line in [titled(&row, &home, &p), table(&[&row], &home, &p).remove(0)] {
+                let words = line.text();
+                assert!(words.contains("working"), "{width} {words}");
+                if width >= 80 {
+                    assert!(words.contains("scalable"), "{words}");
+                }
+            }
+        }
+    }
+    row.summary.scalable = Some(Scaling::Offered {
+        by: ScaleBy::Earlier,
+        until: NOW,
+    });
+    assert!(progress_lines(&row.summary, NOW).is_empty());
+    assert!(!titled(&row, &home, &cx(80)).text().contains("scalable"));
+}
+
 // [missions.list]
 #[test]
 fn the_client_mark_describes_all_open_workers_or_the_chat_when_alone() {

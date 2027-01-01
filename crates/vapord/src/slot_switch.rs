@@ -1415,6 +1415,7 @@ mod tests {
             renewed: false,
             login: None,
             summary_windows: None,
+            codex_included: false,
             payer: None,
             banked: None,
         }];

@@ -18,7 +18,7 @@ use crate::state::DaemonState;
 use rows::Facts;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use vapor_core::missions::manager_model;
+use vapor_core::missions::{manager_model, scaling::Windows};
 use vapor_core::ranking::{
     account_limit_until, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, per_token,
     rank_key, reserve_holders,
@@ -34,7 +34,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
 };
-use vapor_providers::model_cache;
+use vapor_providers::{claude_usage::SummaryWindows, model_cache};
 use vapor_store::VaporStore;
 use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::missions::Managed;
@@ -62,6 +62,9 @@ pub(crate) struct Notes {
     /// Whether a change of a login's files can wait for the end of a session.
     waits: AtomicBool,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
+    /// [missions.reserve] A restored or replaced meter is display data only.
+    /// An extra worker needs the precise native reading verified this run.
+    included: Mutex<BTreeMap<AccountId, (ProviderKind, UsageSnapshot)>>,
     /// Since when each claim that is under way runs.
     claims: Mutex<BTreeMap<AccountId, Secs>>,
     /// What was changed last about each login, or nothing until the event log has been read.
@@ -144,8 +147,66 @@ impl Notes {
         is_new
     }
 
+    pub(crate) fn note_mission_meter(
+        &self,
+        account: &AccountRecord,
+        included: bool,
+        claude: Option<SummaryWindows>,
+    ) {
+        let mut known = lock(&self.included);
+        // A partial reading cannot remove a five-hour limit. The
+        // Codex probe checks the complete one- or two-window reply.
+        // Claude must also confirm the plan and matching reset.
+        let complete = |usage: &UsageSnapshot| {
+            let Some(reset) = usage.weekly.as_ref().and_then(|w| w.resets_at_secs) else {
+                return false;
+            };
+            // For both kinds of Claude subscription the native probe also
+            // checks that the same login and plan answered on either side.
+            let session = usage.five_hour.is_some();
+            included
+                && match account.provider {
+                    ProviderKind::Codex => true,
+                    ProviderKind::Claude if session => {
+                        claude == Some(SummaryWindows::SessionAndWeek)
+                    }
+                    ProviderKind::Claude => claude == Some(SummaryWindows::WeeklyOnly(reset)),
+                    // The display falls back to third-party balances if the
+                    // native reading has no Gemini group. Those windows
+                    // cannot authorize an included Gemini model.
+                    ProviderKind::Antigravity => {
+                        session
+                            && usage.groups.iter().any(|g| {
+                                vapor_providers::antigravity::is_gemini_group(g)
+                                    && g.weekly == usage.weekly
+                                    && g.five_hour == usage.five_hour
+                            })
+                    }
+                }
+        };
+        if let Some(snapshot) = account.usage.as_ref().filter(|s| complete(s)) {
+            known.insert(account.id.clone(), (account.provider, snapshot.clone()));
+        } else {
+            known.remove(&account.id);
+        }
+    }
+
+    pub(crate) fn mission_meter(&self, account: &AccountRecord) -> Option<Windows> {
+        let known = lock(&self.included);
+        let (client, meter) = known.get(&account.id)?;
+        if *client != account.provider || account.usage.as_ref() != Some(meter) {
+            return None;
+        }
+        Some(if meter.five_hour.is_some() {
+            Windows::SessionAndWeek
+        } else {
+            Windows::WeeklyOnly
+        })
+    }
+
     /// The person took this login out of Vapor. Nobody counts its sessions from here on.
     pub(crate) fn login_left(&self, mut login: AccountRecord) {
+        self.note_mission_meter(&login, false, None);
         login.active_sessions = 0;
         lock(&self.left).push(login);
     }
@@ -766,6 +827,44 @@ mod tests {
         assert!(!usage.logins[0].claims_itself);
         assert!(matches!(usage.outlook, Outlook::Empty { resets: Some(at), .. } if at == tomorrow));
         assert_eq!(usage.curve.unwrap().ahead[0], 0);
+    }
+
+    // [missions.reserve] [usage.forecast] Run the same history through
+    // the stored readings, the screen's forecast and worker admission.
+    #[test]
+    fn a_busier_day_can_close_extra_slots_before_the_balance_changes() {
+        use vapor_core::missions::scaling::capacity;
+
+        let pace = |left, spent| {
+            let state = DaemonState::new(Default::default(), None, None);
+            state.mission_memory().note(true, 0);
+            let row = login("a", left, 24 * 3_600);
+            let mut earlier = login("a", left + spent, 24 * 3_600).usage.unwrap();
+            earlier.observed_at_secs -= 3 * 3_600;
+            state
+                .vapor_store()
+                .unwrap()
+                .keep_usage_reading(&row.id, &earlier, NOW)
+                .unwrap();
+            let usage = display(&state, NOW, Some(vec![row.clone()])).0;
+            assert_eq!(usage.clients[0].left, Some((left / 100) as u8));
+            assert_eq!(usage.logins[0].speed, Some(u32::from(spent) / 30));
+            state.usage_notes().note_mission_meter(&row, true, None);
+            let windows = state.usage_notes().mission_meter(&row).unwrap();
+            assert_eq!(windows, Windows::WeeklyOnly);
+            capacity(&usage, &row, Family::Sol, windows, NOW).map(|c| (c.simultaneous, c.spacing))
+        };
+        let fast = Some((3, 600));
+        let medium = Some((2, 1_800));
+        let slow = Some((1, 7_200));
+        // Identical current balance and reset. Only recent demand changes.
+        for (spent, expected) in [(300, fast), (600, medium), (810, slow), (1_200, None)] {
+            assert_eq!(pace(8_000, spent), expected, "spent {spent}");
+        }
+        // Identical usage rate. Only the remaining weekly allowance changes.
+        for (left, expected) in [(8_000, fast), (4_500, medium), (4_000, slow), (3_600, None)] {
+            assert_eq!(pace(left, 300), expected, "left {left}");
+        }
     }
 
     // [usage.forecast] [missions.reserve]
