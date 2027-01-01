@@ -16,6 +16,8 @@ struct DesktopPacket: Decodable {
         let connected: Bool
         let draft: Draft
         let query: String
+        let filter: Int?
+        let filters: [Section]?
         let waiting: Bool?
         let rows: [Row]
         let selected: String?
@@ -28,9 +30,25 @@ struct DesktopPacket: Decodable {
         let conversation: Conversation?
         let balances: [Balance]?
 
+        var validSections: Bool {
+            guard let filters, let filter else { return self.filters == nil && self.filter == nil }
+            guard filters.count <= 7, filters.first?.index == 0,
+                  let selected = filters.first(where: { $0.index == filter }),
+                  selected.count == rows.count,
+                  Set(filters.map(\.index)).count == filters.count,
+                  filters.allSatisfy({ (0...6).contains($0.index) && !$0.label.isEmpty &&
+                      (0...Int(UInt32.max)).contains($0.count) }) else { return false }
+            return filters.dropFirst().reduce(0) { $0 + $1.count } == filters.first?.count
+        }
+
         var showingSession: Bool {
             selected != nil && (controls.map { $0.page == 1 || $0.page == 2 } ?? true)
         }
+    }
+
+    struct Section: Decodable {
+        let index, count: Int
+        let label: String
     }
 
     struct Balance: Decodable, Equatable {
@@ -202,7 +220,10 @@ final class DesktopModel {
     }
 
     var pendingSearch: Bool {
-        waiting?.operation == "search" || queue.contains { $0.operation == "search" }
+        func changesResults(_ action: Action) -> Bool {
+            action.operation == "search" || action.operation == "filter"
+        }
+        return waiting.map(changesResults) == true || queue.contains(where: changesResults)
     }
 
     var canRefreshEditor: Bool {
@@ -224,7 +245,7 @@ final class DesktopModel {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
-                  (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
+                  view.validSections && (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
                   view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
                       view.reader.allSatisfy { (0...4).contains($0.role) && (0...32).contains($0.gap) }
               }) ?? true else { return }
@@ -302,6 +323,19 @@ final class DesktopModel {
               view.connected, view.draft.editable, view.draft.reply == nil, view.review == nil, canRefreshEditor,
               view.destinations?.indices.contains(index) == true else { return false }
         request(["op": "pick", "frame": frame, "revision": packet.revision, "index": index])
+        return true
+    }
+
+    var canChooseSession: Bool {
+        guard let view = packet?.overview else { return false }
+        return !refused && !switching && !pendingSearch && view.review == nil && view.draft.reply == nil
+    }
+
+    @discardableResult
+    func filter(epoch: String, frame: UInt64, section: Int) -> Bool {
+        guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
+              packet.overview?.filters?.contains(where: { $0.index == section }) == true else { return false }
+        request(["op": "filter", "frame": frame, "section": section])
         return true
     }
 

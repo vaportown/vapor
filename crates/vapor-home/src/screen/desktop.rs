@@ -64,6 +64,10 @@ enum Intent {
     Search {
         query: String,
     },
+    Filter {
+        frame: u64,
+        section: u8,
+    },
     Read {
         frame: u64,
         session: Option<String>,
@@ -241,15 +245,36 @@ struct Row {
     excerpt: Option<Excerpt>,
 }
 
+const SECTIONS: [&str; 7] = [
+    "All",
+    "Needs you",
+    "Working",
+    "Idle",
+    "Done",
+    "Landing",
+    "Closed",
+];
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct SectionChoice {
+    index: u8,
+    label: &'static str,
+    count: u32,
+}
+
+fn section(session: &Session) -> u8 {
+    match session.section() {
+        SessionSection::NeedsYou => 1,
+        SessionSection::Working => 2,
+        SessionSection::Idle => 3,
+        SessionSection::Done => 4,
+        SessionSection::Landing => 5,
+        SessionSection::Closed => 6,
+    }
+}
+
 fn row(session: &Session, list: &DesktopList<'_>) -> Row {
-    let status = match session.section() {
-        SessionSection::NeedsYou => "Needs you",
-        SessionSection::Working => "Working",
-        SessionSection::Done => "Done",
-        SessionSection::Landing => "Landing",
-        SessionSection::Idle => "Idle",
-        SessionSection::Closed => "Closed",
-    };
+    let status = SECTIONS[usize::from(section(session))];
     let mut marks = Vec::new();
     let mut excerpt = None;
     if let Some(hit) = list.found.get(&session.id) {
@@ -336,6 +361,8 @@ struct Overview {
     connected: bool,
     draft: Draft,
     query: String,
+    filter: u8,
+    filters: Vec<SectionChoice>,
     waiting: bool,
     rows: Vec<Row>,
     selected: Option<String>,
@@ -366,6 +393,7 @@ struct State {
     acknowledged: bool,
     style: [u16; 8],
     selected: Option<String>,
+    filter: u8,
     page: u8,
     frame: u64,
     revision: u64,
@@ -442,7 +470,29 @@ impl Screen {
         let draft = self.desktop_draft();
         let list = self.parts[Which::Sessions as usize].desktop_sessions(home)?;
         let total = list.total;
-        let rows: Vec<_> = list.rows.iter().map(|s| row(s, &list)).collect();
+        let mut shown: Vec<_> = list.rows.iter().map(|s| section(s)).collect();
+        // A reply stays with its reader even when its session changes status.
+        let filter = if draft.reply.is_some() {
+            0
+        } else {
+            state.filter
+        };
+        let counts = presentation::sections(filter, &mut shown)?;
+        let filters = (0..7u8)
+            .filter(|&index| index == 0 || index == filter || counts[usize::from(index)] > 0)
+            .map(|index| SectionChoice {
+                index,
+                label: SECTIONS[usize::from(index)],
+                count: counts[usize::from(index)],
+            })
+            .collect();
+        let rows: Vec<_> = list
+            .rows
+            .iter()
+            .zip(shown)
+            .filter(|(_, keep)| *keep != 0)
+            .map(|(s, _)| row(s, &list))
+            .collect();
         let selected = state
             .selected
             .clone()
@@ -546,7 +596,7 @@ impl Screen {
                 passages: &texts,
                 connected,
                 empty: rows.is_empty(),
-                filtered: !list.query.is_empty(),
+                filtered: filter != 0 || !list.query.is_empty(),
                 usage: &usage,
                 missions: &missions,
                 needs: &needs,
@@ -576,6 +626,8 @@ impl Screen {
             connected,
             draft,
             query: list.words.to_owned(),
+            filter,
+            filters,
             waiting: list.waiting,
             rows,
             total,
@@ -708,6 +760,7 @@ impl State {
                     | Intent::Pick { .. }
                     | Intent::Read { .. }
                     | Intent::Search { .. }
+                    | Intent::Filter { .. }
             )
         {
             return Err("destination");
@@ -812,6 +865,7 @@ impl State {
                 self.requested = true;
                 if let Some((id, _, _)) = screen.desktop_composer() {
                     self.selected = Some(id.into());
+                    self.filter = 0;
                     self.page = 1;
                 }
                 screen.leave_surface();
@@ -863,6 +917,13 @@ impl State {
                     return Err("viewport");
                 }
                 screen.watch_desktop(rows, reader);
+            }
+            Intent::Filter { frame, section } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.filters.iter().any(|f| f.index == section) {
+                    return Err("section");
+                }
+                self.filter = section;
             }
             Intent::Search { query } => {
                 if !self.current(screen) || query.len() > 512 || query.chars().any(char::is_control)
@@ -1033,6 +1094,7 @@ impl State {
                     || self.view.as_ref().is_none_or(|v| {
                         v.controls.page != view.controls.page
                             || v.selected != view.selected
+                            || v.filter != view.filter
                             || v.query != view.query
                     })
                 {
@@ -1517,6 +1579,96 @@ mod tests {
             screen.parts[Which::Prompt as usize].field().unwrap().text(),
             "acafé\n更新e\u{301}b"
         );
+    }
+
+    // [sessions.search] [sessions.open]
+    #[test]
+    fn the_section_menu_filters_existing_matches_without_moving_the_draft() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Keep me");
+        let revision = state.revision;
+        let view = state.view.as_ref().unwrap();
+        let all: Vec<_> = view.rows.iter().map(|r| r.id.clone()).collect();
+        let wanted: Vec<_> = view
+            .rows
+            .iter()
+            .filter(|r| r.status == "Needs you")
+            .map(|r| r.id.clone())
+            .collect();
+        let other = view
+            .rows
+            .iter()
+            .find(|r| r.status != "Needs you")
+            .unwrap()
+            .id
+            .clone();
+        assert!(!wanted.is_empty());
+        assert_eq!(view.filters[0].count as usize, all.len());
+        assert_eq!(view.filters[1].count as usize, wanted.len());
+        let filter = |frame, section| Intent::Filter { frame, section };
+        let read = |frame| Intent::Read {
+            frame,
+            session: Some(other.clone()),
+        };
+        assert_eq!(
+            state.handle(&mut screen, filter(state.frame, 255)),
+            Err("section")
+        );
+        state.handle(&mut screen, read(state.frame)).unwrap();
+        state.update(&mut screen).unwrap();
+        let old = state.frame;
+        state.handle(&mut screen, filter(old, 1)).unwrap();
+        state.update(&mut screen).unwrap();
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.filter, 1);
+        assert_eq!(
+            view.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            wanted.iter().collect::<Vec<_>>()
+        );
+        assert!(view.selected.is_none());
+        assert!(!view.controls.session());
+        assert_eq!(state.handle(&mut screen, read(state.frame)), Err("missing"));
+        assert_eq!(state.handle(&mut screen, filter(old, 0)), Err("stale"));
+        state
+            .handle(
+                &mut screen,
+                Intent::Search {
+                    query: "no such match 39172840".into(),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen).unwrap();
+        let view = state.view.as_ref().unwrap();
+        assert!(view.rows.is_empty());
+        assert_eq!(
+            view.filters
+                .iter()
+                .map(|c| (c.index, c.count))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0)]
+        );
+        assert_eq!(
+            state.handle(&mut screen, filter(state.frame, 2)),
+            Err("section")
+        );
+        state.handle(&mut screen, filter(state.frame, 0)).unwrap();
+        state.update(&mut screen).unwrap();
+        state
+            .handle(
+                &mut screen,
+                Intent::Search {
+                    query: String::new(),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen).unwrap();
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(
+            view.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            all.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(revision, state.revision);
+        assert_eq!(view.draft.text, "Keep me");
     }
 
     // [sessions.search] [sessions.open]
