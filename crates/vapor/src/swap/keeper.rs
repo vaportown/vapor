@@ -145,6 +145,15 @@ impl Keeper {
             && self.generation == generation
     }
 
+    /// A replacement can redraw as it becomes visible. The reader may
+    /// still be waiting to publish that frame. Start the quiet interval
+    /// after the switch so the earlier private paste cannot consume it.
+    pub(super) fn revealed(&mut self, generation: u64, now: Instant, pace: &Pace) {
+        if self.awaiting_first_enter(generation) {
+            self.next = self.next.max(now + pace.enter_delay.max(POLL_INTERVAL * 2));
+        }
+    }
+
     /// The startup card can arrive after the swap. Only the untouched
     /// handoff awaiting its first Enter can close it.
     pub(super) fn recap_over_draft(&self, client: &LivePty, generation: u64) -> bool {
