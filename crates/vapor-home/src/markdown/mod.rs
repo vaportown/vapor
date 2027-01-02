@@ -124,17 +124,34 @@ pub fn report(text: &str) -> String {
     }
     let rows = render(text, usize::MAX / 2, Tone::Text, Format::Plain);
     let mut words = rows.iter().map(Line::text).collect::<Vec<_>>().join("\n");
-    let mut shown = std::collections::HashSet::new();
-    for piece in rows.iter().flat_map(|line| &line.left) {
-        if let Piece::Text { tap: Some(tap), .. } = piece
-            && shown.insert(tap)
-            && let Some(url) = WebLink::from_tap(tap)
-        {
-            words.push('\n');
-            words.push_str(url.as_str());
-        }
+    for url in visible_links(&rows) {
+        words.push('\n');
+        words.push_str(url.as_str());
     }
     words
+}
+
+fn visible_links(rows: &[Line]) -> impl Iterator<Item = WebLink> + '_ {
+    let mut shown = std::collections::HashSet::new();
+    rows.iter()
+        .flat_map(|line| &line.left)
+        .filter_map(move |piece| {
+            let Piece::Text { tap: Some(tap), .. } = piece else {
+                return None;
+            };
+            if !shown.insert(tap) {
+                return None;
+            }
+            WebLink::from_tap(tap)
+        })
+}
+
+/// Native readers use the same destinations as a printed report. Code,
+/// HTML, image sources and malformed addresses remain ordinary text.
+#[cfg(feature = "desktop")]
+pub(crate) fn addresses(text: &str, room: usize) -> Vec<WebLink> {
+    let rows = render(text, usize::MAX / 2, Tone::Text, Format::Plain);
+    visible_links(&rows).take(room).collect()
 }
 
 fn simple(text: &str) -> bool {

@@ -1,0 +1,40 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[sessions.reopen] opening a reader never sends a request" {
+    let expected = [1u8, 2u8, 3u8, 2u8, 4u8, 2u8, 3u8, 2u8]
+    for bits in 0u16..256u16 {
+        let f = bits.to_u8()
+        let path = expected[(f & 7u8).to_u64()]
+        let enter = session_path(f, 0)
+        let link = session_path(f, 1)
+        if bits < 64 {
+            assert enter == path
+        } else {
+            assert enter == 0
+        }
+        if (f & 248u8) == 56 && path > 2 {
+            assert link == path
+        } else {
+            assert link == 0
+        }
+        assert session_path(f, 2) == 0
+    }
+}
+
+test "[sessions.reopen] replay a replaced result before confirmation" (seed: u64, mut t: std.Tape) {
+    let flags = if t.pick(2) == 0 { 4u8 } else { 2u8 }
+    assert session_path(flags | 56u8, 1) > 2
+    let stale = session_path(flags | 24u8, 1) == 0
+    assert stale == true
+}
+
+test "[sessions.open] replay an interrupted session after the final answer" (seed: u64, mut t: std.Tape) {
+    let flags = if t.pick(2) == 0 { 2u8 } else { 6u8 }
+    assert session_path(flags, 0) == 3
+    let reader = session_path(flags | 1u8, 0) == 2
+    assert reader == true
+    assert session_path(flags | 57u8, 1) == 0
+}

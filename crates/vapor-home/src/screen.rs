@@ -337,6 +337,8 @@ pub struct Screen {
     #[cfg(feature = "desktop")]
     desktop_pin: Option<desktop::Pin>,
     #[cfg(feature = "desktop")]
+    desktop_browser: Option<(String, vapor_core::browser::Browser)>,
+    #[cfg(feature = "desktop")]
     desktop_visits: desktop::visits::Book,
     effects: Vec<Effect>,
 
@@ -463,6 +465,8 @@ impl Screen {
             desktop_delivery: None,
             #[cfg(feature = "desktop")]
             desktop_pin: None,
+            #[cfg(feature = "desktop")]
+            desktop_browser: None,
             #[cfg(feature = "desktop")]
             desktop_visits: Default::default(),
             effects: Vec::new(),
@@ -3407,6 +3411,7 @@ impl Screen {
         #[cfg(feature = "desktop")]
         {
             self.desktop_pin = None;
+            self.desktop_browser = None;
             self.desktop_visits = Default::default();
             if let Some(ticket) = &mut self.desktop_delivery {
                 ticket.interrupt();
@@ -3453,6 +3458,7 @@ impl Screen {
                 #[cfg(feature = "desktop")]
                 {
                     self.desktop_pin = None;
+                    self.desktop_browser = None;
                     self.desktop_visits = Default::default();
                 }
                 // The feed has stopped trying. Clear even a notice still waiting
@@ -3695,7 +3701,12 @@ impl Screen {
         let was_starting = self.starting();
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
-        if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
+        let restored = draft && matches!(did, Did::And(Then::Focus(Which::Prompt)));
+        #[cfg(feature = "desktop")]
+        if draft && let Some(ticket) = &mut self.desktop_delivery {
+            ticket.restored(number, restored);
+        }
+        if restored {
             self.return_to_prompt();
             return;
         }

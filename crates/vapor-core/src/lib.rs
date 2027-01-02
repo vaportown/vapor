@@ -7,6 +7,7 @@ pub mod approval;
 mod blood;
 #[cfg(feature = "blood")]
 pub use blood::{event_cursor, notification_step, reservation_batch, retained_prefix};
+pub mod browser;
 pub mod capacity;
 pub mod choice;
 pub mod codes;
@@ -41,6 +42,7 @@ pub mod reply_watch;
 pub mod rotation;
 pub mod script;
 pub mod secrets;
+pub mod session_path;
 pub mod setup;
 pub mod shepherd;
 pub mod shepherd_sweep;

@@ -21,6 +21,8 @@ pub(super) struct Link {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Request((String, String)),
+    Address(Box<super::address::Address>),
+    Reopen(Box<super::reopen::Reopen>),
     Preference(Box<crate::settings::Preference>),
     Recovery(Box<crate::usage::Recovery>),
     Missions,
@@ -124,6 +126,7 @@ impl Screen {
         activity: bool,
         connected: bool,
         previous: &[Paragraph],
+        reopen: Option<Box<super::reopen::Reopen>>,
     ) -> Option<Document> {
         let home = &self.home;
         let status = pages::session_status(s);
@@ -141,10 +144,21 @@ impl Screen {
         } else {
             doc.line(3, subtitle, 8);
         }
+        let can_reopen = reopen.is_some();
+        if let Some(offer) = reopen {
+            let description = if s.cut_off {
+                "Rex closed while this session needed attention."
+            } else {
+                "This conversation is closed."
+            };
+            doc.linked(1, description, "Review reopening…", Target::Reopen(offer));
+        }
         let recent = home.recent(&s.id);
         if s.finished() && recent.and_then(tiles::finished_answer).is_none() {
             let note = if !connected {
                 "Offline. Reconnecting…"
+            } else if recent.is_some() && can_reopen {
+                "Final answer unavailable."
             } else if recent.is_some() {
                 "Final answer unavailable. Open Terminal to reopen this session in Rex."
             } else {
@@ -185,6 +199,7 @@ impl Screen {
                 crate::fuel::session(&home.fuel, &s.id).and_then(crate::fuel::summary)
         {
             passages.push(super::Passage {
+                address_source: None,
                 label: "Recent fuel use",
                 text,
                 code: false,
@@ -196,7 +211,7 @@ impl Screen {
             .map(|p| (p.label, p.text.as_str(), p.code))
             .collect();
         let mut sources = Vec::new();
-        let mut body = Reader {
+        let body = Reader {
             selection: Some(["", "", "", ""]),
             passages: &texts,
             connected,
@@ -211,10 +226,29 @@ impl Screen {
                 sources.push((paragraph, at));
             }
         })?;
-        for (paragraph, at) in sources {
-            body[paragraph].runs = std::mem::take(&mut passages[at].runs);
+        let mut addresses = super::address::Addresses::default();
+        let mut sources = sources.into_iter().peekable();
+        for (paragraph, mut row) in body.into_iter().enumerate() {
+            let passage = sources
+                .next_if(|(index, _)| *index == paragraph)
+                .map(|(_, at)| &mut passages[at]);
+            let Some(passage) = passage else {
+                doc.rows.push(row);
+                continue;
+            };
+            row.runs = std::mem::take(&mut passage.runs);
+            doc.rows.push(row);
+            if connected && let Some(at) = passage.address_source {
+                for address in addresses.add(s, at, &passage.text) {
+                    doc.linked(
+                        3,
+                        address.url.short(),
+                        address.label,
+                        Target::Address(Box::new(address)),
+                    );
+                }
+            }
         }
-        doc.rows.extend(body);
         doc.line(4, &s.folder, 12);
         Some(doc)
     }

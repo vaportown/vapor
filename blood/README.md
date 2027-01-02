@@ -40,6 +40,10 @@ The daemon measures free space, identifies the watch, drops a streak on a gap, a
 
 The reporting check uses five facts about the local preference, notice and overrides. The update check uses version comparisons, block flags, the rollout percentage and a bucket. No install ID crosses this boundary. Rust still reads local settings, checks release metadata and performs downloads. If a call fails, reporting and downloads stay off. A critical update still respects a block.
 
+[Session navigation](policy/session_path.blood) chooses between a final answer, a live reader, continuing interrupted work, and reopening a conversation. Home verifies that a closed search result still matches the review. Blood sees only state flags. A native window can request a review by link index. Only Home can send the numbered request to Rex.
+
+[Browser handoff](policy/browser.blood) accepts one opening request per review. Only its matching response can mark it opened or failed. Both the terminal and the native reader send the request number to Blood. The Markdown parser and Home keep the destination, and only a confirmed request can reach the operating system.
+
 [Pending replies](policy/reply_watch.blood) share one clock and cancellation rule across the terminal, Mac and Linux windows. A missing queue read keeps withdrawal available for up to 75 seconds. Once the session claims the message, confirmation gets a separate deadline. Blood only sees state, timing, event and elapsed time. Home keeps the input key, rejects old receipts and waits for a final outcome before unlocking the text.
 
 [Back and Forward](policy/visits.blood) choose the nearest available stop in each direction using two 16-bit masks. Home resolves each stop against the visible session list, request version or current mission roster. AppKit and GTK receive opaque visit numbers so they can restore the visible line after a resize. The stacks live in memory for the current Home connection and contain no drafts, reviews or executable actions.

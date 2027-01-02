@@ -324,7 +324,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let unread = DesktopButton(title: "Show unread text", target: nil, action: nil)
     private let cancel = DesktopButton(title: "Cancel", target: nil, action: nil)
     let palette = DesktopPalette(frame: .zero)
-    private let answers = DesktopButton(title: "Choose an answer…", target: nil, action: nil)
+    private let answers = DesktopActionButton(title: "Choose an answer…", target: nil, action: nil)
     private var document: String?
     private let itemPicker = DesktopButton(title: "Workers…", target: nil, action: nil)
     private let respond = DesktopButton(title: "Reply…", target: nil, action: nil)
@@ -594,6 +594,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         answers.isHidden = true
         answers.emphasis = .outlined
         answers.target = self
+        answers.current = { [weak self] in
+            guard let self, active, palette.isHidden, answers.isEnabled, !answers.isHidden, let window,
+                  let packet = model.packet, let panel = packet.overview?.review else { return nil }
+            let rect = window.convertToScreen(answers.convert(answers.bounds, to: nil))
+            return .init(epoch: packet.epoch, frame: packet.frame, key: panel.key, label: answers.title,
+                         bounds: rect, area: nil)
+        }
         answers.action = #selector(chooseAnswer)
         answers.setAccessibilityLabel("Choose an answer")
         section.target = self
@@ -891,8 +898,20 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     @objc func chooseAnswer() {
-        guard !updating, !hasComposition, let packet = model.packet, let panel = packet.overview?.review,
-              !panel.editing else { return }
+        guard !updating, !hasComposition, answers.stillCurrent, let packet = model.packet,
+              let view = packet.overview, let panel = view.review, !panel.editing else { return }
+        if let index = panel.address {
+            guard answers.isEnabled, !answers.isHidden, !model.switching,
+                  view.reader.indices.contains(index),
+                  reader.copyAddress(at: index, matching: view.reader[index].text) else { return }
+            info.stringValue = "Link copied"
+            if let window {
+                NSAccessibility.post(element: window, notification: .announcementRequested,
+                                     userInfo: [.announcement: "Link copied",
+                                                .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
+            return
+        }
         if panel.options.isEmpty && panel.written == true {
             model.choose(0)
             return
@@ -1299,7 +1318,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let pad = max(8, style[5])
         let header: CGFloat = 42
         let top = header + layoutDelivery(y: header, width: w, pad: pad)
-        let hasChoices = !writing && (panel?.options.isEmpty == false || panel?.written == true)
+        let hasChoices = !writing && (panel?.options.isEmpty == false || panel?.written == true || panel?.address != nil)
         let contentWidth = split ? w-side : w
         let inset = NSSize(width: 10, height: h < 430 ? 3 : 8)
         if editor.textContainerInset != inset { editor.textContainerInset = inset }
@@ -1326,8 +1345,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let canPick = !reviewing && model.packet?.overview?.destinations?.isEmpty == false
         destination.isHidden = !canPick
         cancel.isHidden = !reviewing || panel?.saving == true
-        cancel.title = panel?.defaults == true ? "Later" : "Cancel"
-        cancel.toolTip = panel?.defaults == true ? "Return to the prompt without saving" : "Cancel review"
+        cancel.title = panel?.address != nil ? "Done" : (panel?.defaults == true ? "Later" : "Cancel")
+        cancel.toolTip = panel?.address != nil ? "Return to the reader" :
+            (panel?.defaults == true ? "Return to the prompt without saving" : "Cancel review")
         cancel.setAccessibilityLabel(cancel.title)
         cancel.setAccessibilityHelp(cancel.toolTip)
         unread.isHidden = writing || panel?.complete != false
@@ -1757,7 +1777,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             // Home already names the exact review, including settings.
             let heading = view.reader.first.flatMap { $0.role == 0 ? $0.text : nil }
             info.stringValue = writing ? draft.model : (heading ?? "Review")
-            if panel.defaults == true {
+            if panel.address != nil {
+                answers.title = "Copy link"
+            } else if panel.defaults == true {
                 info.stringValue = "Vapor defaults"
                 answers.title = "Change a default…"
             } else if panel.permission == true {

@@ -31,6 +31,8 @@ unsafe extern "C" {
     fn vapor_recent_v1(flags: u8) -> u8;
     fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
     -> u8;
+    fn vapor_session_path_v1(facts: u8, surface: u8) -> u8;
+    fn vapor_browser_v1(phase: u8, event: u8, waiting: u64, number: u64) -> u8;
     fn vapor_reply_watch_v1(state: u8, timing: u8, event: u8, elapsed: u64) -> u8;
     fn vapor_setup_v1(facts: u16, choices: u8) -> u8;
     fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
@@ -364,6 +366,28 @@ pub fn login_menu(
             .take(n)
             .map(|id| CHOICES[usize::from(id - 1)]),
     )
+}
+
+pub(crate) fn session_path(facts: u8, surface: u8) -> u8 {
+    // SAFETY: Two scalar values. A trap never opens a session.
+    let (next, trap) = unsafe {
+        (
+            vapor_session_path_v1(facts, surface),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap == 0 { next } else { 0 }
+}
+
+pub(crate) fn browser(phase: u8, event: u8, waiting: u64, number: u64) -> u8 {
+    // SAFETY: Four scalars. No URL or host memory is shared.
+    let (change, trap) = unsafe {
+        (
+            vapor_browser_v1(phase, event, waiting, number),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap == 0 { change } else { 0 }
 }
 
 pub(crate) fn reply_watch(state: u8, timing: u8, event: u8, elapsed: u64) -> Option<u8> {

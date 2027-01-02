@@ -14,6 +14,14 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[sessions.reopen] replay a replaced result before confirmation", "session_path.blood",
+     "!ready || !current || answer", "!ready || (current && !current) || answer"),
+    ("[sessions.open] replay an interrupted session after the final answer", "session_path.blood",
+     "if answer { return 2 }", "if answer && !interrupted { return 2 }"),
+    ("[screen.guard] replay a browser response for a dismissed address", "browser.blood",
+     "phase != 1 || number != waiting", "phase != 1 || number < waiting"),
+    ("[screen.guard] replay a second open after the browser failed", "browser.blood",
+     "phase == 0 && waiting == 0", "phase != 1 && waiting == 0"),
     ("[sessions.open] replay a lost queue receipt followed by a claim", "reply_watch.blood",
      "next = if queued { 3u8 }", "next = if queued { 4u8 }"),
     ("[sessions.open] replay a delayed claim without extending its deadline", "reply_watch.blood",
@@ -95,6 +103,8 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[sessions.reopen] opening a reader never sends a request",
+    "vaporpolicy.[screen.guard] only a new address review can open a browser",
     "vaporpolicy.[sessions.open] any pending reply can be read without sending it",
     "vaporpolicy.[screen.guard] the nearest available reader in each direction",
     "vaporpolicy.[queue.person-answers] one refusal and a visible duration",

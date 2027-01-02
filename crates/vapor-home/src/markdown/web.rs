@@ -73,7 +73,7 @@ impl WebLink {
 
     /// Avoid exposing tracking parameters in the middle of a sentence. Long paths
     /// keep the host and as much of the last component as fits.
-    pub(super) fn short(&self) -> String {
+    pub(crate) fn short(&self) -> String {
         let url = self.as_str();
         let (scheme, rest) = url.split_once("://").expect("a web address has a scheme");
         let (url, start) = if scheme.eq_ignore_ascii_case("https") {
