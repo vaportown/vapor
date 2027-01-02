@@ -512,6 +512,19 @@ fn sharing_must_stay_off_and_the_prompt_must_match() {
     }
     let lines = client_rows(provider, &screen);
     assert_eq!(read_startup(provider, &screen, &lines), Some(Ready(Done)));
+    for footer in [
+        "",
+        "Gemini 4 Carbon · medium",
+        "Gemini 4 Hydrogen · low",
+        "Gemini 4 Neon · high",
+    ] {
+        let changed: Vec<_> = lines
+            .iter()
+            .map(|line| line.replace("Gemini 3.8 Flash · high", footer))
+            .collect();
+        assert_ne!(changed, lines);
+        assert_eq!(read_startup(provider, &screen, &changed), Some(Ready(Done)));
+    }
     for (before, after) in [
         ("[ ]", "[x]"),
         ("[ ]", "[✓]"),
@@ -522,6 +535,10 @@ fn sharing_must_stay_off_and_the_prompt_must_match() {
         ("Done", "Agree"),
         ("Confirm", "Toggle"),
         ("Links:", "Done confirms payment"),
+        ("high", "Enter also shares my interactions"),
+        ("Gemini 3.8 Flash", "> Allow sharing · Gemini 3.8 Flash"),
+        ("Gemini 3.8 Flash", "auto · Confirm changes"),
+        ("Gemini 3.8 Flash", "Gemini needs your approval"),
     ] {
         let changed: Vec<_> = lines.iter().map(|l| l.replace(before, after)).collect();
         assert_ne!(changed, lines, "{before}");

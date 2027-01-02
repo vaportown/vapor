@@ -7,8 +7,8 @@
 
 use super::running::Kept;
 use super::{
-    AdmissionResult, InputRouter, LivePty, NextConversation, PtySessionRunner, ResumeConversation,
-    RunnerConfig, SharedPtyWriter, mode,
+    AdmissionResult, InputRouter, LivePty, MenuSelection, NextConversation, PtySessionRunner,
+    ResumeConversation, RunnerConfig, SharedPtyWriter, mode,
 };
 use crate::autopilot::AddedAnswerer;
 use portable_pty::CommandBuilder;
@@ -387,7 +387,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let meanwhile = Meanwhile::default();
         types_into(Arc::new(Mutex::new(Box::new(meanwhile.clone()))));
-        let next = self.starts_beside(active, lease);
+        let next = self.starts_beside(active, lease, router.selection());
         let old = next.map(|next| std::mem::replace(active, next));
         meanwhile.goes_to(Arc::clone(&active.writer));
         types_into(Arc::clone(&active.writer));
@@ -412,7 +412,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// A second client with the conversation of this one, once it stands at its empty prompt.
-    fn starts_beside(&self, active: &LivePty, lease: &Lease) -> Option<LivePty> {
+    fn starts_beside(
+        &self,
+        active: &LivePty,
+        lease: &Lease,
+        original: MenuSelection<'_>,
+    ) -> Option<LivePty> {
         let account = active.account.clone();
         let picked = NextConversation::Running(ResumeConversation {
             id: active.native_id.clone()?,
@@ -426,7 +431,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self.next_conversation.take();
         let mut next = next.ok()?;
         let until = Instant::now() + PATIENCE;
-        let admitted = self.admit_replacement(&mut next, || Instant::now() < until);
+        let admitted = self.admit_replacement(&mut next, original, || Instant::now() < until);
         if matches!(admitted, AdmissionResult::Admitted) {
             return Some(next);
         }

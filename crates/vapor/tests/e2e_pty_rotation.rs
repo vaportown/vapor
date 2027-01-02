@@ -7446,7 +7446,7 @@ perl -0777 -MIO::Select -e '
         let mut pages =
             recording[recording.find("\x1b[?1049h").unwrap()..].split_inclusive("\x1b[?2026l");
         let theme = format!(
-            "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg=RmluaXNoIHNldHVw\x07{}",
+            "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07{}",
             pages.next().unwrap()
         );
         answers_mission_question(

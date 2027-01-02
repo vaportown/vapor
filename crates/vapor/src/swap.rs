@@ -5,7 +5,7 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 mod admission;
-use admission::{AdmissionResult, StartQuestion, StartupRetry, wait_for_replacement_admission};
+use admission::{AdmissionResult, StartQuestion, StartupRetry};
 mod agy_opus;
 mod answered;
 mod at_limit;
@@ -6535,7 +6535,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 now,
                 &view,
                 &self.approval_control,
-                Some(router.selection()),
+                startup::Input::Foreground(router.selection()),
                 &mut pending_output,
             );
             if view.recap_card {
@@ -8348,6 +8348,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
+        original: MenuSelection<'_>,
         mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
@@ -8355,11 +8356,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rep.imports_lookup = self.imports_answer(rep);
         }
         let answerer = self.folder_answerer(asks, rep, Instant::now(), true);
-        wait_for_replacement_admission(
+        admission::wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
             &self.approval_control,
             answerer,
+            original,
             |rep, view| {
                 rep.regains(self.size.get());
                 self.look_again(rep, view, None, |_| None);
@@ -9110,7 +9112,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 rep.leaves = Some(active.account.clone());
                             }
                             // The old client goes on in the pane meanwhile. Typing there ends the start.
-                            let admission = self.admit_replacement(&mut rep, || {
+                            let wanted = || {
                                 let Ok((drained, reported)) = active.drain_during_walk(
                                     host_out,
                                     self.config.answer_status_query,
@@ -9155,7 +9157,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }
                                 }
                                 still_wanted
-                            });
+                            };
+                            let admission =
+                                self.admit_replacement(&mut rep, router.selection(), wanted);
                             if matches!(admission, AdmissionResult::Limited(_)) {
                                 self.note_limited(&rep.account, now_secs());
                             }
@@ -14180,6 +14184,25 @@ mod tests {
     mod wish;
     mod worker;
 
+    /// Admission tests without input on the original terminal.
+    fn wait_for_replacement_admission(
+        rep: &mut LivePty,
+        timeout: Duration,
+        gate: &SessionApproval,
+        answerer: FolderAnswerer,
+        wanted: impl FnMut(&mut LivePty, &ScreenView) -> bool,
+    ) -> AdmissionResult {
+        let router = InputRouter::new(Arc::clone(&rep.writer));
+        admission::wait_for_replacement_admission(
+            rep,
+            timeout,
+            gate,
+            answerer,
+            router.selection(),
+            wanted,
+        )
+    }
+
     // [sessions.open] An old final answer can outlive a stalled Codex turn in the rollout.
     #[test]
     fn a_network_interruption_cannot_reuse_the_previous_answer() {
@@ -16327,6 +16350,123 @@ mod tests {
         assert!(written.text().is_empty(), "wrote {:?}", written.text());
     }
 
+    const SIGNED_IN: &str = "\x1b[?1049hWelcome to Codex, OpenAI's command-line coding agent\r\n\
+        ✓ Signed in with your ChatGPT account\r\nYou're in control\r\n\
+        Learn about permissions and approvals in the Codex docs\r\n\
+        Codex can make mistakes\r\nReview the code it writes and commands it runs\r\n\
+        Included with your ChatGPT plan\r\nYour plan's rate limits and training data preferences apply\r\n\
+        Press enter to continue";
+    const HOOKS_WAIT: &str =
+        "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x07";
+
+    // [approvals.judge] The old pane can receive input while the replacement
+    // waits for a frame. Its first key is due in that same polling pass.
+    #[test]
+    fn replacement_rechecks_the_original_input_before_a_setup_key() {
+        let (mut rep, tx, written, pace) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        let original = BufWriter::default();
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(original.clone()))));
+        let instant = Pace {
+            output_quiet: Duration::ZERO,
+            menu_ready: Duration::ZERO,
+            settle: Duration::ZERO,
+            ..pace
+        };
+        let mut first = true;
+        let result = admission::wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(true, vec![], Instant::now(), instant),
+            router.selection(),
+            |_, _| {
+                if !first {
+                    return false;
+                }
+                first = false;
+                tx.send(PtyEvent::Output(SIGNED_IN.as_bytes().to_vec()))
+                    .unwrap();
+                router.forward(b"x");
+                true
+            },
+        );
+        assert_eq!(original.text(), "x");
+        assert_eq!(written.text(), "");
+        assert!(matches!(result, AdmissionResult::Unwanted));
+    }
+
+    // [approvals.judge] A report can arrive before the screen changes.
+    #[test]
+    fn setup_yields_to_a_new_request_without_waiting_for_a_redraw() {
+        for (report, expected) in [
+            (HOOKS_WAIT, ""),
+            (
+                "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x07",
+                "",
+            ),
+            ("\x1b]7501;state=blocked:app=codex:kind=auth\x07", ""),
+            (
+                "\x1b]7501;state=blocked:app=codex:kind=question:id=task/1\x07",
+                "",
+            ),
+            ("\x1b]7501;state=working:app=codex\x07", ""),
+            ("\x1b]7501;state=idle:app=codex\x07", "\r"),
+        ] {
+            let (mut client, _tx, written, pace) = idle_handoff_client();
+            client.provider = ProviderKind::Codex;
+            client.draw(SIGNED_IN.as_bytes());
+            let router = InputRouter::new(Arc::clone(&client.writer));
+            let gate = SessionApproval::new(true);
+            let start = Instant::now();
+            let mut setup = startup::Setup::new(&FolderAnswerer::new(true, vec![], start, pace));
+            for (ms, data) in [(0, ""), (600, report), (1200, "")] {
+                if !data.is_empty() {
+                    client.draw(data.as_bytes());
+                }
+                let view = ScreenView::read(&client);
+                setup.observe(
+                    &mut client,
+                    start + Duration::from_millis(ms),
+                    &view,
+                    &gate,
+                    startup::Input::Foreground(router.selection()),
+                    &mut None,
+                );
+            }
+            assert_eq!(written.text(), expected, "{report:?}");
+        }
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn replacement_names_a_hook_request_over_a_stale_setup_page() {
+        let (mut rep, tx, written, pace) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        tx.send(PtyEvent::Output(
+            format!("{SIGNED_IN}{HOOKS_WAIT}").into_bytes(),
+        ))
+        .unwrap();
+        tx.send(PtyEvent::Wake).unwrap();
+        let mut reads = 0;
+        let result = wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(true, vec![], Instant::now(), pace),
+            |_, _| {
+                reads += 1;
+                reads == 1
+            },
+        );
+        assert!(matches!(
+            result,
+            AdmissionResult::Asks(StartQuestion::Hooks)
+        ));
+        assert!(written.text().is_empty());
+        assert!(matches!(rep.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+
     // [approvals.judge] A hidden replacement gets its own startup window.
     // Give it the next frame only after seeing exactly the expected key.
     #[test]
@@ -16391,12 +16531,24 @@ mod tests {
         let agy = include_str!("../../vapor-vt/tests/fixtures/antigravity-tall-request-80x24.raw");
         let theme = agy.split_inclusive("\x1b[?2026l").next().unwrap();
         for interruption in [
-            "typed", "click", "focus", "off", "idle", "queued", "disabled", "adopted",
+            "typed",
+            "click",
+            "focus",
+            "off",
+            "idle",
+            "queued",
+            "disabled",
+            "adopted",
+            "background",
+            "renamed",
         ] {
             let (mut client, tx, written, pace) = idle_handoff_client();
             client.provider = ProviderKind::Antigravity;
             client.screen = VtScreen::new(24, 80, 0);
             client.draw(theme.as_bytes());
+            client.draw(
+                b"\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07",
+            );
             let router = InputRouter::new(Arc::clone(&client.writer));
             let gate = SessionApproval::new(true);
             let start = Instant::now();
@@ -16413,7 +16565,7 @@ mod tests {
                     start + Duration::from_millis(ms),
                     &view,
                     &gate,
-                    Some(router.selection()),
+                    startup::Input::Foreground(router.selection()),
                     &mut None,
                 );
             };
@@ -16432,6 +16584,11 @@ mod tests {
                     client.draw(theme.as_bytes());
                 }
                 "queued" => tx.send(PtyEvent::Output(b"\x1b[2J".to_vec())).unwrap(),
+                "background" => client
+                    .draw(b"\x1b]7501;state=blocked:kind=permission:app=antigravity:id=task/1\x07"),
+                "renamed" => client.draw(
+                    b"\x1b]7501;state=blocked:kind=question:app=antigravity:msg=Q29udGludWU/\x07",
+                ),
                 _ => {}
             }
             observe(&mut client, 600);
@@ -16465,17 +16622,33 @@ mod tests {
         let start = Instant::now();
         let gate = SessionApproval::new(true);
         let mut setup = startup::Setup::new(&FolderAnswerer::new(true, vec![], start, pace));
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let original = router.selection();
         let mut pending = Some(PtyEvent::Wake);
         for ms in [0, 500] {
             let now = start + Duration::from_millis(ms);
-            setup.observe(&mut client, now, &view, &gate, None, &mut pending);
+            setup.observe(
+                &mut client,
+                now,
+                &view,
+                &gate,
+                startup::Input::Original(original),
+                &mut pending,
+            );
             assert!(setup.answering(now));
             assert_eq!(written.text(), "");
         }
         client.settings = None;
         for ms in [600, 1_200, 5_000] {
             let now = start + Duration::from_millis(ms);
-            setup.observe(&mut client, now, &view, &gate, None, &mut None);
+            setup.observe(
+                &mut client,
+                now,
+                &view,
+                &gate,
+                startup::Input::Original(original),
+                &mut None,
+            );
             assert_eq!(written.text(), "\r");
         }
     }

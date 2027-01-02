@@ -143,6 +143,7 @@ pub(super) fn wait_for_replacement_admission(
     timeout: Duration,
     gate: &SessionApproval,
     mut answerer: FolderAnswerer,
+    original: MenuSelection<'_>,
     mut wanted: impl FnMut(&mut LivePty, &ScreenView) -> bool,
 ) -> AdmissionResult {
     let begun = Instant::now();
@@ -262,15 +263,27 @@ pub(super) fn wait_for_replacement_admission(
             view = ScreenView::read(rep);
             continue;
         }
-        setup.observe(rep, now, &view, gate, None, &mut pending_output);
+        setup.observe(
+            rep,
+            now,
+            &view,
+            gate,
+            startup::Input::Original(original),
+            &mut pending_output,
+        );
         if view.startup.is_some() {
+            if !original.current() {
+                return AdmissionResult::Unwanted;
+            }
             if policy.known
                 && !setup.answering(now)
                 && !rep.looks.folder()
                 && rep.output_current()
                 && pending_output.is_none()
             {
-                return AdmissionResult::Asks(StartQuestion::Other);
+                return AdmissionResult::Asks(
+                    StartQuestion::read(rep, &view).unwrap_or(StartQuestion::Other),
+                );
             }
             continue;
         }

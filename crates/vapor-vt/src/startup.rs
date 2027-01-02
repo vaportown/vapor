@@ -8,7 +8,7 @@
 use crate::rows::{
     ends_with_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, hint_eq_clauses,
 };
-use crate::{ProviderKind, VtScreen, antigravity_screen};
+use crate::{ProviderKind, VtScreen};
 
 /// A clipped page can request a redraw but has no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,20 @@ fn skip_logo<'a>(mut rows: &'a [&'a str]) -> &'a [&'a str] {
     rows
 }
 
+/// A regular editor footer can carry a second request next to the model.
+/// At setup only a model and its optional effort level may follow the keys.
+fn setup_model(row: &str) -> bool {
+    let model = match row.split_once(" · ") {
+        Some((model, "low" | "medium" | "high")) => model,
+        Some(_) => return false,
+        None => row,
+    };
+    matches!(
+        model,
+        "Gemini 3.8 Flash" | "Gemini 4 Carbon" | "Gemini 4 Hydrogen" | "Gemini 4 Neon"
+    )
+}
+
 fn antigravity(rows: &[&str]) -> Option<StartupScreen> {
     use StartupPage::*;
     const WELCOME: &str = "Welcome to Antigravity CLI!";
@@ -68,7 +82,7 @@ fn antigravity(rows: &[&str]) -> Option<StartupScreen> {
     const SCROLL: &str = "shift+↑/↓ scroll";
     let mut rows = skip_logo(rows);
     if let [rest @ .., last] = rows
-        && antigravity_screen::model_footer(last)
+        && setup_model(last)
     {
         rows = rest;
     }
