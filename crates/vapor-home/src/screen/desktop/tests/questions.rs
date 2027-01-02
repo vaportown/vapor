@@ -167,6 +167,60 @@ fn present_question(screen: &mut Screen, state: &mut State) -> u64 {
         .unwrap()
 }
 
+// [queue.first] A delayed reference close or layout update can arrive
+// before the active reader reports the selected request.
+#[test]
+fn window_updates_cannot_cancel_a_question_waiting_to_be_shown() {
+    for intent in [
+        Intent::Unpin { source: 0 },
+        Intent::Resize {
+            width: 480,
+            zoom: 100,
+            compact: true,
+        },
+        Intent::Visible { active: true },
+    ] {
+        let (mut screen, mut state) = destination(true);
+        let frame = state.frame;
+        state.handle(&mut screen, intent).unwrap();
+        state.update(&mut screen);
+        assert_eq!(state.view.as_ref().unwrap().reveal, Some(0));
+        if state.frame != frame {
+            assert!(state.handle(&mut screen, receipt(frame, Some(0))).is_err());
+        }
+        no_writes(&mut screen);
+        present_question(&mut screen, &mut state);
+        state.update(&mut screen);
+        state.handle(&mut screen, presented(&state)).unwrap();
+        no_writes(&mut screen);
+    }
+}
+
+// [queue.first] Dismissing the last answer's notice is independent of
+// displaying the next question. A frame that showed the notice is retired.
+#[test]
+fn dismissing_a_previous_receipt_keeps_the_new_request() {
+    let (mut screen, mut state) = destination(true);
+    let previous = HomeRequest::Answer {
+        need: "previous".into(),
+        seen: "old".into(),
+        given: Given::Text("First".into()),
+    };
+    let mut ticket = delivery::Ticket::new(42, &previous).unwrap();
+    ticket.observe(42, &mut HomeReply::Done);
+    screen.desktop_delivery = Some(ticket);
+    state.update(&mut screen);
+    let frame = state.frame;
+    state
+        .handle(&mut screen, Intent::DismissDelivery { frame })
+        .unwrap();
+    state.update(&mut screen);
+    assert!(state.view.as_ref().unwrap().delivery.is_none());
+    assert!(state.handle(&mut screen, receipt(frame, Some(0))).is_err());
+    no_writes(&mut screen);
+    present_question(&mut screen, &mut state);
+}
+
 // [queue.first] Both a palette covering the reader and an older host
 // can report an empty session viewport without showing the request.
 #[test]
@@ -354,9 +408,14 @@ fn a_retired_desktop_frame_cannot_open_a_replacement_question() {
             state.update(&mut screen);
         }
         assert!(state.handle(&mut screen, receipt(frame, None)).is_err());
-        if !hide {
-            state.handle(&mut screen, presented(&state)).unwrap();
+        if hide {
+            state
+                .handle(&mut screen, Intent::Visible { active: true })
+                .unwrap();
+            state.update(&mut screen);
         }
+        assert!(state.view.as_ref().unwrap().reveal.is_none());
+        state.handle(&mut screen, presented(&state)).unwrap();
         no_writes(&mut screen);
     }
 }

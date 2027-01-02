@@ -1059,7 +1059,17 @@ impl State {
         {
             return Err("destination");
         }
-        let presented = matches!(intent, Intent::Presented { .. });
+        // [queue.first] A window update does not move the selection.
+        // The current frame must still show the same request, and hiding
+        // Home cancels the pending shortcut even if it returns unchanged.
+        let keep_request = matches!(
+            intent,
+            Intent::Presented { .. }
+                | Intent::Unpin { .. }
+                | Intent::Resize { .. }
+                | Intent::DismissDelivery { .. }
+                | Intent::Visible { active: true }
+        );
         let explicit = matches!(intent, Intent::Request { .. });
         let selecting = matches!(
             intent,
@@ -1488,7 +1498,7 @@ impl State {
                 self.acknowledged = false;
             }
         }
-        if !presented {
+        if !keep_request {
             self.reveal = None;
         }
         if selecting && self.page == 3 && screen.connected() && !screen.missed {
