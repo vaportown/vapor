@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn vapor_recent_v1(flags: u8) -> u8;
     fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
     -> u8;
+    fn vapor_setup_v1(facts: u16, choices: u8) -> u8;
     fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
@@ -360,6 +361,17 @@ pub fn login_menu(
             .take(n)
             .map(|id| CHOICES[usize::from(id - 1)]),
     )
+}
+
+pub(crate) fn setup(facts: u16, choices: u8) -> Option<u8> {
+    // SAFETY: Both values are scalars. No host storage is shared.
+    let (step, trap) = unsafe {
+        (
+            vapor_setup_v1(facts, choices),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && (1..=10).contains(&step)).then_some(step)
 }
 
 pub(crate) fn switch(flags: u8, pick: u8) -> Option<u8> {

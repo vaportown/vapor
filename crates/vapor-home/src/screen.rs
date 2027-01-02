@@ -879,6 +879,26 @@ impl Screen {
         self.open.into_iter().chain(ALL).find(opens)
     }
 
+    fn sync_open_part(&mut self) -> Option<Which> {
+        let open = self.open_part();
+        if open != self.open {
+            self.list_at = open.and_then(|which| {
+                let first = self.frame.rows.iter().find(|r| {
+                    let blank = r.spots.is_empty() && r.form == Form::Row;
+                    r.region == Region::Main && r.which == which && !blank
+                });
+                first.map(|r| usize::from(r.y))
+            });
+            self.open = open;
+            self.scroll = Scroll {
+                // Setup has the highlight on the button at the end. People read from the top.
+                free: open == Some(Which::Setup),
+                ..Scroll::default()
+            };
+        }
+        open
+    }
+
     // ---- The frame ----
 
     fn measure(&mut self) {
@@ -1125,22 +1145,7 @@ impl Screen {
             self.foot();
             return self.replaced(last);
         }
-        let open = self.open_part();
-        if open != self.open {
-            self.list_at = open.and_then(|which| {
-                let first = self.frame.rows.iter().find(|r| {
-                    let blank = r.spots.is_empty() && r.form == Form::Row;
-                    r.region == Region::Main && r.which == which && !blank
-                });
-                first.map(|r| usize::from(r.y))
-            });
-            self.open = open;
-            self.scroll = Scroll {
-                // Setup has the highlight on the button at the end. People read from the top.
-                free: open == Some(Which::Setup),
-                ..Scroll::default()
-            };
-        }
+        let open = self.sync_open_part();
         self.parts[Which::Queue as usize].set_spare_rows(0);
         let mut stack = self.stack(None);
         if matches!(open, None | Some(Which::Queue)) && !self.board && !self.home.needs.is_empty() {

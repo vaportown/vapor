@@ -603,6 +603,7 @@ impl Opening {
 struct State {
     epoch: String,
     receipts: bool,
+    setup: bool,
     requested: bool,
     visible: bool,
     acknowledged: bool,
@@ -631,9 +632,12 @@ struct State {
 
 impl Screen {
     pub(super) fn can_switch(&self) -> bool {
+        self.ready_for_window() && !self.starting()
+    }
+
+    fn ready_for_window(&self) -> bool {
         self.known
             && self.block.is_none()
-            && !self.starting()
             && self.help.is_none()
             && self.links.is_none()
             && self.inbox.is_none()
@@ -1005,10 +1009,16 @@ impl Screen {
     }
 }
 impl State {
+    fn can_present(&self, screen: &Screen) -> bool {
+        screen.can_switch()
+            || (self.review.as_ref().is_some_and(review::Review::defaults)
+                && self.accepts_defaults(screen))
+    }
+
     // Laying out a hidden terminal would change the focused field
     // and overwrite the window's last viewport receipt.
     fn prepare(&self, screen: &mut Screen) {
-        if !self.requested || !screen.can_switch() {
+        if !self.requested || !self.can_present(screen) {
             screen.prepare();
         } else if self.visible && screen.connected() && !screen.missed {
             let cx = screen.cx(Which::Sessions);
@@ -1020,7 +1030,7 @@ impl State {
     }
 
     fn current(&self, screen: &Screen) -> bool {
-        self.requested && self.visible && screen.can_switch() && self.view.is_some()
+        self.requested && self.visible && self.can_present(screen) && self.view.is_some()
     }
 
     fn available(&self, screen: &Screen) -> presentation::Availability {
@@ -1357,8 +1367,18 @@ impl State {
             Intent::Choose { frame, key, index } => self.choose(screen, frame, &key, index)?,
             Intent::Preview { frame, key } => self.preview_answer(screen, frame, &key)?,
             Intent::Cancel { key } => {
-                if self.review.as_ref().is_none_or(|r| !r.matches(&key)) {
-                    return Err("changed");
+                let review = self
+                    .review
+                    .as_ref()
+                    .filter(|r| r.matches(&key))
+                    .ok_or("changed")?;
+                if review.defaults() {
+                    if review.saving() || !self.current(screen) || !review.still_current(screen) {
+                        return Err("changed");
+                    }
+                    // The terminal's Later path leaves the setup list and
+                    // focuses the current prompt. No save goes to the daemon.
+                    screen.return_to_prompt();
                 }
                 self.review = None;
             }
@@ -1370,7 +1390,7 @@ impl State {
             } => {
                 self.style = presentation::style(width, zoom, compact).ok_or("size")?;
                 self.compact = compact;
-                if screen.known && !screen.can_switch() {
+                if screen.known && !screen.can_switch() && !self.accepts_defaults(screen) {
                     return Err("busy");
                 }
                 self.requested = true;
@@ -1416,7 +1436,9 @@ impl State {
                     if !active {
                         // An unfinished answer is a draft. App switching
                         // revokes disclosure, never the field or its focus.
-                        if let Some(review) = self.review.as_mut().filter(|r| r.writing()) {
+                        if let Some(review) =
+                            self.review.as_mut().filter(|r| r.writing() || r.defaults())
+                        {
                             review.unshow();
                             self.frame += 1;
                             self.changed = true;
@@ -1705,8 +1727,16 @@ impl State {
         if self.current(screen) && screen.desktop_composer().is_none() {
             screen.return_unsent();
         }
+        // A terminal frame may already have opened Setup before the
+        // first native overview. Its cached panel would otherwise keep
+        // the prompt read-only until the terminal draws another frame.
+        if self.requested && screen.open == Some(Which::Setup) && !screen.starting() {
+            screen.sync_open_part();
+        }
+        self.sync_defaults(screen);
         self.expire(screen);
-        if self.requested && screen.known && !screen.can_switch() {
+        let can_present = self.requested && self.can_present(screen);
+        if self.requested && screen.known && !can_present {
             self.requested = false;
             // Setup may have arrived before the very first overview. In
             // that case the host is still displaying the active terminal.
@@ -1750,7 +1780,7 @@ impl State {
                 self.changed = true;
             }
         }
-        let next = if self.requested && screen.can_switch() {
+        let next = if can_present {
             let projection = screen.desktop_overview(self);
             if projection.is_none() {
                 self.requested = false;
@@ -1837,6 +1867,9 @@ impl Desktop {
             state.epoch = crate::prompt::new_key();
             // Bind the optional receipt display to this validated views
             // pipe. Older hosts hand off to the terminal after sending.
+            state.setup = std::env::var_os("VAPOR_DESKTOP_VIEWS").is_some_and(|id| {
+                !id.is_empty() && std::env::var_os("VAPOR_DESKTOP_SETUP").as_ref() == Some(&id)
+            });
             state.receipts = std::env::var_os("VAPOR_DESKTOP_VIEWS").is_some_and(|id| {
                 !id.is_empty() && std::env::var_os("VAPOR_DESKTOP_DELIVERY").as_ref() == Some(&id)
             });
@@ -1910,6 +1943,7 @@ mod tests {
 
     mod answers;
     mod conversation;
+    mod defaults;
     mod preferences;
     mod questions;
     mod receipts;
@@ -4113,6 +4147,7 @@ mod tests {
             review::Kind::Reply
             | review::Kind::Steer
             | review::Kind::Permission
+            | review::Kind::Defaults
             | review::Kind::Recovery(_)
             | review::Kind::Preference(_) => {
                 unreachable!()

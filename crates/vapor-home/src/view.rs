@@ -853,6 +853,21 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
+    fn desktop_defaults(&self, _home: &Home) -> Option<crate::settings::Defaults> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_configure(
+        &mut self,
+        _home: &Home,
+        _defaults: &crate::settings::Defaults,
+        _change: Option<usize>,
+    ) -> Option<Did> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
     fn desktop_recovery_menu<'a>(
         &self,
         _home: &'a Home,

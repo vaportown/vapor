@@ -1,0 +1,41 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [settings.first-run] Pick one next step for Home. Only the host
+/// probes the computer, handles a press, opens a pane or changes a setting.
+namespace vaporpolicy
+
+/// Local model, defaults, Rex, login, service, key, key added, Remote
+/// Control, Remote Control enabled, nothing. Zero means an invalid input.
+@budget(max_heap_allocs: 0)
+@export("vapor_setup_v1")
+pub fn setup_step(facts: u16, choices: u8) -> u8 {
+    if facts >= 4096 || choices >= 32 { return 0 }
+    let settings = (facts & 1u16) != 0
+    let rex = (facts & 2u16) != 0
+    let inspected = (facts & 4u16) != 0
+    let configured = (facts & 8u16) != 0
+    let login = (facts & 16u16) != 0
+    let install = (facts & 32u16) != 0
+    let starting = (facts & 64u16) != 0
+    let asks = (facts & 128u16) != 0
+    let key = (facts & 256u16) != 0
+    let added = (facts & 512u16) != 0
+    let remote = (facts & 1024u16) != 0
+    let enabled = (facts & 2048u16) != 0
+
+    // An explicit review stays open across background status changes.
+    if settings && (choices & 1u8) != 0 { return 1 }
+    if settings && (choices & 2u8) != 0 { return 2 }
+    if rex { return 3 }
+    if inspected && !configured && !login { return 4 }
+    // Add and sign-in start the service. Never offer a second install.
+    if inspected && install && !starting { return 5 }
+    if !configured { return 10 }
+    if asks && (choices & 4u8) == 0 { return 2 }
+    if key && (choices & 8u8) == 0 { return 6 }
+    if remote && (choices & 16u8) == 0 { return 8 }
+    if added { return 7 }
+    if enabled { return 9 }
+    10
+}

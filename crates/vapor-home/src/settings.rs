@@ -20,6 +20,11 @@ use vapor_core::presentation::switch;
 use vapor_proto::home::{Home, HomeRequest};
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "desktop")]
+pub use desktop::Defaults;
+
 pub const REVIEW: &str = "review-setup";
 pub const LOCAL_MODELS: &str = "local-models";
 
@@ -294,7 +299,7 @@ impl List {
 }
 
 /// The list as the person sees it.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
     /// Setup starts with the effort options. Settings starts with navigation.
     pub items: Vec<Item>,
