@@ -97,10 +97,6 @@ pub struct Offer {
     brief_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     releasing: Option<String>,
-    /// When making room for one worker, only that opening has a short
-    /// deadline. Later assignments keep the manager's original deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    batch_until: Option<Secs>,
 }
 
 impl Offer {
@@ -339,7 +335,6 @@ impl Work<'_> {
             first: job,
             more: Vec::new(),
             releasing: None,
-            batch_until: None,
             at: self.view.now,
             until: self.view.now.saturating_add(DAY),
             revision: 0,
@@ -613,9 +608,9 @@ impl<'a> View<'a> {
             let i = work.finished_slot(true)?;
             let name = work.step.manager.workers[i].name.clone();
             let offer = work.step.manager.scaling.offer.as_mut()?;
+            // Closing a finished pane reserves neither usage nor a worker.
+            // Only a grant after the next forecast check starts the clock.
             offer.releasing = Some(name);
-            offer.batch_until = Some(offer.until);
-            offer.until = offer.until.min(self.now.saturating_add(OPENING));
             work.end(i, Why::MadeRoom);
             return work.finish();
         }
@@ -645,9 +640,6 @@ impl<'a> View<'a> {
         }
         if let Some(batch) = &mut extra.offer {
             batch.releasing = None;
-            if let Some(expires) = batch.batch_until.take() {
-                batch.until = expires;
-            }
         }
         if let Some(previous) = extra.last.take() {
             extra.earlier.push(previous);

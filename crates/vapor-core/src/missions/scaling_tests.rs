@@ -569,9 +569,21 @@ fn making_room_for_one_worker_keeps_the_deadline_for_the_rest() {
     assert_eq!(b.todo(), [close(W1)]);
     b.does(W1, Doing::Closed(How::Person));
     b.look();
+    // The host is busy after closing. No worker has been reserved yet.
+    b.wait(OPENING + 1);
+    assert_eq!(b.view().offered_at(), Some(at));
     let start = b.view().scale("included", space()).unwrap();
     b.store(start);
     b.look();
+    assert_eq!(b.view().extra_login("w2"), Some("included"));
+    assert_eq!(
+        View {
+            now: b.now + OPENING,
+            ..b.view()
+        }
+        .extra_login("w2"),
+        None
+    );
     b.open("w2");
     b.wait(OPENING + 1);
     assert_eq!(b.view().offered_at(), Some(at));
