@@ -1219,7 +1219,7 @@ pub struct Need {
     /// The whole question or request, never shortened.
     pub text: String,
     /// What the client says about its own prompt, such as why it asks. It has less weight on
-    /// screen. The answers wait until all of both was shown.
+    /// screen and scrolls with the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Why Vapor left it to the person, in at most twelve words.

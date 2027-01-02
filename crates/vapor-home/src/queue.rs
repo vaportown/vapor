@@ -6,7 +6,7 @@
 //! of a request in the preview.
 //!
 //! Only Enter and a tap answer. Long requests scroll above their answers, or stand beside
-//! them in the preview. The larger reader and the list count the same lines at the same width.
+//! them in the preview. The selected action works from any page.
 
 pub mod below;
 
@@ -21,7 +21,7 @@ use crate::view::{
 use crate::voice::{State, Voice};
 use crate::{markdown, tiles};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
@@ -87,9 +87,6 @@ pub struct Queue {
     page: Option<PageFocus>,
     /// The first visible line in the list, for this version and wrap width.
     scroll: Option<(String, usize)>,
-    /// The rows of a request that were in view. Another version of it has other words,
-    /// and another width has other rows.
-    read: HashMap<String, HashSet<usize>>,
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
@@ -750,17 +747,6 @@ pub(crate) fn sign_in(need: &Need) -> bool {
         && answers(need).iter().any(|answer| answer.opens)
 }
 
-/// [queue.next] Only a waiting sign-in offers cancellation. Returning
-/// to its window doesn't start, approve, or cancel a sign-in.
-fn returns_to_sign_in(need: &Need, given: &Given) -> bool {
-    sign_in(need)
-        && !need.care
-        && !need.unchecked
-        && matches!(given, Given::One(id) if id == "open")
-        && opens(need, given)
-        && answers(need).iter().any(|a| a.id == "cancel_sign_in")
-}
-
 /// The same for the foot, which has more room.
 pub(crate) fn called(need: &Need) -> &'static str {
     match need.kind {
@@ -1096,8 +1082,7 @@ pub(crate) fn message<'a>(need: &Need, moment: &'a Moment) -> Vec<(&'static str,
     parts
 }
 
-/// Context can arrive after the request. It scrolls below the answers
-/// and doesn't count toward the rows a person must see before answering.
+/// Context can arrive after the request. It scrolls below the answers.
 fn context(need: &Need, moment: &Moment, width: usize, read: bool) -> Vec<Line> {
     let parts = if beyond_preview(&moment.text) {
         let how = if read {
@@ -1181,7 +1166,7 @@ impl Queue {
         let Some(spoken) = self.spoken.clone() else {
             return false;
         };
-        // An item that goes away takes its field with it, and keeps what the person has read.
+        // An item that goes away takes its field with it.
         let mut gone = Field::default();
         let field = self.written.get_mut(&spoken).unwrap_or(&mut gone);
         let Some(end) = self.voice.hear(field) else {
@@ -1348,9 +1333,8 @@ impl Queue {
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.beside = true;
             } else {
-                // [queue.show-all] Count the field with its buttons.
-                // A tall draft can otherwise push the first unread row
-                // above the pane even after the person taps Send.
+                // [queue.show-all] Count the field with its buttons so a tall
+                // draft leaves room for the request.
                 let answers = if !self.below && self.written.contains_key(&version(need)) {
                     self.answers(&shown, "", false, cx).len()
                 } else {
@@ -1528,40 +1512,9 @@ impl Queue {
         now.is_some_and(|now| now.state == State::Asking)
     }
 
-    /// Both readers require the person to have seen each line before they can answer.
-    fn unread(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
-        if self.page.is_none() && shown.inline.is_none() {
-            return None;
-        }
-        let read = self.read.get(&rows(shown.need, cx));
-        // A tall draft can leave room for one row. Point to the first
-        // unread words, never the spacer above the client's choices.
-        let editing = draft(shown.need).is_some();
-        (0..shown.text.len()).find(|row| {
-            read.is_none_or(|read| !read.contains(row))
-                && (!editing || !shown.text[*row].text().trim().is_empty())
-        })
-    }
-
-    fn review(&mut self, shown: &Shown<'_>, cx: &Cx, row: usize) -> Did {
-        if shown.inline.is_some() {
-            self.scroll = Some((rows(shown.need, cx), row));
-        } else {
-            self.page = Some(PageFocus::Row(row, cx.width));
-        }
-        Did::And(Then::Say("Read these rows first.".into()))
-    }
-
+    /// [queue.show-all] Once the person chooses an answer, its target is the
+    /// request version. Paging through the text is independent of sending.
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
-        if let Some(row) = self.unread(shown, cx)
-            && !returns_to_sign_in(shown.need, &given)
-        {
-            return self.review(shown, cx, row);
-        }
-        self.send_reviewed(shown, given, home, cx)
-    }
-
-    fn send_reviewed(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
         let need = shown.need;
         let opens = opens(need, &given);
         if opens && self.is_sent(need, true, cx) {
@@ -1658,7 +1611,7 @@ impl Queue {
             Choice::Write if !self.writing => return self.begin_writing(need),
             Choice::Write => return self.write(shown, false, home, cx),
             Choice::Send if matches!(need.reply, Reply::One { .. }) => {
-                // If the question needs more reading, leave the draft editable.
+                // Keep the editor open if the client cannot accept the draft.
                 self.on = Some(Choice::Write);
                 self.writing = true;
                 return self.write(shown, false, home, cx);
@@ -1884,8 +1837,8 @@ impl Queue {
         } else if self.below || all < 2 || suspended_form(need) {
             shown.text.clone()
         } else {
-            // Opening Other can take a row from a question that fit. Keep
-            // credit for every line seen before scrolling became necessary.
+            // Identify the visible lines even when consecutive pages repeat
+            // the same words. The wheel and the input guard use these keys.
             let range = shown.inline.map_or(0..all, Pages::range);
             let mut text = shown.text[range.clone()].to_vec();
             let name = rows(need, cx);
@@ -1933,8 +1886,8 @@ impl Queue {
         page(answers.len(), cx)
     }
 
-    /// Only the request itself uses numbered keys. A pinned answer never
-    /// earns credit for the line of text that would otherwise stand there.
+    /// Only the request uses numbered keys so the arrows resume at the
+    /// edge of the text even when the choices stay pinned above it.
     fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
         let shown = self.shown(need, home, cx);
         let at = self.reads(&shown, cx).unwrap_or(0);
@@ -2048,8 +2001,8 @@ impl Part for Queue {
         answer: vapor_core::presentation::AnswerState,
     ) {
         use vapor_core::presentation::AnswerStage;
-        // Move first. The terminal still measures its own disclosure. Never
-        // focus a suggested answer that Return could immediately submit.
+        // Move first. Never focus a suggested answer that Return could
+        // immediately submit when the person switches to the terminal.
         let Some(i) = self.items(home, cx).iter().position(|n| *n == need) else {
             return;
         };
@@ -2108,7 +2061,7 @@ impl Part for Queue {
         }
         // The native reader has its own disclosure receipt. The hidden terminal may have zero rows.
         let shown = self.shown(need, home, cx);
-        Some(self.send_reviewed(&shown, given, home, cx))
+        Some(self.send(&shown, given, home, cx))
     }
 
     fn set_spare_rows(&mut self, rows: usize) {
@@ -2288,13 +2241,8 @@ impl Part for Queue {
         // A wheel or a tap can be several pages away from the keyboard highlight.
         // The pager reports the range that is actually on screen.
         if !self.can_choose(&shown, cx) && !self.hears(need) {
-            let review = if all == 1 {
-                "Review this line".to_owned()
-            } else {
-                format!("Review all {all} lines")
-            };
             return Foot {
-                left: vec![Token::new(Tone::Text, review).or(1, line_count(all))],
+                left: vec![Token::new(Tone::Text, line_count(all))],
                 right: vec![
                     dim("↑↓ pages and choices").or(1, "↑↓ move").or(2, ""),
                     dim("Esc back").or(3, "Back").tap("Esc"),
@@ -2526,16 +2474,6 @@ impl Part for Queue {
             // the start of the request fits by now.
             let enter = key == Key::plain(Code::Enter) && !sends && !self.asks();
             let other = enter && !self.is_on_words(&shown, cx);
-            // A deferred send must pass the same review as a typed answer before
-            // it can wait for the final words. The pane may grow in the meantime.
-            if enter
-                && !other
-                && shown.inline.is_some()
-                && let Some(row) = self.unread(&shown, cx)
-            {
-                self.stop();
-                return self.review(&shown, cx, row);
-            }
             if other {
                 self.stop();
             }
@@ -2932,13 +2870,6 @@ impl Part for Queue {
         down || edge != 0
     }
 
-    fn was_in_view(&mut self, key: &str, nth: usize) {
-        if let Some((rows, first)) = page_key(key) {
-            let read = self.read.entry(rows.to_owned()).or_default();
-            read.insert(first + nth);
-        }
-    }
-
     fn has_draft(&self) -> bool {
         !self.finished.is_empty() || self.written.values().any(|field| !field.is_empty())
     }
@@ -3011,7 +2942,6 @@ impl Part for Queue {
             width.is_some_and(|width| width.starts_with(' '))
         };
         let current = |rows: &str| needs.iter().any(|need| is_of(need, rows));
-        self.read.retain(|rows, _| current(rows));
         self.scroll = self.scroll.take().filter(|(rows, _)| current(rows));
         let cx = &under(cx);
         let items = self.items(home, cx);
