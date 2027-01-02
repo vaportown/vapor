@@ -300,6 +300,75 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(model.packet?.overview?.draft.text, "text")
     }
 
+    // [screen.select] [queue.changed] [queue.answer-once]
+    func testAnAnswerFieldRequiresItsOwnQuestionAndOnlyPreviewsAcknowledgedText() throws {
+        let model = DesktopModel()
+        var sent = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { sent.append(intent) }
+        }
+        let panel: [String: Any] = ["key": "first", "options": [String](), "confirm": "Review answer…",
+                                     "writing": true, "complete": false, "through": 0, "ready": false]
+        model.receive(try packet("Keep me"))
+        model.receive(try packet("bad", frame: 2, review: panel))
+        model.receive(try packet("bad", frame: 2, review: panel, answer: "second"))
+        model.receive(try packet("bad", frame: 2, review: panel, reply: "s0", answer: "first"))
+        model.receive(try packet("bad", frame: 2, answer: "first"))
+        XCTAssertEqual(model.packet?.frame, 1)
+        model.receive(try packet("", revision: 2, frame: 2, review: panel, answer: "first"))
+        model.previewAnswer("")
+        model.edit("Café", typing: false)
+        model.previewAnswer("Café")
+        model.confirmReview()
+        model.receive(try packet("Café", ack: 1, revision: 3, frame: 3, review: panel, answer: "first"))
+        model.previewAnswer("Cafe\u{301}")
+        XCTAssertEqual(sent.count, 1)
+        model.previewAnswer("Café")
+        model.edit("Never insert this in the prompt", typing: true)
+        model.confirmReview()
+        model.previewAnswer("Café")
+        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["replace", "preview"])
+        XCTAssertEqual(sent.last?["key"] as? String, "first")
+        XCTAssertEqual(sent.last?["frame"] as? Int, 3)
+    }
+
+    // [queue.changed] [screen.guard] [screen.select]
+    func testExpiringAnAnswerWithAnUnacknowledgedEditOrCompositionKeepsItForCopying() throws {
+        for marked in [false, true] {
+            let model = DesktopModel()
+            let panel: [String: Any] = ["key": "abc", "options": [String](), "confirm": "Review answer…",
+                                        "writing": true, "complete": false, "through": 0, "ready": false]
+            model.receive(try packet("part", review: panel, answer: "abc"))
+            if !marked { model.edit("part of an answer", typing: true) }
+            model.receive(try packet("part", revision: 2, frame: 2), composing: marked)
+            XCTAssertTrue(model.refused)
+            XCTAssertFalse(model.canRefreshEditor)
+            model.restore()
+            XCTAssertTrue(model.canRefreshEditor)
+            XCTAssertNil(model.packet?.overview?.draft.answer)
+        }
+    }
+
+    // [queue.changed] [screen.guard]
+    func testChoiceMenusSurviveExposureButNeverApplyAgainstChangedChecks() throws {
+        let model = DesktopModel()
+        var panel: [String: Any] = ["key": "same", "options": ["A", "B"], "confirm": "Send",
+                                    "multiple": true, "selected": [0], "written": false,
+                                    "complete": false, "through": 0, "ready": false]
+        let menu = DesktopPalette.Source(epoch: "host", frame: 1, question: "same", checked: [0], written: false)
+        model.receive(try packet("", frame: 2, review: panel))
+        XCTAssertTrue(menu.matches(model.packet))
+        for invalid in [[-1], [1, 1], [2]] {
+            panel["selected"] = invalid
+            model.receive(try packet("", frame: 3, review: panel))
+            XCTAssertEqual(model.packet?.frame, 2)
+        }
+        panel["selected"] = [0, 1]
+        model.receive(try packet("", frame: 3, review: panel))
+        XCTAssertFalse(menu.matches(model.packet))
+    }
+
     // [screen.guard]
     func testOnlyFullyVisiblePointsCountTowardReview() throws {
         let text = NSRect(x: 10, y: 8.5, width: 440, height: 1000.25)
@@ -374,7 +443,7 @@ final class DesktopOverviewTests: XCTestCase {
 
     private func packet(_ text: String, ack: Int = 0, revision: Int = 1, frame: Int = 1,
                         epoch: String = "host", error: String? = nil, review: [String: Any]? = nil,
-                        reply: String? = nil) throws -> Data {
+                        reply: String? = nil, answer: String? = nil) throws -> Data {
         var response: [String: Any] = [
             "v": 1, "epoch": epoch, "frame": frame, "revision": revision, "ack": ack,
             "overview": [
@@ -388,6 +457,7 @@ final class DesktopOverviewTests: XCTestCase {
         var view = try XCTUnwrap(response["overview"] as? [String: Any])
         var draft = try XCTUnwrap(view["draft"] as? [String: Any])
         draft["reply"] = reply
+        draft["answer"] = answer
         view["draft"] = draft
         view["conversation"] = ["enter": reply == nil, "back": reply != nil, "send": false,
                                 "queue": reply != nil, "steer": reply != nil, "status": ""] as [String: Any]

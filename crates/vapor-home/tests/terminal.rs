@@ -89,7 +89,7 @@ impl Link for StandIn {
                         home
                     }
                     #[cfg(feature = "desktop")]
-                    _ if role == "review" => {
+                    _ if matches!(role, "review" | "writing" | "several" | "other") => {
                         use vapor_proto::home::{Cost, Reply};
                         let mut home = sample::busy();
                         for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
@@ -99,7 +99,16 @@ impl Link for StandIn {
                         let Reply::One { answers } = &mut need.reply else {
                             unreachable!()
                         };
-                        answers.truncate(2);
+                        match role {
+                            "writing" => need.reply = Reply::Text,
+                            "several" | "other" => {
+                                need.text = "Which stores should we compare?".into();
+                                need.reply = Reply::Several {
+                                    answers: std::mem::take(answers),
+                                };
+                            }
+                            _ => answers.truncate(2),
+                        }
                         home.needs = vec![need];
                         home
                     }
@@ -140,7 +149,10 @@ impl Link for StandIn {
             return;
         }
         #[cfg(feature = "desktop")]
-        if matches!(self.role.as_str(), "review" | "reply" | "queue" | "steer") {
+        if matches!(
+            self.role.as_str(),
+            "review" | "reply" | "queue" | "steer" | "writing" | "several" | "other"
+        ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
             use vapor_proto::session_approval::Subject;
             use vapor_proto::session_input::{self, Availability, Timing};
@@ -148,7 +160,9 @@ impl Link for StandIn {
                 HomeRequest::Look { .. } => return,
                 HomeRequest::Input {
                     action: SessionInput::Read { session },
-                } if session == "s0" && self.role != "review" => {
+                } if session == "s0"
+                    && matches!(self.role.as_str(), "reply" | "queue" | "steer") =>
+                {
                     let idle = self.role == "reply";
                     let offer = Availability {
                         target: session_input::Target {
@@ -199,6 +213,20 @@ impl Link for StandIn {
                     seen,
                     given: Given::One(answer),
                 } if need == "need-s2" && !seen.is_empty() && answer == "1" => "question",
+                HomeRequest::Answer {
+                    need,
+                    seen,
+                    given: Given::Several(ids),
+                } if need == "need-s2" && !seen.is_empty() && ids == ["0", "2"] => "several",
+                HomeRequest::Answer {
+                    need,
+                    seen,
+                    given: Given::Text(words),
+                } if need == "need-s2" && !seen.is_empty() => match words.as_str() {
+                    "SQLite\nfor the café" => "writing",
+                    "Postgres\nSQLite\nfor the café" => "other",
+                    _ => "unexpected",
+                },
                 _ => "unexpected",
             };
             // The private test records only a fixed name. Withhold the

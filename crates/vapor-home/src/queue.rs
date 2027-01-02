@@ -453,6 +453,100 @@ fn answers(need: &Need) -> &[Answer] {
     }
 }
 
+/// Only ordinary questions can use the native answer editor. Keep approvals,
+/// opening another app and resuming a client's own field on their original route.
+#[cfg(feature = "desktop")]
+pub(crate) fn desktop_form(need: &Need) -> Option<vapor_core::presentation::AnswerForm> {
+    use vapor_core::presentation::AnswerForm;
+    if need.kind != NeedKind::Question
+        || need.held.is_some()
+        || need.care
+        || need.unchecked
+        || need.failed
+        || need.id.is_empty()
+        || need.seen.is_empty()
+        || need.text.trim().is_empty()
+        || need.text.len() + need.detail.as_deref().unwrap_or_default().len() > 64 * 1024
+    {
+        return None;
+    }
+    if need.reply == Reply::Text {
+        return Some(AnswerForm {
+            choices: 0,
+            multiple: false,
+            writable: true,
+        });
+    }
+    let choices = answers(need);
+    let multiple = matches!(need.reply, Reply::Several { .. });
+    let writable = choices.last().is_some_and(|a| a.id == OTHER);
+    let count = choices.len() - usize::from(writable);
+    if !(1..=16).contains(&count) {
+        return None;
+    }
+    for (i, a) in choices.iter().enumerate() {
+        if a.label.trim().is_empty()
+            || a.label.len() > 4096
+            || a.id.is_empty()
+            || a.covers.is_some()
+            || a.opens
+            || a.id == vapor_proto::home::EDIT_DRAFT
+            || a.label.chars().any(char::is_control)
+            || choices[..i]
+                .iter()
+                .any(|b| b.label.trim() == a.label.trim() || b.id == a.id)
+            || (i < count && (a.id == OTHER || (multiple && a.id != i.to_string())))
+        {
+            return None;
+        }
+    }
+    Some(AnswerForm {
+        choices: count,
+        multiple,
+        writable,
+    })
+}
+
+/// Shared by the terminal and the native review. The latter must show the
+/// exact combined answer, including any options chosen before writing.
+fn written_answer(need: &Need, ticked: &[usize], own: &str) -> Given {
+    let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
+    said.push(own);
+    Given::Text(said.join("\n"))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn desktop_given(
+    need: &Need,
+    choice: vapor_core::presentation::AnswerState,
+    own: &str,
+) -> Option<Given> {
+    use vapor_core::presentation::AnswerStage;
+    let form = desktop_form(need)?;
+    let selected: Vec<_> = (0..form.choices)
+        .filter(|i| choice.selected & (1 << i) != 0)
+        .collect();
+    if selected.len() != choice.selected.count_ones() as usize {
+        return None;
+    }
+    match choice.stage {
+        AnswerStage::Preview
+            if form.writable
+                && !own.trim().is_empty()
+                && (form.multiple || selected.is_empty()) =>
+        {
+            Some(written_answer(need, &selected, own.trim()))
+        }
+        AnswerStage::Select if form.multiple && !selected.is_empty() => Some(Given::Several(
+            selected.iter().map(usize::to_string).collect(),
+        )),
+        AnswerStage::Select if !form.multiple && selected.len() == 1 => {
+            Some(Given::One(answers(need)[selected[0]].id.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// What the answer at this place says.
 fn words(need: &Need, answer: usize) -> &str {
     &answers(need)[answer].label
@@ -1645,9 +1739,7 @@ impl Queue {
                     ));
                 }
             }
-            let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
-            said.push(own);
-            Given::Text(said.join("\n"))
+            written_answer(need, ticked, own)
         } else if !ticks {
             return Did::Done;
         } else if ticked.is_empty() {
@@ -1915,55 +2007,86 @@ impl Part for Queue {
 
     #[cfg(feature = "desktop")]
     fn desktop_question<'a>(&self, home: &'a Home, cx: &Cx) -> Option<&'a Need> {
-        if self.writing || self.open || self.page.is_some() || self.asks() {
-            return None;
-        }
-        let items = self.items(home, cx);
-        let need = *items.get(self.current(&items))?;
-        let Reply::One { answers } = &need.reply else {
-            return None;
-        };
-        // An approval, an opening action, an incomplete form, and any request
-        // requiring the full reader always stay in the terminal.
-        if need.kind != NeedKind::Question
-            || need.held.is_some()
-            || need.care
-            || need.unchecked
-            || need.failed
-            || need.seen.is_empty()
-            || need.text.is_empty()
+        let inbox = self.desktop_inbox(home, cx);
+        let need = *inbox.items.get(inbox.selected)?;
+        let form = desktop_form(need)?;
+        if !inbox.can_select
             || self.sent.iter().any(|s| is(need, &s.version))
-            || self.written.contains_key(&version(need))
+            || self.reading.is_some()
+            || self.draft_room.contains_key(&version(need))
+            || (!form.writable && self.written.contains_key(&version(need)))
+            || self.desktop_selected(need).is_none()
             || need.until.is_some_and(|until| until <= cx.now)
-            || !(1..=6).contains(&answers.len())
-            || answers.iter().any(|a| {
-                a.label.is_empty()
-                    || a.id.is_empty()
-                    || a.covers.is_some()
-                    || a.opens
-                    || a.id == OTHER
-                    || a.label.chars().any(char::is_control)
-                    || answers
-                        .iter()
-                        .filter(|b| b.label == a.label || b.id == a.id)
-                        .count()
-                        != 1
-            })
         {
             return None;
         }
-        // Home does not lay out terminal rows behind the window. In
-        // particular cx.rows may be zero. The native review receives all
-        // lines and choices, then must report complete, unclipped exposure.
-        let detail = need.detail.as_deref().unwrap_or_default();
         let options = choices(need, None, home, cx);
-        if need.text.lines().count() + detail.lines().count() > SHORT
-            || need.text.len() + detail.len() > 1024
-            || !(0..answers.len()).all(|i| options.contains(&Choice::Answer(i)))
-        {
+        ((0..form.choices).all(|i| options.contains(&Choice::Answer(i)))
+            && (!form.writable || options.contains(&Choice::Write)))
+        .then_some(need)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_selected(&self, need: &Need) -> Option<u16> {
+        let Some(picks) = self.ticked.get(&version(need)) else {
+            return Some(0);
+        };
+        if !picks.is_sorted_by(|a, b| a < b) {
             return None;
         }
-        Some(need)
+        picks.iter().try_fold(0u16, |mask, &i| {
+            (i < 16 && ticks(need, i)).then(|| mask | (1 << i))
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    fn resume_answer(
+        &mut self,
+        home: &Home,
+        cx: &Cx,
+        need: &Need,
+        answer: vapor_core::presentation::AnswerState,
+    ) {
+        use vapor_core::presentation::AnswerStage;
+        // Move first. The terminal still measures its own disclosure. Never
+        // focus a suggested answer that Return could immediately submit.
+        let Some(i) = self.items(home, cx).iter().position(|n| *n == need) else {
+            return;
+        };
+        self.stand(i, home, cx);
+        self.neutral = self.at.clone();
+        self.writing = answer.stage == AnswerStage::Write;
+        if answer.stage != AnswerStage::Select {
+            self.on = Some(Choice::Write);
+        }
+        if matches!(need.reply, Reply::Several { .. }) {
+            let selected: Vec<_> = (0..16)
+                .filter(|i| answer.selected & (1 << i) != 0)
+                .collect();
+            if selected.is_empty() {
+                self.ticked.remove(&version(need));
+            } else {
+                self.ticked.insert(version(need), selected);
+            }
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_words(&self, need: &Need) -> Option<&Field> {
+        self.written.get(&version(need))
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_write(
+        &mut self,
+        home: &Home,
+        cx: &Cx,
+        need: &Need,
+        edit: &mut dyn FnMut(&mut Field) -> bool,
+    ) -> bool {
+        self.desktop_question(home, cx) == Some(need)
+            && desktop_form(need).is_some_and(|f| f.writable)
+            && edit(self.written.entry(version(need)).or_default())
     }
 
     #[cfg(feature = "desktop")]
@@ -1972,17 +2095,18 @@ impl Part for Queue {
         home: &Home,
         cx: &Cx,
         expected: &Need,
-        index: usize,
+        choice: vapor_core::presentation::AnswerState,
+        reviewed: &Given,
     ) -> Option<Did> {
         let need = self.desktop_question(home, cx)?;
-        if need != expected {
+        let text = self.desktop_words(need).map_or("", Field::text);
+        let given = desktop_given(need, choice, text)?;
+        if need != expected || !choice.ready || &given != reviewed {
             return None;
         }
-        let answer = answers(need).get(index)?.id.clone();
+        // The native reader has its own disclosure receipt. The hidden terminal may have zero rows.
         let shown = self.shown(need, home, cx);
-        // Confirm requires the whole question and selected answer to have been
-        // visible in the native window. The terminal behind it can have zero rows.
-        Some(self.send_reviewed(&shown, Given::One(answer), home, cx))
+        Some(self.send_reviewed(&shown, given, home, cx))
     }
 
     fn set_spare_rows(&mut self, rows: usize) {

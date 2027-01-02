@@ -713,11 +713,18 @@ final class DesktopTests: XCTestCase {
 
     // [screen.select] [screen.guard] One Home, one pasteboard and two presentations.
     func testOneNativeDraftFollowsTheRealScreen() throws {
-        try followScreen(reviewing: false)
-        try followScreen(reviewing: true)
+        try followScreen(role: "history")
+        try followScreen(role: "review")
     }
 
-    private func followScreen(reviewing: Bool) throws {
+    // [queue.answer-once] [queue.person-answers] [screen.select]
+    func testNativeAnswersUseTheQueueWithoutReplacingThePrompt() throws {
+        for role in ["writing", "several", "other"] {
+            try followScreen(role: role)
+        }
+    }
+
+    private func followScreen(role: String) throws {
         guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_NATIVE_TERMINAL"] ?? "").isEmpty else {
             return
         }
@@ -738,7 +745,7 @@ final class DesktopTests: XCTestCase {
         #!/bin/sh
         set -eu
         cd "$(dirname "$0")"
-        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(reviewing ? "review" : "history") VAPOR_HOME_TEST_SAVED="$PWD/saved"
+        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(role) VAPOR_HOME_TEST_SAVED="$PWD/saved"
         exec "$VAPOR_MAC_TEST_NATIVE_TERMINAL" --exact the_program_in_the_terminal --nocapture
         """#
         try Data(source.utf8).write(to: program)
@@ -799,7 +806,94 @@ final class DesktopTests: XCTestCase {
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
-        if reviewing {
+        if role == "writing" || role == "several" || role == "other" {
+            let prompt = "Keep this prompt"
+            let words = "SQLite\nfor the café"
+            let written = role == "other" ? "Postgres\n" + words : words
+            pasteboard.setString(prompt, forType: .string)
+            desktop.editor.paste(nil)
+            try wait("the prompt and the question") {
+                model.packet?.overview?.draft.text == prompt && model.packet?.overview?.question == true
+            }
+            func begin() throws {
+                model.beginReview(prompt: false, text: prompt)
+                try wait("open the question") { model.packet?.overview?.review != nil && !model.switching }
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            func pick(_ index: Int, selected: [Int]) throws {
+                desktop.chooseAnswer()
+                let palette = desktop.palette
+                let choice = try XCTUnwrap(palette.visible.firstIndex { $0.target == .answer(index) })
+                palette.search.stringValue = palette.visible[choice].title
+                palette.filter()
+                XCTAssertEqual(palette.visible.count, 1)
+                XCTAssertTrue(palette.control(palette.search, textView: NSTextView(),
+                                               doCommandBy: #selector(NSResponder.insertNewline(_:))))
+                try wait("apply the choice") {
+                    model.packet?.overview?.review?.checked == selected && !model.switching
+                }
+            }
+            try begin()
+            if role == "several" {
+                try pick(2, selected: [2])
+                try pick(1, selected: [1, 2])
+                try pick(0, selected: [0, 1, 2])
+                try pick(1, selected: [0, 2])
+                XCTAssertFalse(desktop.editor.isEditable)
+                XCTAssertTrue(desktop.reader.string.contains("✓ 1. Redis"))
+                XCTAssertTrue(desktop.reader.string.contains("✓ 3. In memory"))
+            } else {
+                if role == "other" {
+                    try pick(1, selected: [1])
+                    try pick(3, selected: [1])
+                }
+                try wait("the queue field") { desktop.editor.isEditable && desktop.editor.string.isEmpty }
+                XCTAssertTrue(window.firstResponder === desktop.editor)
+                XCTAssertTrue(desktop.editor.accessibilityLabel()?.hasPrefix("Answer to ") == true)
+                _ = pasteboard.clearContents()
+                pasteboard.setString(words, forType: .string)
+                desktop.editor.paste(nil)
+                try wait("the pasted answer") { model.packet?.overview?.draft.text == words && model.canRefreshEditor }
+                desktop.editor.selectAll(nil)
+                XCTAssertEqual(desktop.editor.selectedRange(), NSRange(location: 0, length: words.utf16.count))
+                model.history(redo: false)
+                try wait("undo the answer") { desktop.editor.string.isEmpty && model.canRefreshEditor }
+                model.history(redo: true)
+                try wait("restore the answer") { desktop.editor.string == words && model.canRefreshEditor }
+                window.setContentSize(NSSize(width: 510, height: 402))
+                try checkpoint(role + "-field")
+                XCTAssertFalse(desktop.editor.isHiddenOrHasHiddenAncestor)
+                XCTAssertGreaterThan(desktop.editor.visibleRect.height, 10)
+                XCTAssertFalse(desktop.reader.isHiddenOrHasHiddenAncestor)
+                desktop.previewDraft(nil)
+                try wait("the whole answer") {
+                    model.packet?.overview?.review?.written == true && desktop.reader.string.contains(written)
+                }
+                XCTAssertFalse(desktop.editor.isEditable)
+                XCTAssertTrue(window.firstResponder === desktop.reader)
+                desktop.previewDraft(nil)
+                if role == "writing" {
+                    desktop.chooseAnswer()
+                    try wait("edit the same answer") { desktop.editor.isEditable && desktop.editor.string == words }
+                    desktop.previewDraft(nil)
+                    try wait("the changed preview") { model.packet?.overview?.review?.written == true }
+                }
+            }
+            try checkpoint(role + "-review")
+            XCTAssertFalse(model.packet?.overview?.review?.ready ?? true)
+            XCTAssertEqual(model.packet?.overview?.draft.text, prompt)
+            XCTAssertTrue(desktop.editor.isHiddenOrHasHiddenAncestor)
+            model.cancelReview()
+            try wait("the original document") { desktop.editor.isEditable && desktop.editor.string == prompt }
+            if role == "writing" {
+                try begin()
+                XCTAssertEqual(desktop.editor.string, words)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("saved.effects").path))
+            XCTAssertEqual(owner.pty?.pid, pid)
+            return
+        }
+        if role == "review" {
             let draft = (1...75).map { "Line \($0) · Check the next item" }.joined(separator: "\n")
             pasteboard.setString(draft, forType: .string)
             desktop.editor.paste(nil)

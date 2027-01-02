@@ -96,16 +96,64 @@ class Window:
         assert packet["error"] == error, (op, packet["error"])
         return packet["overview"]
 
-    def review(self, kind):
+    # [queue.answer-once] [queue.changed] [screen.guard]
+    def answer(self, kind, offer, key):
+        text = "SQLite\nfor the café"
+
+        def choose(index):
+            return self.ask("choose", frame=self.packet["frame"], key=key, index=index)
+
+        if kind == "several":
+            assert self.packet["overview"]["review"]["multiple"]
+            for index, checked in [(2, [2]), (1, [1, 2]), (0, [0, 1, 2]), (1, [0, 2])]:
+                frame = self.packet["frame"]
+                view = choose(index)
+                assert view["review"]["selected"] == checked
+                assert not view["review"]["ready"] and not view["review"]["writing"]
+                self.ask("choose", frame=frame, key=key, index=index, error="stale")
+            return key
+        if kind == "other":
+            choose(1)
+            choose(3)
+        draft = self.packet["overview"]["draft"]
+        assert not draft["text"] and draft["answer"] == key and draft["editable"]
+        self.ask("preview", frame=self.packet["frame"], key=key, error="answer")
+        view = self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
+                        insert=text, typing=False)
+        assert view["review"]["writing"] and not view["review"]["ready"]
+        self.ask("confirm", frame=self.packet["frame"], key=key, error="not_ready")
+        prior = key
+        restored = self.ask("cancel", key=key)
+        assert restored["draft"]["text"] == "Keep this prompt"
+        key = offer()
+        assert prior != key
+        if kind == "other":
+            choose(1)
+            choose(3)
+        assert self.packet["overview"]["draft"]["text"] == text
+        self.ask("preview", frame=self.packet["frame"], key=prior, error="changed")
+        for attempt in range(2):
+            view = self.ask("preview", frame=self.packet["frame"], key=key)
+            assert view["review"]["written"] and not view["review"]["ready"]
+            assert not view["draft"].get("answer") and view["draft"]["text"] == "Keep this prompt"
+            expected = "Postgres\n" + text if kind == "other" else text
+            assert expected in [row["text"] for row in view["reader"]]
+            if attempt == 0:
+                assert choose(3 if kind == "other" else 0)["draft"]["text"] == text
+        return key
+
+    def review(self, kind, width=1164):
         self.receive(lambda p: p["ack"] == 0)
         self.ask("visible", active=True)
-        self.ask("overview", width=1164, zoom=100, compact=False)
+        self.ask("overview", width=width, zoom=100, compact=False)
         if not self.packet["overview"]:
             self.receive(lambda p: p["overview"] is not None)
+        answering = kind in ("writing", "other", "several")
         replying = kind in ("reply", "queue", "steer")
-        if replying:
+        if replying or answering:
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Keep this prompt", typing=False)
+        if replying:
             view = self.ask("read", frame=self.packet["frame"], session="s0")
             assert view["conversation"]["enter"]
             view = self.ask("compose", frame=self.packet["frame"], revision=self.packet["revision"],
@@ -123,7 +171,8 @@ class Window:
             assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
 
         def offer():
-            view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind="reply" if kind == "queue" else kind)
+            name = "question" if answering else "reply" if kind == "queue" else kind
+            view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind=name)
             assert not view["review"]["ready"] and view["review"]["picked"] is None
             return view["review"]["key"]
 
@@ -133,6 +182,8 @@ class Window:
         self.ask("confirm", key=retired, frame=self.packet["frame"], error="not_ready")
         key = offer()
         assert key != retired
+        if answering:
+            key = self.answer(kind, offer, key)
         frame = self.packet["frame"]
         if kind == "question":
             panel = self.ask("choose", frame=frame, key=key, index=1)["review"]
@@ -345,3 +396,12 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"One {kind} reached the stand-in across focus loss and retries.")
+    for width in (480, 784, 1164):
+        for kind in ("writing", "several", "other"):
+            with tempfile.TemporaryDirectory() as profile:
+                window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, width // 10, kind)
+                try:
+                    window.review(kind, width)
+                finally:
+                    window.close()
+                print(f"One {kind} answer at {width} points reached the stand-in.")
