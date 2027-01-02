@@ -1606,6 +1606,26 @@ impl Screen {
         }
     }
 
+    /// [missions.stop] When the queue is covered, count the requests for attention.
+    /// Completed briefs have their own count when the last request leaves.
+    fn queue_count(&self) -> Option<(Piece, String)> {
+        let needs = &self.home.needs;
+        let first = needs.first()?;
+        let requests = needs.iter().filter(|need| !queue::completed(need)).count();
+        if requests == 0 {
+            let words = match needs.len() {
+                1 => "1 result".into(),
+                count => format!("{count} results"),
+            };
+            return Some((queue::sign(first), words));
+        }
+        let words = match requests {
+            1 => "1 needs you".into(),
+            count => format!("{count} need you"),
+        };
+        Some((Head::of(Which::Queue).sign, words))
+    }
+
     /// An open list and the board can fill a small pane, also while something needs the person.
     /// The line above the last row says so, or the last row itself, with the sign of the
     /// heading that has no room.
@@ -1619,18 +1639,14 @@ impl Screen {
         if self.frame.rows.iter().any(asks) {
             return None;
         }
-        let words = match self.home.needs.len() {
-            0 => return None,
-            1 => " 1 needs you".into(),
-            count => format!(" {count} need you"),
-        };
+        let (sign, words) = self.queue_count()?;
         // Sent answers can be hidden before the next update removes them.
         if !self.folded(Which::Queue)
             && self.lines(Which::Queue).iter().all(|line| line.key == HEAD)
         {
             return None;
         }
-        let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
+        let words = vec![sign, Piece::new(Tone::Text, format!(" {words}"))];
         Some(Line {
             tap: Some(crate::view::Tap(HIDDEN_COUNT.into())),
             ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)

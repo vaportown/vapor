@@ -884,18 +884,76 @@ fn recent() -> Vec<Recent> {
     serde_json::from_str(include_str!("sample/recent.json")).expect("the file has this shape")
 }
 
+fn answers(answers: &[(&str, &str)]) -> Vec<Answer> {
+    answers
+        .iter()
+        .map(|(id, label)| Answer {
+            id: (*id).into(),
+            label: (*label).into(),
+            covers: None,
+            opens: false,
+        })
+        .collect()
+}
+
+/// A finished report with two findings left for later work.
+pub fn mission_result() -> Home {
+    use vapor_core::missions::stop::{ARCHIVE, COMPLETION_TITLE, KEEP_RESULT};
+    use vapor_proto::home::FindingLine;
+    let mut home = quiet();
+    let counts = "2 unassigned, 2 verified";
+    let details = format!("Current findings · {counts}");
+    let mut mission = missions().remove(0);
+    mission.title = "Review upload retries".into();
+    mission.brief = "Check whether a longer delay prevents duplicate uploads.".into();
+    mission.log.clear();
+    mission.summary = Default::default();
+    mission.updated = NOW;
+    mission.state = MissionState::Done;
+    mission.next_check = None;
+    mission.chat = None;
+    mission.workers.clear();
+    mission.status = "Kept the retry limit. A longer wait can send the same file twice. [Report](file:///work/reports/uploads.md)".into();
+    mission.findings = [
+        details.clone(),
+        format!("Details · vapor mission show {}", mission.id),
+        "Unassigned · P2 Duplicate uploads".into(),
+        "Unassigned · P2 Missing retry receipts".into(),
+    ]
+    .into_iter()
+    .map(|text| FindingLine {
+        text,
+        mission: None,
+    })
+    .collect();
+    home.needs.push(Need {
+        id: "report".into(),
+        from: mission.title.clone(),
+        kind: NeedKind::MissionResult,
+        mission: Some(mission.id.clone()),
+        session: None,
+        client: None,
+        text: format!(
+            "{COMPLETION_TITLE}\nFindings at completion · {counts}\n{}",
+            mission.status
+        ),
+        detail: Some(details),
+        held: None,
+        care: false,
+        unchecked: false,
+        failed: false,
+        reply: Reply::One {
+            answers: answers(&[("0", ARCHIVE), ("1", KEEP_RESULT)]),
+        },
+        since: NOW,
+        until: None,
+        seen: "1".into(),
+    });
+    home.missions.push(mission);
+    home
+}
+
 fn needs() -> Vec<Need> {
-    let answers = |answers: &[(&str, &str)]| {
-        answers
-            .iter()
-            .map(|(id, label)| Answer {
-                id: (*id).into(),
-                label: (*label).into(),
-                covers: None,
-                opens: false,
-            })
-            .collect()
-    };
     let rows = [
         (
             "s1",

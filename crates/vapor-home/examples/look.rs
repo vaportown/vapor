@@ -51,7 +51,7 @@ const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|grok|awake|unlocked|low]
-     [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
+     [--state careful|queue|needs|mission-result|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -263,6 +263,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs", "needs", "", "", ""),
         ("needs-edit", "needs", "", "", ""),
         ("needs-question", "needs", "", "", ""),
+        ("mission-result", "mission-result", "", "", ""),
         ("needs-dialog", "dialog", "", "", ""),
         ("needs-dialog-read", "dialog", "Read message", "", ""),
         ("needs-sign-in", "needs", "", "", ""),
@@ -622,6 +623,7 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
+            "mission-result" => (sample::mission_result(), ""),
             "dialog" => (dialog(), ""),
             "twenty" => (twenty(), ""),
             "long-request" => (long_request(), ""),
@@ -778,6 +780,7 @@ impl Shot {
         let queue = [
             "queue",
             "needs",
+            "mission-result",
             "dialog",
             "twenty",
             "long-request",
