@@ -191,15 +191,11 @@ impl Missions {
             .iter()
             .filter(|m| (m.state == MissionState::Archived) == archived)
             .collect();
-        if archived {
+        if archived || self.order.is_empty() {
             missions.sort_by_cached_key(|m| priority(m));
         } else {
-            missions.sort_by_cached_key(|m| {
-                (
-                    m.state != MissionState::NeedsYou,
-                    self.order.key(&m.id, || priority(m)),
-                )
-            });
+            missions
+                .sort_by_cached_key(|m| self.order.key(&m.id, m.state == MissionState::NeedsYou));
         }
         missions
     }
@@ -1166,14 +1162,15 @@ pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
 
 /// The manager's line, or the start of the brief until there is one.
 fn status(mission: &Mission) -> String {
+    let title = one_line(&mission.title);
     let line = |text: &str| {
         tiles::plain(text)
             .lines()
-            .find(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|s| *s != title)
     };
     line(&mission.status)
-        .filter(|text| text != mission.title.trim())
         .or_else(|| line(brief(mission)))
         .unwrap_or_default()
 }

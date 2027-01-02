@@ -254,6 +254,42 @@ fn a_session_card_shows_its_status_once_and_keeps_a_distinct_result() {
     }
 }
 
+// [sessions.live] A login switch can supply both the live activity and
+// the first summary. The reader and a short card need their own copy.
+#[test]
+fn a_live_step_does_not_repeat_its_own_summary() {
+    let mut home = Home::empty();
+    let mut s = session(SessionState::Working);
+    s.title = "Fix retries".into();
+    for (step, label) in [
+        (
+            Live::Changing(Changing::Switching),
+            vapor_proto::SWITCHING_LOGIN,
+        ),
+        (Live::Doing("Reading tests".into()), "Reading tests"),
+    ] {
+        home.live = vec![Now {
+            id: s.id.clone(),
+            live: vec![step],
+        }];
+        for width in [20, 40, 60, 80] {
+            for height in [2, 3, 6, 12] {
+                let show = |s: &Session| text(&tile(s, None, &home, &cx(width, height)));
+                s.summary.clear();
+                let once = show(&s);
+                assert!(once[1].starts_with(&label[..6]), "{once:?}");
+                s.summary = label.into();
+                assert_eq!(show(&s), once, "{width}x{height}");
+                assert_eq!(Latest::new(&s, &home).summary, label);
+                if width >= 40 && height >= 6 {
+                    s.summary = "Tests passed.".into();
+                    assert_eq!(show(&s)[1..3], [label, "Tests passed."]);
+                }
+            }
+        }
+    }
+}
+
 // [sessions.chapters] Only complete, repeated words can be dropped.
 #[test]
 fn a_question_prefix_cannot_cut_a_different_result_in_half() {

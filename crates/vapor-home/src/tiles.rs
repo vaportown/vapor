@@ -106,13 +106,12 @@ pub(crate) fn in_group(
             rows.extend(live.take());
         }
         if (!step || height >= LOWEST) && rows.len() < room {
-            rows.extend(subtitle(
-                session,
-                home,
-                cx,
-                (room - rows.len()).min(2),
-                Tone::Dim,
-            ));
+            let most = (room - rows.len()).min(2);
+            if step {
+                rows.extend(excerpt(card_context(session, home), cx, most, Tone::Dim));
+            } else {
+                rows.extend(subtitle(session, home, cx, most, Tone::Dim));
+            }
         }
         if rows.len() < room {
             rows.extend(live);
@@ -311,11 +310,7 @@ fn current_subtitle(session: &Session) -> bool {
 const NO_USAGE: &str = "No usage left.";
 
 fn beside_title<'a>(session: &Session, text: &'a str) -> &'a str {
-    if text.trim() == session.title.trim() {
-        ""
-    } else {
-        text
-    }
+    after_heading(text, &session.title)
 }
 
 /// The current question or wait can leave room for the outcome that led to it.
@@ -337,18 +332,40 @@ pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
         (SessionState::NeedsYou, _) => {
             need(session, home).map_or("", |n| beside_request(summary, n))
         }
-        (SessionState::WaitingForUsage { .. }, _) => after_status(summary, NO_USAGE),
-        (SessionState::Done, Some(end)) => after_status(summary, end.label()),
+        (SessionState::WaitingForUsage { .. }, _) => after_heading(summary, NO_USAGE),
+        (SessionState::Done, Some(end)) => after_heading(summary, end.label()),
         _ => summary,
     };
     beside_title(session, words)
 }
 
-// The fallback summary can start with the status itself. Compare the
-// original words before either line can wrap or clip them.
-fn after_status<'a>(summary: &'a str, label: &str) -> &'a str {
+/// Cards show the current activity above the report. A reader without
+/// that line needs the full report, even during a login switch.
+pub(crate) fn card_context<'a>(session: &'a Session, home: &Home) -> &'a str {
+    let summary = context(session, home);
+    if summary.is_empty() || session.state != SessionState::Working {
+        return summary;
+    }
+    let live = home.live(&session.id);
+    if let Some(change) = doing::changing_in(live, home) {
+        return after_heading(summary, &change);
+    }
+    for step in live {
+        if let Live::Doing(what) = step {
+            return after_heading(summary, what);
+        }
+    }
+    summary
+}
+
+// The fallback summary can start with the title or status itself.
+// Compare the original words before either line can wrap or clip them.
+fn after_heading<'a>(summary: &'a str, label: &str) -> &'a str {
     let text = summary.trim();
-    let label = label.trim_end_matches('.');
+    let label = label.trim().trim_end_matches('.');
+    if text.is_empty() || label.is_empty() {
+        return summary;
+    }
     let repeats = |s: &str| same_words(s.trim_end().trim_end_matches('.'), label);
     for boundary in ["\n", ". "] {
         if let Some((first, rest)) = text.split_once(boundary)

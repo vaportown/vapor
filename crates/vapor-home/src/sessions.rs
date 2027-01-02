@@ -219,12 +219,13 @@ impl Sessions {
                 .sort_by_key(|s| (self.found.get(&s.id).map(Found::rank), Reverse(s.updated)));
         } else {
             for group in [&mut list.main, &mut list.outside] {
-                group.sort_by_cached_key(|s| {
-                    (
-                        s.state != SessionState::NeedsYou,
-                        self.order.key(&s.id, || s.list_key()),
-                    )
-                });
+                if self.order.is_empty() {
+                    group.sort_by_cached_key(|s| s.list_key());
+                } else {
+                    group.sort_by_cached_key(|s| {
+                        self.order.key(&s.id, s.state == SessionState::NeedsYou)
+                    });
+                }
             }
         }
         list

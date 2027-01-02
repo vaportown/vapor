@@ -754,10 +754,17 @@ impl ListOrder {
         id: impl Fn(&T) -> &str,
         initial: impl Fn(&'a T) -> K,
     ) {
-        if rows.len() == self.0.len() && rows.iter().all(|row| self.0.contains_key(id(row))) {
+        let known = rows.iter().all(|row| self.0.contains_key(id(row)));
+        if known && rows.len() == self.0.len() {
             return;
         }
-        rows.sort_by_cached_key(|row| self.key(id(row), || initial(row)));
+        // The stable second sort keeps priority order only among arrivals.
+        if !known {
+            rows.sort_by_cached_key(|row| initial(row));
+        }
+        if !self.is_empty() {
+            rows.sort_by_cached_key(|row| self.key(id(row), false));
+        }
         self.0 = rows
             .into_iter()
             .enumerate()
@@ -765,11 +772,12 @@ impl ListOrder {
             .collect();
     }
 
-    pub(crate) fn key<K>(&self, id: &str, initial: impl FnOnce() -> K) -> (usize, Option<K>) {
-        match self.0.get(id) {
-            Some(&index) => (index, None),
-            None => (usize::MAX, Some(initial())),
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn key(&self, id: &str, needs_you: bool) -> (bool, usize) {
+        (!needs_you, self.0.get(id).copied().unwrap_or(usize::MAX))
     }
 }
 

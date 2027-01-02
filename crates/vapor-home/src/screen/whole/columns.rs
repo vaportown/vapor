@@ -45,9 +45,16 @@ fn positions(screen: &mut Screen, which: Which) -> Vec<(String, u16, u16)> {
 fn a_list_card_does_not_repeat_its_title_as_an_update() {
     let mut home = short_lists();
     home.sessions[0].summary = "Build 0".into();
+    home.sessions[1].summary = "**Build 1**\nAll builds passed.".into();
     home.missions[0].status = "Watch 0".into();
     home.missions[0].brief = "Watch 0\nRead the test log.".into();
+    home.missions[1].status = "Watch 1\nAll builds passed.".into();
     let mut screen = opened(home, true, 80, 48);
+    for (key, title) in [("m1", "Watch 1"), ("s1", "Build 1")] {
+        let report = super::updates::card_text(&mut screen, Region::Tiles, key);
+        assert!(report.contains("All builds passed."), "{report}");
+        assert_eq!(report.matches(title).count(), 1, "{report}");
+    }
     for (key, title) in [("m0", "Watch 0"), ("s0", "Build 0")] {
         let text = super::updates::card_text(&mut screen, Region::Tiles, key);
         assert_eq!(text.matches(title).count(), 1, "{text}");
@@ -130,7 +137,18 @@ fn new_work_joins_the_end_and_questions_take_priority() {
     home.version += 1;
     screen.daemon(all(home.clone()), 3000);
     check(&mut screen, &[1, 2, 3, 0]);
-    check(&mut opened(home, true, 80, 48), &[0, 1, 2, 3]);
+    check(&mut opened(home.clone(), true, 80, 48), &[0, 1, 2, 3]);
+
+    // Replace two at once, keeping the count, and send the newer one first.
+    for (index, number) in [(1, 4), (3, 5)] {
+        home.sessions[index].id = format!("s{number}");
+        home.missions[index].id = format!("m{number}");
+    }
+    home.sessions.reverse();
+    home.missions.reverse();
+    home.version += 1;
+    screen.daemon(all(home), 4000);
+    check(&mut screen, &[2, 0, 4, 5]);
 }
 
 // [screen.rows] [screen.widths] [screen.tap] A longer message must fit

@@ -162,6 +162,28 @@ fn the_grid_and_updates_each_show_a_turn_check_once() {
     }
 }
 
+// [sessions.live] Both panels show the live status while a login switches.
+#[test]
+fn a_login_switch_shows_once_per_card_and_keeps_the_next_summary() {
+    let mut home = day();
+    let status = vapor_proto::SWITCHING_LOGIN;
+    home.live.push(Now {
+        id: "s0".into(),
+        live: vec![Live::Changing(vapor_proto::home::Changing::Switching)],
+    });
+    home.sessions[0].state = SessionState::Working;
+    home.sessions[0].turn_end = None;
+    for summary in [status, "Tests passed."] {
+        home.sessions[0].summary = summary.into();
+        let mut screen = opened(home.clone(), true, 240, 90);
+        for region in [Region::Tiles, Region::Side] {
+            let words = card_text(&mut screen, region, "s0");
+            assert_eq!(words.matches(status).count(), 1, "{region:?} {words}");
+            assert!(words.contains(summary), "{region:?} {words}");
+        }
+    }
+}
+
 // [sessions.live]
 #[test]
 fn updates_show_each_landing_watch_once_before_the_transcript_arrives() {
