@@ -262,6 +262,8 @@ class Window:
         if replying:
             assert pending["conversation"]["status"] and not pending["draft"]["editable"]
             assert not pending["review"] and pending["draft"]["reply"] == "s0"
+            if self.receipt == "withdraw":
+                self.withdraw(pending)
             restored = self.ask("compose", frame=self.packet["frame"], revision=self.packet["revision"],
                                 replying=False, anchor=0, caret=0)
             assert restored["draft"]["text"] == "Keep this prompt"
@@ -297,7 +299,42 @@ class Window:
         end = time.monotonic() + 3
         while not self.effects.exists() and time.monotonic() < end:
             time.sleep(0.01)
-        assert self.effects.read_text().splitlines() == [kind]
+        effects = self.effects.read_text().splitlines()
+        if self.receipt == "withdraw":
+            assert "check" in effects and [e for e in effects if e != "check"] == ["queue", "withdraw"]
+        else:
+            assert effects == [kind]
+
+    # [sessions.open] Check the same queue entry and withdraw it. A repeated
+    # confirmation cannot put the recovered draft back on the wire.
+    def withdraw(self, view):
+        def waiting_for_receipt(packet):
+            return (packet["overview"]["conversation"].get("pending") or {}).get("check")
+        if not waiting_for_receipt(self.packet):
+            view = self.receive(waiting_for_receipt)["overview"]
+        assert view["conversation"]["pending"] == {"check": True, "change": "withdraw"}
+        old = self.packet["frame"]
+        self.ask("check_reply", frame=old)
+        if not waiting_for_receipt(self.packet):
+            self.receive(waiting_for_receipt)
+        page = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind="resolve")
+        panel = page["review"]
+        assert panel["resolution"] and panel["confirm"] == "Withdraw reply" and not panel["ready"]
+        assert any(p["text"] == "Reply for the café" for p in page["reader"])
+        self.ask("confirm", key=panel["key"], frame=self.packet["frame"], error="not_ready")
+        self.send("exposed", key=panel["key"], frame=self.packet["frame"],
+                  area={"top": 0, "bottom": 100, "height": 100, "width": 480})
+        self.receive(lambda p: p["overview"]["review"] and p["overview"]["review"]["ready"])
+        frame = self.packet["frame"]
+        self.ask("confirm", key=panel["key"], frame=frame)
+        if not self.packet["overview"]["draft"]["editable"]:
+            self.receive(lambda p: p["overview"]["draft"]["editable"])
+        current = self.packet["overview"]
+        assert current["draft"]["text"] == "Reply for the café"
+        assert "Draft kept" in current["conversation"]["status"]
+        assert not current["conversation"].get("pending")
+        self.ask("check_reply", frame=old, error="stale")
+        self.ask("confirm", key=panel["key"], frame=frame, error="not_ready")
 
     # [settings.first-run] Use the real first-run list and the real numbered reply.
     def check_defaults(self, later):
@@ -556,6 +593,13 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"One {kind} reached the stand-in across focus loss and retries.")
+    with tempfile.TemporaryDirectory() as profile:
+        window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 144, "queue", "withdraw")
+        try:
+            window.review("queue")
+        finally:
+            window.close()
+        print("A checked, withdrawn reply restored exactly one draft.")
     for width in (480, 784, 1164):
         for kind in ("writing", "several", "other"):
             with tempfile.TemporaryDirectory() as profile:

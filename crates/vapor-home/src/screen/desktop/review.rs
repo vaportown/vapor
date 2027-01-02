@@ -3,7 +3,7 @@
 
 //! A preview is a snapshot of a specific eligible prompt or question.
 //! Neither a label nor an index supplied by the host is an operation.
-use super::super::detail::Message;
+use super::super::detail::{Message, Resolution};
 use super::{Draft, Screen, State, Which};
 use crate::settings::{Defaults, Preference};
 use crate::usage::{Recovery, RecoveryKey};
@@ -27,6 +27,7 @@ pub(super) enum Kind {
     Permission,
     Reply,
     Steer,
+    Resolve,
     // Only a frame-bound link can supply a setting.
     #[serde(skip)]
     Defaults,
@@ -47,6 +48,7 @@ enum Offer {
     },
     Answer(Box<Need>),
     Message(Box<Message>),
+    Resolve(Box<Resolution>),
     Defaults(Box<Defaults>, Option<(&'static str, &'static str)>),
     Preference(Box<Preference>),
     Recovery(Box<Recovery>),
@@ -61,6 +63,7 @@ impl Offer {
             Offer::Preference(preference) => Kind::Preference(preference.key),
             Offer::Answer(need) if need.kind == NeedKind::Permission => Kind::Permission,
             Offer::Answer(_) => Kind::Question,
+            Offer::Resolve(_) => Kind::Resolve,
             Offer::Message(message) if message.timing == Timing::Steer => Kind::Steer,
             Offer::Message(_) => Kind::Reply,
         }
@@ -112,6 +115,7 @@ pub(super) struct Panel {
     pub(super) key: String,
     pub(super) options: Vec<String>,
     pub(super) permission: bool,
+    pub(super) resolution: bool,
     pub(super) defaults: bool,
     pub(super) saving: bool,
     /// Only selection changes can be activated from the question text.
@@ -190,12 +194,15 @@ impl Screen {
     }
 
     fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
-        if kind != Kind::Defaults {
+        if !matches!(kind, Kind::Resolve | Kind::Defaults) {
             self.check_review(draft)?;
         }
         let home = &self.home;
         match kind {
             Kind::Defaults => self.initial_defaults(),
+            Kind::Resolve => self
+                .desktop_resolution()
+                .map(|r| Offer::Resolve(Box::new(r))),
             Kind::Reply | Kind::Steer => {
                 let message = self.desktop_message(kind == Kind::Steer)?;
                 Some(Offer::Message(Box::new(message)))
@@ -530,6 +537,30 @@ impl Review {
                 line(1, prompt.clone());
                 "Start session"
             }
+            Offer::Resolve(receipt) => {
+                let (title, consequence, confirm) = if receipt.withdraw {
+                    (
+                        "Withdraw queued reply?",
+                        "Vapor will ask to remove this reply from the queue. If the session has already taken it, the reply may still go through. After a confirmed withdrawal you can edit the draft again.",
+                        "Withdraw reply",
+                    )
+                } else {
+                    (
+                        "Start a new reply?",
+                        "The session may already have received this reply. Check its conversation first. Starting over clears this local copy and stops tracking its delivery. It won’t cancel or resend the original.",
+                        "Start empty",
+                    )
+                };
+                line(0, title.into());
+                line(2, receipt.title.clone());
+                if !receipt.folder.is_empty() {
+                    line(4, receipt.folder.clone());
+                }
+                line(1, consequence.into());
+                line(2, "Your reply".into());
+                line(1, receipt.body.clone());
+                confirm
+            }
             Offer::Message(message) => {
                 let (heading, explanation, confirm) = match message.timing {
                     Timing::Reply => (
@@ -667,6 +698,7 @@ impl Review {
         Panel {
             key: self.key.clone(),
             permission,
+            resolution: self.offer.kind() == Kind::Resolve,
             defaults: self.defaults(),
             saving: self.saving(),
             options,
@@ -743,6 +775,9 @@ impl State {
             return Err("stale");
         }
         let view = self.check_frame(screen, frame)?;
+        if kind == Kind::Resolve && !view.conversation.pending.as_ref().is_some_and(|r| r.check) {
+            return Err("busy");
+        }
         let offer = screen.desktop_offer(kind, &view.draft).ok_or("terminal")?;
         let mut answer = AnswerState::default();
         let mut given = None;
@@ -875,7 +910,14 @@ impl State {
         if !access.accepts(Control::Confirm, frame, self.frame) {
             return Err("not_ready");
         }
-        self.check_frame(screen, frame)?;
+        let current = self.check_frame(screen, frame)?;
+        if current
+            .review
+            .as_ref()
+            .is_some_and(|r| r.resolution && !r.ready)
+        {
+            return Err("not_ready");
+        }
         let review = self.matching_review(screen, frame, key)?;
         if !review.ready(screen.ms) {
             return Err("not_ready");
@@ -902,6 +944,13 @@ impl State {
                     part,
                     screen.parts[part as usize].desktop_save(&screen.home, &offer),
                 )
+            }
+            Offer::Resolve(offer) => {
+                if !screen.desktop_resolve(&offer) {
+                    return Err("changed");
+                }
+                screen.stale = true;
+                return Ok(());
             }
             Offer::Message(message) => {
                 let shown = review.displayed.ok_or("not_ready")?;

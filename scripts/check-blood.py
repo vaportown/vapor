@@ -14,6 +14,10 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[sessions.open] replay a lost queue receipt followed by a claim", "reply_watch.blood",
+     "next = if queued { 3u8 }", "next = if queued { 4u8 }"),
+    ("[sessions.open] replay a delayed claim without extending its deadline", "reply_watch.blood",
+     "if keep && elapsed >= 75000", "if keep && elapsed > 75000"),
     ("[screen.guard] replay a retired visit before a live one", "visits.blood",
      "let steps = 1u16", "let steps = if (mask & 1u16) == 0 { 0u16 } else { 1u16 }"),
     ("[screen.guard] replay back during review", "visits.blood",
@@ -91,6 +95,7 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[sessions.open] any pending reply can be read without sending it",
     "vaporpolicy.[screen.guard] the nearest available reader in each direction",
     "vaporpolicy.[queue.person-answers] one refusal and a visible duration",
     "vaporpolicy.[limit.safe] a replacement needs an uninterrupted empty frame",

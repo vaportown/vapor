@@ -328,6 +328,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var document: String?
     private let itemPicker = DesktopButton(title: "Workers…", target: nil, action: nil)
     private let respond = DesktopButton(title: "Reply…", target: nil, action: nil)
+    private let resolve = DesktopButton(title: "Withdraw…", target: nil, action: nil)
     private let steer = DesktopButton(title: "Steer…", target: nil, action: nil)
     private var reviewing: String?
     private var answering: String?
@@ -535,6 +536,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             (destination, #selector(chooseDestination), "Choose a model, effort, login, or folder"),
             (itemPicker, #selector(chooseItem), "Read a mission worker"),
             (respond, #selector(beginReply), "Reply to this session"),
+            (resolve, #selector(reviewPending), "Review pending reply"),
             (steer, #selector(reviewSteer), "Review a change to the current turn"),
             (cancel, #selector(cancelReview), "Cancel review"),
             (unread, #selector(showUnread), "Show the first unread part of the review"),
@@ -587,6 +589,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         itemPicker.isHidden = true
         respond.isHidden = true
         steer.isHidden = true
+        resolve.isHidden = true
         cancel.isHidden = true
         answers.isHidden = true
         answers.emphasis = .outlined
@@ -616,7 +619,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, findBar, transcript, compose, search, filterButton, section, destination,
                             toolbar, smaller, larger, density,
                             result, advice, showStart, dismissResult,
-                            open, back, action, info, status, cancel, answers, respond, itemPicker, steer, unread] { addSubview(item) }
+                            open, back, action, info, status, cancel, answers, respond, itemPicker, steer, resolve, unread] { addSubview(item) }
         palette.picked = { [weak self] source, choice in self?.pick(source, choice) }
         palette.changed = { [weak self] in
             guard let self else { return }
@@ -705,6 +708,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         itemPicker.isEnabled = false
         respond.isEnabled = false
         steer.isEnabled = false
+        resolve.isEnabled = false
         destination.isEnabled = false
         search.isEnabled = false
         filterButton.isEnabled = false
@@ -779,6 +783,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     @objc private func beginReply() { changeDocument(replying: true) }
 
+    @objc private func reviewPending() {
+        guard !hasComposition, palette.isHidden, resolve.isEnabled else { return }
+        model.checkReply(text: editor.string, reviewChange: true)
+    }
+
     @objc private func reviewSteer() {
         guard !hasComposition else { NSSound.beep(); return }
         model.reviewReply(text: editor.string, steer: true)
@@ -820,7 +829,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             model.confirmReview()
         } else if let view = model.packet?.overview {
             if view.draft.reply != nil {
-                model.reviewReply(text: editor.string, steer: false)
+                if view.conversation?.pending != nil {
+                    model.checkReply(text: editor.string, reviewChange: false)
+                } else {
+                    model.reviewReply(text: editor.string, steer: false)
+                }
                 return
             }
             switch view.controls?.action ?? (view.launch == true ? 2 : 1) {
@@ -1322,6 +1335,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
         respond.isHidden = !canReply
         steer.isHidden = !canSteer
+        resolve.isHidden = !replying || reviewing || canSteer || model.packet?.overview?.conversation?.pending?.change == nil
         itemPicker.isHidden = panes?.showsPicker != true
         density.isHidden = !(panes?.density ?? (!reviewing && !canReply && !replying))
         answers.isHidden = !hasChoices
@@ -1386,7 +1400,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         action.frame = NSRect(x: w-165, y: h-36, width: 158, height: 30)
         destination.frame = NSRect(x: section.frame.maxX+2, y: h-36, width: 92, height: 30)
         steer.frame = destination.frame
-        let labelX = (canPick || canSteer ? destination.frame.maxX : section.frame.maxX) + 5
+        resolve.frame = destination.frame
+        let labelX = (canPick || canSteer || !resolve.isHidden ? destination.frame.maxX : section.frame.maxX) + 5
         info.frame = NSRect(x: labelX, y: h-31, width: max(1, action.frame.minX-labelX-5), height: 25)
         info.isHidden = false
         if extraLine > 0 {
@@ -1764,7 +1779,15 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             action.title = index == 3 && view.permission == true ? "Review permission…" : names[index]
         }
         if replying && reviewing == nil && !model.refused {
-            action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")
+            if let pending = buttons?.pending {
+                action.title = pending.check ? "Check status" : (view.connected ? "Checking…" : "Offline")
+                let withdraw = pending.change == .withdraw
+                resolve.title = withdraw ? "Withdraw…" : "New reply…"
+                resolve.toolTip = withdraw ? "Review withdrawing this queued reply" : "Review clearing this unconfirmed reply"
+                resolve.setAccessibilityLabel(resolve.toolTip)
+            } else {
+                action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")
+            }
         }
         if packet.error == "missing_request" {
             info.stringValue = "That request is no longer available. Check Needs you."
@@ -1783,7 +1806,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             action.isEnabled = model.refused || (available && !model.resizing && draft.editable && view.connected && model.canRefreshEditor
                 && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } else {
-            action.isEnabled = reviewing == nil && (model.refused || (available && draft.editable && view.connected && canReview))
+            action.isEnabled = reviewing == nil && (model.refused || model.canCheckReply ||
+                (available && draft.editable && view.connected && canReview))
         }
         section.title = replying ? "New prompt" : "Go to…"
         section.setAccessibilityLabel(replying ? "Return to the new prompt" : "Go to")
@@ -1795,6 +1819,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         itemPicker.setAccessibilityLabel(itemPicker.toolTip)
         respond.isEnabled = available && buttons?.enter == true
         steer.isEnabled = available && buttons?.steer == true
+        resolve.isEnabled = model.canCheckReply && buttons?.pending?.change != nil
         destination.isEnabled = draft.editable && view.connected && model.canRefreshEditor && available && !hasComposition
         destination.toolTip = route.isEmpty ? "Choose a destination" : route
         smaller.isEnabled = zoom > 100

@@ -84,6 +84,10 @@ Press Command+L to focus the prompt. Return inserts a line. The prompt grows as 
 
 With a session selected, press Command+R to write a reply. Command+N takes you back to your new session draft. If the agent is working, **Review queue** lets you send a message for the next turn. **Steer** can change the current turn.
 
+Choose **Check status** to look up a pending reply. **Withdraw** lets you review a request to remove the reply from the queue. If the session has already taken it, the message may still go through. A confirmed withdrawal restores the draft for editing.
+
+For an unconfirmed delivery, check the conversation in Rex first. **New reply** shows the text before you decide whether to stop tracking it and clear this local copy. Neither checking status nor starting fresh sends the old message again.
+
 When two sessions have the same title, look under it for the folder or branch. To compare a reply with other work, open **Latest answer** or **Activity** and press Shift+Command+P when available. The second window keeps a read-only copy of the text you opened. Its status follows the original session. Press the shortcut in the main window again to replace the copy.
 
 ## Review a draft or answer

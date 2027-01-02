@@ -627,7 +627,7 @@ def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
     os.environ["VAPOR_HOME_TEST_ROLE"] = role
-    os.environ["VAPOR_HOME_TEST_RECEIPT"] = "done" if role == "several" else ""
+    os.environ["VAPOR_HOME_TEST_RECEIPT"] = {"several": "done", "queue": "withdraw"}.get(role, "")
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]
@@ -1415,6 +1415,72 @@ def native(binary, role="history"):
                  (unpinned, done)])
         return
 
+    if role == "queue":
+        # [sessions.open] The two explicit reviews share Home with the TUI.
+        # Neither checking nor returning to the saved draft repeats Send.
+        text = "Reply for the café"
+        effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
+
+        def open_reply(app):
+            home = app.home
+            home.read_session(home.packet["epoch"], home.packet["frame"], "s0")
+
+        def type_reply(app):
+            app.window.get_clipboard().set(text)
+            app.home.editor.get_buffer().paste_clipboard(app.window.get_clipboard(), None, True)
+
+        def confirm(label):
+            def click(app):
+                home = app.home
+                assert home.review.get_label() == label
+                assert text in host["text_of"](home.reader.get_buffer())
+                if label == "Withdraw reply":
+                    assert home.view["review"]["resolution"]
+                    assert host["review_instruction"](home.view["review"]) == "Review pending reply"
+                home.review.emit("clicked")
+            return click
+
+        def ready(app, _):
+            home = app.home
+            return (home.review_key and home.review.get_sensitive()
+                    and not home.waiting and not home.queue and not home.resizing())
+
+        def can_check(app, _):
+            home = app.home
+            return home.can_check_reply() and home.resolve.get_visible() and home.resolve.get_sensitive()
+
+        def check(app):
+            home = app.home
+            assert home.review.get_label() == "Check status" and not home.editor.get_editable()
+            assert home.resolve.get_label() == "Withdraw…" and not home.steer.get_visible()
+            home.review.emit("clicked")
+            assert not home.can_check_reply()
+
+        def restored_reply(app):
+            assert host["text_of"](app.home.editor.get_buffer()) == text
+            assert not app.home.resolve.get_visible()
+            assert "Draft kept" in app.home.view["conversation"]["status"]
+            events = effects.read_text().splitlines()
+            assert "check" in events and [e for e in events if e != "check"] == ["queue", "withdraw"]
+            app.quit()
+
+        journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"], [
+            (lambda app, _: app.window.get_mapped(), focus),
+            (ready_to_type, open_reply),
+            (lambda app, _: app.home.respond.get_sensitive() and not app.home.waiting,
+             lambda app: app.home.respond.emit("clicked")),
+            (lambda app, t: ready_to_type(app, t) and app.home.replying(), type_reply),
+            (lambda app, t: has_text(text)(app, t) and app.home.view["conversation"]["queue"],
+             lambda app: app.home.review.emit("clicked")),
+            (ready, confirm("Queue reply")),
+            (can_check, check),
+            (can_check, lambda app: app.home.resolve.emit("clicked")),
+            (ready, confirm("Withdraw reply")),
+            (lambda app, t: ready_to_type(app, t) and "Draft kept" in app.home.view["conversation"]["status"],
+             restored_reply),
+        ])
+        return
+
     if role == "defaults":
         effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
         retired = []
@@ -1857,9 +1923,9 @@ if __name__ == "__main__":
             check_visit_scroll()
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            for role in ("review", "writing", "several", "other", "article", "permission", "defaults"):
+            for role in ("review", "writing", "several", "other", "article", "permission", "defaults", "queue"):
                 subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
-        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission", "--native-defaults"):
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission", "--native-defaults", "--native-queue"):
             native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))

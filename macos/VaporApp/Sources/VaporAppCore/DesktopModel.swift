@@ -186,6 +186,12 @@ struct DesktopPacket: Decodable {
     }
 
     struct Conversation: Decodable {
+        struct Pending: Decodable {
+            enum Change: String, Decodable { case withdraw, new }
+            let check: Bool
+            let change: Change?
+        }
+        let pending: Pending?
         let enter, back, send, queue, steer: Bool
         let status: String
     }
@@ -228,13 +234,14 @@ struct DesktopPacket: Decodable {
         let options: [String]
         let choices: [ReaderLink]?
         let picked: Int?
-        let multiple, writing, written, permission, defaults, saving: Bool?
+        let multiple, writing, written, permission, defaults, saving, resolution: Bool?
         let selected: [Int]?
 
         var editing: Bool { writing == true }
         var checked: [Int] { selected ?? picked.map { [$0] } ?? [] }
         var question: Bool { defaults != true && (editing || written == true || !options.isEmpty) }
         var instruction: String {
+            if resolution == true { return "Review pending reply" }
             if saving == true { return "Saving defaults…" }
             return defaults == true ? "Review before saving" : "Review before sending"
         }
@@ -246,6 +253,11 @@ struct DesktopPacket: Decodable {
             return confirm == "Save defaults"
         }
         var valid: Bool {
+            if resolution == true {
+                guard defaults != true, permission != true, !question, !editing, picked == nil,
+                      checked.isEmpty, choices?.isEmpty != false,
+                      confirm == "Withdraw reply" || confirm == "Start empty" else { return false }
+            }
             guard validDefaults, !key.isEmpty, !confirm.isEmpty, options.count <= 17,
                   permission != true || ((2...4).contains(options.count) && multiple != true &&
                                          !editing && written != true && confirm == "Send decision"),
@@ -652,6 +664,26 @@ final class DesktopModel {
         request(["op": "compose", "frame": packet.frame, "revision": packet.revision,
                  "replying": replying, "anchor": text[..<range.lowerBound].utf8.count,
                  "caret": text[..<range.upperBound].utf8.count])
+        return true
+    }
+
+    var canCheckReply: Bool {
+        guard let view = packet?.overview, view.connected, view.draft.reply != nil, !view.draft.editable,
+              view.review == nil, let buttons = view.conversation, buttons.pending?.check == true,
+              !buttons.send, !buttons.queue, !buttons.steer else { return false }
+        return canRefreshEditor && waiting == nil && queue.isEmpty
+    }
+
+    @discardableResult
+    func checkReply(text: String, reviewChange: Bool) -> Bool {
+        guard canCheckReply, let packet, let view = packet.overview,
+              view.draft.text.utf8.elementsEqual(text.utf8) else { return false }
+        if reviewChange {
+            guard view.conversation?.pending?.change != nil else { return false }
+            request(["op": "review", "kind": "resolve", "frame": packet.frame, "revision": packet.revision])
+        } else {
+            request(["op": "check_reply", "frame": packet.frame])
+        }
         return true
     }
 

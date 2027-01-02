@@ -118,6 +118,9 @@ enum Intent {
         revision: u64,
         redo: bool,
     },
+    CheckReply {
+        frame: u64,
+    },
     Compose {
         frame: u64,
         revision: u64,
@@ -894,10 +897,17 @@ impl Screen {
             connected && draft.reply.is_none() && state.review.is_none(),
         );
         let mut reader = doc.rows;
-        let review = state
+        let mut review = state
             .review
             .as_ref()
             .map(|review| review.panel(self.ms, &mut reader));
+        if let Some(panel) = &mut review
+            && panel.resolution
+        {
+            // A status poll may be in flight while the review is open.
+            // Keep the preview visible, but wait for its receipt.
+            panel.ready &= conversation.pending.as_ref().is_some_and(|r| r.check);
+        }
         let destinations =
             if review.is_none() && draft.reply.is_none() && draft.editable && connected {
                 self.parts[Which::Prompt as usize]
@@ -1207,6 +1217,12 @@ impl State {
             Intent::Browse { page: 3, .. } | Intent::Request { .. } | Intent::Follow { .. }
         );
         match intent {
+            Intent::CheckReply { frame } => {
+                self.check_frame(screen, frame)?;
+                if !screen.desktop_check_reply() {
+                    return Err("busy");
+                }
+            }
             Intent::Compose {
                 frame,
                 revision,
@@ -4175,6 +4191,7 @@ mod tests {
         screen.effects();
         match kind {
             review::Kind::Reply
+            | review::Kind::Resolve
             | review::Kind::Steer
             | review::Kind::Permission
             | review::Kind::Defaults

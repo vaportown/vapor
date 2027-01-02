@@ -442,6 +442,8 @@ def page_actions(view):
 
 
 def review_instruction(panel):
+    if panel.get("resolution"):
+        return "Review pending reply"
     if panel.get("saving"):
         return "Saving defaults…"
     return "Review before saving" if panel.get("defaults") else "Review before sending"
@@ -1054,7 +1056,7 @@ class Overview:
         self.resume.set_sensitive(False)
         self.go.set_sensitive(False)
         self.destination.set_sensitive(False)
-        for button in (self.respond, self.item_picker, self.missions, self.steer, self.new_prompt):
+        for button in (self.respond, self.item_picker, self.missions, self.steer, self.resolve, self.new_prompt):
             button.set_sensitive(False)
         self.editor.set_editable(False)
         self.review.set_label("Restore saved draft")
@@ -1298,6 +1300,7 @@ class Overview:
         self.go.set_popover(choices)
         choices.connect("show", self.show_sections)
         self.new_prompt = button(foot, "New prompt", lambda: self.change_document(False))
+        self.resolve = button(foot, "Withdraw…", lambda: self.check_reply(True))
         self.steer = button(foot, "Steer…", lambda: self.review_reply(True), "Review a change to the current turn")
         self.cancel = button(foot, "Cancel", self.cancel_review)
         self.unread = button(foot, "Show unread text", self.show_unread, "Return to the first unread part")
@@ -1500,6 +1503,25 @@ class Overview:
                       "replying": replying, "anchor": offset(buffer.get_selection_bound()),
                       "caret": offset(buffer.get_insert())})
 
+    def can_check_reply(self):
+        if (not self.view or not self.view["connected"] or not self.replying() or self.view["draft"]["editable"]
+                or self.view.get("review") or self.unsaved() or self.waiting or self.queue):
+            return False
+        buttons = self.view["conversation"]
+        pending = buttons.get("pending")
+        return (pending and pending["check"] and not buttons["steer"] and not buttons["queue"]
+                and not buttons["send"])
+
+    def check_reply(self, change):
+        if (not self.can_check_reply() or self.covered() or self.reader_find.composing
+                or text_of(self.editor.get_buffer()) != self.view["draft"]["text"]):
+            return
+        if not change:
+            self.enqueue({"op": "check_reply", "frame": self.packet["frame"]})
+        elif self.view["conversation"]["pending"].get("change") in ("withdraw", "new"):
+            self.enqueue({"op": "review", "kind": "resolve", "frame": self.packet["frame"],
+                          "revision": self.packet["revision"]})
+
     def review_reply(self, steer):
         if not self.replying() or self.marked or self.refused or self.switching() or self.view.get("review"):
             return
@@ -1647,7 +1669,10 @@ class Overview:
                 self.review.set_sensitive(False)
                 self.enqueue({"op": "confirm", "frame": frame, "key": panel["key"]})
         elif self.replying():
-            self.review_reply(False)
+            if self.view["conversation"].get("pending"):
+                self.check_reply(False)
+            else:
+                self.review_reply(False)
         elif self.view:
             action = self.view.get("controls", {}).get("action", 2)
             if action in (1, 2):
@@ -2156,6 +2181,12 @@ class Overview:
         self.missions.set_visible(picker and bool(self.view.get("worker")))
         self.respond.set_visible(panes["reply"])
         self.steer.set_visible(not reviewing and bool(buttons.get("steer")))
+        change = (buttons.get("pending") or {}).get("change")
+        self.resolve.set_visible(replying and not reviewing and change in ("withdraw", "new"))
+        if change:
+            self.resolve.set_label("Withdraw…" if change == "withdraw" else "New reply…")
+            self.resolve.set_tooltip_text("Review withdrawing this queued reply" if change == "withdraw"
+                                          else "Review clearing this unconfirmed reply")
         self.new_prompt.set_visible(replying and not reviewing)
         self.collapse.set_visible(split)
         self.find.set_visible(not detail)
@@ -2395,6 +2426,11 @@ class Overview:
         if self.review_key:
             panel = view["review"]
             choices = panel.get("choices", [])
+            if panel.get("resolution") and (
+                    choices or panel.get("defaults") or panel.get("permission") or panel.get("writing")
+                    or panel.get("options") or panel.get("written") or panel.get("selected")
+                    or panel.get("confirm") not in ("Withdraw reply", "Start empty")):
+                raise ValueError("invalid pending reply")
             if panel.get("saving") and not panel.get("defaults"):
                 raise ValueError("unexpected saving indicator")
             if panel.get("defaults"):
@@ -2682,14 +2718,18 @@ class Overview:
             action = controls.get("action", 2 if view.get("launch") else 1)
             can_review = buttons["send"] or buttons["queue"] if replying else action != 0
             preview = writing and bool(draft["text"].strip()) and not self.unsaved() and not self.resizing()
-            self.review.set_sensitive(self.refused or (available and enabled and (preview or (not panel and can_review))))
+            check = bool(self.can_check_reply())
+            self.resolve.set_sensitive(check)
+            self.review.set_sensitive(self.refused or check or (available and enabled and (preview or (not panel and can_review))))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
                      4: "Open in terminal"}.get(action, "Review prompt…")
             if action == 3 and view.get("permission"):
                 label = "Review permission…"
             if replying:
                 label = "Review queue…" if buttons["queue"] else "Review reply…"
-                if not draft["editable"]:
+                if pending := buttons.get("pending"):
+                    label = "Check status" if pending["check"] else ("Checking…" if view["connected"] else "Offline")
+                elif not draft["editable"]:
                     label = "Waiting…"
             if panel:
                 label = panel["confirm"]
