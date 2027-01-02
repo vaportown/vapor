@@ -1695,7 +1695,11 @@ impl State {
         }
         // Even reselecting the same request needs a fresh receipt.
         // Validate the click before retiring the old view's shortcut.
-        let clicked = self.pending_navigation.is_some();
+        // A rejected ordinary link has no effect on other links in
+        // that document. Only a banner or an outstanding client shortcut
+        // needs to invalidate a receipt for an otherwise identical view.
+        let clicked = matches!(self.pending_navigation, Some(Intent::Notice { .. }))
+            || (self.pending_navigation.is_some() && self.reveal.is_some());
         if let Some(intent) = self.pending_navigation.take() {
             self.error = self.handle(screen, intent).err();
             if self.error.is_some() {

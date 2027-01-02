@@ -340,6 +340,7 @@ class Window:
         assert sum("Needs you" in row["text"] for row in waiting["reader"]) == 1
         frame = self.packet["frame"]
         self.ask("follow", frame=frame, index=1, error="missing")
+        assert self.packet["frame"] == frame, "An invalid link retired the unchanged reader"
         request = self.ask("follow", frame=frame, index=0)
         assert request["controls"]["page"] == 3 and request["review"] is None
         assert "counters" in next(r["label"] for r in request["requests"] if r["selected"])
