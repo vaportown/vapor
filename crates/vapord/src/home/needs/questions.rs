@@ -48,7 +48,14 @@ struct Live {
 }
 impl Live {
     fn seen(&self) -> String {
-        format!("question-{:032x}-{}", self.revision, self.form.id)
+        if let Input::Menu { answers, .. } = &self.form.input {
+            return vapor_proto::below::menu_version(self.revision, self.form.id, *answers);
+        }
+        let answers = matches!(
+            self.form.controls(),
+            Input::Answers(_) | Input::WithOther(_) | Input::WithDraft { .. }
+        );
+        vapor_proto::below::terminal_version(self.revision, self.form.id, answers)
     }
 
     fn dispatch(
@@ -160,30 +167,34 @@ impl Questions {
         }
         need.seen = live.seen();
         if live.sent.is_some() {
-            need.text = "Waiting for the client to confirm your answer.".into();
+            need.text = "Waiting for confirmation from the client.".into();
             need.reply = wire::Reply::One { answers: vec![] };
             return;
         }
         need.text = live.form.original.clone();
-        need.reply = match &live.form.input {
-            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. } => {
-                wire::Reply::One {
-                    answers: labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                        .chain(match live.form.input {
-                            Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
-                            Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
-                            _ => None,
-                        })
-                        .collect(),
-                }
-            }
+        let controls = live.form.controls();
+        need.reply = match controls {
+            Input::Answers(labels)
+            | Input::Menu { labels, .. }
+            | Input::Choices(labels)
+            | Input::WithOther(labels)
+            | Input::WithDraft { labels, .. } => wire::Reply::One {
+                answers: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
+                    .chain(match controls {
+                        Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
+                        Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
+                        _ => None,
+                    })
+                    .collect(),
+            },
             Input::Reveal => wire::Reply::One {
                 answers: vec![say("reveal", "Show question")],
             },
             Input::Text => wire::Reply::Text,
+            Input::InPane => wire::Reply::Pane,
             Input::Preview => {
                 need.detail = Some(
                     match live
@@ -200,7 +211,7 @@ impl Questions {
                 wire::Reply::Pane
             }
         };
-        if need.reply != wire::Reply::Pane {
+        if *controls != Input::Preview {
             need.kind = NeedKind::Question;
         }
     }
@@ -380,7 +391,7 @@ pub(super) async fn submit(
         Ok(Ok(false)) => Err(changed()),
         _ => Err(No::new(
             Refusal::Failed,
-            "The client didn't confirm your answer. Vapor won't repeat it.",
+            "The client didn't confirm this step. Vapor won't repeat it.",
         )),
     }
 }
@@ -547,6 +558,7 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
     ready.open();
     questions.show("s", Some(1), &mut need);
     let seen = need.seen.clone();
+    assert!(!vapor_proto::below::is_terminal_control(&need, "pick-1"));
     let read = |pid, seen: &str| questions.read("s", Some(pid), "n", seen);
     assert!(read(2, &seen).is_err());
     assert!(read(1, "old").is_err());
@@ -636,7 +648,7 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     .unwrap();
     let report: Report = serde_json::from_value(json!({
         "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
-        "form":{"id":1, "original":"Which file?", "input":{"choices":["A","B"]}}
+        "form":{"id":1, "original":"Which file?", "input":{"answers":["A","B"]}}
     }))
     .unwrap();
     let ready = PollReady::default();
@@ -649,6 +661,7 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     ready.open();
     questions.show("s1", Some(7), &mut row);
     assert_eq!(row.kind, NeedKind::Question);
+    assert!(!vapor_proto::below::is_terminal_control(&row, "pick-1"));
 
     // A screen can have the version of a form that the same wrapper renews.
     let next = PollReady::default();
@@ -666,4 +679,110 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     next.open();
     assert!(send().is_ok());
     drop((first, second));
+}
+
+// [queue.changed] An editor and an answer may have identical words
+// on successive pages. Bind each button's role to the form revision.
+#[test]
+fn a_partial_menu_keeps_button_roles_with_the_version() {
+    use vapor_proto::below::{is_terminal_control, terminal_menu};
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report = |id, answers| Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id,
+            original: "Which target?".into(),
+            input: Input::Menu {
+                labels: vec!["Desktop".into(), "None of the above".into()],
+                answers,
+            },
+        }),
+        took: None,
+        draft: None,
+    };
+    let ready = PollReady::default();
+    ready.open();
+    let (_, _first) = questions
+        .offer("s1", 7, report(1, 1), ready.clone())
+        .unwrap();
+    questions.show("s1", Some(7), &mut row);
+    let old = row.seen.clone();
+    assert!(terminal_menu(&row));
+    assert!(!is_terminal_control(&row, "pick-1"));
+    assert!(is_terminal_control(&row, "pick-2"));
+    assert!(matches!(
+        questions.offer("s1", 7, report(1, 2), ready.clone()),
+        Err(StatusCode::CONFLICT)
+    ));
+    let (_, _next) = questions.offer("s1", 7, report(2, 2), ready).unwrap();
+    questions.show("s1", Some(7), &mut row);
+    assert_ne!(row.seen, old);
+    assert!(terminal_menu(&row));
+    assert!(!is_terminal_control(&row, "pick-2"));
+    let pick = |seen| questions.send("s1", Some(7), &row.id, seen, Given::One("pick-2".into()));
+    assert_eq!(pick(&old).unwrap_err(), changed());
+    assert!(pick(&row.seen).is_ok());
+}
+
+// [queue.first] [queue.changed] The prompt is known even when only the
+// client can accept an answer. Do not guess at it or leave old buttons.
+#[test]
+fn a_read_only_question_shows_the_current_prompt_without_accepting_input() {
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"First page",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    // Older wrappers could send only the first physical row of each
+    // choice. A space at a wrap can also disappear in the narrower view.
+    for (id, prompt, input) in [
+        (1, "Which build?", json!("in_pane")),
+        (2, "Which platform?", json!("in_pane")),
+        (
+            3,
+            "Which copy?",
+            json!({"choices":["Keep the", "Keep the"]}),
+        ),
+        (
+            4,
+            "Which file?",
+            json!({"with_other":["Keep it", "Keep  it"]}),
+        ),
+        (5, "Which menu?", json!({"answers":["Next", "Next"]})),
+    ] {
+        let report: Report = serde_json::from_value(json!({
+            "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
+            "form":{"id":id, "original":prompt, "input":input}
+        }))
+        .unwrap();
+        let ready = PollReady::default();
+        let (_, _poll) = questions.offer("s1", 7, report, ready.clone()).unwrap();
+        let last = row.seen.clone();
+        ready.open();
+        questions.show("s1", Some(7), &mut row);
+        assert_eq!(row.kind, NeedKind::Question);
+        assert_eq!(row.reply, wire::Reply::Pane);
+        assert_eq!(row.text, prompt);
+        assert_ne!(row.seen, last);
+        assert!(row.detail.is_none());
+        for input in [
+            Given::One("pick-1".into()),
+            Given::Text("draft".into()),
+            Given::One("reveal".into()),
+        ] {
+            assert_eq!(
+                questions
+                    .send("s1", Some(7), &row.id, &row.seen, input)
+                    .unwrap_err(),
+                changed()
+            );
+        }
+    }
 }

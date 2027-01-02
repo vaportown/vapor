@@ -84,7 +84,7 @@ With a session selected, press Command+R to write a reply. Command+N takes you b
 
 ## Review a draft or answer
 
-Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Requests** to switch between requests. The selected item comes first. Choose **Review answer** when available. For approvals, choose **Open in terminal**. Picking an answer leaves the final confirmation to you. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
+Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Requests** to switch between requests. The selected item comes first. Choose **Review answer** when available. For approvals, choose **Open in terminal**. Picking an answer leaves the final confirmation to you. To show a hidden question, scroll its options, or edit a draft, use the terminal. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
 
 If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
 

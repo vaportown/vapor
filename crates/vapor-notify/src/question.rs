@@ -38,7 +38,16 @@ pub struct Form {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Input {
+    /// Can include scrolling, recovery, or a menu from an older wrapper.
     Choices(Vec<String>),
+    /// Every button selects a named answer on a complete menu.
+    Answers(Vec<String>),
+    /// A menu that stays in the terminal. The first `answers` buttons
+    /// submit an answer. Any others open an editor or change the page.
+    Menu {
+        labels: Vec<String>,
+        answers: usize,
+    },
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
     /// These choices stay available while the person edits the last row.
@@ -50,6 +59,9 @@ pub enum Input {
     },
     Text,
     Reveal,
+    /// The prompt is known. Only the client's own editor can receive an answer.
+    InPane,
+    /// The panel is incomplete. It may still need a question hint.
     Preview,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +92,29 @@ fn valid(s: &str, lines: bool) -> bool {
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
 }
+// A wrap in Home can turn any gap between words into the same line break.
+fn distinct(labels: &[String]) -> bool {
+    labels.iter().enumerate().all(|(i, label)| {
+        labels[..i]
+            .iter()
+            .all(|other| other.split_whitespace().ne(label.split_whitespace()))
+    })
+}
+
+impl Input {
+    /// Use the same labels for redaction, validation and dispatch.
+    pub fn labels(&self) -> Option<&[String]> {
+        match self {
+            Self::Choices(labels)
+            | Self::Answers(labels)
+            | Self::Menu { labels, .. }
+            | Self::WithDraft { labels, .. }
+            | Self::WithOther(labels) => Some(labels),
+            Self::Text | Self::Reveal | Self::InPane | Self::Preview => None,
+        }
+    }
+}
+
 pub fn valid_text(text: &str) -> bool {
     text.len() <= 4000 && text.trim() == text && valid(text, false)
 }
@@ -89,30 +124,40 @@ impl Form {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
-            && match &self.input {
-                Input::WithDraft {
-                    room: (rows, cols), ..
-                } if !(1..=6).contains(rows) || !(8..=65_535).contains(cols) => false,
-                Input::Choices(labels)
-                | Input::WithOther(labels)
-                | Input::WithDraft { labels, .. } => {
-                    (1..=32).contains(&labels.len())
-                        && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
-                }
-                _ => true,
-            }
+            && !matches!(&self.input, Input::WithDraft { room: (rows, cols), .. }
+                if !(1..=6).contains(rows) || !(8..=65_535).contains(cols))
+            && !matches!(&self.input, Input::Menu { labels, answers } if *answers > labels.len())
+            && self.input.labels().is_none_or(|labels| {
+                (1..=32).contains(&labels.len())
+                    && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
+            })
     }
+
+    /// [queue.unsure] An older wrapper can send identical first rows for
+    /// different choices. Keep the original offer for renewal checks, but
+    /// use the same controls to display and accept an answer.
+    pub fn controls(&self) -> &Input {
+        if self.input.labels().is_some_and(|labels| !distinct(labels)) {
+            &Input::InPane
+        } else {
+            &self.input
+        }
+    }
+
     pub fn accepts(&self, value: &Value) -> bool {
-        match (&self.input, value) {
-            (
-                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. },
-                Value::Choice(i),
-            ) => (1..=labels.len()).contains(i),
-            (Input::Reveal, Value::Reveal) | (Input::WithDraft { .. }, Value::ReadDraft) => true,
-            (Input::Text | Input::WithOther(_) | Input::WithDraft { .. }, Value::Text(s)) => {
-                valid_text(s)
+        let input = self.controls();
+        match value {
+            Value::Choice(i) => input
+                .labels()
+                .is_some_and(|labels| (1..=labels.len()).contains(i)),
+            Value::Reveal => *input == Input::Reveal,
+            Value::ReadDraft => matches!(input, Input::WithDraft { .. }),
+            Value::Text(s) => {
+                matches!(
+                    input,
+                    Input::Text | Input::WithOther(_) | Input::WithDraft { .. }
+                ) && valid_text(s)
             }
-            _ => false,
         }
     }
 }
@@ -148,8 +193,8 @@ impl Field {
             && self
                 .labels
                 .iter()
-                .enumerate()
-                .all(|(i, s)| s.len() <= 512 && valid(s, false) && !self.labels[..i].contains(s))
+                .all(|s| s.len() <= 512 && valid(s, false))
+            && distinct(&self.labels)
     }
 }
 /// An OpenCode answer is complete when its private form API accepts it.
@@ -171,6 +216,46 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_can_only_identify_answers_among_its_own_buttons() {
+        let menu = |answers| Form {
+            id: 1,
+            original: "Which device?".into(),
+            input: Input::Menu {
+                labels: vec!["Desktop".into(), "Open notes".into()],
+                answers,
+            },
+        };
+        for n in 0..=2 {
+            let form = menu(n);
+            assert!(form.valid());
+            assert!(form.accepts(&Value::Choice(1)));
+            assert!(form.accepts(&Value::Choice(2)));
+            assert!(!form.accepts(&Value::Choice(3)));
+            assert!(!form.accepts(&Value::Text("Notes".into())));
+        }
+        assert!(!menu(3).valid());
+    }
+
+    // [queue.unsure] Options from a client hook or the OpenCode broker
+    // must stay distinct even when whitespace falls at the end of a row.
+    #[test]
+    fn choices_cannot_differ_only_in_the_spacing_between_words() {
+        for many in [false, true] {
+            let mut field = Field {
+                prompt: "Which copy?".into(),
+                labels: vec!["Keep the client".into(), "Keep the server".into()],
+                many,
+            };
+            assert!(field.valid());
+            for duplicate in ["Keep the client", "Keep  the client", " Keep the client "] {
+                field.labels[1] = duplicate.into();
+                assert!(!field.valid(), "{duplicate:?}");
+            }
+        }
+    }
+
     // [queue.unsure] A write-in has a bounded editor, separate
     // from the numbered answers.
     #[test]
@@ -189,6 +274,20 @@ mod tests {
         let draft = offer((6, 70));
         assert!(draft.valid() && draft.accepts(&Value::ReadDraft));
         assert!(draft.accepts(&Value::Choice(1)));
+        let hidden = Form {
+            input: Input::WithDraft {
+                labels: vec!["Use mine".into(), "Use  mine".into()],
+                room: (6, 70),
+            },
+            ..draft.clone()
+        };
+        for value in [
+            Value::ReadDraft,
+            Value::Choice(1),
+            Value::Text("New".into()),
+        ] {
+            assert!(!hidden.accepts(&value));
+        }
         assert!(!draft.accepts(&Value::Choice(2)));
         assert!(!draft.accepts(&Value::Text("x\ny".into())));
     }

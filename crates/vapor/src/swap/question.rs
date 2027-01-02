@@ -14,8 +14,8 @@ use vapor_notify::{
 use vapor_vt::{
     FolderStep,
     question::{
-        Control, Kind, Question, Recovery, Submit, echo_fits, queue_label, read_live_question,
-        read_question,
+        Control, Kind, Question, Recovery, Submit, echo_fits, echo_rows, queue_label,
+        read_live_question, read_question,
     },
 };
 
@@ -28,6 +28,7 @@ struct Owner {
 
 struct Offered {
     owner: Owner,
+    mode: ReplyMode,
     panel: Question,
     /// The exact pane from which a wrapped draft was expanded. While
     /// editing, the terminal can show this view for as long as needed.
@@ -35,6 +36,29 @@ struct Offered {
     id: u64,
     answer: Option<Answer>,
     phase: Phase,
+}
+
+// [queue.unsure] The client can change how it takes input without
+// redrawing the question. Keep the prompt, even when every key belongs
+// to the person typing in the pane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyMode {
+    InPane,
+    Buttons,
+    Full,
+}
+
+impl ReplyMode {
+    fn controls(self, input: Input) -> Input {
+        match (self, input) {
+            (_, Input::Preview) => Input::Preview,
+            (Self::InPane, _) | (Self::Buttons, Input::Text) => Input::InPane,
+            (Self::Buttons, Input::WithOther(labels) | Input::WithDraft { labels, .. }) => {
+                Input::Answers(labels)
+            }
+            (_, input) => input,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,11 +75,18 @@ enum Phase {
     Unconfirmed,
 }
 
+struct WriteIn {
+    client: Instant,
+    // None once we cannot rule out a saved edit.
+    empty: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
     freeform: Option<Instant>,
+    write_in: Option<WriteIn>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -78,6 +109,35 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
         ));
     }
     actions
+}
+
+// Codex identifies its final write-in by a hint in the description
+// column. The label alone can also be an ordinary answer. Use the
+// same evidence to offer this control and acknowledge its editor.
+fn notes_row(panel: &Question, n: usize) -> Option<usize> {
+    if panel.kind != Kind::Request {
+        return None;
+    }
+    let number = format!("{n}. ");
+    // The prompt can contain the same number or even the same hint.
+    // Use the menu boundary the reader found before removing the pointer.
+    let prompt = panel.choice_prompt()?.lines().count();
+    let row = prompt
+        + panel
+            .body
+            .lines()
+            .skip(prompt)
+            .position(|s| s.starts_with(&number))?;
+    let hint = "None of the above Optionally, add details in notes (tab)";
+    panel
+        .body
+        .lines()
+        .skip(row)
+        .flat_map(str::split_whitespace)
+        .skip(1)
+        .take(hint.split_whitespace().count())
+        .eq(hint.split_whitespace())
+        .then_some(row)
 }
 
 fn can_widen_draft(panel: &Question, size: (usize, usize)) -> bool {
@@ -114,9 +174,9 @@ impl Questions {
     }
 
     fn form(id: u64, size: (usize, usize), panel: &Question) -> Option<Form> {
-        if panel.control == Control::Recover(Recovery::Expand)
-            && look::question_size(size).is_none()
-        {
+        let clipped = panel.control == Control::Recover(Recovery::Expand)
+            && look::question_size(size).is_none();
+        if clipped && panel.kind != Kind::Request {
             return Some(Form {
                 id,
                 original:
@@ -151,20 +211,43 @@ impl Questions {
                 Control::Draft { labels, .. } if can_widen_draft(panel, size) => {
                     let mut actions = labels.clone();
                     actions.push("Expand question".into());
-                    Input::Choices(actions)
+                    Input::Menu {
+                        answers: labels.len(),
+                        labels: actions,
+                    }
+                }
+                Control::Choices { labels, .. } if panel.kind == Kind::Confirm => {
+                    // Only the known submit button finishes the form.
+                    Input::Menu {
+                        answers: usize::from(labels == &["Submit", "Go back"]),
+                        labels: labels.clone(),
+                    }
+                }
+                Control::Choices { labels, .. } if notes_row(panel, labels.len()).is_some() => {
+                    // All but the last button submit the selected answer.
+                    Input::Menu {
+                        answers: labels.len() - 1,
+                        labels: labels.clone(),
+                    }
                 }
                 Control::Choices { labels, .. } | Control::Draft { labels, .. } => {
-                    Input::Choices(labels.clone())
+                    Input::Answers(labels.clone())
                 }
-                Control::Window { selected, total } => Input::Choices(
-                    window(panel, *selected, *total)
-                        .into_iter()
-                        .map(|(label, _)| label)
-                        .collect(),
-                ),
+                Control::Window { selected, total } => {
+                    let actions = window(panel, *selected, *total);
+                    let sends = matches!(actions.first(), Some((_, Step::Enter)))
+                        && (*selected != *total || notes_row(panel, *selected).is_none());
+                    Input::Menu {
+                        answers: usize::from(sends),
+                        labels: actions.into_iter().map(|(label, _)| label).collect(),
+                    }
+                }
                 Control::Notes { selected } => {
                     Input::WithOther(vec![format!("Choose option {selected} without notes")])
                 }
+                // A paged prompt can outgrow even the largest redraw.
+                // Keep its public title and let the person page in Codex.
+                Control::Recover(Recovery::Expand) if clipped => Input::InPane,
                 Control::Recover(action) => Input::Choices(vec![
                     match action {
                         Recovery::Expand => "Expand question",
@@ -176,6 +259,12 @@ impl Questions {
                 ]),
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
+                Control::QueuedDraft => Input::InPane,
+                Control::Preview
+                    if matches!(panel.kind, Kind::Claude | Kind::Antigravity | Kind::Queue) =>
+                {
+                    Input::InPane
+                }
                 Control::Preview => Input::Preview,
             },
         };
@@ -184,14 +273,6 @@ impl Questions {
                 .push_str("\nWrite an answer to add notes to the selected option.");
         }
         let hides = |text: &str| vapor_core::secrets::redact_secrets(text) != text;
-        if panel.kind == Kind::Claude {
-            // Claude Code reports its own question. Without a form, Home shows those words, and
-            // any secret in them is gone. Two rows can hold a secret that neither gives away.
-            let rows = panel.body.lines().map(|row| row.trim_matches([' ', '│']));
-            let rows: Vec<_> = rows.collect();
-            let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
-            return (form.valid() && !secret).then_some(form);
-        }
         if panel.kind == Kind::Queue {
             // The verified count can still open the editor when the
             // announcement itself must stay in the pane.
@@ -201,12 +282,29 @@ impl Questions {
             {
                 form.original = queue_label(panel.pending?);
             }
-        } else if hides(&form.original)
-            || matches!(&form.input, Input::Choices(labels) | Input::WithDraft { labels, .. }
-                | Input::WithOther(labels) if labels.iter().any(|s| hides(s)))
-        {
-            form.original = "Hidden because this question may contain a secret.".into();
-            form.input = Input::Preview;
+        } else {
+            // A wrap can break a word in two or leave a space between
+            // words. The choices can also join rows into a single label.
+            let rows: Vec<_> = panel
+                .body
+                .lines()
+                .map(|row| row.trim_matches([' ', '│']))
+                .collect();
+            let secret = hides(&form.original)
+                || hides(&rows.concat())
+                || hides(&rows.join(" "))
+                || form
+                    .input
+                    .labels()
+                    .is_some_and(|labels| labels.iter().any(|s| hides(s)));
+            if panel.kind == Kind::Claude {
+                // Without a form, Home shows the client's redacted report.
+                return (form.valid() && !secret).then_some(form);
+            }
+            if secret {
+                form.original = "Hidden because this question may contain a secret.".into();
+                form.input = Input::Preview;
+            }
         }
         if !form.valid() {
             form.input = Input::Preview;
@@ -214,7 +312,14 @@ impl Questions {
         form.valid().then_some(form)
     }
 
-    fn show(&mut self, link: &Link, owner: Owner, panel: Question, temporary: bool) {
+    fn show(
+        &mut self,
+        link: &Link,
+        owner: Owner,
+        panel: Question,
+        temporary: bool,
+        mode: ReplyMode,
+    ) {
         let Some(id) = self.next.checked_add(1) else {
             return;
         };
@@ -226,14 +331,21 @@ impl Questions {
         // Keep its named choices, but never start an edit whose only
         // view would disappear when the temporary resize ends.
         if temporary && let Input::WithDraft { labels, .. } = form.input {
-            form.input = Input::Choices(labels);
+            form.input = Input::Answers(labels);
         }
         if panel.freeform_editor() {
             self.freeform = Some(owner.start);
         }
+        // [queue.unsure] Older daemons can display the buttons but
+        // cannot tell when two of them would wrap to the same label.
+        if form.controls() == &Input::InPane {
+            form.input = Input::InPane;
+        }
+        form.input = mode.controls(form.input);
         link.publish(Some(form), None);
         self.live = Some(Offered {
             owner,
+            mode,
             panel,
             pane: None,
             id,
@@ -254,6 +366,39 @@ impl Questions {
             || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
     }
 
+    // [queue.unsure] Leaving a write-in can put the pointer on a
+    // named choice while keeping a draft identical to the hint.
+    // Claude Code sends both. Codex appends the next paste.
+    fn protect_write_in(&mut self, client: Instant, router: &InputRouter, panel: &mut Question) {
+        if panel.kind == Kind::Async && panel.choice_prompt().is_none() {
+            // A verified text-only page has a separate editor. An
+            // untouched menu can stop tracking keys while it is away.
+            // A possible edit stays private across a round trip.
+            if panel.control == Control::Text {
+                self.write_in.take_if(|field| {
+                    field.empty.is_some() && field.empty == router.empty_draft_generation()
+                });
+            }
+            return;
+        }
+        if !matches!(panel.kind, Kind::Claude | Kind::Async) {
+            return;
+        }
+        let empty = router.empty_draft_generation();
+        let field = self.write_in.get_or_insert(WriteIn { client, empty });
+        if field.empty != empty || panel.kind == Kind::Claude && panel.control == Control::Preview {
+            field.empty = None;
+        }
+        if field.empty.is_none()
+            && matches!(panel.control, Control::Choices { .. })
+            && let Some(prompt) = panel.choice_prompt()
+        {
+            panel.original.truncate(prompt.len());
+            panel.body.clone_from(&panel.original);
+            panel.control = Control::Preview;
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         link: &Link,
@@ -261,14 +406,19 @@ impl Questions {
         view: &ScreenView,
         local: MenuSelection<'_>,
     ) {
-        if self.freeform.is_some()
-            && view.at_empty_prompt
+        self.write_in.take_if(|field| field.client != pty.started);
+        if (self.freeform.is_some() || self.write_in.is_some())
+            && (view.at_empty_prompt || at_work(view.classification))
             && !view.working_question
+            && !view.person_question()
             && pty.screen.frame_complete()
             && pty.screen.drawn_since_resize()
             && pty.output_current()
         {
-            self.freeform = None;
+            if view.at_empty_prompt {
+                self.freeform = None;
+            }
+            self.write_in = None;
         }
         if self.live.is_none() && !view.person_question() && !view.working_question {
             return;
@@ -315,8 +465,7 @@ impl Questions {
                 || view.approval.is_some()
                 || view.account_copy.is_some()
                 || view.model_change
-                || is_limit_state(view.classification).is_some()
-                || offers_paid_usage(&pty.screen))
+                || is_limit_state(view.classification).is_some())
         {
             self.close(link, false);
             return;
@@ -344,9 +493,46 @@ impl Questions {
             }
         });
         let mut current = current.filter(|q| self.permits(pty.started, q));
+        // [queue.unsure] A previous message about buying credits can
+        // stay above a real question. Keep the payment guard on every
+        // key. Only opening the queue can be confirmed by this draw.
+        let paid = offers_paid_usage(&pty.screen);
+        if paid
+            && !answered
+            && (current.is_none()
+                || (!view.person_question() && !view.working_question)
+                || self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.answer.is_some() && live.panel.kind != Kind::Queue))
+        {
+            self.close(link, false);
+            return;
+        }
+        // Only a pending edit may check the empty hint after Ctrl+U.
+        // Its next step verifies the cursor, dim hint and whole form.
+        if let Some(panel) = &mut current
+            && !self
+                .live
+                .as_ref()
+                .is_some_and(|l| matches!(l.phase, Phase::Clearing))
+        {
+            self.protect_write_in(pty.started, local.router, panel);
+        }
+        let can_answer = |panel: &Question| {
+            !paid
+                && local
+                    .router
+                    .can_answer_question(panel.control == Control::Reveal)
+        };
+        let mode = match &current {
+            Some(panel) if !can_answer(panel) => ReplyMode::InPane,
+            _ if pty.modes.bracketed_paste => ReplyMode::Full,
+            _ => ReplyMode::Buttons,
+        };
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
-                self.show(link, owner, panel, pty.looks.question());
+                self.show(link, owner, panel, pty.looks.question(), mode);
             }
             return;
         };
@@ -366,10 +552,15 @@ impl Questions {
         if let Some(panel) = &mut current
             && panel.kind == Kind::Queue
             && live.panel.kind == Kind::Queue
+            && matches!(panel.control, Control::Reveal | Control::QueuedDraft)
+            && matches!(live.panel.control, Control::Reveal | Control::QueuedDraft)
             && panel.pending == live.panel.pending
             && panel.body.is_empty()
         {
-            panel.clone_from(&live.panel);
+            // A recalled draft can change the available key while
+            // the announcement is off screen. Keep only the words.
+            panel.original.clone_from(&live.panel.original);
+            panel.body.clone_from(&live.panel.body);
         }
         let epoch = pty.screen.screen_epoch();
         if let Phase::Recovering(before) = live.phase {
@@ -384,7 +575,7 @@ impl Questions {
                     && let (Some(pane), Some(wide)) = (pane, current)
                     && wide.expands_write_in(&pane.1)
                 {
-                    self.show(link, owner, wide, false);
+                    self.show(link, owner, wide, false, mode);
                     if let Some(next) = &mut self.live {
                         next.pane = Some(pane);
                     }
@@ -426,14 +617,35 @@ impl Questions {
                         && (view.at_empty_prompt || at_work(view.classification))
                 }
             };
-            if quiet && before != epoch && current.as_ref().map_or(next, |p| live.advanced(p)) {
-                let reveal = live.panel.kind == Kind::Queue;
+            // [queue.changed] Opening notes can push a complete question
+            // onto several pages. Verify the transition on a private redraw.
+            // A page alone never acknowledges the choice or sends a key.
+            let fresh = quiet && before != epoch;
+            if fresh
+                && current.as_ref().is_some_and(|p| {
+                    p.kind == Kind::Request && p.control == Control::Recover(Recovery::Expand)
+                })
+                && live.notes_choice().is_some()
+                && live
+                    .answer
+                    .as_ref()
+                    .is_some_and(|a| a.current(continuous_millis()))
+                && pty.expand_question(local)
+            {
+                live.owner.size = (pty.screen.rows(), pty.screen.cols());
+                live.phase = Phase::Sent(epoch);
+                return;
+            }
+            let expanded_notes = pty.looks.question()
+                && current.as_ref().is_some_and(|p| live.opened_notes(p, true));
+            if fresh && (expanded_notes || current.as_ref().map_or(next, |p| live.advanced(p))) {
+                let reveal = live.panel.kind == Kind::Queue || expanded_notes;
                 if !reveal {
                     pty.looks.finish_question();
                 }
                 self.close(link, true);
                 if reveal && let Some(next) = current {
-                    self.show(link, owner, next, pty.looks.question());
+                    self.show(link, owner, next, pty.looks.question(), mode);
                 }
             } else if live
                 .answer
@@ -456,15 +668,22 @@ impl Questions {
         }
         let pane = live.pane.as_deref().filter(|_| in_pane);
         let Some(answer) = live.answer.as_ref() else {
-            if current.as_ref() != Some(pane.map_or(&live.panel, |(_, narrow)| narrow)) {
+            if current.as_ref() != Some(pane.map_or(&live.panel, |(_, narrow)| narrow))
+                || mode != live.mode
+            {
                 self.close(link, false);
                 if let Some(panel) = current {
-                    self.show(link, owner, panel, pty.looks.question());
+                    self.show(link, owner, panel, pty.looks.question(), mode);
                 }
             }
             return;
         };
-        if answer.id != live.id || !answer.current(continuous_millis()) {
+        if answer.id != live.id
+            || !answer.current(continuous_millis())
+            || mode == ReplyMode::InPane
+            || matches!(answer.value, Value::ReadDraft | Value::Text(_))
+                && (mode != ReplyMode::Full || live.mode != ReplyMode::Full)
+        {
             self.close(link, false);
             return;
         }
@@ -550,10 +769,7 @@ impl Questions {
             Step::Scroll(key, n) => {
                 Some((pty.modes.key_for(key).to_vec(), Phase::Scrolling(epoch, n)))
             }
-            Step::Reveal if !local.router.has_draft() => {
-                Some((b"\x1b[1;2D".to_vec(), Phase::Sent(epoch)))
-            }
-            Step::Reveal => None,
+            Step::Reveal => Some((b"\x1b[1;2D".to_vec(), Phase::Sent(epoch))),
             Step::Clear(text)
                 if pty.modes.bracketed_paste
                     && echo_fits(text, &live.panel, live.owner.size)
@@ -581,7 +797,10 @@ impl Questions {
             return;
         };
         match pty.write_key_if_current(&bytes, || {
-            local.current() && !pty.reserved() && answer.current(continuous_millis())
+            can_answer(&live.panel)
+                && local.current()
+                && !pty.reserved()
+                && answer.current(continuous_millis())
         }) {
             Ok(KeyWrite::Written) => live.phase = phase,
             // Keep the prior phase, never the bytes. Recheck the same owner,
@@ -609,11 +828,17 @@ enum Step<'a> {
 /// Undo only an exact, bounded echo. Codex indents a wrapped continuation
 /// and trims the separating space at the right edge of the grid. The entire
 /// original panel is parsed and compared again by the caller.
-fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &str) -> bool {
+fn restore_echo(
+    kind: Kind,
+    rows: &mut Vec<String>,
+    prefix: &str,
+    text: &str,
+    placeholder: &str,
+) -> bool {
     // A continuation may repeat the first words of the answer. Find a
     // unique full match in the same bounded region as the question reader.
     let mut found = None;
-    for start in (rows.len().saturating_sub(80)..rows.len()).rev() {
+    for start in echo_rows(kind, rows).rev() {
         let Some(end) = echo_end(rows, start, prefix, text) else {
             continue;
         };
@@ -624,10 +849,15 @@ fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &
     let Some(range) = found else {
         return false;
     };
-    // The option numbers must share a column. Keep Codex's menu inset
-    // so the restored write-in cannot look like a numbered continuation.
-    let first = &rows[*range.start()];
-    let indent = &first[..first.len() - first.trim_start().len()];
+    // A numbered write-in must keep its column beside the other options.
+    // A separate answer or notes field can move inward when text wraps.
+    // Restore its empty hint at the margin for the full comparison below.
+    let indent = if kind == Kind::Request {
+        ""
+    } else {
+        let first = &rows[*range.start()];
+        &first[..first.len() - first.trim_start().len()]
+    };
     rows.splice(range, [format!("{indent}{placeholder}")]);
     true
 }
@@ -662,13 +892,13 @@ impl Offered {
     }
 
     fn recovered(&self, new: &Question) -> bool {
+        if self.expanding() {
+            // The question can change as the client redraws. A new panel
+            // is evidence of expansion only, never of an answer.
+            return new.kind == self.panel.kind;
+        }
         if new.kind != Kind::Async {
             return false;
-        }
-        if self.expanding() {
-            // The queue can change as the client redraws. A new panel
-            // is evidence of expansion only, never of an answer.
-            return true;
         }
         let Control::Recover(action) = self.panel.control else {
             return false;
@@ -683,7 +913,7 @@ impl Offered {
         if action == Recovery::ClearLine {
             return new.control == Control::Text;
         }
-        if Self::title(&self.panel) != Self::title(new) {
+        if !self.same_prompt(new) {
             return false;
         }
         match action {
@@ -705,7 +935,7 @@ impl Offered {
         };
         self.panel.kind == new.kind
             && self.panel.submit == new.submit
-            && Self::title(&self.panel) == Self::title(new)
+            && self.same_prompt(new)
             && match &new.control {
                 Control::Window { selected, total: n } => *selected == target && *n == total,
                 Control::Choices { labels, selected } => {
@@ -714,15 +944,77 @@ impl Offered {
                 _ => false,
             }
     }
-    fn title(q: &Question) -> String {
-        q.body
-            .lines()
-            .take_while(|s| {
-                !s.trim_start().starts_with(|c: char| c.is_ascii_digit()) || !s.contains(". ")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    // [queue.changed] Only the parser knows where the choices start.
+    // A date or a version in the prompt can also end in a full stop.
+    fn same_prompt(&self, new: &Question) -> bool {
+        self.panel
+            .choice_prompt()
+            .zip(new.choice_prompt())
+            .is_some_and(|(old, new)| old == new)
     }
+    // Only the last write-in option opens notes. The first action
+    // of a partial menu chooses whichever option is pointed at.
+    fn notes_choice(&self) -> Option<(usize, usize)> {
+        let Value::Choice(n) = self.answer.as_ref()?.value else {
+            return None;
+        };
+        let selected = match &self.panel.control {
+            Control::Choices { labels, .. } if n == labels.len() => n,
+            Control::Window { selected, total } if n == 1 && selected == total => *selected,
+            _ => return None,
+        };
+        Some((selected, notes_row(&self.panel, selected)?))
+    }
+
+    fn opened_notes(&self, current: &Question, expanded: bool) -> bool {
+        let Control::Notes { selected } = current.control else {
+            return false;
+        };
+        let Some((choice, i)) = self.notes_choice() else {
+            return false;
+        };
+        let Some(j) = notes_row(current, selected) else {
+            return false;
+        };
+        if choice != selected {
+            return false;
+        }
+        let old = self.panel.body.lines();
+        let new = current.body.lines();
+        if expanded {
+            // A wider view can rewrap the prompt and option descriptions.
+            // Both final hints were checked in full by notes_row.
+            let Some((before, after)) = self.panel.choice_prompt().zip(current.choice_prompt())
+            else {
+                return false;
+            };
+            if !before.split_whitespace().eq(after.split_whitespace()) {
+                return false;
+            }
+            // A wider menu can start above the previous window.
+            // Match the same ordinal below each prompt, then every
+            // visible word up to the verified write-in option.
+            let mut shown = old
+                .take(i)
+                .skip(before.lines().count())
+                .flat_map(str::split_whitespace)
+                .peekable();
+            let more = new.take(j).skip(after.lines().count());
+            if matches!(self.panel.control, Control::Window { .. }) {
+                let Some(&first) = shown.peek() else {
+                    return true; // Only the verified write-in was visible.
+                };
+                shown.eq(more
+                    .skip_while(|line| line.split_whitespace().next() != Some(first))
+                    .flat_map(str::split_whitespace))
+            } else {
+                shown.eq(more.flat_map(str::split_whitespace))
+            }
+        } else {
+            i == j && old.take(i + 1).eq(new.take(i + 1))
+        }
+    }
+
     fn advanced(&self, current: &Question) -> bool {
         let old = &self.panel;
         if old.kind == Kind::Queue {
@@ -743,62 +1035,34 @@ impl Offered {
                     .pending
                     .is_some_and(|n| n > 1 && current.pending == Some(n - 1));
         }
-        if old.kind != current.kind || current.control == Control::Preview {
+        if old.kind != current.kind {
             return false;
         }
-        // Claude Code puts the next question of the same message in the answered one's place.
+        // Claude Code puts the next question in the answered one's place.
+        // It can be a complete page that only the client can answer.
         if old.kind == Kind::Claude {
+            // The write-in editor keeps the prompt and hides the choices.
+            // That change alone doesn't confirm a key.
+            if current.control == Control::Preview {
+                return old
+                    .choice_prompt()
+                    .is_some_and(|prompt| prompt != current.original);
+            }
             return old.body != current.body;
         }
-        // Codex opens a second editor when the person chooses its write-in
-        // row. Acknowledge only that transition. The note needs its own send.
-        if let (
-            Control::Choices { labels, .. },
-            Control::Notes { selected },
-            Some(Value::Choice(n)),
-        ) = (
-            &old.control,
-            &current.control,
-            self.answer.as_ref().map(|a| &a.value),
-        ) {
-            let row = format!("{n}. ");
-            let through = |q: &Question| q.body.lines().position(|s| s.starts_with(&row));
-            let other_hint = |panel: &Question| {
-                through(panel).is_some_and(|i| {
-                    panel
-                        .body
-                        .lines()
-                        .skip(i)
-                        .flat_map(str::split_whitespace)
-                        .skip(1)
-                        .take(10)
-                        .eq("None of the above Optionally, add details in notes (tab)"
-                            .split_whitespace())
-                })
-            };
-            return old.kind == Kind::Request
-                && n == selected
-                && *n == labels.len()
-                && other_hint(old)
-                && other_hint(current)
-                && through(old).is_some_and(|i| {
-                    through(current) == Some(i)
-                        && old
-                            .body
-                            .lines()
-                            .take(i + 1)
-                            .eq(current.body.lines().take(i + 1))
-                });
+        if current.control == Control::Preview {
+            return false;
         }
-        let counter = |p: &Question| {
-            p.body.lines().next().and_then(|s| {
-                s.split(['/', ' '])
-                    .find_map(|part| part.parse::<u32>().ok())
-            })
-        };
-        // An updated shortcut, draft, or option is not proof of progress.
-        old.kind == Kind::Request
-            && counter(old).is_some_and(|n| counter(current).is_some_and(|next| next != n))
+        if matches!(current.control, Control::Notes { .. }) {
+            return self.opened_notes(current, false);
+        }
+        // Advancing to a long prompt can start with a clipped page.
+        // Only the question number may change, not the form size.
+        self.notes_choice().is_none()
+            && old
+                .request_position()
+                .zip(current.request_position())
+                .is_some_and(|((i, n), (next, total))| n == total && i != next)
     }
     fn step(
         &self,
@@ -822,7 +1086,13 @@ impl Offered {
                     return Step::Stop;
                 };
                 let prefix = format!("› {}. ", labels.len());
-                if !restore_echo(&mut rows, &prefix, text, &format!("{prefix}{placeholder}")) {
+                if !restore_echo(
+                    self.panel.kind,
+                    &mut rows,
+                    &prefix,
+                    text,
+                    &format!("{prefix}{placeholder}"),
+                ) {
                     return Step::Stop;
                 }
                 let Some(mut restored) = read_question(provider, &rows) else {
@@ -857,7 +1127,7 @@ impl Offered {
                 Kind::Async => ("", "Type your answer"),
                 _ => return Step::Stop,
             };
-            if !restore_echo(&mut rows, prefix, text, placeholder) {
+            if !restore_echo(self.panel.kind, &mut rows, prefix, text, placeholder) {
                 return Step::Stop;
             }
             return if read_question(provider, &rows).as_ref() == Some(&self.panel) {
@@ -974,6 +1244,7 @@ mod tests {
                 input: 1,
                 size: (40, 100),
             },
+            mode: ReplyMode::Full,
             panel: read_question(client, &rows(text)).unwrap(),
             pane: None,
             id: 1,
@@ -1021,6 +1292,14 @@ mod tests {
         live.panel = codex_menu(3, "North");
         let form = Questions::form(1, (24, 80), &live.panel).unwrap();
         assert!(form.accepts(&Value::ReadDraft));
+        let buttons = Form {
+            input: ReplyMode::Buttons.controls(form.input.clone()),
+            ..form.clone()
+        };
+        assert!(buttons.accepts(&Value::Choice(1)));
+        assert!(!buttons.accepts(&Value::ReadDraft));
+        assert!(!buttons.accepts(&Value::Text("Next".into())));
+
         assert!(!form.accepts(&Value::Choice(3)));
         assert!(!serde_json::to_string(&form).unwrap().contains("North"));
         assert!(matches!(
@@ -1067,6 +1346,25 @@ mod tests {
         }
     }
 
+    // [queue.unsure] Send the prompt without ambiguous buttons even
+    // when the host only knows how to display a list of choices.
+    #[test]
+    fn a_wrapped_draft_cannot_offer_two_expand_buttons() {
+        let live = offer(OTHER, Value::Choice(3));
+        let mut panel = codex_menu(3, "North\r\n       wind");
+        let Control::Draft { labels, .. } = &mut panel.control else {
+            panic!("expected the unfinished answer");
+        };
+        labels[1] = "Expand  question".into();
+        let link = Link::default();
+        Questions::default().show(&link, live.owner, panel, false, ReplyMode::Full);
+        let (Some(form), None) = link.shown() else {
+            panic!("expected the public prompt");
+        };
+        assert!(form.original.contains("Which size?"));
+        assert!(form.input == Input::InPane);
+    }
+
     // [queue.unsure] Let Codex unwrap its own text. Guessing which
     // line breaks to keep could change the answer.
     #[test]
@@ -1075,7 +1373,7 @@ mod tests {
         live.owner.size = (24, 80);
         live.panel = codex_menu(3, "Unsent\r\n       second line");
         let form = Questions::form(1, live.owner.size, &live.panel).unwrap();
-        assert!(matches!(&form.input, Input::Choices(labels)
+        assert!(matches!(&form.input, Input::Menu { labels, answers: 2 }
             if labels == &["Use the original size", "Fit the window", "Expand question"]));
         assert!(!form.accepts(&Value::ReadDraft));
         assert!(matches!(
@@ -1092,7 +1390,7 @@ mod tests {
         assert!(!changed.expands_write_in(&live.panel));
         let link = Link::default();
         let mut questions = Questions::default();
-        questions.show(&link, live.owner, changed, true);
+        questions.show(&link, live.owner, changed, true, ReplyMode::Full);
         let (Some(temporary), None) = link.shown() else {
             panic!("expected the named options");
         };
@@ -1146,6 +1444,31 @@ mod tests {
         assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
     }
 
+    // [queue.answer-once] The first answer can stand above the second
+    // editor. Only the new echo, on the same form, can authorize Enter.
+    #[test]
+    fn two_questions_can_have_the_same_written_answer() {
+        let history = "  ↳ > Which team?\n\n    Alpha\n\n";
+        let empty = "• Queued follow-up inputs\n\n  Which name?\n\n  Type your answer\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let pasted = empty.replace("Type your answer", "Alpha");
+        let mut live = offer(empty, Value::Text("Alpha".into()));
+        live.phase = Phase::Typing;
+        let enters = |s: &str| {
+            let lines = rows(&format!("{history}{s}"));
+            let shown = read_question(Codex, &lines);
+            matches!(live.step(shown.as_ref(), Codex, &lines), Step::Enter)
+        };
+        assert!(enters(&pasted));
+        assert!(!enters(empty));
+        assert!(!enters(&pasted.replace("Alpha", "Alph")));
+        assert!(!enters(
+            &pasted.replace("• Queued follow-up inputs\n\n", "")
+        ));
+        assert!(!enters(&pasted.replace("Which name?", "Which file?")));
+        assert!(!enters(&pasted.replace("  Alpha", "  Alpha\n  Alpha")));
+        assert!(!enters(&pasted.replace("enter submit", "enter edit")));
+    }
+
     // [queue.unsure] A paste can draw an entire menu inside the editor.
     #[test]
     fn a_local_edit_cannot_turn_a_text_box_into_choices() {
@@ -1163,7 +1486,13 @@ mod tests {
         let start = owner.start;
         let fake = parse("private note\n\n  › 1. draft item\n    2. Other");
         assert!(matches!(fake.control, Control::Choices { .. }));
-        questions.show(&link, owner, parse("Type your answer"), false);
+        questions.show(
+            &link,
+            owner,
+            parse("Type your answer"),
+            false,
+            ReplyMode::Full,
+        );
         questions.close(&link, false);
         // Ctrl+U or a local Enter may have reset the router while
         // earlier paragraphs or the frame before Enter remain.
@@ -1181,7 +1510,7 @@ mod tests {
             input: 2,
             size: (16, 40),
         };
-        questions.show(&link, owner, compact, false);
+        questions.show(&link, owner, compact, false, ReplyMode::Full);
         questions.close(&link, false);
         assert!(!questions.permits(start, &fake));
         let owner = Owner {
@@ -1189,7 +1518,13 @@ mod tests {
             input: 3,
             size: (40, 100),
         };
-        questions.show(&link, owner, parse("Type your answer"), false);
+        questions.show(
+            &link,
+            owner,
+            parse("Type your answer"),
+            false,
+            ReplyMode::Full,
+        );
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &fake));
@@ -1209,11 +1544,11 @@ mod tests {
         };
         let panel = |s| read_question(Codex, &rows(s)).unwrap();
         let first = "1 of 2\nName?\n\nType your answer\n\nenter submit ⌃] skip ⇧→ main prompt ⇧← next question";
-        questions.show(&link, owner(), panel(first), false);
+        questions.show(&link, owner(), panel(first), false, ReplyMode::Full);
         questions.close(&link, false);
         let fragment = panel("• Queued follow-up inputs\n\n  Which image");
         assert!(questions.permits(start, &fragment));
-        questions.show(&link, owner(), fragment, false);
+        questions.show(&link, owner(), fragment, false, ReplyMode::Full);
         questions.close(&link, true);
         let fake = first.replace("Type your answer", "› 1. private\n  2. Other");
         assert!(!questions.permits(start, &panel(&fake)));
@@ -1230,7 +1565,7 @@ mod tests {
             "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
         assert!(questions.permits(start, &client(remaining)));
         let three = first.replace("1 of 2", "1 of 3");
-        questions.show(&link, owner(), panel(&three), false);
+        questions.show(&link, owner(), panel(&three), false, ReplyMode::Full);
         questions.close(&link, false);
         let copy = format!("• Queued follow-up inputs\n\n{fake}");
         let pasted = three.replace(
@@ -1239,7 +1574,7 @@ mod tests {
         );
         assert!(!questions.permits(start, &panel(&pasted)));
         let middle = client(OTHER);
-        questions.show(&link, owner(), middle, false);
+        questions.show(&link, owner(), middle, false, ReplyMode::Full);
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &panel(&copy)));
@@ -1260,6 +1595,7 @@ mod tests {
         }
         for size in [(80, 199), (79, 200), (16, 40)] {
             let form = Questions::form(1, size, &panel).unwrap();
+            assert!(matches!(form.input, Input::Choices(_)));
             assert!(form.accepts(&Value::Choice(1)));
         }
     }
@@ -1282,6 +1618,20 @@ mod tests {
         }
     }
 
+    // [queue.unsure] Opening a queue must not expose what its summary withheld.
+    #[test]
+    fn an_open_question_checks_both_readings_of_a_wrap() {
+        for text in [
+            "Question 1/1 (1 unanswered)\nUse ghp_Samp\nle1Sample now?\n› 1. Yes\n  2. No\ntab to add notes | enter to submit answer | esc to interrupt",
+            "Use ghp_Samp\nle1Sample now?\n\n› 1. Yes\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt",
+        ] {
+            let panel = read_question(Codex, &rows(text)).unwrap();
+            let form = Questions::form(1, (40, 100), &panel).unwrap();
+            assert!(!form.original.contains("ghp_Samp"));
+            assert!(form.input == Input::Preview);
+        }
+    }
+
     // [queue.unsure] Claude Code reports its own question in words, without a secret in them.
     // Home shows those words unless the whole question may be shown.
     #[test]
@@ -1291,7 +1641,7 @@ mod tests {
             Questions::form(1, (40, 100), &panel)
         };
         let shown = form(ASK).unwrap();
-        assert!(shown.input == Input::Choices(vec!["Old".into(), "New".into()]));
+        assert!(shown.input == Input::Answers(vec!["Old".into(), "New".into()]));
         assert_eq!(
             shown.original,
             "Which parser should stay?\n\nOld\nUse the old one\n\nNew\nUse the new one"
@@ -1386,11 +1736,49 @@ mod tests {
         assert!(!offer(last, Value::Text("Today".into())).advanced(&numbered));
     }
 
+    // [queue.changed] A year and a full stop do not start the options.
+    #[test]
+    fn a_scroll_checks_the_rest_of_a_numbered_prompt() {
+        for (header, footer) in [
+            ("2 of 2", "enter submit ⌃] skip option 1/4 ⇧→ prev question"),
+            (
+                "Question 1/1 (1 unanswered)",
+                "option 1/4 | tab to add notes | enter to submit answer | esc to interrupt",
+            ),
+        ] {
+            let list =
+                format!("{header}\n2027 release. Which color?\n› 1. Red\n  2. Blue\n{footer}");
+            let live = offer(&list, Value::Choice(2));
+            let next = list
+                .replace("› 1.", "  1.")
+                .replace("  2.", "› 2.")
+                .replace("1/4", "2/4");
+            let arrived = |s: &str| live.scrolled(&read_question(Codex, &rows(s)).unwrap(), 2);
+            assert!(arrived(&next), "{header}");
+            assert!(!arrived(&next.replace("color", "target")), "{header}");
+        }
+    }
+
+    // [queue.changed] Returning from a write-in must land on the same prompt.
+    #[test]
+    fn returning_to_choices_checks_the_rest_of_a_numbered_prompt() {
+        let draft = "2027 release. Which size?\n\n    1. Large\n  › 2. private\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let live = offer(draft, Value::Choice(1));
+        let next = draft
+            .replace("    1.", "  › 1.")
+            .replace("  › 2.", "    2.");
+        let arrived = |s: &str| live.recovered(&read_question(Codex, &rows(s)).unwrap());
+        assert!(arrived(&next));
+        assert!(!arrived(&next.replace("size", "target")));
+    }
+
     #[test]
     fn a_scroll_has_no_submit_and_waits_for_its_own_cursor() {
         let q = "2 of 2\nPick a color\n› 1. Red\n  2. Blue\nf9 submit ⌃] skip option 1/4 ⇧→ prev question";
         let live = offer(q, Value::Choice(2));
         assert!(live.panel.submit == Submit::F9);
+        let form = Questions::form(1, (40, 100), &live.panel).unwrap();
+        assert!(matches!(form.input, Input::Menu { answers: 1, .. }));
         assert!(matches!(
             live.step(Some(&live.panel), Codex, &[]),
             Step::Scroll(FolderStep::MoveDown, 2)
@@ -1411,6 +1799,39 @@ mod tests {
         ));
     }
 
+    // [queue.first] An option can be a second step, even in a menu
+    // that fits in full and has no scroll buttons.
+    #[test]
+    fn a_codex_menu_that_can_open_an_editor_or_go_back_is_not_answer_only() {
+        let input = |text: &str| {
+            let live = offer(text, Value::Choice(1));
+            Questions::form(1, live.owner.size, &live.panel)
+                .unwrap()
+                .input
+        };
+        for label in ["None of the above", "Go back", "Show question"] {
+            assert!(matches!(
+                input(&Q.replace("Phone", label)),
+                Input::Answers(_)
+            ));
+        }
+        let notes = Q.replace(
+            "Phone",
+            "None of the above  Optionally, add details in notes (tab)",
+        );
+        let confirm = "Submit with unanswered questions?\n› 1. Submit\n  2. Go back\nPress enter to confirm or esc to go back";
+        for text in [
+            &notes[..],
+            &notes.replace("add details", "add\n                         details"),
+            confirm,
+        ] {
+            assert!(
+                matches!(input(text), Input::Menu { answers: 1, .. }),
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn selecting_the_codex_write_in_row_opens_notes_on_the_same_question() {
         let text = Q.replace(
@@ -1427,11 +1848,156 @@ mod tests {
             .replace("  2.", "› 2.");
         let opens = |s: &str| live.advanced(&read_question(Codex, &rows(s)).unwrap());
         assert!(opens(&notes));
+        let window = text
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.")
+            .replace("tab to add notes", "option 2/2 | tab to add notes");
+        let last = offer(&window, Value::Choice(1));
+        let menu = Questions::form(1, last.owner.size, &last.panel).unwrap();
+        assert!(matches!(menu.input, Input::Menu { answers: 0, .. }));
+        let opened = read_question(Codex, &rows(&notes)).unwrap();
+        assert!(last.advanced(&opened));
+        assert!(!offer(&window, Value::Choice(2)).advanced(&opened));
         assert!(!opens(&notes.replace("Desktop", "Watch")));
         assert!(!opens(&notes.replace("target", "platform")));
         assert!(!opens(
             &notes.replace("› 2.", "  2.").replace("  1.", "› 1.")
         ));
+    }
+
+    // [queue.unsure] The last option opens an editor. A numbered example
+    // must never turn it into a final answer, or do the reverse.
+    #[test]
+    fn notes_open_on_the_option_and_never_on_a_number_in_the_prompt() {
+        let prompt =
+            "  Question 1/1 (1 unanswered)\n  Which target?\n\n  1. Read it\n  2. Compare it";
+        let hint = "None of the above  Optionally, add details in notes (tab)";
+        let menu = format!(
+            "{prompt}\n\n  › 1. Desktop\n    2. {hint}\n\n  tab to add notes | enter to submit answer | esc to interrupt"
+        );
+        let live = offer(&menu, Value::Choice(2));
+        let form = Questions::form(1, live.owner.size, &live.panel).unwrap();
+        assert!(matches!(form.input, Input::Menu { answers: 1, .. }));
+
+        let notes = format!(
+            "{prompt}\n\n    1. Desktop\n  › 2. {hint}\n  ────────\n  › Add notes\n  ────────\n  tab or esc to clear notes | enter to submit answer"
+        );
+        let opened = read_question(Codex, &rows(&notes)).unwrap();
+        assert!(live.advanced(&opened));
+        let form = Questions::form(2, live.owner.size, &opened).unwrap();
+        assert!(matches!(form.input, Input::WithOther(_)));
+        for changed in ["Compare it", "Desktop"] {
+            let other = notes.replace(changed, "Changed");
+            assert!(!live.advanced(&read_question(Codex, &rows(&other)).unwrap()));
+        }
+
+        let mut writing = offer(&notes, Value::Text("Try both".into()));
+        writing.phase = Phase::Typing;
+        let echo = notes.replace("Add notes", "Try both");
+        assert!(matches!(
+            writing.step(None, Codex, &rows(&echo)),
+            Step::Enter
+        ));
+        let changed = echo.replace("Desktop", "Watch");
+        assert!(matches!(
+            writing.step(None, Codex, &rows(&changed)),
+            Step::Stop
+        ));
+
+        let ordinary = menu.replace(hint, "Phone").replace("Compare it", hint);
+        let plain = offer(&ordinary, Value::Choice(2));
+        let form = Questions::form(3, plain.owner.size, &plain.panel).unwrap();
+        assert!(matches!(form.input, Input::Answers(_)));
+        assert!(!plain.advanced(&opened));
+    }
+
+    // [queue.changed] An incomplete page can request a redraw only.
+    // Opening notes is confirmed against the full question after redraw.
+    #[test]
+    fn a_partial_prompt_cannot_confirm_or_submit_the_write_in() {
+        let page = "  page 1/2 · Q1/1\n  Which target?\n\n  › 1. Desktop\n    2. Phone\n\n  ⌥pgup/⌥pgdn to page\n  tab to add notes\n  enter to submit answer\n  esc to interrupt";
+        let expand = offer(page, Value::Choice(1));
+        let full = read_question(Codex, &rows(Q)).unwrap();
+        let limit = Questions::form(1, (80, 200), &expand.panel).unwrap();
+        assert!(matches!(limit.input, Input::InPane));
+        assert!(!limit.accepts(&Value::Choice(1)));
+        assert!(matches!(
+            expand.step(Some(&expand.panel), Codex, &[]),
+            Step::Recover(Recovery::Expand)
+        ));
+        assert!(expand.recovered(&full));
+        assert!(matches!(expand.step(Some(&full), Codex, &[]), Step::Stop));
+        let changed = read_question(Codex, &rows(&page.replace("Phone", "Tablet"))).unwrap();
+        assert!(matches!(
+            expand.step(Some(&changed), Codex, &[]),
+            Step::Stop
+        ));
+
+        let menu = Q.replace("Which target?", "Which target?\nWhich build?")
+            .replace("2. Phone", "2. None of the above  Optionally,\n                          add details in notes (tab)");
+        let live = offer(&menu, Value::Choice(2));
+        assert!(!live.advanced(&expand.panel));
+        let wide = menu
+            .replace("Which target?\nWhich build?", "Which target? Which build?")
+            .replace(",\n                          add", ", add")
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.")
+            .replace(
+                "tab to add notes | enter to submit answer | esc to interrupt",
+                "› Add notes\ntab or esc to clear notes | enter to submit answer",
+            );
+        let opens = |s: &str| live.opened_notes(&read_question(Codex, &rows(s)).unwrap(), true);
+        assert!(opens(&wide));
+        for change in ["Desktop", "Which build?", "above"] {
+            assert!(!opens(&wide.replace(change, "Changed")));
+        }
+    }
+
+    // [queue.changed] Moving to the next question can change both
+    // counters. Paging through this question does not answer it.
+    #[test]
+    fn the_next_question_can_begin_with_a_partial_page() {
+        let question = Q.replace("1/1 (1", "1/2 (2");
+        let live = offer(&question, Value::Choice(1));
+        let next = "  page 1/3 · Q2/2\n  Which parser?\n\n  › 1. Old\n    2. New\n\n  ⌥pgup/⌥pgdn to page\n  tab to add notes\n  enter to submit all\n  ←/→ to navigate questions\n  esc to interrupt";
+        for (header, control) in [
+            ("page 1/3 · Q2/2", "  ⌥pgup/⌥pgdn to page\n"),
+            ("Question 2/2 (1 unanswered) · page 1/3 (⌥pgup/⌥pgdn)", ""),
+        ] {
+            let frame = next
+                .replace("page 1/3 · Q2/2", header)
+                .replace("  ⌥pgup/⌥pgdn to page\n", control);
+            let advances = |s: &str| live.advanced(&read_question(Codex, &rows(s)).unwrap());
+            assert!(advances(&frame));
+            assert!(!advances(
+                &frame.replace("2/2", "1/2").replace("1/3", "2/3")
+            ));
+            assert!(!advances(&frame.replace("2/2", "2/3")));
+        }
+    }
+
+    // [queue.changed] Expanding a scrolled menu reveals options above
+    // the ones we saw. The prompt and every visible option still count.
+    #[test]
+    fn notes_after_expansion_keep_the_whole_visible_menu() {
+        let hint = "None of the above  Optionally, add details in notes (tab)";
+        let heading = "  Question 1/1 (1 unanswered)\n  Which target?\n\n  1. Compare\n  2. Choose";
+        let window = format!(
+            "{heading}\n\n    2. Phone\n  › 3. {hint}\n\n  option 3/3 | tab to add notes\n  enter to submit answer\n  esc to interrupt"
+        );
+        let wide = format!(
+            "{heading}\n\n    1. Desktop\n    2. Phone\n  › 3. {hint}\n  ───────────\n  › Add notes\n  ───────────\n  tab or esc to clear notes | enter to submit answer"
+        );
+        let live = offer(&window, Value::Choice(1));
+        let opened = |s: &str| live.opened_notes(&read_question(Codex, &rows(s)).unwrap(), true);
+        assert!(opened(&wide));
+        for text in ["Compare", "Phone", "above"] {
+            assert!(!opened(&wide.replace(text, "Changed")));
+        }
+        let narrow = window.replace("    2. Phone\n", "");
+        let single = offer(&narrow, Value::Choice(1));
+        assert!(single.opened_notes(&read_question(Codex, &rows(&wide)).unwrap(), true));
+        assert!(!single.opened_notes(&read_question(Codex, &rows(&wide)).unwrap(), false));
     }
 
     #[test]
@@ -1452,11 +2018,56 @@ mod tests {
         assert!(!enters(&after.replace("    take", "  take")));
     }
 
+    // [queue.answer-once] A continuation can look like a page number.
+    #[test]
+    fn a_wrapped_note_can_refer_to_another_question() {
+        let empty = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n› Add notes\ntab or esc to clear notes\nenter to submit answer";
+        let note = "The plan for the project is to Question 1/2 next";
+        let mut live = offer(empty, Value::Text(note.into()));
+        live.owner.size = (24, 40);
+        live.phase = Phase::Typing;
+        let echoed = empty.replace(
+            "› Add notes",
+            "  › The plan for the project is to\n    Question 1/2 next",
+        );
+        let enters = |s: &str| matches!(live.step(None, Codex, &rows(s)), Step::Enter);
+        assert!(enters(&echoed));
+        assert!(!enters(&echoed.replace("1/2", "2/2")));
+        assert!(!enters(&echoed.replace("Which target?", "Which file?")));
+    }
+
+    // [queue.answer-once] A separate text field can be inset on redraw.
+    // This changes neither the question nor how much text must match.
+    #[test]
+    fn a_wrapped_answer_can_move_inside_the_question_margin() {
+        for margin in ["", "  "] {
+            let empty = format!(
+                "{margin}Question 1/1 (1 unanswered)\n{margin}Which name?\n{margin}› Type your answer (optional)\n{margin}enter to submit answer | esc to interrupt"
+            );
+            let mut live = offer(
+                &empty,
+                Value::Text("The longer name of the mountain trail".into()),
+            );
+            live.owner.size = (24, 40);
+            live.phase = Phase::Typing;
+            let after = empty.replace(
+                "› Type your answer (optional)",
+                &format!("  › The longer name of the mountain\n{margin}    trail"),
+            );
+            let enters = |s: &str| matches!(live.step(None, Codex, &rows(s)), Step::Enter);
+            assert!(enters(&after));
+            assert!(!enters(&after.replace("Which name?", "Which trail?")));
+            assert!(!enters(&after.replace("trail", "trai")));
+            assert!(!enters(&after.replace("    trail", "   trail")));
+        }
+    }
+
     #[test]
     fn repeated_words_cannot_steal_the_start_of_an_echo() {
         let mut lines =
             rows("  Which?\n  Use staging before rollout and\n  Use staging\n  enter submit");
         assert!(restore_echo(
+            Kind::Async,
             &mut lines,
             "",
             "Use staging before rollout and Use staging",
@@ -1464,7 +2075,13 @@ mod tests {
         ));
         assert_eq!(lines, rows("  Which?\n  Type your answer\n  enter submit"));
         let mut ambiguous = rows("  one\n  one\n  enter submit");
-        assert!(!restore_echo(&mut ambiguous, "", "one", "Type your answer"));
+        assert!(!restore_echo(
+            Kind::Async,
+            &mut ambiguous,
+            "",
+            "one",
+            "Type your answer"
+        ));
     }
 
     #[test]
@@ -1480,6 +2097,11 @@ mod tests {
         ));
         live.phase = Phase::Typing;
         let after = q.replace("Add notes", "Test both");
+        let repeated = format!("› Test both\n\n{after}");
+        assert!(matches!(
+            live.step(None, Codex, &rows(&repeated)),
+            Step::Enter
+        ));
         assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
         assert!(matches!(
             live.step(None, Codex, &rows(&after.replace("Desktop", "Laptop"))),

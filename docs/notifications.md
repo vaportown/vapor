@@ -16,7 +16,9 @@ Vapor puts the question below the client in the pane that asked it. This works w
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
-You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
+If you leave a draft under **Other…** with Ctrl+Q, press Ctrl+Q again to return to the question. **Other…** stays selected. Press Enter to resume writing, then Enter to send. You can still use the arrow keys to choose a named answer.
+
+You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. The row shows the first words of the question and any time left. Press Ctrl+Q to reopen it. When no question waits, Ctrl+Q goes to the client again.
 
 Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. If you see **Show all**, that also opens the full request. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**.
 

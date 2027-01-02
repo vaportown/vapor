@@ -495,3 +495,100 @@ fn a_quote_directly_above_the_composer_never_reads_as_a_dialog_or_a_limit() {
         }
     }
 }
+
+// [queue.first] [queue.changed] A pasted dialog must neither hide a
+// live question nor change its prompt, controls, or keyboard ownership.
+#[test]
+fn a_quoted_screen_does_not_change_the_question_below_it() {
+    use vapor_vt::ProviderKind::{Antigravity, ClaudeCode, Codex, Grok};
+    use vapor_vt::{client_prompts, client_rows, question::read_live_question};
+
+    let questions = [
+        (
+            Codex,
+            "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo",
+        ),
+        (
+            Codex,
+            "  Question 1/1 (1 unanswered)\n  Which build?\n\n  › 1. Desktop\n    2. Phone\n\n  tab to add notes | enter to submit answer | esc to interrupt",
+        ),
+        (
+            ClaudeCode,
+            "────────────────────────────────────────\n  Ask · Build\n\n  Which build?\n  ❯ 1. Desktop\n    2. Phone\n    3. Type something else\n\n  enter to select · esc to cancel",
+        ),
+        (
+            Antigravity,
+            "Question\n────────────────────────────────────────\n\nQuestion 1/2: Which build?\n\n> 1. Desktop\n  2. Phone\n  3. Write-in...\n\n  ↑/↓ navigate · enter next · esc skip\nesc to can  ⚑ 1 needs you · alt+[ agents",
+        ),
+    ];
+    let recap = vapor_vt::samples::CODEX_RECAP_CARD;
+    let quotes = QUOTES
+        .iter()
+        .map(|(_, rows)| rows.join("\n"))
+        .chain([recap.lines().skip(1).collect::<Vec<_>>().join("\n")])
+        .chain(
+            questions
+                .iter()
+                .map(|(_, q)| q.replace("Which build?", "Old question?")),
+        )
+        .collect::<Vec<_>>();
+    // Grok has no native question reader. An example from any of the
+    // other clients cannot become a question or a way to approve a command.
+    let permission = vapor_vt::samples::command_request(Grok, 1);
+    for (_, form) in questions {
+        for width in [40, 60, 80, 120] {
+            for live in [
+                "",
+                vapor_vt::samples::GROK_IDLE,
+                vapor_vt::samples::GROK_WORKING,
+                &permission,
+            ] {
+                let mut screen = VtScreen::new(48, width, 0);
+                screen.feed(form.replace('\n', "\r\n").as_bytes());
+                screen.feed(b"\r\n\r\n");
+                screen.feed(live.trim_start_matches("\x1b[2J\x1b[H").as_bytes());
+                let lines = client_rows(Grok, &screen);
+                let prompts = client_prompts(Grok, &lines);
+                assert!(
+                    !prompts.working_question
+                        && prompts.dialog != Some(vapor_vt::ClientDialog::Question)
+                );
+                assert!(read_live_question(Grok, &screen, &lines).is_none());
+                let menu = read_approval_request(Grok, &screen);
+                assert!(menu.as_ref().and_then(|m| m.answerable()).is_none());
+                if live == permission && width >= 100 {
+                    assert!(menu.is_some());
+                }
+            }
+        }
+    }
+    for (provider, form) in questions {
+        for width in [40, 60, 80, 120] {
+            let read = |history: &str| {
+                let mut screen = VtScreen::new(48, width, 0);
+                let frame = format!("{history}\n\n{form}").replace('\n', "\r\n");
+                screen.feed(frame.as_bytes());
+                let lines = client_rows(provider, &screen);
+                let what = format!("{provider:?} at {width} below {history}");
+                assert!(read_folder_question(provider, &screen).is_none(), "{what}");
+                assert!(read_approval_request(provider, &screen).is_none(), "{what}");
+                let prompts = client_prompts(provider, &lines);
+                assert!(
+                    prompts.working_question
+                        || prompts.dialog == Some(vapor_vt::ClientDialog::Question),
+                    "{what}"
+                );
+                let question = read_live_question(provider, &screen, &lines).expect(&what);
+                assert!(question.original.contains("Which build?"), "{what}");
+                (prompts, question)
+            };
+            let clean = read("");
+            for quote in &quotes {
+                assert!(
+                    read(quote) == clean,
+                    "{provider:?} at {width} below {quote}"
+                );
+            }
+        }
+    }
+}

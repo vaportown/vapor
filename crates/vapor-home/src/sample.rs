@@ -28,6 +28,47 @@ const fn on(day: Secs, hour: Secs) -> Secs {
     MIDNIGHT + day * DAY + hour * HOUR
 }
 
+/// A terminal redraw, a form from a hook or broker, or a stored vapor ask.
+#[cfg(test)]
+pub(crate) fn question_version(client: Client, step: u64) -> String {
+    use vapor_proto::below::{native_version, terminal_version};
+    match client {
+        Client::Codex => terminal_version(1, step, false),
+        Client::Claude | Client::Antigravity => native_version(step.into(), false),
+        Client::OpenCode => native_version(step.into(), true),
+        Client::Grok => step.to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_question(
+    need: &mut Need,
+    client: Client,
+    prompt: &str,
+    detail: Option<&str>,
+) -> Option<&'static str> {
+    need.client = Some(client);
+    need.seen = question_version(client, 1);
+    let heading = match client {
+        Client::Codex => "1 of 2",
+        Client::Claude | Client::Antigravity => "Question 1 of 2",
+        Client::OpenCode => "Target · 1 of 2",
+        // A vapor ask has no page number or field label.
+        Client::Grok => {
+            need.text = prompt.into();
+            need.detail = detail.map(str::to_owned);
+            return None;
+        }
+    };
+    need.detail = None;
+    need.text = format!("{heading}\n{prompt}");
+    if let Some(detail) = detail {
+        need.text.push_str("\n\n");
+        need.text.push_str(detail);
+    }
+    Some(heading)
+}
+
 /// Everything at once: four questions, twelve sessions, five missions beside two archived ones,
 /// and eight logins.
 pub fn busy() -> Home {

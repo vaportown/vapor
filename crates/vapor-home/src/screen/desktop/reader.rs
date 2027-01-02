@@ -68,10 +68,11 @@ impl Document {
     }
 
     fn question(&mut self, need: &Need) {
-        let text = if need.text.trim().is_empty() {
+        let prompt = queue::compact_text(need);
+        let text = if prompt.trim().is_empty() {
             "Needs you".to_owned()
         } else {
-            cut(&need.text, 160)
+            cut(prompt, 160)
         };
         self.request_link(self.rows.len(), need);
         self.line(2, text, 10);

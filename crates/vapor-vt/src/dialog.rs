@@ -74,10 +74,10 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
 // header fragments and only above the selected answer.
-pub(super) fn numbered_question(rows: &[String]) -> bool {
+pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
     let mut header = String::new();
     for line in rows.iter().take(3) {
-        let row = strip_box_frame(line);
+        let row = strip_box_frame(line.as_ref());
         if row.is_empty() || header.len() + row.len() > 80 {
             return false;
         }
@@ -86,26 +86,21 @@ pub(super) fn numbered_question(rows: &[String]) -> bool {
             break;
         }
     }
-    let Some((index, rest)) = header
-        .strip_prefix("Question")
-        .and_then(|s| s.split_once('/'))
-    else {
-        return false;
-    };
-    let Some((total, remaining)) = rest
-        .strip_suffix("unanswered)")
-        .and_then(|s| s.split_once('('))
-    else {
-        return false;
-    };
+    question_numbers(&header).is_some()
+}
+
+/// Page, total, and unanswered count after removing terminal spacing.
+pub(super) fn question_numbers(header: &str) -> Option<(u32, u32, u32)> {
+    let (index, rest) = header.strip_prefix("Question")?.split_once('/')?;
+    let (total, left) = rest.strip_suffix("unanswered)")?.split_once('(')?;
     let number = |s: &str| {
         s.bytes()
             .all(|b| b.is_ascii_digit())
             .then(|| s.parse::<u32>().ok())
             .flatten()
     };
-    matches!((number(index), number(total), number(remaining)),
-        (Some(i), Some(n), Some(k)) if (1..=n).contains(&i) && (1..=n).contains(&k))
+    let (i, n, k) = (number(index)?, number(total)?, number(left)?);
+    ((1..=n).contains(&i) && (1..=n).contains(&k)).then_some((i, n, k))
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -359,6 +354,42 @@ mod tests {
                 !client_prompts(ProviderKind::Codex, &lines).working_question,
                 "{body}"
             );
+        }
+    }
+
+    // [queue.first] [limit.safe] Enter belongs to the live card. A
+    // transcript of the same card cannot hide a later question.
+    #[test]
+    fn the_queue_and_the_recap_cannot_both_be_live() {
+        let queue = "? Which build?\r\n\r\n• Working (11s • esc to interrupt)\r\n\r\n\
+                     • Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n\r\n";
+        let recap = crate::samples::CODEX_RECAP_CARD;
+        for card in [
+            recap.to_owned(),
+            recap.replace("select · esc", "select\r\n  · esc"),
+        ] {
+            let past = card.replace("› Ask Codex", &format!("• Done.\r\n\r\n{queue}› Ask Codex"));
+            let live = card.replace("  Your", &format!("{queue}  Your"));
+            let idle = past.replace("• Working (11s • esc to interrupt)\r\n\r\n", "");
+            let incomplete = past.replace("1 question", "0 questions");
+            for width in [40, 60, 80, 120] {
+                for (frame, dialog) in [
+                    (&past, None),
+                    (&idle, Some(ClientDialog::Question)),
+                    (&live, Some(ClientDialog::Other)),
+                    (&incomplete, Some(ClientDialog::Other)),
+                ] {
+                    let mut screen = crate::VtScreen::new(30, width, 0);
+                    screen.feed(frame.as_bytes());
+                    let lines = screen.visible_lines();
+                    let prompts = client_prompts(ProviderKind::Codex, &lines);
+                    assert_eq!(prompts.working_question, dialog.is_none(), "width {width}");
+                    assert_eq!(prompts.dialog, dialog);
+                    let card = dialog == Some(ClientDialog::Other);
+                    assert_eq!(crate::codex_recap_card_lines(&lines), card);
+                    assert!(codex_screen::behind_recap(lines, width).is_none());
+                }
+            }
         }
     }
 

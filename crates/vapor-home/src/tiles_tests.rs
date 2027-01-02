@@ -990,6 +990,49 @@ fn a_step_that_happened_stays_while_the_next_one_waits() {
     }
 }
 
+// [queue.first] A summary should never quote the staged answers.
+#[test]
+fn a_question_tile_shows_the_prompt_and_leaves_the_review_in_the_form() {
+    use vapor_proto::home::Client;
+    let session = session(SessionState::NeedsYou);
+    let mut home = busy();
+    for client in Client::ALL {
+        let mut need = home.needs[0].clone();
+        need.session = Some(session.id.clone());
+        need.kind = NeedKind::Question;
+        crate::sample::set_question(&mut need, client, "Which build?", Some("Phone details"));
+        home.needs = vec![need];
+        assert_eq!(
+            doing(&session, &home, &cx(40, 12)),
+            "Which build?",
+            "{client:?}"
+        );
+    }
+    for client in [Client::Claude, Client::Antigravity, Client::OpenCode] {
+        for (text, expected) in [
+            (
+                "Question 2 of 2\nWhich build?\n\nPhone\nTest on phone",
+                "Which build?",
+            ),
+            (
+                "Send these answers together?\n\nWhich build?\nPrivate draft",
+                "Send these answers together?",
+            ),
+        ] {
+            home.needs = vec![Need {
+                session: Some(session.id.clone()),
+                text: text.into(),
+                client: Some(client),
+                kind: NeedKind::Question,
+                seen: "question-2".into(),
+                ..home.needs[0].clone()
+            }];
+            assert_eq!(doing(&session, &home, &cx(40, 12)), expected);
+            assert_eq!(home.needs[0].text, text);
+        }
+    }
+}
+
 #[test]
 fn a_tile_says_what_a_session_waits_for() {
     let home = busy();

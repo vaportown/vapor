@@ -9,6 +9,7 @@
 //!
 //! No rule here needs ink: every one is about which rows are where.
 
+use crate::question::{Kind, MAX_BYTES, MAX_ROWS, Question, option, position, safe};
 use crate::rows::{
     contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
     hint_starts_with_clauses, is_dialog_hint, is_hint_separator, reach, starts_with_ci,
@@ -348,6 +349,127 @@ pub(crate) enum Composer {
 
 fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
+}
+
+/// [queue.unsure] Antigravity reports the first question even after
+/// moving to another page. Read only the numbered prompt between its
+/// rule and the list. A write-in editor has a different key row.
+pub(crate) fn question_panel(lines: &[String]) -> Option<Question> {
+    let end = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    let footer = lines[end].trim();
+    // At 40 columns the left side loses the end of "cancel".
+    let (cancel, status) = footer.split_once("  ")?;
+    if !matches!(
+        cancel,
+        "esc to can" | "esc to canc" | "esc to cance" | "esc to cancel"
+    ) || !status.ends_with(" needs you · alt+[ agents")
+        || !status.contains("⚑ ")
+    {
+        return None;
+    }
+    let rows = &lines[(end + 1).saturating_sub(MAX_ROWS)..end];
+    let (keys, panel) = rows.split_last()?;
+    let editing = hint_eq_clauses(keys, &["enter submit", "esc back"])
+        || hint_eq_clauses(keys, &["enter submit all", "esc back"]);
+    // Cut off the editor before looking for a heading. A paste can
+    // contain a title, options or even a copy of the entire question.
+    let panel = if editing {
+        &panel[..panel
+            .iter()
+            .position(|row| row.trim_end() == "  Your answer:")?]
+    } else if hint_starts_with_clauses(keys, &["↑/↓ navigate"]) {
+        panel
+    } else {
+        return None;
+    };
+    // The word Question can also stand alone inside the prompt.
+    let top = panel
+        .windows(2)
+        .rposition(|pair| pair[0].trim_end() == "Question" && rule(pair[1].trim_end()))?;
+    let panel = &panel[top + 2..];
+    let [gap, first, rest @ ..] = panel else {
+        return None;
+    };
+    if !gap.trim().is_empty()
+        || panel.iter().map(String::len).sum::<usize>() > MAX_BYTES
+        || !panel.iter().all(|s| safe(s))
+    {
+        return None;
+    }
+    let (index, title) = first.strip_prefix("Question ")?.split_once(": ")?;
+    let (nth, total) = index.split_once('/')?;
+    if position(nth.as_bytes())? > position(total.as_bytes())? || title.trim().is_empty() {
+        return None;
+    }
+    // [queue.unsure] Numbered examples and quotes belong to the prompt.
+    // Only the final block before the keys or editor can be the menu.
+    let last = rest.iter().rposition(|s| !s.trim().is_empty())?;
+    let gap = rest[..last].iter().rposition(|s| s.trim().is_empty())?;
+    let more = &rest[..gap];
+    if !question_options(&rest[gap + 1..=last], editing)
+        || more.iter().any(|row| question_control(row))
+    {
+        return None;
+    }
+    let body = std::iter::once(title.trim())
+        .chain(more.iter().map(|s| s.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = body
+        .split("\n\n")
+        .map(|s| s.replace('\n', " "))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(Question::preview(Kind::Antigravity, prompt, body))
+}
+
+// A partial redraw can leave the previous page, including its private
+// editor, above a new menu. Never join the two into a prompt.
+fn question_control(row: &str) -> bool {
+    let row = row.trim_end();
+    row == "  Your answer:"
+        || hint_starts_with_clauses(row, &["↑/↓ navigate"])
+        || row
+            .strip_prefix("Question ")
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(page, _)| page.split_once('/'))
+            .is_some_and(|(n, total)| {
+                [n, total]
+                    .iter()
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            })
+        || matches!(
+            option(row.trim_start_matches([' ', '>'])),
+            Some((_, "Write-in..."))
+        )
+}
+
+// Wrapped labels start at the left margin. They don't count as choices
+// and none of the options or the write-in belongs to the prompt.
+fn question_options(options: &[String], editing: bool) -> bool {
+    let last = options.len().saturating_sub(1);
+    let mut count = 0;
+    let mut selected = None;
+    for (i, row) in options.iter().enumerate() {
+        let row = if let Some(row) = row.strip_prefix("> ") {
+            if selected.replace(i).is_some() {
+                return false;
+            }
+            row
+        } else if let Some(row) = row.strip_prefix("  ") {
+            row
+        } else if count > 0 && i < last && !row.trim().is_empty() {
+            continue;
+        } else {
+            return false;
+        };
+        count += 1;
+        if !matches!(option(row), Some((n, label)) if n == count && (i == last) == (label == "Write-in..."))
+        {
+            return false;
+        }
+    }
+    (3..=33).contains(&count) && selected.is_some_and(|i| !editing || i == last)
 }
 
 /// The rule under the editor. In Antigravity's settings the person can let it say how full the

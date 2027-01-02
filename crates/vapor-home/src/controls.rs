@@ -240,6 +240,14 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    const UP: &'static str = "↑";
+    const DOWN: &'static str = "↓";
+
+    /// A question can share a pane with either size of page button.
+    pub fn has_label(words: &str) -> bool {
+        matches!(words, Self::UP | Self::DOWN) || Self::button(words).is_some()
+    }
+
     pub fn at_top(self) -> bool {
         self.first == 0
     }
@@ -271,7 +279,10 @@ impl Pages {
         };
         let above = !self.at_top();
         let below = !self.at_end();
-        let mut buttons = vec![button("Prev", "↑", above), button("Next", "↓", below)];
+        let mut buttons = vec![
+            button("Prev", Self::UP, above),
+            button("Next", Self::DOWN, below),
+        ];
         if width >= 22 {
             buttons.insert(0, button("Top", "Top", above));
             buttons.push(button("End", "End", below));

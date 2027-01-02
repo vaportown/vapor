@@ -3399,6 +3399,242 @@ fn the_session_goal_survives_title_changes() {
     assert_eq!(goal(&config), config.initial_prompt);
 }
 
+// [queue.first] [queue.changed] A preview has no key. Redrawing the
+// pane must not transfer an old shortcut to the other editor.
+#[test]
+fn a_question_preview_tracks_the_client_and_its_active_pane() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.resize(TermSize {
+        rows: 30,
+        cols: 160,
+    });
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |client, text: &str| {
+        pty.provider = client;
+        pty.draw(format!("\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let view = ScreenView::read(&pty);
+        questions.observe(&link, &mut pty, &view, router.selection());
+        link.shown().0
+    };
+    let queue = "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo";
+    let split = |s: &str| {
+        let other = format!("{}› My draft\n\n  GPT-6 high · ~", "\n".repeat(8));
+        s.replace("\x1b[2m", "")
+            .replace("\x1b[22m", "")
+            .lines()
+            .zip(other.lines())
+            .map(|(l, r)| format!("{l:76}│{r}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let progress = queue.replace("? Which build?", "• Ran tests");
+    let single = draw(ProviderKind::Codex, queue).unwrap();
+    assert!(single.input == Input::Reveal);
+    let divided = draw(ProviderKind::Codex, &split(&progress)).expect("split queue");
+    assert_ne!(divided.id, single.id);
+    assert_eq!(divided.original, "1 question waiting in Codex");
+    assert!(divided.input == Input::InPane);
+    assert!(!divided.accepts(&Value::Reveal));
+    let named = draw(ProviderKind::Codex, &split(queue)).unwrap();
+    assert_eq!(named.original, "Which build?");
+    assert!(!named.accepts(&Value::Reveal));
+    let plain = draw(ProviderKind::Codex, &progress).unwrap();
+    assert!(plain.input == Input::Reveal);
+    assert_eq!(plain.original, "1 question waiting in Codex");
+    assert!(draw(ProviderKind::Codex, "").is_none());
+
+    let page = "? Which format?\n? Which platform?\n\nQuestion\n────────────────────────────────────────────────────────────\n\nQuestion 1/2: Which format?\n\n> 1. PNG\n  2. JPEG\n  3. Write-in...\n\n  ↑/↓ navigate · enter next · esc skip\nesc to cancel                   ⚑ 1 needs you · alt+[ agents";
+    let first = draw(ProviderKind::Antigravity, page).expect("first page");
+    let next = page
+        .replace("1/2: Which format?", "2/2: Which platform?")
+        .replace("enter next", "← back · enter submit all");
+    let second = draw(ProviderKind::Antigravity, &next).expect("next page");
+    assert_eq!(first.original, "Which format?");
+    assert_eq!(second.original, "Which platform?");
+    assert!(second.input == Input::InPane);
+    assert_ne!(first.id, second.id);
+    assert!(!second.accepts(&Value::Choice(1)));
+    assert!(draw(ProviderKind::Antigravity, "").is_none());
+    assert!(written.text().is_empty());
+}
+
+// [queue.first] [queue.changed] The shortcut opens the queue from the
+// main prompt. A draft can block that key while work scrolls the title away.
+#[test]
+fn a_draft_keeps_the_queued_title_without_offering_the_blocked_shortcut() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Answer, Input, Value};
+    for (keys, draft) in [
+        ("private", "private"),
+        ("\x1b[A", "recalled"),
+        ("\x1b[A", "Yes, keep both"),
+        ("\x1b[A", "1. compare"),
+        ("", "[2] compare\n  both versions"),
+        ("\x1b[A", "Ask Codex to do anything"),
+        ("\x1b[A\x01", "Ask Codex to do anything"),
+        ("", "already here"),
+        ("", "\x1b[2mAsk Codex to do anything\x1b[22m\n  second line"),
+    ] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let link = Link::default();
+        let mut questions = question::Questions::default();
+        let mut draw = |above: &str, draft: &str| {
+            let frame = format!(
+                "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
+             • Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n\
+             › {draft}\n\n  GPT-6.3 Astra persistent · ~/demo"
+            );
+            pty.draw(frame.replace('\n', "\r\n").as_bytes());
+            pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+            let view = ScreenView::read(&pty);
+            for _ in 0..2 {
+                questions.observe(&link, &mut pty, &view, router.selection());
+            }
+            link.shown().0.unwrap()
+        };
+        let (title, empty) = ("? Which build?", "\x1b[2mAsk Codex to do anything\x1b[22m");
+        let first = draw(title, empty);
+        assert!(first.input == Input::Reveal);
+        if !keys.is_empty() {
+            router.forward(keys.as_bytes());
+        }
+        let held = draw(
+            if keys.is_empty() {
+                "• Ran tests"
+            } else {
+                title
+            },
+            draft,
+        );
+        assert_eq!(held.original, "Which build?");
+        assert!(held.input == Input::InPane, "{draft:?}");
+        assert_ne!(held.id, first.id);
+        assert!(!held.accepts(&Value::Reveal));
+        for id in [first.id, held.id] {
+            link.receive(Answer {
+                id,
+                value: Value::Reveal,
+                issued_ms: continuous_millis().unwrap(),
+            });
+            assert!(draw("• Ran tests", draft) == held);
+        }
+        router.forward(b"\x15");
+        let back = draw(title, empty);
+        assert!(back.input == Input::Reveal);
+        assert!(back.id > held.id);
+        assert_eq!(written.text(), format!("{keys}\x15"));
+    }
+}
+
+// [queue.unsure] The guard looks up to 18 rows above the menu. At
+// 61 columns the earlier message is still there when the queue opens.
+#[test]
+fn a_usage_match_keeps_the_question_but_blocks_every_answer_key() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Answer, Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |text: &str, paid: bool| {
+        pty.draw(format!("\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        assert_eq!(offers_paid_usage(&pty.screen), paid);
+        let view = ScreenView::read(&pty);
+        questions.observe(&link, &mut pty, &view, router.selection());
+        link.shown()
+    };
+    let answer = |id, value| {
+        link.receive(Answer {
+            id,
+            value,
+            issued_ms: continuous_millis().unwrap(),
+        });
+    };
+    let queue = "› Buy extra\n\n? Which build?\n\n• Working (1s • esc to interrupt)\n\n\
+        • Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n\
+        › \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo";
+    let before = draw(queue, false).0.unwrap();
+    assert!(before.input == Input::Reveal);
+    answer(before.id, Value::Reveal);
+    draw(queue, false);
+    assert_eq!(written.text(), "\x1b[1;2D");
+    let open = "• Queued follow-up inputs\n\n  Which build?\n\n  › 1. Desktop\n    2. Phone\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+    let guarded = format!("› Buy extra\n\n{open}");
+    let (form, took) = draw(&guarded, true);
+    assert!(took.is_some_and(|t| t.id == before.id && t.pressed));
+    let form = form.unwrap();
+    assert!(form.original.starts_with("Which build?"));
+    assert!(!form.original.contains("Buy extra"));
+    assert!(form.input == Input::InPane);
+    assert!(!form.accepts(&Value::Choice(1)));
+    answer(form.id, Value::Choice(1));
+    assert!(draw(&guarded, true).0.as_ref() == Some(&form));
+
+    // Scrolling the message away restores the controls. A payment
+    // warning before the answer arrives must revoke them immediately.
+    let clear = draw(open, false).0.unwrap();
+    assert_ne!(form.id, clear.id);
+    assert!(clear.accepts(&Value::Choice(2)));
+    answer(clear.id, Value::Choice(2));
+    let (closed, took) = draw(&guarded, true);
+    assert!(closed.is_none());
+    assert!(took.is_some_and(|t| t.id == clear.id && !t.pressed));
+    assert!(draw(&guarded, true).0.unwrap().input == Input::InPane);
+    let menu = "› 1. Keep waiting\n  2. Switch to usage credits\n  enter continue · esc back";
+    assert!(draw(menu, true).0.is_none());
+    assert_eq!(written.text(), "\x1b[1;2D");
+}
+
+// [queue.unsure] An option that mentions billing keeps the entire
+// prompt in the pane, regardless of which choice the pointer is on.
+#[test]
+fn a_guarded_question_is_read_only_in_every_terminal_form() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Input, Value};
+    for (client, text) in [
+        (
+            ProviderKind::Codex,
+            "Question 1/1 (1 unanswered)\nWhich topic?\n› 1. Parser\n  2. Billing\ntab to add notes | enter to submit answer | esc to interrupt",
+        ),
+        (
+            ProviderKind::Claude,
+            "──────────────────────────────\n  Ask · Topic\n\n  Which topic?\n  ❯ 1. Parser\n    2. Billing\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel",
+        ),
+        (
+            ProviderKind::Antigravity,
+            "Question\n──────────────────────────────\n\nQuestion 1/1: Which topic?\n\n> 1. Parser\n  2. Billing\n  3. Write-in...\n\n  ↑/↓ navigate · enter submit · esc skip\nesc to cancel                   ⚑ 1 needs you · alt+[ agents",
+        ),
+    ] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = client;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let link = Link::default();
+        pty.draw(format!("\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).as_bytes());
+        assert!(offers_paid_usage(&pty.screen));
+        let view = ScreenView::read(&pty);
+        question::Questions::default().observe(&link, &mut pty, &view, router.selection());
+        let form = link.shown().0.unwrap_or_else(|| panic!("{client:?}"));
+        let prompt = if client == ProviderKind::Codex {
+            vapor_vt::question::codex_prompt(&form.original)
+        } else {
+            &form.original
+        };
+        assert!(prompt.starts_with("Which topic?"), "{client:?}");
+        assert!(form.input == Input::InPane);
+        assert!(!form.accepts(&Value::Choice(2)));
+        assert!(written.text().is_empty());
+    }
+}
+
 // [queue.first] [queue.changed] Work can scroll the announcement away
 // while the same count stays above the editor. A new announcement must
 // retire the previous action even if the count didn't move.
@@ -3415,7 +3651,7 @@ fn a_queued_title_survives_progress_but_not_a_replacement() {
         let screen = format!(
             "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
              • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n\
-             › Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo"
+             › \x1b[2mAsk Codex to do anything\x1b[22m\n\n  GPT-6.3 Astra persistent · ~/demo"
         );
         pty.draw(screen.replace('\n', "\r\n").as_bytes());
         pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();

@@ -353,7 +353,8 @@ async fn present(
     let since = DaemonState::now_secs();
     let need = Need {
         id: id.clone(),
-        seen: format!("question-{nonce:032x}"),
+        // An OpenCode field awaiting a later review has no receipt of its own.
+        seen: vapor_proto::below::native_version(nonce, wrapper.is_some() && !confirm),
         kind: if permission {
             NeedKind::Permission
         } else {

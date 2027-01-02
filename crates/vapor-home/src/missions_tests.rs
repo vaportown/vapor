@@ -275,6 +275,45 @@ fn compact_mission_cards_lead_with_the_open_question() {
     assert!(text(&lines).contains("The build passed."));
 }
 
+// [missions.list] [queue.first] The card can have just one line below its title.
+#[test]
+fn mission_previews_name_the_question_for_every_client() {
+    let mut home = home();
+    let mission = &mut home.missions[3];
+    mission.state = MissionState::NeedsYou;
+    let mut need = crate::sample::busy().needs.remove(1);
+    need.mission = Some(mission.id.clone());
+    home.needs = vec![need];
+    for client in Client::ALL {
+        let heading = crate::sample::set_question(
+            &mut home.needs[0],
+            client,
+            "Publish the package?",
+            Some("Build details."),
+        );
+        let m = &home.missions[3];
+        for width in [40, 60, 80] {
+            let pane = Cx {
+                rows: 2,
+                tiles: true,
+                ..cx(width)
+            };
+            let card = card(m, &home, &pane);
+            let detail = Missions::default().question(m, &home, &pane);
+            for preview in [text(&card), text(&detail)] {
+                assert!(
+                    preview.contains("Publish the package?"),
+                    "{client:?} {preview}"
+                );
+                if let Some(heading) = heading {
+                    assert!(!preview.contains(heading), "{client:?} {preview}");
+                }
+                assert!(!preview.contains("Build details."), "{client:?} {preview}");
+            }
+        }
+    }
+}
+
 // [missions.list] [queue.changed] Show the decision in the same place as its context.
 #[test]
 fn mission_detail_opens_with_the_current_report_and_its_request() {

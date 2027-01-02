@@ -42,7 +42,7 @@ while IFS= read -r line; do
       cat "$HOME/announced"
       dd bs=1 count=6 of="$HOME/show" 2>/dev/null
       stty -raw -echo
-      screen=last ;;
+      screen=opened ;;
     private|localedit|remaining) screen=$line ;;
     clipped)
       stty raw -echo
@@ -164,17 +164,20 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 "  › 1. Desktop\r\n    2. Phone\r\n\r\n"
                 "  tab to add notes | enter to submit answer | esc to interrupt")
     text = ("\x1b[?2004h\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Which name?\r\n"
-            "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
+            "  › {}\r\n  enter to submit answer | esc to interrupt")
     queued = "\x1b[?2004h\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n"
     submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
     (home / "collapsed").write_text(
         "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n• Queued follow-up inputs\r\n"
-        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
+        "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n"
         "  GPT-6.3-Astra persistent · ~")
     (home / "announced").write_text(
-        "\x1b[2J\x1b[H? Which name?\r\n\r\n• Working (11s • esc to interrupt)\r\n\r\n"
+        "\x1b[2J\x1b[H  Your 2026 Codex Recap\r\n› Watch now\r\n  Don’t ask again for 2026\r\n"
+        "  ↑↓ choose · enter select\r\n  · esc dismiss · type to continue\r\n\r\n"
+        "› Start a new build\r\n\r\n\r\n? Which name?\r\n\r\n  Give it a short name.\r\n\r\n"
+        "• Working (11s • esc to interrupt)\r\n\r\n"
         "• Queued follow-up inputs\r\n  ? 1 question · 19s\r\n    ⇧← to answer\r\n\r\n"
-        "› Ask Codex to do anything\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
+        "› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
         "  ← for agents    Persistent (11s) | ⚠ 1 · f2")
     (home / "fragment").write_text("\x1b[2J\x1b[H  Which device should show the first")
     prompt = queued + "  Which device should show the first frame?\r\n\r\n"
@@ -191,19 +194,25 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "edited").write_text(write_in.replace("North wind", "South") + "\x1b[8;13H")
     (home / "selected").write_text(write_in.replace("    2.", "  \x1b[1m› 2.\x1b[m")
                                    .replace("  \x1b[1m› 3. \x1b[m", "    3. "))
-    (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
-                               "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
+    (home / "pair").write_text(queued + "  1 of 2\r\n  Which team?\r\n\r\n  › 1. Alpha\r\n"
+                               "    2. Beta\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
-    (home / "last").write_text(last.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
-    (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
-                                + "\x1b[8;3H")
+    opened = last.replace("Which name?", "Which name?\r\n\r\n  Give it a short name.")
+    # Codex prints the previous answer above the queue. The person can use the same words again.
+    last = last.replace("• Queued", "  ↳ > Which team?\r\n\r\n    Alpha\r\n\r\n• Queued")
+    for name, form in [("last", last), ("opened", opened)]:
+        (home / name).write_text(form.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
+    (home / "private").write_text(opened.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
+                                  + "\x1b[10;3H")
     (home / "localedit").write_text(queued + "  1 of 2\r\n  Which name?\r\n\r\n"
                                   "  \x1b[2mType your answer\x1b[22m\r\n\r\n" + submit + "   ⇧← next question")
-    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  \x1b[1m› 1. Desktop\x1b[22m\r\n"
+    # [queue.first] Codex renders the examples above its own numbered answers.
+    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  1. Read the file\r\n  2. Compare it\r\n\r\n"
+                                   "  \x1b[1m› 1. Desktop\x1b[22m\r\n"
                                    "    2. Phone\r\n    3. Other\r\n\r\n" + submit)
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
-    (home / "text").write_text(text)
-    (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
+    (home / "text").write_text(text.format("\x1b[2mType your answer (optional)\x1b[22m"))
+    (home / "echo").write_text(text.format("Alpha"))
     (home / "replacement").write_text(question.replace("Which target?", "Which format?").replace(
         "Desktop", "PDF").replace("Phone", "HTML"))
     (home / "first").write_text(question)
@@ -366,7 +375,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "confirm").read_bytes() == b"\r"
             back_at_prompt("writein")
 
-            # [queue.first] The title is visible before the editor opens.
+            # [queue.first] An old recap above the queue must not hide its title.
             # The only action on the queue is to open it.
             os.write(terminal, b"reveal\r")
             hidden = until("the queue", question_item)
@@ -378,7 +387,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
             assert ask("POST", "/v1/home/act", show)["result"] == "done"
             offered = until("revealed editor", lambda: (n := question_item()) and n["reply"]["with"] == "text"
-                            and "Which name?" in n["text"] and n)
+                            and "Which name?\n\nGive it a short name." in n["text"] and n)
             assert offered["seen"] != hidden["seen"]
             assert (home / "show").read_bytes() == b"\x1b[1;2D"
             says("private")
@@ -402,6 +411,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             says("remaining")
             last = until("choices after local input", lambda: (n := question_item())
                          and "Which target?" in n["text"] and n)
+            assert "Read the file" in last["text"] and "Compare it" in last["text"], last
             assert [a["label"] for a in last["reply"]["answers"]][:2] == ["Desktop", "Phone"], last
             says("idle")
             until("the local queue closed", lambda: not question_item())
@@ -489,6 +499,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", pick)["result"] == "done"
             last_item = until("last pending question", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
             assert last_item["seen"] != pair["seen"]
+            assert "Alpha" not in last_item["text"]
             assert ask("POST", "/v1/home/act", pick)["result"] == "refused"
             reply = dict(do="answer", need=last_item["id"], seen=last_item["seen"], given=dict(text="Alpha"))
             assert ask("POST", "/v1/home/act", reply)["result"] == "done"

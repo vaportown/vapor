@@ -113,6 +113,16 @@ class Gemini(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def onboarding():
+    """For check-clients.py with agy alone, skip sharing and trust only the empty fixture."""
+    yield "Next", lambda b: b"[Next]" in b, b"\r"
+    yield "optional sharing", lambda b: b"[Done]" in b and b"[ ]" in b, b"\x1b[B"
+    yield "button row", bool, b"\x1b[C"
+    # 1.6.7 highlights Done where 1.6.4 showed Confirm.
+    yield "selected Done", lambda b: b"Confirm" in b or re.search(rb"> +Done ", re.sub(rb"\x1b\[[0-9;]*m", b"", b)), b"\r"
+    yield "test folder", lambda b: b"Yes, I trust this folder" in b, b"\r"
+
+
 def drive(home, bins, server, fields, columns, version):
     work = home / "work"
     work.mkdir()
@@ -166,7 +176,7 @@ def drive(home, bins, server, fields, columns, version):
             elif select.select([terminal], [], [], 0.04)[0]:
                 with contextlib.suppress(OSError):
                     chunk = os.read(terminal, 65536)
-                    assert chunk, what
+                    assert chunk or what == "print mode exit", what
             if server.answers and what == "question":
                 raise AssertionError("Client finished without a Vapor answer")
         return value
@@ -239,11 +249,20 @@ def drive(home, bins, server, fields, columns, version):
                     and got.get(title) == ", ".join(selected)):
                 got[title] = selected
         assert got == expected, "Wrong values"
+        # In print mode the client finishes the turn and writes its cache
+        # after the model receives the answers. Drain its terminal until exit
+        # before the temporary home goes away.
+        if not columns:
+            _, status = until("print mode exit", lambda: (done := os.waitpid(pid, os.WNOHANG))[0] and done)
+            pid = None
+            assert os.waitstatus_to_exitcode(status) == 0, status
     finally:
         if pid:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
+        if terminal is not None:
             os.close(terminal)
+        if pid:
             os.waitpid(pid, 0)
         daemon.terminate()
         daemon.wait(timeout=10)

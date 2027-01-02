@@ -17,7 +17,8 @@
 mod details;
 
 use super::{
-    CLOSE_FINISHED, Choice, Left, Queue, called, is, pills, sign, ticks, under, version, wait,
+    CLOSE_FINISHED, Choice, Deferred, Left, Queue, called, is, pills, sign, ticks, under, version,
+    wait,
 };
 use crate::controls::PageFocus;
 use crate::cursor::Field;
@@ -33,7 +34,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
 };
 use vapor_proto::below::{Details, is_part_of_form};
-use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
+use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, NeedKind, Reply, Secs};
 
 /// Turns to the question, and back to the client. The client doesn't get this key while a
 /// question stands below it.
@@ -78,7 +79,7 @@ pub struct Below {
     /// What somebody types comes here.
     here: bool,
     /// The versions that were put off here. By themselves, they have one row.
-    later: Vec<(String, String)>,
+    later: Vec<Deferred>,
     folded: bool,
     frame: Frame,
     targets: Targets,
@@ -95,8 +96,12 @@ pub struct Below {
     /// Why nothing happened, and until when that stands here. Without a time, it stays until
     /// somebody turns to the question.
     said: Option<(String, Option<Secs>)>,
-    /// Somebody answered one question of a form. Until then, the next one is on its way.
-    next: Option<Secs>,
+    /// The deadline for the next field and the request that started the wait.
+    next: Option<(Secs, u64)>,
+    /// The link returns one reply per request, in order. Number both
+    /// ends even when the intervening feed dropped the question entirely.
+    asked: u64,
+    replied: u64,
     /// The question went away under somebody's hands. Until then, what they write on isn't for
     /// the client, and not for another question.
     gone: u64,
@@ -148,6 +153,8 @@ impl Below {
             waiting: None,
             said: None,
             next: None,
+            asked: 0,
+            replied: 0,
             gone: 0,
             by_hand: false,
             selection: Selection::default(),
@@ -261,7 +268,7 @@ impl Below {
             self.now = now;
             self.said
                 .take_if(|(_, until)| until.is_some_and(|until| until <= now));
-            if self.next.take_if(|until| *until <= now).is_some() {
+            if self.next.take_if(|(until, _)| *until <= now).is_some() {
                 self.goes_away(ms);
             }
             // A sent answer hides its question while the daemon takes
@@ -292,7 +299,8 @@ impl Below {
             until.get_or_insert(self.now + READ);
         }
         let needs = &self.home.needs;
-        self.later.retain(|v| needs.iter().any(|need| is(need, v)));
+        self.later
+            .retain(|item| needs.iter().any(|need| is(need, &item.version)));
         let cx = self.cx();
         self.queue.come_back(&self.home, &cx);
         self.queue.changed(&self.home, &cx);
@@ -611,24 +619,44 @@ impl Below {
     /// it would be wrong before long.
     pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply, ms: u64) {
         let height = self.height;
+        if self.replied == self.asked {
+            return;
+        }
+        self.replied += 1;
+        let number = Some(self.replied);
         let mut back = None;
-        if let (
-            HomeRequest::Later { need } | HomeRequest::Answer { need, .. },
-            HomeReply::Refused { .. },
-        ) = (to, &reply)
-        {
-            self.later.retain(|(id, _)| id != need);
-            back = self.home.needs.iter().find(|n| n.id == *need).map(version);
+        if matches!(reply, HomeReply::Refused { .. }) {
+            back = match to {
+                HomeRequest::Answer { need, seen, .. }
+                    if self.queue.sent.iter().any(|sent| sent.awaits(to, number)) =>
+                {
+                    Some((need.clone(), seen.clone()))
+                }
+                HomeRequest::Later { need } => self
+                    .later
+                    .iter()
+                    .find(|item| item.number == number && item.version.0 == *need)
+                    .map(|item| item.version.clone()),
+                _ => None,
+            };
+            self.later
+                .retain(|item| item.number > number || Some(&item.version) != back.as_ref());
         }
         let cx = self.cx();
-        let did = self.queue.reply_to(to, reply, &self.home, &cx);
+        let did = self
+            .queue
+            .reply_to_number(to, number, reply, &self.home, &cx);
         self.queue.come_back(&self.home, &cx);
         self.sort();
         if let Did::And(Then::Say(words)) = did {
             let stays = back.is_some() && self.on() == back;
             self.said = Some((words, (!stays).then_some(self.now + READ)));
-            // Then its form doesn't go on.
-            if self.next.take().is_some() {
+            // [queue.changed] An older refusal can arrive between fields.
+            // End the wait only for its own reply or a request that came back.
+            if let Some((_, request)) = self.next
+                && (self.replied == request || !self.is_done())
+            {
+                self.next = None;
                 self.goes_away(ms);
             }
         }
@@ -744,7 +772,7 @@ impl Below {
     fn is_asked(&self) -> bool {
         let cx = self.cx();
         let items = self.queue.items(&self.home, &cx);
-        let off = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let off = |need: &&Need| self.later.iter().any(|item| is(need, &item.version));
         !items.iter().all(off)
     }
 
@@ -841,10 +869,11 @@ impl Below {
     /// While something is `selected`, those are about that.
     fn rule(&self, cx: &Cx, selected: Foot) -> Line {
         let dim = |text: &str| Token::new(Tone::Dim, text);
+        let chord = "Ctrl+Q";
         let turn = |does| {
             let action = dim(does).gap(" ");
             vec![
-                Token::new(Tone::Text, "Ctrl+Q"),
+                Token::new(Tone::Text, chord),
                 if cx.width < 32 {
                     action.or(6, "")
                 } else {
@@ -883,23 +912,42 @@ impl Below {
         let Some(need) = need else {
             return line(Head::about(sign, Vec::new()));
         };
-        let name = Token::new(tone, called(need));
-        let mut left = vec![if need.care {
-            name.or(4, "High risk")
+        let first = if !self.here && self.folded {
+            super::compact_text(need).lines().next().unwrap_or_default()
         } else {
-            name.or(7, "")
-        }];
+            ""
+        };
+        // [queue.first] On a folded row the question mark says what this
+        // is. Use the generic label's space for the actual question.
+        let prompt =
+            need.kind == NeedKind::Question && !need.care && !need.failed && !first.is_empty();
+        let name = if prompt {
+            // Keep the key and its two-cell gap even in a narrow split.
+            let room = usize::from(Head::room(cx.width)).saturating_sub(chord.width() + 2);
+            Token::title(tone, first, first.width().min(room.clamp(4, 10)))
+        } else if need.care {
+            Token::new(tone, called(need)).or(4, "High risk")
+        } else {
+            Token::new(tone, called(need)).or(7, "")
+        };
+        let mut left = vec![name];
         if count > 1 {
             left.push(dim(&format!("{} of {count}", at + 1)).or(2, ""));
         }
         if let Some(until) = need.until {
-            let (left_over, cells) = wait(need, self.now);
-            let (_, short) = super::remaining(until.saturating_sub(self.now));
-            left.push(Token::of(left_over).cells(cells).or(1, short).or(5, ""));
+            let (tone, short) = super::remaining(until.saturating_sub(self.now));
+            let time = if prompt {
+                // Leave room for ten cells of the question and Ctrl+Q
+                // even at 40 columns and with "59 min" on the clock.
+                Token::new(tone, short).cells(6).gap(" ")
+            } else {
+                let (left_over, cells) = wait(need, self.now);
+                Token::of(left_over).cells(cells).or(1, short)
+            };
+            left.push(time.or(5, ""));
         }
         if !self.here {
-            if self.folded {
-                let first = need.text.lines().next().unwrap_or_default();
+            if !prompt && !first.is_empty() {
                 left.push(Token::title(Tone::Dim, first, 0).gap("  "));
             }
             let mut right = turn("answer");
@@ -1278,7 +1326,11 @@ impl Below {
     fn done(&mut self, did: Did) -> Option<HomeRequest> {
         let request = match did {
             Did::And(then) | Did::Letter(Some(then)) => match then {
-                Then::Ask(request) => Some(request),
+                Then::Ask(request) => {
+                    self.asked += 1;
+                    self.queue.request_sent(&request, self.asked);
+                    Some(request)
+                }
                 Then::Say(words) => {
                     self.say(words);
                     None
@@ -1290,12 +1342,16 @@ impl Below {
         let of = |id: &str| self.home.needs.iter().find(|need| need.id == id);
         let mut more = false;
         match &request {
-            Some(HomeRequest::Later { need }) => self.later.extend(of(need).map(version)),
+            Some(HomeRequest::Later { need }) => {
+                if let Some(item) = of(need) {
+                    Deferred::put(&mut self.later, item, Some(self.asked));
+                }
+            }
             Some(HomeRequest::Answer { need, .. }) => more = of(need).is_some_and(is_part_of_form),
             _ => {}
         }
         if more && self.is_done() {
-            self.next = Some(self.now + NEXT);
+            self.next = Some((self.now + NEXT, self.asked));
             self.place(false);
         } else if request.is_some() && self.is_done() {
             self.leave();
@@ -1306,11 +1362,11 @@ impl Below {
     }
 }
 
-/// The session stands right above, so its title and the way there say nothing here.
+/// The session stands right above. Omit its title and the way there,
+/// but keep the client so even a folded row can read the right field.
 fn own(need: Need) -> Need {
     Need {
         from: called(&need).into(),
-        client: None,
         session: None,
         mission: None,
         ..need
@@ -1381,6 +1437,8 @@ impl Queue {
             };
             let need = home.needs.iter().find(|need| {
                 left.of.as_ref().is_some_and(|of| is(need, of))
+                    // Erasing a draft leaves an empty field with a live cursor.
+                    && !(self.writing && self.is_at(need))
                     && self.written.get(&version(need)).is_none_or(Field::is_empty)
                     // While an answer to it is on its way, the question is hidden.
                     && !self.sent.iter().any(|sent| is(need, &sent.version))

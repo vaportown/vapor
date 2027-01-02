@@ -9,6 +9,26 @@ spec = importlib.util.spec_from_file_location("check", pathlib.Path(__file__).re
 check = sys.modules["check"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
+# A missed dialog should tell us which step failed without quoting a
+# client, even when the reader saw part of the question.
+shown = "PRIVATE\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer"
+assert check.codex_progress(shown.replace("\n", "\r\n").encode(), ["preview PRIVATE"]) == (
+    "Screen had queue, count, shortcut. Reader found preview.")
+assert check.codex_progress(b"PRIVATE", ["PRIVATE"]) == "Screen had no known markers. Reader found no form."
+
+# Codex can ask for a session title before its first turn. Even a title
+# request that repeats the prompt must leave the dialog for that turn.
+for dialog in check.CLIENTS["codex"].dialogs.values():
+    pending = {dialog.typed: dialog.use}
+    user = dict(role="user", content=[dict(type="input_text", text=dialog.typed)])
+    turn = dict(input=[user, dict(role="developer", content=[])])
+    title = dict(turn, text={"format": {"type": "json_schema"}})
+    assert check.codex_dialog(pending, title) is None
+    other = dict(role="user", content=[dict(type="input_text", text="Title for " + dialog.typed)])
+    assert check.codex_dialog(pending, dict(input=[user, other])) is None
+    assert check.codex_dialog(pending, turn) == dialog.use
+    assert check.codex_dialog(pending, turn) is None
+
 # The words of our source.
 source = r"""
 // "a comment" /* "another" */
@@ -75,12 +95,12 @@ read -rn 1 -t 1 # A Mac can lose what a program writes right before it ends.
 # Like the real one it loses what is typed too early, and what is typed into the question about a folder.
 # The first session of all ends at once, so its dialog needs the second attempt.
 SESSION = """#!/bin/bash
-[ -e "$HOME/../began" ] || { touch "$HOME/../began"; exit; }
+[ -e "$0.began" ] || { touch "$0.began"; exit; }
 [ "$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC$CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL" = sample11 ] || exit
 grep -q '"disableDeepLinkRegistration": "disable"' "$CLAUDE_CONFIG_DIR/settings.json" && [ "$HOME" != "$PWD" ] || exit
 grep -q '"hasCompletedOnboarding": true' "$CLAUDE_CONFIG_DIR/.claude.json" && [ "$*" = "--permission-mode default" ] || exit
 grep -q 'Accepted": false' "$CLAUDE_CONFIG_DIR/.claude.json" && echo "folder $PWD" && read -r typed && exit
-[ -e "$HOME/../moves" ] && while sleep 0.02; do echo -n .; done &
+[ -e "$0.moves" ] && while sleep 0.02; do echo -n .; done &
 stty -icanon min 0 time 3
 [ "$(head -c 1)" ] && exit
 stty icanon
@@ -88,7 +108,9 @@ echo ❯
 read -r typed
 answer=$(curl -s -d '{}' "$ANTHROPIC_BASE_URL/v1/messages?beta=true")
 case $typed in
-  "Ask me") [[ $answer = *AskUserQuestion*"Which parser should stay"* ]] && echo "question Old | New" ;;
+  "Ask me") [[ $answer = *AskUserQuestion*"Which parser should stay"* ]] && echo "question Which parser should stay? | Old | New" ;;
+  "Ask with boxes") [[ $answer = *AskUserQuestion*multiSelect*true* ]] && echo "preview Which parser should stay?" ;;
+  "Ask twice") [[ $answer = *AskUserQuestion*"Which lexer should stay"* ]] && echo "preview Ask" && exit ;;
   Write) [[ $answer = *Write*"$PWD/notes"* ]] && echo "request Edit Create file: notes" ;;
   /config)
     curl -s "${ANTHROPIC_BASE_URL%/*}/PRIVATE"
@@ -148,32 +170,81 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     (home / ".local/bin/claude").write_text(SESSION)
     (home / ".local/bin/claude").chmod(0o755)
     check.PAUSE, check.QUIET, check.READ = 0.1, 0.1, ["sh", "-c", "cat; echo PRIVATE >&2"]
-    drawn = "the question about a folder", "a question of its own", "a request to write a file", "a panel"
+    drawn = ("the question about a folder", "a question of its own", "a question with checkboxes",
+             "a page of questions", "a request to write a file", "a panel")
     check.CLIENTS["claude"].dialogs.update({name: dialogs[name] for name in drawn})
     check.opens.__defaults__ = (10,)
+    # The first arrow can belong to a folder question. Even the test client
+    # must never get a prompt or an Enter meant for the message editor.
+    real_terminal, pressed = check.terminal, []
+    @contextlib.contextmanager
+    def trust(work, *args, **kwargs):
+        assert not work.is_relative_to(home)
+        output = iter(["folder /work\n❯ Yes, I trust this folder\n".encode(), b""])
+        def read_next():
+            value = next(output, None)
+            if value is None:
+                raise OSError("ended")
+            return value
+        with contextlib.suppress(OSError):
+            yield read_next, pressed.append
+    check.terminal = trust
+    assert not check.found_dialog(home, "claude", "a question of its own")
+    assert not pressed, "the folder question took the message"
+    check.terminal = real_terminal
+
+    # Starting a version comparison inside a checkout must leave it alone.
+    kept_file = home / "session" / "keep"
+    kept_file.parent.mkdir(exist_ok=True)
+    kept_file.touch()
     # The service runs in a process of its own, so its log is only seen in the file.
     with open(folder / "log", "w+") as log, contextlib.redirect_stdout(said):
         kept = os.dup(2)
         os.dup2(log.fileno(), 2)
         try:
-            assert check.unread(home) == [("dialog", "a panel")], "it draws the others, and its title is another one"
+            assert check.unread(home) == [("dialog", "a page of questions"), ("dialog", "a panel")], "a heading alone loses the prompt"
         finally:
             os.dup2(kept, 2)
             os.close(kept)
         log.seek(0)
         assert log.read().count("PRIVATE") == 1, "only what the reader says while it is built"
-    assert "find 3 of 4 dialogs" in said.getvalue(), said.getvalue()
-    check.READ = ["cat"]
+    assert "find 4 of 6 dialogs" in said.getvalue(), said.getvalue()
+    assert kept_file.is_file(), "checking a dialog replaced an existing session folder"
+    check.READ = ["sh", "-c", "cat"]
+    # A count instead of a prompt or an unchanged first page must be a failure,
+    # even if the other page is correct.
+    terminal, quiet = check.terminal, check.QUIET
+    check.QUIET = 0
+    for key, setup in (("codex", []), ("agy", ["[Next]", "[ ] [Done]", "buttons", ">  Done ", "Yes, I trust this folder"])):
+        for dialog in check.CLIENTS[key].dialogs.values():
+            move, second = dialog.after
+            for first, last, ok in ((dialog.found, second, True), ("queued 1 question", second, False),
+                                    (dialog.found, dialog.found, False)):
+                @contextlib.contextmanager
+                def page(*args, **kwargs):
+                    drawn = list(setup) + [first, last]
+                    pressed = []
+                    def read():
+                        if not drawn:
+                            raise OSError("ended")
+                        return (drawn.pop(0) + "\n").encode()
+                    with contextlib.suppress(OSError):
+                        yield read, pressed.append
+                    assert pressed[len(setup):] == ([move] if first == dialog.found else []), (key, first, last, pressed)
+                check.terminal = page
+                with tempfile.TemporaryDirectory() as session:
+                    assert check.pages(home, key, dialog, 1, pathlib.Path(session)) == ok
+    check.terminal, check.QUIET = terminal, quiet
     check.CLIENTS["claude"].dialogs.clear()
     check.CLIENTS["claude"].dialogs["a panel"] = dataclasses.replace(dialogs["a panel"], typed="/help", found="panel Help")
-    (home / "moves").touch()
+    (home / ".local/bin/claude.moves").touch()
     check.opens.__defaults__, check.QUIET = (3,), 2  # A busy machine can stop what moves for a moment.
     with contextlib.redirect_stdout(said):
         assert check.unread(home) == [], "it is there while something moves"
     check.QUIET = 0.1
     told, tells = os.pipe()
     if not (stopped := os.fork()):
-        check.opens = lambda home, name, port: os.write(tells, b"%d" % port) and signal.pause()
+        check.opens = lambda home, name, port, session: os.write(tells, b"%d" % port) and signal.pause()
         os._exit(bool(check.unread(home)))
     os.close(tells)
     port, until = int(os.read(told, 9)), time.monotonic() + 20

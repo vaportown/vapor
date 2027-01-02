@@ -1814,6 +1814,102 @@ fn a_question_put_off_leaves_one_row() {
     assert_eq!(pane.below.height(), height);
 }
 
+// [queue.first] [screen.widths] The countdown changes while the
+// question is folded. Neither the page number nor the time can hide it.
+#[test]
+fn a_folded_form_still_names_its_question() {
+    for client in Client::ALL {
+        let mut need = part(1);
+        let header = crate::sample::set_question(&mut need, client, "Which one do you want?", None);
+        need.until = Some(NOW + 3_600);
+        for width in 40..=80 {
+            let mut pane = Pane::new(width, 30, vec![need.clone()]);
+            assert!(pane.types(CTRL_Q).is_empty());
+            let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+            assert_eq!(pane.types(&to_later), [later("part-1")]);
+            for (elapsed, time) in [(0, "1 h"), (1, "59 min"), (3_541, "59 s"), (3_591, "9 s")] {
+                pane.below.tick(NOW + elapsed, pane.ms);
+                assert_eq!(pane.stands(), (false, 1));
+                let folded = pane.text();
+                assert!(
+                    folded.contains("Which one"),
+                    "{client:?} at {width}: {folded}"
+                );
+                assert!(folded.contains("Ctrl+Q answer"), "{folded}");
+                assert!(folded.contains(&format!(" {time} ")), "{folded}");
+            }
+            for key in [CTRL_Q, F6] {
+                assert!(pane.types(key).is_empty());
+                let full = pane.text();
+                assert!(
+                    full.contains("Which one") && header.is_none_or(|s| full.contains(s)),
+                    "{full}"
+                );
+            }
+        }
+    }
+}
+
+// [queue.first] [screen.widths] A split can narrow after the question
+// was put aside. Keep the way back beside the first words.
+#[test]
+fn a_narrow_split_keeps_the_key_to_reopen_the_question() {
+    for (prompt, first) in [
+        ("Which drink do you want?", "Whi"),
+        ("お飲み物はいかがですか？", "お"),
+    ] {
+        let mut pane = Pane::new(
+            80,
+            30,
+            vec![Need {
+                client: Some(Client::OpenCode),
+                text: format!("Drink · 1 of 2\n{prompt}"),
+                ..part(1)
+            }],
+        );
+        assert_eq!(pane.click("Later"), Some(later("part-1")));
+        for cols in (20..40).rev() {
+            pane.cols = cols;
+            pane.below.resize(cols, 30, pane.ms);
+            pane.below.shown(pane.ms);
+            pane.wait();
+            let row = pane.text();
+            assert_eq!(pane.stands(), (false, 1));
+            assert!(
+                row.contains(first) && row.contains("Ctrl+Q"),
+                "{cols} {row}"
+            );
+        }
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.below.here());
+    }
+}
+
+// [queue.first] [queue.person-answers] Only the redundant Question label
+// gives way to the prompt. A permission keeps its warning.
+#[test]
+fn a_folded_permission_keeps_its_warning() {
+    for width in [40, 60, 80, 120] {
+        let mut pane = Pane::new(
+            width,
+            30,
+            vec![Need {
+                care: true,
+                until: Some(NOW + 150),
+                ..permission()
+            }],
+        );
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert_eq!(pane.types("l"), [later("edit")]);
+        let row = pane.text();
+        assert!(
+            row.contains("High risk") || row.contains("High-risk permission"),
+            "{row}"
+        );
+        assert!(row.contains("Ctrl+Q answer"), "{row}");
+    }
+}
+
 // [queue.next]
 #[test]
 fn a_question_put_off_stays_in_its_row_when_the_other_one_is_answered() {
@@ -2327,7 +2423,8 @@ fn words_written_after_an_answer_went_out_stay() {
             let (mut pane, asked) = back(begun);
             pane.types(CTRL_Q);
             if !begun.is_empty() {
-                pane.types(&format!("{RIGHT}{RIGHT}"));
+                assert!(pane.types("\r").is_empty());
+                assert!(pane.writes());
             }
             pane.types(more);
             pane.types(CTRL_Q);
@@ -2350,11 +2447,33 @@ fn words_written_after_an_answer_went_out_stay() {
 fn a_refusal_leaves_somebody_where_they_write() {
     let (mut pane, asked) = back("use Redis");
     pane.types(CTRL_Q);
-    pane.types(&format!("{RIGHT}{RIGHT}!"));
+    assert!(pane.types("!").is_empty());
     pane.hears(&asked[0], refused(Refusal::Gone, "Already answered."));
     pane.wait();
     pane.types(&format!("{LEFT}?"));
     assert!(pane.text().contains("use Redis?!"), "{}", pane.text());
+}
+
+// [queue.person-answers] [queue.answer-once] A refusal from an earlier
+// field must not change what Left and Enter do in the new one.
+#[test]
+fn a_parked_answer_cannot_take_the_cursor_from_the_new_field() {
+    for (typed, expected) in [("new words", "new word!s"), ("x\x7f", "!")] {
+        let (mut pane, asked) = back("use Redis");
+        pane.set(Vec::new());
+        pane.set(vec![store()]);
+        pane.wait();
+        pane.types(CTRL_Q);
+        pane.types(typed);
+        assert!(pane.writes());
+        pane.hears(&asked[0], refused(Refusal::Failed, "First failed."));
+        pane.wait();
+        assert!(pane.writes(), "{}", pane.text());
+        assert_eq!(
+            pane.types(&format!("{LEFT}!\r")),
+            [answer("store", Given::Text(expected.into()))]
+        );
+    }
 }
 
 // [queue.answer-once]
@@ -2366,7 +2485,7 @@ fn each_reply_is_about_its_own_answer() {
             let (mut pane, first) = back("use Redis");
             pane.types(CTRL_Q);
             // The second answer is another one, or what stands in the field.
-            pane.types(&format!("{RIGHT}{RIGHT}{more}x\x7f"));
+            assert!(pane.types(&format!("{more}x\x7f")).is_empty());
             let given = if own {
                 Given::Text(format!("use Redis{more}"))
             } else {
@@ -2405,7 +2524,7 @@ fn each_reply_is_about_its_own_answer() {
 #[test]
 fn an_answer_waits_for_the_daemon_also_in_an_open_field() {
     let name = text("What should it be called?");
-    let again = format!("{CTRL_Q}{RIGHT}{RIGHT}\r");
+    let again = format!("{CTRL_Q}\r");
     // The field of a question that takes only words is always open.
     for (need, opens) in [(name.clone(), ""), (name, CTRL_Q), (store(), &again)] {
         for (taken, goes_first) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -2442,13 +2561,12 @@ fn words_wait_for_every_answer_that_is_on_its_way() {
         )
     };
     let late = || refused(Refusal::Gone, "Already answered.");
-    let own = format!("{RIGHT}{RIGHT}\r");
     // Somebody answers, and once more because the daemon says nothing. If it takes only the
     // first answer, do any words stay?
     let cases = [
-        ("ask Ann\r", format!("{own}\r"), false),
-        ("ask Ann\r", format!("{own} first\r"), true),
-        ("ask Ann\r", "\r".into(), false),
+        ("ask Ann\r", "\r\r".to_owned(), false),
+        ("ask Ann\r", "\r first\r".into(), true),
+        ("ask Ann\r", format!("{LEFT}{LEFT}\r"), false),
         ("\r", "ask Ann\r".into(), true),
     ];
     for (first, second, stay) in cases {
@@ -2491,20 +2609,61 @@ fn words_wait_for_every_answer_that_is_on_its_way() {
 // [queue.answer-once] [queue.person-answers]
 #[test]
 fn words_sent_after_a_chosen_answer_stay_when_they_are_refused() {
-    let mut pane = Pane::new(104, 39, vec![store()]);
-    pane.types(CTRL_Q);
-    pane.types("ask Ann");
-    pane.types(ESC);
-    let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
-    assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
-    comes_back(&mut pane, "Which store");
-    pane.types(CTRL_Q);
-    let words = pane.types(&format!("{RIGHT}{RIGHT}\r\r"));
-    assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
-    pane.hears(&chosen[0], HomeReply::Done);
-    pane.hears(&words[0], refused(Refusal::Gone, "Already answered."));
-    pane.set(Vec::new());
-    assert!(pane.text().contains("ask Ann"), "{}", pane.text());
+    for gone in 0..=2 {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        pane.types("ask Ann");
+        pane.types(ESC);
+        let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
+        assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
+        comes_back(&mut pane, "Which store");
+        pane.types(CTRL_Q);
+        assert!(pane.types("\r").is_empty());
+        assert!(pane.writes());
+        let words = pane.types("\r");
+        assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
+        let late = refused(Refusal::Gone, "Already answered.");
+        for (at, (to, reply)) in [(&chosen[0], HomeReply::Done), (&words[0], late)]
+            .into_iter()
+            .enumerate()
+        {
+            if at == gone {
+                pane.set(Vec::new());
+            }
+            pane.hears(to, reply);
+        }
+        pane.set(Vec::new());
+        assert_eq!(
+            pane.text().matches("ask Ann").count(),
+            1,
+            "{gone}: {}",
+            pane.text()
+        );
+    }
+}
+
+// [queue.answer-once] The opposite order also matters. An accepted
+// button the person chose after the write-in supersedes those words.
+#[test]
+fn a_later_accepted_choice_settles_the_draft_at_any_withdrawal() {
+    for gone in 0..=2 {
+        let (mut pane, words) = back("ask Ann");
+        pane.types(CTRL_Q);
+        let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
+        assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
+        let lost = refused(Refusal::Failed, "First failed.");
+        for (at, (to, reply)) in [(&words[0], lost), (&chosen[0], HomeReply::Done)]
+            .into_iter()
+            .enumerate()
+        {
+            if at == gone {
+                pane.set(Vec::new());
+            }
+            pane.hears(to, reply);
+        }
+        pane.set(Vec::new());
+        assert!(!pane.text().contains("ask Ann"), "{gone}: {}", pane.text());
+    }
 }
 
 // [queue.person-answers] [queue.answer-once]
@@ -2523,7 +2682,7 @@ fn words_that_come_back_do_not_hide_behind_an_answer_on_its_way() {
     away(&mut pane);
     pane.types(&format!("{CTRL_Q}{CTRL_Q}"));
     assert_eq!(
-        pane.types("\r"),
+        pane.types(&format!("{LEFT}{LEFT}\r")),
         [answer("store", Given::One("0".into()))],
         "{}",
         pane.text()
@@ -2998,6 +3157,77 @@ fn another_question_begins_at_its_first_line() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+// [queue.first] In the client's own pane the session is already
+// visible. Removing its badge must not lose how to read the next field.
+#[test]
+fn the_next_field_has_a_question_below_its_client() {
+    for width in [40, 60, 80, 120] {
+        let next = Need {
+            client: Some(Client::OpenCode),
+            text: "Drink · 1 of 2\nWhich one do you want?".into(),
+            ..part(1)
+        };
+        let pane = Pane::new(width, 36, vec![store(), next]);
+        let screen = pane.text();
+        assert!(
+            screen.contains("Which one") || screen.contains("Which o…"),
+            "{width} {screen}"
+        );
+        assert!(
+            !screen.contains("Drink")
+                && !screen.contains("Opn")
+                && !screen.contains("Tidy the shared"),
+            "{screen}"
+        );
+    }
+}
+
+// [queue.person-answers] A field label can look exactly like a page
+// number. The broker knows whether a review follows.
+#[test]
+fn only_a_staged_opencode_field_keeps_the_keys() {
+    for (heading, more) in [
+        ("Drink · 1 of 2", true),
+        ("Cup · 2 of 2", true),
+        ("Question 1 of 2", false),
+        ("Drink · 1 of 2", false),
+    ] {
+        let field = Need {
+            client: Some(Client::OpenCode),
+            seen: vapor_proto::below::native_version(1, more),
+            text: format!("{heading}\nWhich one do you want?"),
+            ..part(1)
+        };
+        let mut pane = Pane::new(80, 30, vec![field.clone()]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert_eq!(
+            pane.types("\r"),
+            [answer_to(&field, Given::One("0".into()))]
+        );
+        pane.set(Vec::new());
+        assert_eq!(pane.below.here(), more, "{heading}");
+        if more {
+            assert!(pane.types("x\r").is_empty());
+            let review = Need {
+                client: Some(Client::OpenCode),
+                ..native(
+                    "send",
+                    "Send these answers together?\n\nDrink\nTea",
+                    &["Send answers"],
+                )
+            };
+            pane.set(vec![review.clone()]);
+            assert!(pane.below.here());
+            pane.wait();
+            assert_eq!(
+                pane.types("\r"),
+                [answer_to(&review, Given::One("0".into()))]
+            );
+            assert_eq!(pane.stands(), (false, 0));
+        }
+    }
+}
+
 /// Somebody has answered the first question of a form with two.
 fn answers_the_first(needs: Vec<Need>) -> Pane {
     let mut pane = Pane::new(104, 39, needs);
@@ -3078,6 +3308,122 @@ fn a_form_that_goes_no_further_gives_the_keys_back() {
     assert!(pane.text().contains("Which store"), "{}", pane.text());
 }
 
+// [queue.person-answers] The client sends replies in order, but the
+// person may already be waiting for a field of a different form.
+#[test]
+fn an_older_refusal_below_a_session_keeps_the_next_field_focused() {
+    for reuse_id in [false, true] {
+        for gap in [false, true] {
+            let mut old = store();
+            let first = part(1);
+            if reuse_id {
+                old.id.clone_from(&first.id);
+            }
+            let mut pane = Pane::new(61, 30, vec![old.clone()]);
+            pane.types(CTRL_Q);
+            let before = answer_to(&old, Given::One("0".into()));
+            assert_eq!(pane.types("\r"), std::slice::from_ref(&before));
+            pane.set(vec![first.clone()]);
+            pane.wait();
+            pane.types(CTRL_Q);
+            let sent = answer_to(&first, Given::One("0".into()));
+            assert_eq!(pane.types("\r"), std::slice::from_ref(&sent));
+            if gap {
+                pane.set(Vec::new());
+            }
+            let waiting = pane.stands();
+            assert!(waiting.0);
+            pane.hears(&before, refused(Refusal::Gone, "Already answered."));
+            assert_eq!(pane.stands(), waiting, "gap {gap}, reused {reuse_id}");
+            pane.hears(&sent, HomeReply::Done);
+            pane.set(vec![part(2)]);
+            assert!(pane.below.here());
+            pane.wait();
+            let next = answer_to(&part(2), Given::One("1".into()));
+            assert_eq!(pane.types(&format!("{RIGHT}\r")), [next]);
+        }
+    }
+}
+
+// [queue.changed] A gap can remove all the rows for an answer before
+// its reply arrives. An identical retry still owns the next field.
+#[test]
+fn a_retry_after_a_gap_keeps_its_own_reply_below_the_session() {
+    for accepted in [false, true] {
+        let mut pane = answers_the_first(vec![part(1)]);
+        pane.set(Vec::new());
+        pane.set(vec![part(1)]);
+        pane.wait();
+        let request = answer_to(&part(1), Given::One("0".into()));
+        assert_eq!(pane.types("\r"), std::slice::from_ref(&request));
+        let failed = || refused(Refusal::Failed, "Could not send.");
+        pane.hears(&request, if accepted { HomeReply::Done } else { failed() });
+        assert!(pane.below.next.is_some());
+        pane.wait();
+        assert_eq!(pane.types("\r"), []);
+        pane.hears(&request, failed());
+        assert!(pane.below.next.is_none());
+        assert!(pane.below.here());
+        pane.wait();
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer_to(&part(1), Given::One("1".into()))]
+        );
+    }
+}
+
+// [queue.changed] Two requests to put off a question look identical on
+// the wire even if the person saw different versions.
+#[test]
+fn a_retry_of_later_stays_folded_after_an_older_refusal() {
+    let off = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    for new_version in [false, true] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        assert_eq!(pane.types(&off), [later("store")]);
+        let mut again = store();
+        if new_version {
+            again.seen = "2".into();
+        } else {
+            pane.set(Vec::new());
+        }
+        pane.set(vec![again]);
+        pane.wait();
+        pane.types(CTRL_Q);
+        assert_eq!(pane.types(&off), [later("store")]);
+        let folded = (false, 1);
+        assert_eq!(pane.stands(), folded);
+        pane.hears(
+            &later("store"),
+            refused(Refusal::Failed, "Could not defer."),
+        );
+        assert_eq!(pane.stands(), folded);
+        pane.hears(&later("store"), HomeReply::Done);
+        assert_eq!(pane.stands(), folded);
+    }
+}
+
+// [queue.changed] A new question with the same ID can already be folded.
+#[test]
+fn an_older_refusal_does_not_reopen_a_later_version_below_the_session() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    let before = answer("store", Given::One("0".into()));
+    assert_eq!(pane.types("\r"), std::slice::from_ref(&before));
+    let newer = Need {
+        seen: "2".into(),
+        ..store()
+    };
+    pane.set(vec![newer]);
+    pane.wait();
+    pane.types(CTRL_Q);
+    let off = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    assert_eq!(pane.types(&off), [later("store")]);
+    assert_eq!(pane.stands(), (false, 1));
+    pane.hears(&before, refused(Refusal::Changed, "Already answered."));
+    assert_eq!(pane.stands(), (false, 1));
+}
+
 #[test]
 fn a_form_whose_answer_was_refused_asks_again() {
     let mut pane = answers_the_first(vec![part(1)]);
@@ -3154,6 +3500,40 @@ fn the_reader_works_before_and_during_a_written_answer() {
     assert!(pane.text().contains("Build 70"), "{}", pane.text());
     assert!(pane.types(ESC).is_empty());
     assert!(pane.below.queue.page.is_none() && pane.below.here());
+}
+
+// [queue.person-answers] Returning to Other cannot choose the first
+// suggestion or change a tick, even before the person types again.
+#[test]
+fn enter_after_ctrl_q_reopens_other_without_answering() {
+    for client in Client::ALL {
+        for width in [40, 60, 80] {
+            for several in [false, true] {
+                let mut item = native("store", "Which store?", &["Redis", "Postgres", "Other…"]);
+                item.client = Some(client);
+                item.seen = crate::sample::question_version(client, 1);
+                if several {
+                    item.reply = Reply::Several {
+                        answers: answers(&["Redis", "Postgres", "Other…"]),
+                    };
+                }
+                let mut pane = Pane::new(width, 39, vec![item.clone()]);
+                pane.types(CTRL_Q);
+                assert!(pane.types("the ledger").is_empty());
+                pane.types(CTRL_Q);
+                assert!(!pane.below.here());
+                pane.types(CTRL_Q);
+                pane.wait();
+                assert!(!pane.writes());
+                assert!(pane.types("\r").is_empty(), "{client:?} {width}");
+                assert!(pane.writes(), "{}", pane.text());
+                assert_eq!(
+                    pane.types("\r"),
+                    [answer_to(&item, Given::Text("the ledger".into()))]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -4012,7 +4392,7 @@ fn walk(cases: u32) {
             // One key or click is about one text. An answer that has arrived takes its own along.
             let mut takes = 0;
             let done = pane.below.queue.sent.iter().filter(|sent| sent.taken);
-            let mut done: Vec<_> = done.map(|sent| sent.words.clone()).collect();
+            let mut done: Vec<_> = done.filter_map(|sent| sent.words.clone()).collect();
             if let Step::Types(_) | Step::Tap(..) | Step::Lift(..) = step {
                 takes = 1;
             }
@@ -4076,7 +4456,7 @@ fn walk(cases: u32) {
                     let request: HomeRequest = requests.remove(0);
                     let reply = if takes {
                         let sent = pane.below.queue.sent.iter();
-                        done.extend(sent.map(|sent| sent.words.clone()));
+                        done.extend(sent.filter_map(|sent| sent.words.clone()));
                         HomeReply::Done
                     } else {
                         refused(Refusal::Failed, "Vapor didn't reply.")

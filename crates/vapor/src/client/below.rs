@@ -199,6 +199,7 @@ impl Wrapper<'_> {
     async fn read(self, rows: &Rows, daemon: &impl Daemon) {
         let mut told = rows.told();
         let (mut have, mut seen) = (None, None);
+        let mut after_field = false;
         // Since when the daemon hasn't replied. It holds a request for a long time while nothing
         // changes, so its last reply says little.
         let mut away: Option<Instant> = None;
@@ -231,7 +232,11 @@ impl Wrapper<'_> {
             };
             match reply {
                 Ok(asks) => {
-                    have = (!asks.needs.is_empty()).then_some(asks.version);
+                    // [queue.person-answers] A form can disappear between
+                    // fields. Keep one read open across that gap instead
+                    // of waiting for the next hint after the keys move on.
+                    have = (!asks.needs.is_empty() || after_field).then_some(asks.version);
+                    after_field = asks.needs.iter().any(vapor_proto::below::is_part_of_form);
                     rows.set(asks);
                 }
                 Err(No::Yet | No::Unbound | No::Stuck)
@@ -241,6 +246,7 @@ impl Wrapper<'_> {
                 }
                 Err(_) => {
                     have = None;
+                    after_field = false;
                     rows.set(Asks::default());
                 }
             }
@@ -697,6 +703,59 @@ mod tests {
         // The daemon hints at the next question.
         rows.hint();
         assert_eq!(daemon.next().await.body["have"], Value::Null);
+    }
+
+    // [queue.person-answers] The first field can be gone before the broker
+    // offers the next. Its three-second hint would arrive after the
+    // two seconds the pane keeps the keys. No hint is needed here.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_between_fields_keeps_one_read_open() {
+        use vapor_proto::below::native_version;
+        use vapor_proto::home::Client;
+        for client in [Client::Claude, Client::Antigravity, Client::OpenCode] {
+            for review in [false, true] {
+                let (rows, mut daemon) = link();
+                let opencode = client == Client::OpenCode;
+                let header = if opencode {
+                    "Drink · 1 of 2"
+                } else {
+                    "Question 1 of 2"
+                };
+                let first = Need {
+                    client: Some(client),
+                    text: format!("{header}\nWhich drink?"),
+                    seen: native_version(1, opencode),
+                    ..question("first", &["Tea", "Coffee"])
+                };
+                daemon.next().await.say(&asks(7, vec![first]));
+                let held = daemon.next().await;
+                assert_eq!(held.body["have"], 7);
+                // Someone answered in Home. The daemon reports the
+                // empty interval before the next field or the review.
+                held.say(&asks(8, Vec::new()));
+                let next = daemon.next().await;
+                assert_eq!((next.path, &next.body["have"]), (READ, &json!(8)));
+                if review {
+                    let last = Need {
+                        client: Some(client),
+                        text: "Send these answers together?\n\nDrink\nTea".into(),
+                        seen: native_version(2, false),
+                        ..question("confirm", &["Send answers"])
+                    };
+                    next.say(&asks(9, vec![last]));
+                    let held = daemon.next().await;
+                    assert_eq!(held.body["have"], 9);
+                    assert!(!rows.latest().lines.is_empty());
+                    assert!(!rows.here());
+                    held.say(&asks(10, Vec::new()));
+                } else {
+                    // The form was cancelled. The held read times out.
+                    next.say(&asks(8, Vec::new()));
+                }
+                daemon.hears_nothing().await;
+                assert!(rows.latest().lines.is_empty());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

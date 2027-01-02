@@ -3427,6 +3427,70 @@ mod tests {
         no_writes(&mut screen);
     }
 
+    // [queue.first] [queue.changed] The link names the question and opens that exact request.
+    #[test]
+    fn reader_links_name_the_question_for_every_client() {
+        for client in vapor_proto::home::Client::ALL {
+            let (mut screen, _) = open();
+            let mut need = screen.home.needs[1].clone();
+            let mission = &mut screen.home.missions[0];
+            mission.state = MissionState::NeedsYou;
+            need.mission = Some(mission.id.clone());
+            sample::set_question(&mut need, client, "Which build?", Some("Build details."));
+            let target = reader::Target::Request(queue::version(&need));
+            let session = need.session.clone().unwrap();
+            screen.home.needs = vec![need];
+            let s = screen.home.session(&session).unwrap();
+            let m = &screen.home.missions[0];
+            for doc in [
+                screen.session_document(s, None, false, true).unwrap(),
+                screen.mission_document(None, true, false),
+                screen.mission_document(Some(m), true, false),
+            ] {
+                let link = doc.links.iter().find(|link| link.to == target).unwrap();
+                let json = serde_json::to_value(link).unwrap();
+                let index = json["paragraph"].as_u64().unwrap() as usize;
+                assert_eq!(doc.rows[index].text, "Which build?", "{client:?}");
+            }
+        }
+    }
+
+    // [queue.first] Two fields can have identical titles and page numbers.
+    #[test]
+    fn the_request_picker_names_the_question_for_every_client() {
+        use vapor_proto::home::Client;
+        for client in Client::ALL {
+            let (mut screen, mut state) = open();
+            let questions = ["Which build?", "Which branch?"];
+            let mut item = screen.home.needs[1].clone();
+            item.from = "Build".into();
+            screen.home.needs = questions
+                .map(|ask| {
+                    let mut field = item.clone();
+                    field.id = ask.into();
+                    sample::set_question(&mut field, client, ask, None);
+                    field
+                })
+                .into();
+            state.page = 3;
+            state.update(&mut screen);
+            let view = state.view.as_ref().unwrap();
+            assert!(view.layout.reading.picker);
+            assert_eq!(view.requests.len(), questions.len());
+            for (i, ask) in questions.iter().enumerate() {
+                let choice = &view.requests[i];
+                let original = &screen.home.needs[i];
+                assert_eq!(
+                    choice.label,
+                    format!("{}. Build  ·  {ask}", i + 1),
+                    "{client:?}"
+                );
+                assert_eq!(choice.version, crate::queue::version(original));
+                assert!(view.reader.iter().any(|p| p.text.contains(&original.text)));
+            }
+        }
+    }
+
     // [queue.changed] [screen.guard] Picking a request changes only the terminal's highlight.
     #[test]
     fn a_replaced_question_cannot_inherit_a_request_selection() {

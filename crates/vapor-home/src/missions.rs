@@ -597,7 +597,14 @@ fn card(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
     let width = usize::from(cx.width.saturating_sub(2));
     let question = request(mission, home);
     let ask = question
-        .map(|n| tiles::begin(&n.text, width, height.saturating_sub(1).min(2), 0))
+        .map(|n| {
+            tiles::begin(
+                queue::compact_text(n),
+                width,
+                height.saturating_sub(1).min(2),
+                0,
+            )
+        })
         .unwrap_or_default();
     let wrap = height > 1 + ask.len().max(usize::from(!words.is_empty()));
     let mut rows = tiles::card_title(sign(mission, home), &title, Tone::Title, right, cx, wrap);
@@ -1465,7 +1472,7 @@ impl Missions {
                 .push(tiles::review(need, cx.width.saturating_sub(2)));
         }
         let mut lines = vec![label];
-        let words = tiles::begin(&need.text, Self::detail_width(cx), 2, 0);
+        let words = tiles::begin(queue::compact_text(need), Self::detail_width(cx), 2, 0);
         lines.extend(words_in(Tone::Text, words));
         lines
     }

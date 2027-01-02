@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use vapor_notify::{
     menu::Took,
-    question::{Answer, Draft, Form, PATH, Reply, Report},
+    question::{Answer, Draft, Form, Input, PATH, Reply, Report},
 };
 
 impl VaporClient {
@@ -160,6 +160,91 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
     assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
+// [queue.first] A running daemon may reject a new input before
+// offering it. Retry the display once with the same prompt, ID and
+// buttons. Receipts always travel alone and are never retried here.
+fn older_form(status: u16, report: &mut Report) -> bool {
+    if status != 400 || report.took.is_some() || report.draft.is_some() {
+        return false;
+    }
+    let Some(form) = &mut report.form else {
+        return false;
+    };
+    form.input = match &mut form.input {
+        Input::InPane => Input::Preview,
+        Input::Answers(labels) | Input::Menu { labels, .. } | Input::WithDraft { labels, .. } => {
+            Input::Choices(std::mem::take(labels))
+        }
+        _ => return false,
+    };
+    true
+}
+
+#[test]
+fn an_older_daemon_can_show_the_page_without_retrying_answers() {
+    let mut report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 2,
+            original: "Which platform?".into(),
+            input: Input::InPane,
+        }),
+        took: None,
+        draft: None,
+    };
+    for status in [200, 403, 404, 409, 500] {
+        assert!(!older_form(status, &mut report));
+    }
+    report.took = Some(Took {
+        id: 1,
+        pressed: true,
+    });
+    assert!(!older_form(400, &mut report));
+    report.took = None;
+    report.draft = Some(Draft {
+        issued_ms: 4,
+        text: "North".into(),
+    });
+    assert!(!older_form(400, &mut report));
+    report.draft = None;
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
+    let shown = report.form.as_ref().unwrap();
+    assert_eq!(shown.id, 2);
+    assert_eq!(shown.original, "Which platform?");
+    assert!(shown.input == Input::Preview);
+    let labels = vec!["Mac".into(), "Phone".into()];
+    for input in [
+        Input::Answers(labels.clone()),
+        Input::WithDraft {
+            labels: labels.clone(),
+            room: (6, 70),
+        },
+        Input::Menu {
+            labels: labels.clone(),
+            answers: 1,
+        },
+    ] {
+        report.form.as_mut().unwrap().input = input;
+        assert!(!older_form(409, &mut report));
+        assert!(older_form(400, &mut report));
+        assert!(!older_form(400, &mut report));
+        let shown = report.form.as_ref().unwrap();
+        assert!(shown.input == Input::Choices(labels.clone()));
+        assert_eq!(shown.id, 2);
+        assert_eq!(shown.original, "Which platform?");
+    }
+    for input in [
+        Input::Reveal,
+        Input::Text,
+        Input::Choices(vec!["Mac".into()]),
+    ] {
+        report.form.as_mut().unwrap().input = input;
+        assert!(!older_form(400, &mut report));
+    }
+}
+
 // [queue.person-answers] [queue.changed] A renewal must never repeat
 // a reply, even when a withdrawal or replacement interrupts it.
 #[test]
@@ -220,7 +305,7 @@ pub(super) fn watch(
                 }
                 continue;
             }
-            let report = Report {
+            let mut report = Report {
                 session_id: session.clone(),
                 instance: instance.clone(),
                 draft: link.take_draft(form.as_ref()),
@@ -231,18 +316,23 @@ pub(super) fn watch(
             let generation = client.reports.wrapper_generation();
             let request = async {
                 let token = client.reports.session_approval_token(&session).await?;
-                let body = serde_json::to_vec(&report).ok()?;
-                let response = http_request_async_with_auth(
-                    &endpoint,
-                    "POST",
-                    PATH,
-                    Some(&body),
-                    Some(&token),
-                    Duration::from_secs(1),
-                    Duration::from_secs(25),
-                )
-                .await
-                .ok()?;
+                let response = loop {
+                    let body = serde_json::to_vec(&report).ok()?;
+                    let response = http_request_async_with_auth(
+                        &endpoint,
+                        "POST",
+                        PATH,
+                        Some(&body),
+                        Some(&token),
+                        Duration::from_secs(1),
+                        Duration::from_secs(25),
+                    )
+                    .await
+                    .ok()?;
+                    if !older_form(response.status, &mut report) {
+                        break response;
+                    }
+                };
                 if response.status == 404 {
                     return Some(Err(Duration::from_secs(60)));
                 }

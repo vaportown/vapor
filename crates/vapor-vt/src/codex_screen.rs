@@ -237,10 +237,17 @@ fn warning_footer(text: &str) -> bool {
                 .is_some_and(|key| eq_norm_words(key, "f2")))
 }
 
-/// The badge shares a row with the shortcuts. While the turn runs it can
-/// include a clock, as in "∞ Persistent (1m 02s)".
-fn persistent_badge(text: &str) -> bool {
-    let Some(rest) = text.trim().strip_prefix("Persistent") else {
+/// Codex can add the cycle hint while idle or a clock during a turn.
+fn mode_badge(text: &str) -> bool {
+    let text = text.trim();
+    if matches!(
+        text,
+        "Plan mode" | "Plan mode (⇧tab to cycle)" | "Plan mode (shift+tab to cycle)"
+    ) {
+        return true;
+    }
+    let text = text.strip_prefix("∞ ").unwrap_or(text).trim_start();
+    let Some(rest) = text.strip_prefix("Persistent") else {
         return false;
     };
     if rest.is_empty() {
@@ -262,27 +269,30 @@ fn persistent_badge(text: &str) -> bool {
 /// Require the model above a lone side control or badge, since a continuation
 /// of the draft can contain the same words while the footer is being drawn.
 fn hint_footer(text: &str, after_model: bool) -> bool {
-    // Codex 0.180 also draws the clock without ∞, padded to the
-    // right of the shortcuts. Still check both parts of the row.
-    if after_model && text.starts_with("Persistent") {
-        return badge_and_warnings(text);
-    }
-    let keys = if after_model
-        && !text.contains('∞')
-        && let Some((keys, _)) = text.split_once("  Persistent")
+    // A plain mode badge can stand alone or sit just one space
+    // after the left shortcuts. Verify the two sides separately.
+    let plain = !text.contains('∞') && after_model;
+    let keys = if plain && let Some(at) = text.find("Persistent").or_else(|| text.find("Plan mode"))
     {
-        if !badge_and_warnings(text[keys.len()..].trim_start()) {
+        let (keys, badge) = text.split_at(at);
+        if !badge_and_warnings(badge) {
+            return false;
+        }
+        if keys.is_empty() {
+            return true;
+        }
+        if !keys.ends_with(' ') {
             return false;
         }
         keys.trim_end()
     } else if let Some(at) = text.find(['∞', '⚠']) {
         let (left, status) = text.split_at(at);
-        let badge = status.strip_prefix("∞ ");
-        if !badge.map_or_else(|| warning_footer(status), badge_and_warnings) {
+        let badge = status.starts_with("∞ ");
+        if !(warning_footer(status) || badge && badge_and_warnings(status)) {
             return false;
         }
         if left.is_empty() {
-            return after_model || badge.is_none();
+            return after_model || !badge;
         }
         let left = left.trim_end();
         left.strip_suffix(is_hint_separator).unwrap_or(left)
@@ -318,13 +328,13 @@ fn hint_footer(text: &str, after_model: bool) -> bool {
 /// alone or followed only by the warning count: "Persistent (5s) · ⚠ 5 · f2".
 fn badge_and_warnings(text: &str) -> bool {
     let Some((badge, _)) = text.split_once('⚠') else {
-        return persistent_badge(text);
+        return mode_badge(text);
     };
     let warning = &text[badge.len()..];
     badge
         .trim_end()
         .strip_suffix(is_hint_separator)
-        .is_some_and(persistent_badge)
+        .is_some_and(mode_badge)
         && (warning_footer(warning)
             || warning.strip_prefix("⚠ ").is_some_and(|n| {
                 !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
@@ -782,13 +792,17 @@ fn editor(lines: &[String]) -> Option<Editor> {
 }
 
 fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
+    let input = prompt_at_width(lines, columns)?;
+    menu_option(&lines[input.row]).is_none().then_some(input)
+}
+
+/// Read the layout without deciding whether the first row is a menu.
+/// Only the question reader can use this boundary without that decision.
+fn prompt_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let row = (last.saturating_sub(EDITOR_REACH)..=last)
         .rev()
         .find(|row| lines[*row].starts_with(PROMPTS))?;
-    if menu_option(&lines[row]).is_some() {
-        return None;
-    }
     let (mut drafted, mut footer, mut model) = (false, false, false);
     let mut last_draft = row;
     let below = &lines[row + 1..=last];
@@ -1265,14 +1279,22 @@ pub fn codex_holds_messages(lines: &[String]) -> bool {
 }
 
 struct Queue {
-    editor: usize,
+    editor: Editor,
     heading: usize,
     count: u32,
 }
 
+// Codex displays Shift+Left differently on macOS and Linux. Use
+// the same two labels in the fast scan and the exact gutter check.
+fn answer_gutter(row: &str) -> Option<usize> {
+    let row = row.trim_end().strip_suffix(" to answer")?;
+    let text = row.trim_start_matches(' ');
+    matches!(text, "⇧←" | "shift+←").then_some(row.len() - text.len())
+}
+
 /// Require all three adjacent rows in their live position. A status update or
 /// later turn below the shortcut puts the old queue back in history.
-fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
+fn question_above(lines: &[String], editor: usize) -> Option<(usize, u32)> {
     let end = history_bottom(lines, editor)?;
     if end < 2 || lines[end - 2].trim_end() != "• Queued follow-up inputs" {
         return None;
@@ -1282,11 +1304,7 @@ fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
     let count_row = lines[end - 1].trim_end();
     let count_text = count_row.trim_start_matches(' ');
     let indent = count_row.len() - count_text.len();
-    let shortcut = lines[end].trim_end();
-    if !matches!(indent, 2 | 3)
-        || shortcut.get(indent..) != Some("  ⇧← to answer")
-        || !shortcut.starts_with(&count_row[..indent])
-    {
+    if !matches!(indent, 2 | 3) || answer_gutter(&lines[end]) != Some(indent + 2) {
         return None;
     }
     let (count, noun) = count_text.strip_prefix("? ")?.split_once(' ')?;
@@ -1312,11 +1330,7 @@ fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
     if noun != expected {
         return None;
     }
-    Some(Queue {
-        editor,
-        heading: end - 2,
-        count,
-    })
+    Some((end - 2, count))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1325,20 +1339,42 @@ pub(crate) enum QueuedQuestion {
     Working,
 }
 
-/// The count and the rows just before the queue, outside the editor.
-pub(crate) fn queued_input(lines: &[String]) -> Option<(u32, &[String])> {
-    let Queue { count, heading, .. } = queue(lines)?;
+/// [queue.unsure] Up can recall a whole draft without a single typed
+/// letter. Even a copy of the hint comes back in ordinary ink.
+fn queue_editor_empty(lines: &[String], input: &Editor, screen: Option<&crate::VtScreen>) -> bool {
+    let Some(screen) = screen else {
+        return input.empty;
+    };
+    if !input.empty || input.row >= screen.rows() {
+        return false;
+    }
+    if lines[input.row].trim_end_matches(' ').ends_with(PROMPTS) {
+        return screen.cursor() == (input.row, 2);
+    }
+    screen.dim_from(input.row, 2)
+}
+
+/// The count, the rows just before the queue, and whether the shortcut is free.
+pub(crate) fn queued_input<'a>(
+    lines: &'a [String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<(u32, &'a [String], bool)> {
+    let Queue {
+        count,
+        heading,
+        editor,
+    } = queue(lines)?;
     let above = &lines[..heading];
     let rows = match above.iter().rposition(|row| !is_blank(row)) {
         Some(i) if working_marker(&above[i]) => &above[..i],
         _ => above,
     };
-    Some((count, rows))
+    Some((count, rows, queue_editor_empty(lines, &editor, screen)))
 }
 
 pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
     let queue = queue(lines)?;
-    Some(if working_above(lines, queue.editor) {
+    Some(if working_above(lines, queue.editor.row) {
         QueuedQuestion::Working
     } else {
         QueuedQuestion::Idle
@@ -1350,11 +1386,28 @@ fn queue(lines: &[String]) -> Option<Queue> {
         .iter()
         .rev()
         .take(EDITOR_REACH + ACTIVITY_REACH)
-        .any(|line| line.trim_end().ends_with("    ⇧← to answer"))
+        .any(|line| matches!(answer_gutter(line), Some(4 | 5)))
     {
         return None;
     }
-    question_above(lines, editor(lines)?.row)
+    let editor = prompt_at_width(lines, None)?;
+    let (heading, count) = question_above(lines, editor.row)?;
+    // [queue.unsure] A recalled reply ("Yes, …") or a numbered list
+    // looks like a menu. Require the model below it and no dialog keys
+    // in the following rows. The draft still owns the keyboard.
+    if menu_option(&lines[editor.row]).is_some()
+        && (!editor.model_footer
+            || lines[editor.row + 1..=editor.last_draft]
+                .iter()
+                .any(|row| is_dialog_hint(row)))
+    {
+        return None;
+    }
+    Some(Queue {
+        editor,
+        heading,
+        count,
+    })
 }
 
 /// `    ▸ Ran …` or `    ▸ N tool calls · Ran …`: Codex appends a collapsed command summary
@@ -1710,7 +1763,13 @@ fn recap_rows(lines: &[String]) -> Option<std::ops::Range<usize>> {
     let count = (1..=RECAP_HINT_ROWS.min(lines.len() - keys))
         .take_while(|n| !is_blank(&lines[keys + n - 1]))
         .find(|n| crate::rows::eq_norm_hint_rows(&lines[keys..keys + n], KEYS))?;
-    Some(top..keys + count)
+    let end = keys + count;
+    // [queue.first] A complete queue at the editor puts an earlier
+    // recap in history. A quoted shortcut alone cannot displace a card.
+    if queue(lines).is_some_and(|queue| queue.heading >= end) {
+        return None;
+    }
+    Some(top..end)
 }
 
 /// For Escape only. Require the card immediately above the focused editor,
@@ -1740,17 +1799,23 @@ pub(crate) fn behind_recap(mut lines: Vec<String>, width: usize) -> Option<Vec<S
 /// An approval can keep an unchanged editor visible underneath it. It can also
 /// sit in the other pane, where the combined lines no longer match the form.
 pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
-    pane_has_dialog_at_width(lines, None)
+    // A numbered draft under a verified queue is outside the dialog.
+    let boundary = editor(lines)
+        .map(|input| input.row)
+        .or_else(|| queue(lines).map(|q| q.editor.row));
+    pane_has_dialog_before(lines, None, boundary.unwrap_or(lines.len()))
 }
 
 fn pane_has_dialog_at_width(lines: &[String], columns: Option<usize>) -> bool {
+    let boundary = editor_at_width(lines, columns).map_or(lines.len(), |e| e.row);
+    pane_has_dialog_before(lines, columns, boundary)
+}
+
+fn pane_has_dialog_before(lines: &[String], columns: Option<usize>, boundary: usize) -> bool {
     codex_model_change_lines(lines)
         || codex_recap_card_lines(lines)
         || folder_question(lines).is_some()
-        || dialog_above(
-            lines,
-            editor_at_width(lines, columns).map_or(lines.len(), |e| e.row),
-        )
+        || dialog_above(lines, boundary)
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,

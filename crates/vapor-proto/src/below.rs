@@ -119,16 +119,93 @@ pub fn part_of_form(nth: usize, count: usize) -> String {
     format!("Question {nth} of {count}")
 }
 
+// The OpenCode broker tells us when the next field or review follows.
+// Keep that fact with the version on every surface, including older
+// screens that recognize only the question prefix.
+const STAGED: &str = "question-staged-";
+
+/// The client supplies the text. Only the broker can mark a staged field.
+#[must_use]
+pub fn native_version(nonce: u128, staged: bool) -> String {
+    let prefix = if staged { STAGED } else { "question-" };
+    format!("{prefix}{nonce:032x}")
+}
+
+// A terminal menu can also scroll, resize, or change an editor. Older
+// wrappers used the same button IDs for those steps and for answers.
+const ANSWERS: &str = "question-answers-";
+const MENU: &str = "question-menu-";
+
+/// Bind the meaning of the buttons to the exact form being displayed.
+#[must_use]
+pub fn terminal_version(nonce: u128, form: u64, answers: bool) -> String {
+    let prefix = if answers { ANSWERS } else { "question-" };
+    format!("{prefix}{nonce:032x}-{form}")
+}
+
+/// On a partial menu the wrapper knows which buttons submit an answer.
+/// Keep the existing pick IDs and bind that boundary to the revision.
+#[must_use]
+pub fn menu_version(nonce: u128, form: u64, answers: usize) -> String {
+    format!("{MENU}{answers}-{nonce:032x}-{form}")
+}
+
+/// A scrollable list can have just one visible action. Even then the
+/// desktop cannot offer the partial list as the complete set of answers.
+#[must_use]
+pub fn terminal_menu(need: &Need) -> bool {
+    need.seen.starts_with(MENU)
+}
+
+/// A real answer may have the same words as a control.
+#[must_use]
+pub fn is_terminal_control(need: &Need, id: &str) -> bool {
+    let Some(pick) = id.strip_prefix("pick-") else {
+        return id == "reveal";
+    };
+    if need.seen.starts_with(ANSWERS) {
+        return false;
+    }
+    // Menus from older wrappers have no known answer buttons.
+    let answers = need
+        .seen
+        .strip_prefix(MENU)
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(count, _)| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    !pick.parse().is_ok_and(|n| (1..=answers).contains(&n))
+}
+
 /// Whether another question follows the answer to this one at once.
 #[must_use]
 pub fn is_part_of_form(need: &Need) -> bool {
-    let first = need.text.lines().next().unwrap_or_default();
-    let numbers = first
+    if need.client == Some(Client::OpenCode) {
+        // A single field can have any title, including "Question 1 of 2".
+        return need.seen.starts_with(STAGED);
+    }
+    let Some((first, body)) = need.text.split_once('\n') else {
+        return false;
+    };
+    // A blank line here begins the option descriptions of a single
+    // question whose own text happens to look like a counter.
+    if !need.seen.starts_with("question-")
+        || body
+            .lines()
+            .next()
+            .is_none_or(|line| line.trim().is_empty())
+    {
+        return false;
+    }
+    let Some((nth, count)) = first
         .strip_prefix("Question ")
-        .and_then(|rest| rest.split_once(" of "));
-    let is_number = |text: &str| text.parse::<usize>().is_ok();
-    need.seen.starts_with("question-")
-        && numbers.is_some_and(|(nth, count)| is_number(nth) && is_number(count))
+        .and_then(|s| s.split_once(" of "))
+    else {
+        return false;
+    };
+    let (Ok(nth), Ok(count)) = (nth.parse::<usize>(), count.parse::<usize>()) else {
+        return false;
+    };
+    count > 1 && (1..=count).contains(&nth)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

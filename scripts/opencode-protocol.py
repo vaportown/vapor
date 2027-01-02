@@ -53,6 +53,12 @@ class Router(BaseHTTPRequestHandler):
             self.send_json({"data": []})
 
     def answer(self, body, attempt):
+        if attempt == 8 and hasattr(self.server, "questions"):
+            tool = dict(index=0, id="call_example", type="function", function=dict(
+                name="question", arguments=json.dumps(dict(questions=self.server.questions))))
+            return dict(tool_calls=[tool]), "tool_calls"
+        if attempt == 9 and hasattr(self.server, "questions"):
+            self.server.feedback = [m["content"] for m in body["messages"] if m["role"] == "tool"][-1]
         if attempt < 3:
             tool = dict(index=0, id=f"call_{attempt}", type="function", function=dict(
                 name="shell", arguments=json.dumps(dict(command="pwd", description="Show folder"))
@@ -98,7 +104,7 @@ class Router(BaseHTTPRequestHandler):
                 self.wfile.write(b'data: {"error":{"code":503,"message":"Interrupted"}}\n\n'
                                  b'data: [DONE]\n\n')
                 return
-        if attempt > 7:
+        if attempt > (9 if hasattr(self.server, "questions") else 7):
             self.send_error(400)
             return
         self.send_response(200)
@@ -190,7 +196,7 @@ def serve(binary, root, router):
                 finally:
                     client.close()
 
-            require(api("info")["version"] == "2.6.4", "Expected OpenCode 2.6.4")
+            require(api("info")["version"] == example()["version"], "Expected the pinned OpenCode version")
             yield api
         finally:
             proc.kill()
@@ -204,6 +210,42 @@ def wait_for(read, ready):
             return value
         time.sleep(0.05)
     raise TimeoutError("OpenCode did not reach the expected state")
+
+
+def example():
+    golden = Path(__file__).resolve().parents[1] / "crates/vapor/tests/golden/opencode-question.json"
+    return json.loads(golden.read_text())
+
+
+def question(api, router, path, idle):
+    """[queue.first] Check the same fields the broker reads, before and after the list call."""
+    expected = example()["form"]
+    router.questions = [
+        dict(header=f["title"], question=f["description"], multiple=f["type"] == "multiselect",
+             options=[dict(label=o["label"], description=o["description"]) for o in f["options"]])
+        for f in expected["fields"]]
+    api(path + "/prompt", dict(text="Ask me", id="msg_fixture6"))
+    for kind in ("permission", "form"):
+        route = path + "/" + kind
+        item, = wait_for(lambda: api(route), lambda page: page["data"])["data"]
+        route += "/" + item["id"]
+        detail = api(route)["data"]
+        if kind == "permission":
+            require(item["action"] == "question" and item["resources"] == ["*"]
+                    and item["source"]["type"] == "tool" and "message" not in item,
+                    "Expected a question permission")
+            reply = dict(decision="once")
+        else:
+            require(detail.pop("state") == {"status": "pending"}, "Form was not pending")
+            require(item["metadata"]["kind"] == "question"
+                    and item["metadata"]["tool"]["id"] == expected["metadata"]["tool"]["id"]
+                    and item["fields"] == expected["fields"], "OpenCode changed its question form")
+            reply = dict(answer={"q0": "PNG", "q1": ["Phone", "Tablet"]})
+        require(detail == item and path == "session/" + item["sessionID"], "Question changed before the reply")
+        api(route + "/reply", reply, 204)
+    require(idle("msg_fixture6")["outcome"] == "succeeded", "OpenCode did not accept the answers")
+    require(all(part in router.feedback for part in ("Which format?", "PNG", "Which targets?", "Phone", "Tablet")),
+            "OpenCode lost part of the question or answer")
 
 
 def exercise(api, router):
@@ -281,6 +323,7 @@ def exercise(api, router):
     require(idle("msg_fixture5")["outcome"] == "succeeded", "Native retry failed")
     require(len(router.retried) == 3 and router.retried == [router.retried[0]] * 3,
             "OpenCode changed the messages during a retry")
+    question(api, router, path, idle)
     return dict(session=session, pending=pending, before=before, after=after)
 
 
@@ -303,9 +346,9 @@ def replay(binary, provider):
             worker.join()
         discovery = (["/api/v1/models/user?output_modalities=all"] if provider == "openrouter"
                      else ["/api/tags", "/api/show", "/api/show"])
-        require(router.paths == discovery + [router.base + "/chat/completions"] * 7,
+        require(router.paths == discovery + [router.base + "/chat/completions"] * 9,
                 "Unexpected provider requests")
-        require(router.models == ["fixture/one"] + ["fixture/two"] * 6,
+        require(router.models == ["fixture/one"] + ["fixture/two"] * 8,
                 f"Unexpected model sequence ({len(router.models)} calls)")
         return observations
 

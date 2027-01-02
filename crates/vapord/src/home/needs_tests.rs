@@ -1529,6 +1529,8 @@ async fn the_next_prompt_cannot_inherit_an_old_questions_choices() {
         _ = &mut earlier => panic!("the first poll ended before an answer"),
         mut items = until(&state, |ns| ns[0].reply != wire::Reply::Pane) => items.remove(0),
     };
+    // Older wrappers used the same IDs for answers and editor controls.
+    assert!(vapor_proto::below::is_terminal_control(&first, "pick-1"));
     prompts(&state, "q1", None);
     assert!(read(&state).is_empty());
     client_question(&state);
@@ -2168,6 +2170,7 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
         let n = until(&state, |ns| !ns.is_empty()).await.remove(0);
         assert_eq!(n.kind, NeedKind::Permission);
         assert_eq!(labels(&n.reply), ["Allow once", "Decline"]);
+        assert!(!vapor_proto::below::is_part_of_form(&n));
         assert!(
             answer(
                 &state,
@@ -2207,6 +2210,52 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
     };
     tokio::join!(response, person);
     assert!(read(&state).is_empty());
+
+    // [queue.first] The permission, short field name, and prompt are
+    // different. Only the prompt describes what the person is answering.
+    let mut previous = String::new();
+    for (prompt, options, many, choice, expected) in [
+        (
+            "Format · 1 of 2\nWhich format?",
+            ["PNG", "SVG"],
+            false,
+            Given::One("0".into()),
+            vec!["PNG"],
+        ),
+        (
+            "Target · 2 of 2\nWhich targets?",
+            ["Phone", "Tablet"],
+            true,
+            Given::Several(vec!["0".into(), "1".into()]),
+            vec!["Phone", "Tablet"],
+        ),
+    ] {
+        let field = vapor_notify::question::OpenCode::Field {
+            field: vapor_notify::question::Field {
+                prompt: prompt.into(),
+                labels: options.map(String::from).into(),
+                many,
+            },
+            staged: true,
+        };
+        let call = post(&state, wrapper(), &token, path, &field);
+        let person = async {
+            let n = until(&state, |ns| !ns.is_empty()).await.remove(0);
+            assert_eq!(n.client, Some(Client::OpenCode));
+            assert_eq!(n.kind, NeedKind::Question);
+            assert_eq!(n.text, prompt);
+            assert!(n.seen.starts_with("question-"));
+            assert!(vapor_proto::below::is_part_of_form(&n));
+            assert_ne!(n.seen, previous);
+            previous.clone_from(&n.seen);
+            assert!(answer(&state, n.id, n.seen, choice).await.is_ok());
+        };
+        let ((status, body), ()) = tokio::join!(call, person);
+        assert_eq!(status, StatusCode::OK);
+        let selection: vapor_notify::question::Selection = serde_json::from_slice(&body).unwrap();
+        assert_eq!(selection.values, expected);
+        assert!(read(&state).is_empty());
+    }
 }
 
 // [queue.changed] [usage.forecast] The hook's connection can outlive its

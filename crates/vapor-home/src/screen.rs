@@ -3465,7 +3465,13 @@ impl Screen {
         let part = if draft { Which::Prompt } else { part };
         let was_starting = self.starting();
         let cx = self.cx(part);
-        let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        let did = self.parts[part as usize].reply_to_number(
+            &request,
+            Some(number),
+            reply,
+            &self.home,
+            &cx,
+        );
         if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
             self.return_to_prompt();
             return;
@@ -3551,6 +3557,7 @@ impl Screen {
             self.effects.push(Effect::Started);
         }
         self.asked_so_far += 1;
+        self.parts[part as usize].request_sent(&request, self.asked_so_far);
         let asked = Asked {
             part,
             request: request.clone(),

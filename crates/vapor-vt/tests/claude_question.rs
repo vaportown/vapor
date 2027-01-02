@@ -11,6 +11,20 @@ use vapor_vt::{ClientDialog, ProviderKind, VtScreen, client_dialog_lines, client
 
 const WIDE: &str = "↑/↓ to navigate · enter to select · esc to cancel";
 const NARROW: &str = "enter to select · esc to cancel";
+const TABS: &str = "  Ask  Format   Target   Submit";
+const BOXES: &str = "\
+────────────────────────────────────────────────────────────
+  Ask · Format
+
+  Which format?
+  ❯ 1. [✔] PNG
+           Use PNG
+    2. [ ] JPEG
+           Use JPEG
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel";
 const QUESTION: &str = "\
 ────────────────────────────────────────────────────────────
   Ask · Parser
@@ -46,6 +60,78 @@ fn choices(question: &Question) -> (Vec<&str>, usize) {
             (labels.iter().map(String::as_str).collect(), *selected)
         }
         _ => panic!("no choices"),
+    }
+}
+
+// [queue.first] [queue.unsure] If the hook isn't running, the question
+// can outlast the client's report of its words.
+#[test]
+fn tabs_and_boxes_show_the_current_prompt_without_offering_keys() {
+    let tabs = QUESTION.replace("  Ask · Parser", TABS);
+    let both = BOXES
+        .replace("  Ask · Format", TABS)
+        .replace("       Submit", "       Next");
+    for (width, screen, ask) in [
+        (
+            40,
+            tabs.replace(TABS, "  Ask  Image format   Target build\n   Submit")
+                .replace(WIDE, NARROW),
+            "Which parser should stay?",
+        ),
+        (
+            40,
+            tabs.replace(
+                TABS,
+                "  Ask  Image format   Target build\n   Display name   Output size\n   Submit",
+            )
+            .replace(WIDE, NARROW),
+            "Which parser should stay?",
+        ),
+        (
+            60,
+            both.replace(
+                TABS,
+                "  Ask  Image format   Target build   Display name\n   Output size   Submit",
+            )
+            .replace("↑/↓ to navigate", "←/→ to switch"),
+            "Which format?",
+        ),
+        (
+            80,
+            tabs.replace("navigate · ", "navigate · ←/→ to switch · "),
+            "Which parser should stay?",
+        ),
+        (
+            60,
+            tabs.replace("↑/↓ to navigate", "←/→ to switch"),
+            "Which parser should stay?",
+        ),
+        (40, tabs.replace(WIDE, NARROW), "Which parser should stay?"),
+        (80, BOXES.to_owned(), "Which format?"),
+        (40, BOXES.replace("↑/↓ to navigate · ", ""), "Which format?"),
+        (
+            80,
+            both.replace("navigate · ", "navigate · ←/→ to switch · "),
+            "Which format?",
+        ),
+    ] {
+        let panel = live(&screen, width).unwrap_or_else(|| panic!("{screen}"));
+        assert!(panel.control == Control::Preview);
+        assert_eq!(panel.original, ask);
+        assert_eq!(
+            client_dialog_lines(ProviderKind::ClaudeCode, &rows(&screen)),
+            Some(ClientDialog::Question)
+        );
+        assert!(live(&format!("{screen}\n❯ Private draft"), width).is_none());
+        assert!(live(&screen.replace(ask, ""), width).is_none());
+    }
+    for heading in [
+        "  Ask  Image format   Target build",
+        "  Ask  Image format   Target build\n  Private   Submit",
+        "  Ask  Image format\n   Submit",
+        "  Ask  Image format   Target build\n\n   Submit",
+    ] {
+        assert!(read(&tabs.replace(TABS, heading).replace(WIDE, NARROW)).is_none());
     }
 }
 
@@ -103,9 +189,60 @@ fn a_question_in_plan_mode_leaves_out_the_plan() {
     assert!(read(&planned).unwrap() == read(QUESTION).unwrap());
 }
 
+// [queue.unsure] A page in a write-in can differ from the page in the
+// client's report. Read no part of the draft or the answers under review.
+#[test]
+fn editing_and_reviewing_show_only_the_public_prompt() {
+    let writing = QUESTION
+        .replace("  Ask · Parser", TABS)
+        .replace("❯ 1.", "  1.")
+        .replace("    3. Type something else", "  ❯ 3. Private draft")
+        .replace("enter to select", "enter to submit · ctrl+g to edit in Vim");
+    let narrow = writing
+        .replace("↑/↓ to navigate · ", "")
+        .replace("in Vim", "in\n  Vim");
+    let boxes = BOXES
+        .replace("  Ask · Format", TABS)
+        .replace("❯ 1.", "  1.")
+        .replace("    3. [ ] Type something else", "  ❯ 3. [✔] Private draft")
+        .replace("       Submit", "       Next")
+        .replace(
+            "space to toggle",
+            "enter to confirm · ctrl+g to edit in Vim",
+        );
+    let review = format!(
+        "{TABS}\n\n  Format:  Private draft\n  Target:  Linux\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+    );
+    for (text, width, expected) in [
+        (&writing, 80, "Which parser should stay?"),
+        (&narrow, 40, "Which parser should stay?"),
+        (&boxes, 80, "Which format?"),
+        (&review, 80, "Submit answers"),
+    ] {
+        let panel = live(text, width).unwrap_or_else(|| panic!("{text}"));
+        assert!(panel.control == Control::Preview);
+        assert_eq!(panel.original, expected);
+        assert!(!panel.body.contains("Private"));
+    }
+    for text in [
+        writing.replace("❯ 3.", "  3."),
+        writing.replace("ctrl+g", "missing"),
+        boxes.replace("Next", "Unknown"),
+        review.replace("Cancel", "New action"),
+    ] {
+        assert!(read(&text).is_none());
+    }
+}
+
 // [queue.unsure] [queue.person-answers]
 #[test]
 fn the_text_field_is_no_answer_and_keeps_its_draft_to_itself() {
+    for typed in ["Type  something else", "type SOMETHING else"] {
+        let near = read(&QUESTION.replace("Type something else", typed)).unwrap();
+        assert!(near.control == Control::Preview);
+        assert_eq!(near.original, "Which parser should stay?");
+        assert!(!near.body.contains(typed));
+    }
     // The client answers with the draft too, whichever choice the pointer is on.
     for draft in [
         "a private note",
@@ -175,12 +312,9 @@ fn only_the_lowest_title_in_its_column_begins_the_question() {
 #[test]
 fn other_forms_of_the_question_offer_nothing() {
     let several = QUESTION.replace("  Ask · Parser", "  Ask  Parser   Inputs   Submit");
+    assert!(read(&several.replace(WIDE, NARROW)).unwrap().control == Control::Preview);
     for (form, text) in [
-        ("several questions", several.clone()),
-        (
-            "several in a narrow terminal",
-            several.replace(WIDE, NARROW),
-        ),
+        ("tabs without the switch key on a wide screen", several),
         (
             "several with their own keys",
             QUESTION.replace(
@@ -189,7 +323,7 @@ fn other_forms_of_the_question_offer_nothing() {
             ),
         ),
         (
-            "checkboxes",
+            "checkboxes without the submit row",
             QUESTION
                 .replace(". Old", ". [ ] Old")
                 .replace(". New", ". [✔] New")
@@ -273,7 +407,7 @@ fn a_label_that_can_go_on_shows_its_first_row() {
 
 // [queue.unsure] Nobody could tell which of two buttons with the same words is which.
 #[test]
-fn choices_that_look_alike_offer_nothing() {
+fn choices_that_look_alike_keep_the_prompt_without_buttons() {
     let alike = "\
 ────────────────────────────────────
   Ask · Parser
@@ -286,7 +420,14 @@ fn choices_that_look_alike_offer_nothing() {
     3. Type something else
 
   enter to select · esc to cancel";
-    assert!(live(alike, 36).is_none());
+    for form in [
+        alike.to_owned(),
+        alike.replace("2. Keep the", "2. Keep  the"),
+    ] {
+        let panel = live(&form, 36).unwrap();
+        assert!(panel.control == Control::Preview);
+        assert_eq!(panel.original, "Which parser should stay?");
+    }
     let apart = alike.replace("2. Keep the old", "2. Keep the new");
     assert_eq!(
         choices(&live(&apart, 36).unwrap()).0,
@@ -475,7 +616,9 @@ proptest! {
             text(&shown.original),
             format!("{} {}", paragraphs.join(" "), all.join(" "))
         );
-        let start = format!("{}\n\n", paragraphs.join("\n\n"));
+        let prompt = paragraphs.join("\n\n");
+        prop_assert_eq!(shown.choice_prompt(), Some(prompt.as_str()));
+        let start = format!("{prompt}\n\n");
         prop_assert!(shown.original.starts_with(&start), "{}", shown.original);
     }
 
