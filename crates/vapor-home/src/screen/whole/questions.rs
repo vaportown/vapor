@@ -4,6 +4,8 @@
 use super::*;
 use vapor_proto::home::Answer;
 
+pub(in crate::screen) mod clients;
+
 pub(in crate::screen) fn queued() -> Need {
     Need {
         id: "build".into(),
@@ -141,7 +143,6 @@ fn a_label_a_foreign_request_or_an_old_offer_cannot_open_an_editor() {
     for change in [
         |n: &mut Need| n.seen = "question-0123456789abcdef0123456789abcdef-1".into(),
         |n: &mut Need| n.seen = "question-answers-1-2".into(),
-        |n: &mut Need| n.client = Some(Client::Claude),
         |n: &mut Need| n.kind = NeedKind::Permission,
         |n: &mut Need| n.session = None,
         |n: &mut Need| n.until = Some(sample::NOW),
@@ -428,18 +429,22 @@ fn a_lost_editor_cannot_leave_an_answer_selected_on_its_neighbor() {
 // never the editor advertised by the queued Codex request.
 #[test]
 fn a_different_client_in_the_same_session_cannot_replace_the_preview() {
-    let (mut screen, _) = opened_preview();
-    let foreign = Need {
-        client: Some(Client::Claude),
-        ..editor()
-    };
-    screen.daemon(all(requests([foreign])), 800);
-    let shown = text(&mut screen);
-    assert!(
-        shown.contains("Opening question") && !shown.contains("Tablet"),
-        "{shown}"
-    );
-    assert!(actions(&mut screen).is_empty());
+    for client in Client::ALL.into_iter().filter(|c| *c != Client::Codex) {
+        let mut foreign = queued();
+        foreign.client = Some(client);
+        let mut screen = on_a_day(requests([foreign]), 80, 30);
+        hold(&mut screen, 0);
+        assert!(actions(&mut screen).is_empty(), "{client:?}");
+
+        let (mut screen, _) = opened_preview();
+        screen.daemon(all(requests([clients::field(client)])), 800);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Opening question") && !shown.contains("Tablet"),
+            "{client:?}\n{shown}"
+        );
+        assert!(actions(&mut screen).is_empty());
+    }
 }
 
 // [queue.unsure] Codex can return a partial question with no controls.

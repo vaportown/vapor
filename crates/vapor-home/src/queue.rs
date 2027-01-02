@@ -83,6 +83,9 @@ pub struct Queue {
     /// The item with the highlight and its version, and its place, in case it goes away.
     at: Option<(String, String)>,
     index: usize,
+    /// An expanded question before the person enters the queue. It has
+    /// no keyboard focus, draft, or saved position.
+    expanded: Option<(String, String)>,
     /// Which of the item's choices is highlighted, once the person has moved.
     on: Option<Choice>,
     /// A request that came forward by itself takes no default answer.
@@ -1399,10 +1402,17 @@ impl Queue {
         items
     }
 
-    /// The place of the item with the highlight, or else of the first one.
+    fn expanded_question(&self, items: &[&Need]) -> Option<usize> {
+        let version = self.expanded.as_ref()?;
+        items.iter().position(|n| is(n, version))
+    }
+
+    /// The keyboard selection takes precedence over a question being read.
     fn current(&self, items: &[&Need]) -> usize {
-        let at = self.at.as_ref();
-        at.and_then(|(id, _)| items.iter().position(|need| need.id == *id))
+        self.at
+            .as_ref()
+            .and_then(|(id, _)| items.iter().position(|need| need.id == *id))
+            .or_else(|| self.expanded_question(items))
             .unwrap_or_else(|| self.index.min(items.len().saturating_sub(1)))
     }
 
@@ -1412,6 +1422,7 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        self.expanded = None;
         let items = self.items(home, cx);
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
@@ -3167,12 +3178,14 @@ impl Part for Queue {
         let cx = &under(cx);
         let items = self.items(home, cx);
         let last = self.in_view(&items, home, cx).saturating_sub(1);
-        self.stand(if from == From::Below { last } else { 0 }, home, cx);
+        let first = self.expanded_question(&items).unwrap_or(0);
+        self.stand(if from == From::Below { last } else { first }, home, cx);
     }
 
     fn leave(&mut self) {
         self.stop();
         self.revealing = None;
+        self.expanded = None;
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -3408,6 +3421,17 @@ impl Part for Queue {
             self.replace_selection(selected.unwrap_or(self.index), home, cx);
         } else {
             self.open &= !items.is_empty();
+            // [queue.next] The first question is already expanded while
+            // the keyboard is in the prompt. Keep its place when a new
+            // request moves ahead of it, without entering its editor.
+            // A disconnected feed suspends its buttons under the same
+            // version. Only a live question can start a new selection.
+            if !self.below && self.expanded_question(&items).is_none() {
+                self.expanded = items
+                    .first()
+                    .filter(|n| n.kind == NeedKind::Question)
+                    .map(|n| version(n));
+            }
         }
     }
 
