@@ -1043,7 +1043,7 @@ mod tests {
 
     // [queue.next] The form may have changed since Needs you was drawn.
     #[test]
-    fn focusing_the_code_field_repeats_the_page_check_without_reading_or_sending_input() {
+    fn the_email_form_leaves_code_entry_to_the_person() {
         for expression in [PAGE_INSPECTION_JS, FOCUS_CODE_JS] {
             assert!(expression.contains(email_field!()));
             for disallowed in [
@@ -1059,6 +1059,18 @@ mod tests {
         }
         assert!(!PAGE_INSPECTION_JS.contains(".focus("));
         assert!(FOCUS_CODE_JS.contains("field.focus()"));
+
+        // CI runs the same expressions in Chrome after the timed tests.
+        if let Some(path) = std::env::var_os("VAPOR_TEST_CLAUDE_PAGE") {
+            use std::io::Write;
+            let page = include_str!("../tests/claude_email.html")
+                .replace("/* inspect */", PAGE_INSPECTION_JS)
+                .replace("/* focus */", FOCUS_CODE_JS);
+            fs::File::create_new(path)
+                .unwrap()
+                .write_all(page.as_bytes())
+                .unwrap();
+        }
     }
 
     /// A page that walks through `pages` one inspection at a time and stays on the

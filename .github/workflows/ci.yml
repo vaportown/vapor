@@ -170,6 +170,16 @@ jobs:
           else:
               raise SystemExit("All three runs exceeded the workspace test budget.")
           PY
+      - name: Check the Claude email form in Chrome
+        run: |
+          trial=$(mktemp -d)
+          VAPOR_TEST_CLAUDE_PAGE="$trial/form.html" cargo test --locked --workspace --lib --quiet -- --exact \
+            claude_login::tests::the_email_form_leaves_code_entry_to_the_person
+          test -s "$trial/form.html"
+          timeout 30s google-chrome --headless --disable-background-networking --user-data-dir="$trial/profile" \
+            --dump-dom "file://$trial/form.html" > "$trial/result"
+          grep -o '<title>[^<]*</title>' "$trial/result"
+          grep -Fq '<title>Claude form passed</title>' "$trial/result"
       - *field_node
       - if: ${{ !cancelled() }}
         run: bash scripts/long-tests.sh
