@@ -7,6 +7,19 @@ use super::*;
 use proptest::prelude::*;
 use serde_json::json;
 
+/// Exercise the same reader when the compact transcript contains the full text.
+fn lines(history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> Option<History> {
+    if kind == ProviderKind::Antigravity {
+        let one = Suffix {
+            start,
+            data: bytes.to_vec(),
+        };
+        antigravity::read(history, &one, &one)
+    } else {
+        super::lines(history, kind, bytes, start)
+    }
+}
+
 fn parse(kind: ProviderKind, rows: &[Value]) -> History {
     let mut bytes = Vec::new();
     for row in rows {
@@ -76,6 +89,7 @@ fn a_private_codex_copy_vetoes_the_turn_in_either_order_and_only_that_turn() {
     let private = json!({"type":"input_text","text":"Question","is_secret":true});
     for hidden in [
         json!({"type":"response_item","payload":{"role":"user","type":"message","content":[private]}}),
+        event(json!({"type":"item_started","item":{"type":"UserMessage","content":[private]}})),
         event(json!({"type":"item_completed","item":{"type":"UserMessage","content":[private]}})),
         event(json!({"type":"user_message","message":"Question","isSecret":true})),
     ] {
@@ -101,6 +115,100 @@ fn a_private_codex_copy_vetoes_the_turn_in_either_order_and_only_that_turn() {
                 assert_eq!(history.rows[0].answer, "Visible");
             }
         }
+    }
+}
+
+#[test]
+fn a_codex_replay_cannot_restore_a_private_or_failed_turn_or_reset_a_read_mark() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let begin = event(json!({"type":"task_started","turn_id":"a"}));
+    let ask = event(json!({"type":"user_message","message":"Build."}));
+    let answer = event(json!({"type":"task_complete","turn_id":"a","last_agent_message":"Built."}));
+    let turn = [begin.clone(), ask.clone(), answer.clone()];
+    let once = parse(ProviderKind::Codex, &turn);
+    assert_eq!(once.rows.len(), 1);
+    let twice = parse(ProviderKind::Codex, &[turn.as_slice(), &turn].concat());
+    assert_eq!(twice.rows.len(), 1);
+    assert_eq!(twice.rows[0].id, once.rows[0].id);
+    for marker in [
+        event(json!({"type":"user_message","message":"Build.","is_secret":true})),
+        event(json!({"type":"error","turn_id":"a"})),
+    ] {
+        let hidden = [begin.clone(), ask.clone(), marker, answer.clone()];
+        for rows in [
+            [hidden.as_slice(), &turn].concat(),
+            [turn.as_slice(), &hidden].concat(),
+        ] {
+            assert!(parse(ProviderKind::Codex, &rows).rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_codex_context_refresh_or_form_answer_keeps_the_persons_request() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    for text in [
+        "# AGENTS.md instructions for /work",
+        "<send_user_message_question_reply>Choice</send_user_message_question_reply>",
+    ] {
+        for update in [
+            event(json!({"type":"user_message","message":text})),
+            event(
+                json!({"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":text}]}}),
+            ),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}),
+        ] {
+            let rows = [
+                event(json!({"type":"task_started","turn_id":"a"})),
+                event(json!({"type":"user_message","message":"Build."})),
+                update,
+                event(json!({"type":"task_complete","turn_id":"a","last_agent_message":"Built."})),
+            ];
+            let history = parse(ProviderKind::Codex, &rows);
+            assert_eq!(history.rows.len(), 1);
+            assert_eq!(history.rows[0].prompt, "Build.");
+        }
+    }
+}
+
+#[test]
+fn a_mixed_form_or_a_missing_user_message_never_inherits_an_earlier_request() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let mixed = json!({"type":"UserMessage","content":[
+        {"type":"text","text":"Also"},
+        {"type":"text","text":"<send_user_message_question_reply>Form</send_user_message_question_reply>"}
+    ]});
+    for update in [
+        event(json!({"type":"item_completed","item":mixed})),
+        event(json!({"type":"item_started","item":mixed})),
+        event(json!({"type":"user_message"})),
+        event(json!({"type":"item_completed","item":{"type":"UserMessage","content":[]}})),
+    ] {
+        let rows = [
+            event(json!({"type":"task_started","turn_id":"a"})),
+            event(json!({"type":"user_message","message":"First"})),
+            update,
+            event(json!({"type":"task_complete","turn_id":"a","last_agent_message":"Answer"})),
+        ];
+        assert!(parse(ProviderKind::Codex, &rows).rows.is_empty());
+    }
+}
+
+#[test]
+fn a_private_codex_answer_start_vetoes_a_public_echo_of_the_answer() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let echo = event(json!({"type":"agent_message","phase":"final_answer","message":"Hidden"}));
+    let hidden =
+        event(json!({"type":"item_started","item":{"type":"AgentMessage","isSecret":true}}));
+    for (a, b) in [(&hidden, &echo), (&echo, &hidden)] {
+        let rows = [
+            event(json!({"type":"task_started","turn_id":"a"})),
+            event(json!({"type":"user_message","message":"Question"})),
+            a.clone(),
+            b.clone(),
+            event(json!({"type":"task_complete","turn_id":"a","last_agent_message":"Hidden"})),
+        ];
+        assert!(parse(ProviderKind::Codex, &rows).rows.is_empty());
     }
 }
 
@@ -183,6 +291,135 @@ fn a_replayed_claude_uuid_or_antigravity_step_cannot_restore_private_text() {
         next["step_index"] = 3.into();
         assert_eq!(parse(kind, &[hidden, next, answer]).rows.len(), 1);
     }
+}
+
+#[test]
+fn a_private_copy_vetoes_earlier_and_later_replays_across_other_prompts() {
+    let user =
+        json!({"type":"user","uuid":"a","message":{"role":"user","content":"Private question"}});
+    let mut hidden = user.clone();
+    hidden["is_secret"] = true.into();
+    let reply = |id: &str| json!({"type":"assistant","message":{"id":id,"role":"assistant","stop_reason":"end_turn","content":id}});
+    let other =
+        json!({"type":"user","uuid":"b","message":{"role":"user","content":"Public question"}});
+    for (first, last) in [(&hidden, &user), (&user, &hidden)] {
+        let rows = [
+            first.clone(),
+            reply("one"),
+            other.clone(),
+            reply("two"),
+            last.clone(),
+            reply("one"),
+        ];
+        let history = parse(ProviderKind::Claude, &rows);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].answer, "two");
+    }
+}
+
+#[test]
+fn a_late_antigravity_privacy_marker_only_withholds_its_own_turn() {
+    let first =
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":1,"content":"One"});
+    let mut hidden = first.clone();
+    hidden["isSecret"] = true.into();
+    let second =
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":3,"content":"Two"});
+    let answer = |id, text: &str| {
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"DONE","step_index":id,"content":text})
+    };
+    for (a, b) in [(&hidden, &first), (&first, &hidden)] {
+        let rows = [
+            a.clone(),
+            answer(2, "First"),
+            second.clone(),
+            answer(4, "Second"),
+            b.clone(),
+            answer(2, "First"),
+        ];
+        let h = parse(ProviderKind::Antigravity, &rows);
+        assert_eq!(h.rows.len(), 1);
+        assert_eq!(h.rows[0].answer, "Second");
+    }
+}
+
+#[test]
+fn antigravity_rewind_discards_the_old_answer_and_ignores_a_late_copy() {
+    let ask = |i, t, s: &str| {
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "status":"DONE","step_index":i,"created_at":t,"content":s})
+    };
+    let answer = |i, t, s: &str| {
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"DONE","step_index":i,"created_at":t,"content":s})
+    };
+    let old = answer(4, "2026-12-13T01:00:04Z", "Built.");
+    let mut rows = vec![
+        ask(1, "2026-12-13T01:00:01Z", "Build."),
+        answer(2, "2026-12-13T01:00:02Z", "It compiles."),
+        old.clone(),
+        ask(2, "2026-12-13T01:00:05Z", "Test it instead."),
+        answer(3, "2026-12-13T01:00:06Z", "Tested."),
+    ];
+    for _ in 0..2 {
+        let history = parse(ProviderKind::Antigravity, &rows);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].prompt, "Test it instead.");
+        assert_eq!(history.rows[0].answer, "Tested.");
+        rows.push(old.clone());
+    }
+}
+
+#[test]
+fn antigravity_checks_visibility_in_both_transcripts() {
+    let root = tempfile::tempdir().unwrap();
+    let login = crate::import::signed_in(
+        ProviderKind::Antigravity,
+        Some(root.path()),
+        "sam@example.org",
+        None,
+    );
+    let id = "01a29d31-8d00-7000-8000-000000000001";
+    let dir = root
+        .path()
+        .join(format!("brain/{id}/.system_generated/logs"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let query = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Build."});
+    let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z","content":"Built."});
+    let write = |name, a: &Value, b: &Value| {
+        std::fs::write(dir.join(name), format!("{a}\n{b}\n")).unwrap();
+    };
+    let full = "transcript_full.jsonl";
+    let compact = "transcript.jsonl";
+    let load = || read(&mut reader(), &login, root.path(), "/work/app", id);
+    for (a, b) in [(full, compact), (compact, full)] {
+        write(a, &query, &reply);
+        write(b, &query, &reply);
+        assert_eq!(load().unwrap().rows.len(), 1);
+        let mut marked = query.clone();
+        marked["is_secret"] = true.into();
+        write(b, &marked, &reply);
+        assert!(load().is_none_or(|h| h.rows.is_empty()));
+        let mut marked = reply.clone();
+        marked["isSecret"] = true.into();
+        write(b, &query, &marked);
+        assert!(load().is_none_or(|h| h.rows.is_empty()));
+    }
+    write(full, &query, &reply);
+    let mut shortened = reply.clone();
+    shortened["content"] = "Short".into();
+    write(compact, &query, &shortened);
+    assert!(load().unwrap().rows.is_empty());
+    shortened["truncated_fields"] = json!(["content"]);
+    shortened["content"] = "B\n<truncated 4 bytes>\n.".into();
+    write(compact, &query, &shortened);
+    assert_eq!(load().unwrap().rows[0].answer, "Built.");
+    shortened["content"] = "T\n<truncated 4 bytes>\n.".into();
+    write(compact, &query, &shortened);
+    assert!(load().unwrap().rows.is_empty());
 }
 
 #[test]
@@ -400,7 +637,14 @@ fn codex_replies_follow_the_selected_branch_without_reviving_rolled_back_answers
     );
     assert_eq!(load().unwrap().rows[0].answer, "Later");
     // A copy in a shallower directory is a candidate for resume too.
-    for level in ["sessions", "sessions/2027", "sessions/2027/01"] {
+    for level in [
+        "sessions",
+        "sessions/2027",
+        "sessions/2027/01",
+        "sessions/imported",
+        "sessions/2027/01/from-another-profile",
+    ] {
+        std::fs::create_dir_all(root.path().join(level)).unwrap();
         let moved = root.path().join(level).join(next.file_name().unwrap());
         std::fs::rename(&next, &moved).unwrap();
         assert_eq!(load().unwrap().rows[0].answer, "Later");

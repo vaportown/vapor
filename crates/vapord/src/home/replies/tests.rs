@@ -350,21 +350,20 @@ async fn full_antigravity_steps_and_only_receipted_grok_replies_reach_home() {
         bed.append(
             &format!("{logs}/{file}"),
             &json!({
-                "type":"USER_INPUT","step_index":0,
+                "type":"USER_INPUT","step_index":0,"created_at":"2026-12-13T01:00:01Z",
                 "source":"USER_EXPLICIT","status":"DONE",
                 "content":"<USER_REQUEST>Review</USER_REQUEST> settings"
             }),
         );
-        let answer = if file == "transcript.jsonl" {
-            "Short"
-        } else {
-            "All details"
-        };
-        bed.append(
-            &format!("{logs}/{file}"),
-            &json!({"type":"PLANNER_RESPONSE","step_index":1,
-            "source":"MODEL","status":"DONE","content":answer}),
-        );
+        let mut answer = json!({
+            "type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-13T01:00:02Z",
+            "source":"MODEL","status":"DONE","content":"All details"
+        });
+        if file == "transcript.jsonl" {
+            answer["content"] = "All\n<truncated 5 bytes>\nils".into();
+            answer["truncated_fields"] = json!(["content"]);
+        }
+        bed.append(&format!("{logs}/{file}"), &answer);
     }
     let profile = bed.state.effective_home_dir().join(".grok");
     std::fs::create_dir_all(&profile).unwrap();

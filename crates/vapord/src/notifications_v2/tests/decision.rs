@@ -175,6 +175,136 @@ async fn evidence(state: &DaemonState, row: &NotificationRow) {
     .unwrap();
 }
 
+async fn choose_grid(state: &DaemonState, row: &NotificationRow) {
+    needs::answer(
+        state,
+        row.id.clone(),
+        row.life.updated.millis().to_string(),
+        vapor_proto::home::Given::One("1".into()),
+    )
+    .await
+    .unwrap();
+}
+
+// [queue.person-answers] The mission can receive an answer after exit.
+// Only the worker that opened the decision can provide more evidence.
+#[tokio::test]
+async fn an_exited_worker_cannot_take_an_evidence_request_away_from_the_person() {
+    let (state, session, mission) = mission_worker().await;
+    let db = state.vapor_store().unwrap();
+    let row = submit(&state, decision("first")).await;
+    end_session(&state, "s1");
+    let no = needs::request_info(
+        &state,
+        row.id.clone(),
+        row.life.updated.millis().to_string(),
+        "Show the narrow layout.".into(),
+    )
+    .await
+    .unwrap_err();
+    assert!(no.1.contains("session") && no.1.contains("reply"));
+    assert_eq!(db.notification(&row.id).unwrap().unwrap(), row);
+    assert!(db.pending_decision_requests(u64::MAX).unwrap().is_empty());
+    assert!(db.session_needs_you(&session).unwrap());
+    choose_grid(&state, &row).await;
+    let unread = db.managed_mission(&mission).unwrap().unwrap().unread;
+    assert!(unread.iter().any(|e| e.text.contains("Grid")));
+    assert!(!db.session_needs_you(&session).unwrap());
+}
+
+// [queue.person-answers] The exit report and startup recovery must both
+// retire an unanswerable decision, even if its reminder has left the clock.
+#[tokio::test]
+async fn a_worker_exit_withdraws_a_decision_waiting_for_evidence_without_an_answer() {
+    for restart in [false, true] {
+        let (state, session, mission) = mission_worker().await;
+        let db = state.vapor_store().unwrap();
+        let row = submit(&state, decision("first")).await;
+        evidence(&state, &row).await;
+        if restart {
+            tick(&state, later()).unwrap();
+            assert_eq!(db.inbox(&session).unwrap().len(), 1);
+            let mut worker = state.get_task(&session).unwrap();
+            worker.state = TaskState::Failed;
+            state.hold_tasks().upsert(worker);
+            reconcile_at_start(&state).unwrap();
+        } else {
+            end_session(&state, "s1");
+        }
+        let saved = db.notification(&row.id).unwrap().unwrap();
+        let end = saved
+            .life
+            .resolution
+            .expect("withdraw the orphaned request");
+        assert_eq!(end.reason, Reason::Withdrawn);
+        assert!(end.action.is_none() && end.value.is_none() && end.text.is_none());
+        assert!(db.decision_request(&row.id).unwrap().is_none());
+        assert!(db.pending_decision_requests(u64::MAX).unwrap().is_empty());
+        assert!(db.inbox(&session).unwrap().is_empty());
+        assert!(!db.session_needs_you(&session).unwrap());
+        let unread = db.managed_mission(&mission).unwrap().unwrap().unread;
+        assert!(
+            unread
+                .iter()
+                .all(|e| e.kind != vapor_proto::missions::EntryKind::Answer)
+        );
+    }
+}
+
+// [queue.answer-once] Identical words can describe different pictures.
+// A timeout leaves a reminder, and a completed wait consumes it.
+#[tokio::test(start_paused = true)]
+async fn delayed_decision_answers_name_the_exact_comparison_once() {
+    let (state, session) = adopted("s1").await;
+    let db = state.vapor_store().unwrap();
+    let mut rows = Vec::new();
+    for (id, color) in [("first", 11), ("second", 12), ("live", 13)] {
+        let mut body = decision(id);
+        body["decision"]["comparison"] = json!({
+            "before": picture(10, "before"), "after": picture(color, "after")
+        });
+        let row = submit(&state, body).await;
+        let path = format!("/notifications/{}/answer?wait=1", row.id);
+        if id != "live" {
+            let timed_out = read_ask(&state, path.clone()).await;
+            assert_eq!(timed_out["state"], "open");
+            assert!(timed_out["resolution"].is_null());
+        }
+        choose_grid(&state, &row).await;
+        if id == "live" {
+            let answer = read_ask(&state, path).await;
+            assert_eq!(answer["resolution"]["value"], "Grid");
+            while state.notifications().ask_readers().contains(&row.id) {
+                tokio::task::yield_now().await;
+            }
+        } else {
+            rows.push(row);
+        }
+    }
+    assert_ne!(rows[0].content.detail, rows[1].content.detail);
+    tick(&state, later()).unwrap();
+    tick(&state, later()).unwrap();
+    let lines = db.inbox(&session).unwrap();
+    assert_eq!(lines.len(), 2);
+    for row in rows {
+        let key = format!("ask/{}", row.id);
+        let line = &lines.iter().find(|l| l.id == key).unwrap().text;
+        assert!(
+            line.contains(&format!("vapor notification show {}", row.id)),
+            "{line}"
+        );
+        assert!(line.contains("no permission") && !line.contains("Grid"));
+        let shown = read_ask(&state, format!("/notifications/{}", row.id)).await;
+        assert_eq!(shown["detail"], json!(row.content.detail));
+        assert_eq!(shown["resolution"]["value"], "Grid");
+        while state.notifications().ask_readers().contains(&row.id) {
+            tokio::task::yield_now().await;
+        }
+    }
+    tick(&state, later()).unwrap();
+    assert!(db.inbox(&session).unwrap().is_empty());
+}
+
 // [queue.answer-once] [queue.person-answers] The command timed out before
 // the person requested evidence. A probe is not delivery to the asker.
 #[tokio::test]

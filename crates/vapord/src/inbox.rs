@@ -164,14 +164,22 @@ fn ask_answer_line(row: &NotificationRow) -> Option<String> {
     {
         return None;
     }
-    let question = match &row.content.body {
-        Some(body) => serde_json::json!(format!("{}\n{body}", row.content.title)),
-        None => serde_json::json!(row.content.title),
-    };
     let answer = match resolution.action.as_deref()? {
         "reply" => serde_json::json!(resolution.text.as_deref()?),
         "choose" | "choose_many" => resolution.value.clone()?,
         _ => return None,
+    };
+    // [queue.answer-once] Two revisions can have identical words but
+    // different pictures. Only the record ID identifies this answer.
+    if row.decision().is_some() {
+        return Some(format!(
+            "The person answered your decision. Read the answer and revision with `vapor notification show {}`. The answer grants no permission.",
+            row.id
+        ));
+    }
+    let question = match &row.content.body {
+        Some(body) => serde_json::json!(format!("{}\n{body}", row.content.title)),
+        None => serde_json::json!(row.content.title),
     };
     let line = format!("You asked {question}. The person answered {answer}.");
     if validate_exact_inline_line(&line, MessageDeliveryMode::MainTurn)

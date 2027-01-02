@@ -2566,6 +2566,19 @@ impl Part for Queue {
             };
             return Some(results.left(vec![count]).right(vec![keys]).tap("rest"));
         }
+        let head = if !ended
+            && items
+                .iter()
+                .all(|n| completed(n) || self.decisions.waiting(n))
+        {
+            Head {
+                name: "Updates",
+                sign: Piece::new(Tone::Dim, "•"),
+                ..head
+            }
+        } else {
+            head
+        };
         let head = head.left(vec![count]).right(vec![kinds, keys]);
         Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
     }
@@ -3212,6 +3225,10 @@ impl Part for Queue {
         self.finished_field()
     }
 
+    fn private_paste_target(&self) -> Option<&(String, String)> {
+        self.decisions.question()
+    }
+
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
         if self.decisions.open() {
             return self.decisions.paste(text);
@@ -3327,9 +3344,13 @@ impl Part for Queue {
     }
 
     fn has_draft(&self) -> bool {
-        self.decisions.has_draft()
+        self.has_unsaved_draft()
             || !self.finished.is_empty()
             || self.written.values().any(|field| !field.is_empty())
+    }
+
+    fn has_unsaved_draft(&self) -> bool {
+        self.decisions.has_draft()
     }
 
     fn is_busy(&self) -> bool {

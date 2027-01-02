@@ -264,6 +264,8 @@ struct Said {
 
 struct PasteNotice {
     stopped: bool,
+    private: Option<(String, String)>,
+    discarded: bool,
     // A late tap can still be aimed at the warning. The last lines of the
     // paste can move it, and the confirmation can take fewer rows.
     rows: Vec<(u16, std::ops::Range<u16>)>,
@@ -660,7 +662,10 @@ impl Screen {
         };
         let selecting =
             self.selection.goes_on() || self.frame.rows.iter().any(|row| row.selected.is_some());
-        if editing || selecting || self.replies.editing() {
+        // The queue can lose focus when the feed drops. Its private
+        // follow-up draft stays in memory until the decision returns.
+        let unsaved = self.parts[Which::Queue as usize].has_unsaved_draft();
+        if editing || selecting || self.replies.editing() || unsaved {
             self.last_key + 60_000
         } else {
             0
@@ -1339,6 +1344,8 @@ impl Screen {
         if let Some(notice) = &self.paste_notice {
             let words = if notice.stopped {
                 "The paste stopped halfway. Esc ends it."
+            } else if notice.discarded {
+                "Home discarded the rest of the paste."
             } else {
                 "The rest of the paste arrived."
             };
@@ -2180,7 +2187,10 @@ impl Screen {
 
     fn take(&mut self, input: Input, ms: u64, arrived: u64, more: &mut More) {
         self.ms = ms;
-        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
+        if matches!(
+            input,
+            Input::Key(_) | Input::Paste(_) | Input::PasteStopped(_) | Input::Tap { .. }
+        ) {
             self.last_key = arrived;
         }
         self.idle.input(&input);
@@ -2275,10 +2285,16 @@ impl Screen {
                 self.key(key, arrived);
             }
             Input::PasteStopped(text) => {
-                self.paste_notice = Some(PasteNotice {
-                    stopped: true,
-                    rows: Vec::new(),
-                });
+                if !self.paste_stopped() {
+                    self.paste_notice = Some(PasteNotice {
+                        stopped: true,
+                        private: self.parts[self.focus as usize]
+                            .private_paste_target()
+                            .cloned(),
+                        discarded: false,
+                        rows: Vec::new(),
+                    });
+                }
                 self.paste(&text);
             }
             Input::Paste(_) | Input::PasteEnd => {
@@ -2761,6 +2777,17 @@ impl Screen {
 
     fn paste(&mut self, text: &str) {
         let stopped = self.paste_stopped();
+        // [screen.guard] A disconnect or a new revision can close Request info
+        // between fragments. Never redirect its words into a saved draft.
+        if stopped
+            && let Some(notice) = &mut self.paste_notice
+            && let Some(target) = &notice.private
+            && (notice.discarded
+                || self.parts[self.focus as usize].private_paste_target() != Some(target))
+        {
+            notice.discarded = true;
+            return;
+        }
         if self.replies.paste(text, !stopped) {
             return;
         }

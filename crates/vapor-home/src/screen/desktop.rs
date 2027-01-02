@@ -635,6 +635,8 @@ impl Screen {
             && !self.starting()
             && self.help.is_none()
             && self.links.is_none()
+            && self.inbox.is_none()
+            && !self.comparing()
             && self.paste_notice.is_none()
             && !self.more_comes
             && !self.is_busy()
@@ -4431,6 +4433,60 @@ mod tests {
                 assert_eq!(screen.look.wanted.selected(), active.then_some(id.as_str()));
             }
         }
+    }
+
+    // [screen.guard] Native navigation cannot leave a hidden Replies reader over a session.
+    #[test]
+    fn the_desktop_waits_for_the_person_to_leave_replies() {
+        let (mut screen, mut state) = open();
+        state.view = None;
+        state.requested = false;
+        assert!(screen.open_inbox());
+        let overview = || Intent::Overview {
+            width: 1164,
+            zoom: 100,
+            compact: false,
+        };
+        assert_eq!(state.handle(&mut screen, overview()), Err("busy"));
+        assert!(!state.requested);
+        assert!(screen.inbox.is_some());
+        screen.input(Input::Key(Key::plain(Code::Esc)), 2_000);
+        assert!(screen.inbox.is_none());
+        state.handle(&mut screen, overview()).unwrap();
+        state.update(&mut screen);
+        assert!(state.view.unwrap().draft.editable);
+    }
+
+    // [screen.guard] The terminal owns the keys while comparison images load.
+    #[test]
+    fn the_desktop_waits_for_the_person_to_leave_a_comparison() {
+        let (mut screen, mut state) = open();
+        state.view = None;
+        state.requested = false;
+        let mut question = screen.home.needs.remove(1);
+        question.decision = Some(vapor_proto::home::Decision {
+            comparison: true,
+            requested: false,
+            original: None,
+        });
+        screen.home.needs = vec![question];
+        screen.show_pictures(true);
+        screen.frame();
+        screen.input(Input::Key(Key::plain(Code::Down)), 2_000);
+        screen.frame();
+        screen.input(Input::Key(Key::plain(Code::Enter)), 3_000);
+        screen.frame();
+        assert!(screen.comparing());
+        let overview = || Intent::Overview {
+            width: 1164,
+            zoom: 100,
+            compact: false,
+        };
+        assert_eq!(state.handle(&mut screen, overview()), Err("busy"));
+        screen.input(Input::Key(Key::plain(Code::Esc)), 4_000);
+        screen.frame();
+        assert!(!screen.comparing());
+        state.handle(&mut screen, overview()).unwrap();
     }
 
     // [screen.guard] Returning to a draft must never put Enter on a help action.

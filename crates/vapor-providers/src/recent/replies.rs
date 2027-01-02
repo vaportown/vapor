@@ -4,6 +4,7 @@
 //! [sessions.open] Read client records on demand. A turn can span many
 //! tool calls, so the live tile's window of moments cannot identify a reply.
 
+mod antigravity;
 mod rollouts;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use crate::questions::available;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use vapor_os::private_file::{file_identity, open_regular_below, owned_single_file};
@@ -153,16 +155,12 @@ pub fn read(
             false,
         )
     };
-    if kind == ProviderKind::Antigravity {
+    let compact = (kind == ProviderKind::Antigravity).then(|| path.clone());
+    if compact.is_some() {
         path.set_file_name("transcript_full.jsonl");
     }
     let path = path.as_path();
-    let stamp = FileStamp::read(path).ok()?;
-    let info = owned_single_file(path).ok()??;
-    let mut file = open_regular_below(&root, path.strip_prefix(&root).ok()?).ok()?;
-    if file_identity(&info) != stamp.id || file_identity(&file.metadata().ok()?) != stamp.id {
-        return None;
-    }
+    let (stamp, file) = open(&root, path)?;
     let history = History::new(kind.as_str(), &path.canonicalize().ok()?);
     let history = if kind == ProviderKind::Grok {
         let before = FileStamp::companion(kind, path);
@@ -172,35 +170,61 @@ pub fn read(
             return None;
         }
         history
-    } else {
-        let start = stamp.len.saturating_sub(WINDOW);
-        let mut omitted = false;
-        if start != 0 || kind == ProviderKind::Codex && stamp.len != 0 {
-            // A fork can include somebody else's earlier or forgotten words.
-            // Inspect the header even when it lies outside the requested suffix.
-            let mut header = Vec::new();
-            BufReader::new((&mut file).take(HEADER))
-                .read_until(b'\n', &mut header)
-                .ok()?;
-            let row: Value = serde_json::from_slice(&header).ok()?;
-            if !header.ends_with(b"\n") || copied(&row) {
-                return None;
-            }
-            if kind == ProviderKind::Codex {
-                omitted = rollouts::inherited(&row, id, branch)?;
-            }
-            file.seek(SeekFrom::Start(start)).ok()?;
-        }
-        let mut bytes = Vec::with_capacity((stamp.len - start) as usize);
-        file.take(stamp.len - start).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 != stamp.len - start {
+    } else if let Some(compact) = compact {
+        let (before, short) = open(&root, &compact)?;
+        let (short, _) = suffix(short, before, None)?;
+        let (full, _) = suffix(file, stamp, None)?;
+        let result = antigravity::read(history, &short, &full)?;
+        if FileStamp::read(&compact).ok()? != before {
             return None;
         }
-        let mut result = lines(history, kind, &bytes, start)?;
+        result
+    } else {
+        let codex = (kind == ProviderKind::Codex).then_some((id, branch));
+        let (bytes, omitted) = suffix(file, stamp, codex)?;
+        let mut result = lines(history, kind, &bytes.data, bytes.start)?;
         result.partial |= omitted || branch;
         result
     };
     (FileStamp::read(path).ok()? == stamp).then_some(history)
+}
+
+fn open(root: &Path, path: &Path) -> Option<(FileStamp, File)> {
+    let stamp = FileStamp::read(path).ok()?;
+    let info = owned_single_file(path).ok()??;
+    let file = open_regular_below(root, path.strip_prefix(root).ok()?).ok()?;
+    (file_identity(&info) == stamp.id && file_identity(&file.metadata().ok()?) == stamp.id)
+        .then_some((stamp, file))
+}
+
+struct Suffix {
+    start: u64,
+    data: Vec<u8>,
+}
+
+fn suffix(mut file: File, stamp: FileStamp, codex: Option<(&str, bool)>) -> Option<(Suffix, bool)> {
+    let start = stamp.len.saturating_sub(WINDOW);
+    let mut omitted = false;
+    if start != 0 || codex.is_some() && stamp.len != 0 {
+        // A fork can include somebody else's earlier or forgotten words.
+        // Inspect the header even when it lies outside the requested suffix.
+        let mut header = Vec::new();
+        BufReader::new((&mut file).take(HEADER))
+            .read_until(b'\n', &mut header)
+            .ok()?;
+        let row: Value = serde_json::from_slice(&header).ok()?;
+        if !header.ends_with(b"\n") || copied(&row) {
+            return None;
+        }
+        if let Some((id, branch)) = codex {
+            omitted = rollouts::inherited(&row, id, branch)?;
+        }
+    }
+    let size = stamp.len - start;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(size).read_to_end(&mut data).ok()?;
+    (data.len() as u64 == size).then_some((Suffix { start, data }, omitted))
 }
 
 fn copied(row: &Value) -> bool {
@@ -212,7 +236,7 @@ fn copied(row: &Value) -> bool {
                 || row["payload"]["thread_source"] == "tui_side_chat"))
 }
 
-fn lines(mut history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> Option<History> {
+fn window(bytes: &[u8], start: u64) -> Option<(u64, impl Iterator<Item = &[u8]>)> {
     // Limit the newest lines, not the oldest ones inside the byte window.
     let cut = bytes
         .rsplitn(LINES + 2, |b| *b == b'\n')
@@ -226,18 +250,24 @@ fn lines(mut history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> 
     }
     let mut offset = start + cut as u64;
     let mut input = bytes[cut..].split_inclusive(|b| *b == b'\n');
-    history.partial = offset != 0;
     if offset != 0 {
         offset += input.next()?.len() as u64;
     }
+    Some((offset, input))
+}
+
+fn lines(mut history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> Option<History> {
+    let (mut offset, input) = window(bytes, start)?;
+    history.partial = offset != 0;
     let mut turn = if history.partial {
         turns::Turn::after_gap(kind)
     } else {
         turns::Turn::default()
     };
+    let mut log = turns::Log::new(&mut history);
     for line in input {
         if !line.ends_with(b"\n") {
-            history.partial = true;
+            log.history.partial = true;
             break;
         }
         let position = offset;
@@ -246,15 +276,15 @@ fn lines(mut history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> 
             continue;
         }
         let Ok(row) = serde_json::from_slice::<Value>(line) else {
-            history.partial = true;
+            log.history.partial = true;
             turn = turns::Turn::after_gap(kind);
             continue;
         };
         if copied(&row) {
             return None;
         }
-        turn.record(&mut history, kind, &row, position);
+        turn.record(&mut log, kind, &row, position);
     }
-    turn.end(&mut history);
+    turn.end(&mut log);
     Some(history)
 }

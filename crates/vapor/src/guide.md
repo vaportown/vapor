@@ -66,7 +66,7 @@ vapor ask --decision --key card-order 'What goes first on a narrow card?' \
 
 To show a comparison in **Needs you**, add `--before old.png --after new.png`. Use the same view and scale. If the person chooses **Request info**, exit 6 returns `info_requested` and `text`. Treat the text as a question. Supply the missing evidence and ask again with the same key. Keep retries identical. Use a new key for a separate decision. A timeout or request for information leaves the choice open.
 
-If the command stops waiting before the person requests evidence, Vapor can remind the asking session at an empty prompt. Run `vapor notification show ID` with the ID from that reminder. Check that `info_requested` is true before revising the decision. A reminder can arrive after the decision changes. It grants no permission.
+If the command stops waiting, Vapor can remind the asking session at an empty prompt when the person answers or asks for evidence. Run `vapor notification show ID` with the ID from that reminder. Check the key, revision, and resolution. Check that `info_requested` is true before revising the decision. A reminder can arrive after the decision changes. It grants no permission.
 
 The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. F6 expands a focused request. In a Rex session, F6 at the client opens that pane’s summary and mission details. The person can hide the summary with `vapor settings session-details off`. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 

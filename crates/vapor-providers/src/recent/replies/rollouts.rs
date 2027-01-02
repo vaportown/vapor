@@ -71,12 +71,12 @@ impl Reader {
             return None;
         }
         // The first file uses the day in the ID, in the local time zone.
-        // A rewind can be on a later day. Inspect only dated directories,
-        // newest first, and never fall back to an incompletely searched set.
+        // A rewind can be on a later day. Resume also sees imported
+        // folders. Apply the date floor only to a year/month/day path.
         let began = i64::from_str_radix(&id.replace('-', "")[..12], 16).ok()? / 86_400_000;
         let (year, month, day) = civil_from_days(began - 1);
         let mut floor = root.join("sessions");
-        let mut folders = vec![floor.clone()];
+        let mut folders = vec![(floor.clone(), true)];
         let mut candidates = Vec::new();
         let mut scan = Budget {
             folders: 40,
@@ -89,25 +89,27 @@ impl Reader {
         ] {
             floor.push(&component);
             let mut next = Vec::new();
-            for parent in folders {
+            for (parent, dated) in folders {
                 let names = self.names(root, &parent, &mut scan)?;
                 for name in names {
-                    if name.len() == component.len() && name.bytes().all(|b| b.is_ascii_digit()) {
-                        let folder = parent.join(name);
-                        if folder >= floor {
-                            next.push(folder);
-                        }
+                    let path = parent.join(name);
+                    let date = dated
+                        && name.len() == component.len()
+                        && name.bytes().all(|b| b.is_ascii_digit());
+                    if date && path < floor {
+                        continue;
+                    }
+                    if path.symlink_metadata().ok()?.is_dir() {
+                        next.push((path, date));
                     } else if conversation_of(Path::new(name)) == Some(id) {
-                        // Resume also considers files directly in sessions,
-                        // the year, or the month.
-                        candidates.push(parent.join(name));
+                        candidates.push(path);
                     }
                 }
             }
             next.sort_unstable_by(|a, b| b.cmp(a));
             folders = next;
         }
-        for day in folders {
+        for (day, _) in folders {
             let names = self.names(root, &day, &mut scan)?;
             candidates.extend(
                 names

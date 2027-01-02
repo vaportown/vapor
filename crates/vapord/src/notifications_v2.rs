@@ -377,12 +377,27 @@ pub(crate) fn person_step(
 pub(crate) fn person_request_info(
     state: &DaemonState,
     db: &VaporStore,
-    id: &str,
+    row: &NotificationRow,
     seen: Timestamp,
     text: &str,
 ) -> Result<Result<(), Refusal>, String> {
     let w = write(state, None, PERSON, Trust::Internal);
-    let result = db.request_decision_info(w, id, seen, text)?;
+    // Hold the task read lock through the write. An exit either prevents
+    // the request or withdraws the waiting decision in sync_session_needs.
+    let session = row.content.refs.session.as_deref();
+    let delivery = session.and_then(|id| {
+        state
+            .admit_delivery(id, None)
+            .filter(|tasks| tasks.by_id(id).is_some_and(|t| t.session_id.is_some()))
+    });
+    if session.is_some() && delivery.is_none() {
+        return Ok(Err(Refusal::Invalid(
+            "The asking session can't receive your question. Choose an option or write a reply."
+                .into(),
+        )));
+    }
+    let result = db.request_decision_info(w, &row.id, seen, text)?;
+    drop(delivery);
     if matches!(result, Ok(true)) {
         wake_readers(state, db);
     }
@@ -2110,41 +2125,46 @@ mod tests {
         assert_eq!(reply.expect("the stop ends it")["state"], "open");
     }
 
+    async fn mission_worker() -> (DaemonState, String, String) {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{Author, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let new = NewMission {
+            key: "news".into(),
+            title: "News".into(),
+            brief: "Write the news.".into(),
+            folder: "/work".into(),
+            by: Author::Person,
+            auto_stop: None,
+        };
+        let (mission, _) = db.create_mission(&new, 0).unwrap();
+        let mut worker = state.get_task(&record).unwrap();
+        worker.origin = vapor_proto::TaskOrigin::Dispatch;
+        worker
+            .facets
+            .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        db.upsert_task(&worker).unwrap();
+        state.reload_tasks();
+        (state, record, mission.id)
+    }
+
     // [queue.answer-once]
     #[tokio::test]
     async fn dismissing_a_workers_question_wakes_its_manager_even_after_the_worker_exits() {
-        use vapor_proto::home::Role;
-        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
-        use vapor_store::missions::NewMission;
+        use vapor_proto::missions::{Author, EntryKind};
 
         for ended in [false, true] {
-            let (state, record) = adopted("s1").await;
+            let (state, record, mission) = mission_worker().await;
             let db = state.vapor_store().unwrap();
-            let new = NewMission {
-                key: "news".into(),
-                title: "News".into(),
-                brief: "Write the news.".into(),
-                folder: "/work".into(),
-                by: Author::Person,
-                auto_stop: None,
-            };
-            let (mission, _) = db.create_mission(&new, 0).unwrap();
-            let mut worker = state.get_task(&record).unwrap();
-            worker.origin = vapor_proto::TaskOrigin::Dispatch;
-            worker
-                .facets
-                .insert(FACET.into(), facet(&mission.id, Role::Worker));
-            db.upsert_task(&worker).unwrap();
-            state.reload_tasks();
             let row = post_ask(
                 &state,
                 json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
             )
             .await;
-            assert_eq!(
-                row.content.refs.mission.as_deref(),
-                Some(mission.id.as_str())
-            );
+            assert_eq!(row.content.refs.mission.as_deref(), Some(mission.as_str()));
             if ended {
                 end_session(&state, "s1");
             }
@@ -2157,7 +2177,7 @@ mod tests {
             let _ = take_wake();
             reply_to(&state, &row, None);
             assert!(take_wake());
-            let mut unread = db.managed_mission(&mission.id).unwrap().unwrap().unread;
+            let mut unread = db.managed_mission(&mission).unwrap().unwrap().unread;
             unread.retain(|e| e.kind == EntryKind::Answer);
             assert_eq!(unread.len(), 1);
             assert_eq!(unread[0].author, Author::Person);

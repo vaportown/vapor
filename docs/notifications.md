@@ -21,7 +21,9 @@ Give two to eight choices and recommend one by its label. To attach a pair of lo
 
 On exit 6, read `text` in the JSON response with `info_requested` set to true. Answer the question by revising the body or pictures, then ask with the same key. An identical retry returns the recorded result. Use a different key for a separate decision. From another terminal, read `vapor notification show ID` and include its `updated` value with `--seen` when answering.
 
-If the asking command timed out or disconnected, Vapor can remind the session at its next empty prompt. The reminder includes the decision ID. Check `vapor notification show ID` for the question and confirm that `info_requested` is true. An agent outside a session can use the same command or retry the original decision.
+If the asking command timed out or disconnected, Vapor can remind the asking session at an empty prompt when the person answers or asks for evidence. The reminder includes the decision ID. Check the key, revision, and resolution in `vapor notification show ID`. Confirm that `info_requested` is true before revising the decision. An agent outside a session can use the same command or retry the original decision.
+
+A Mission can receive your choice after the worker that asked has exited. Only that worker can revise its decision. If it exits while you wait for evidence, Vapor withdraws the decision without choosing an option.
 
 ## Check how often Home signals Rex
 

@@ -1025,6 +1025,11 @@ pub trait Part {
         Did::Pass
     }
 
+    /// [screen.guard] A private paste can finish only on this request and revision.
+    fn private_paste_target(&self) -> Option<&(String, String)> {
+        None
+    }
+
     /// A break in transmission can fall inside a word.
     fn paste_fragment(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
         self.paste(text, home, cx)
@@ -1086,6 +1091,11 @@ pub trait Part {
 
     /// An unfinished draft or picker must keep the highlight.
     fn has_draft(&self) -> bool {
+        false
+    }
+
+    /// [screen.restart] A restart would lose these words even if Home saves this part.
+    fn has_unsaved_draft(&self) -> bool {
         false
     }
 

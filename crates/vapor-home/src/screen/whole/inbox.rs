@@ -140,6 +140,88 @@ fn listed(cols: u16, rows: u16) -> Screen {
     screen
 }
 
+// [screen.rows] [sessions.open] Only the active list owns the mark. Even a
+// single row keeps Back reachable without a reply to select.
+pub(super) fn check_focus(
+    inbox: &sessions::replies::Inbox,
+    frame: &Frame,
+    rows: u16,
+) -> proptest::test_runner::TestCaseResult {
+    prop_assert!(
+        frame
+            .rows
+            .iter()
+            .all(|r| r.which == Which::Sessions && r.cursor.is_none())
+    );
+    let target = |row: &Row| targets::hit(frame, row.start, row.y).map(|hit| hit.tap);
+    if rows > 0 && frame.cols >= 4 {
+        let back = Some(Tap("inbox.back".into()));
+        prop_assert_eq!(frame.rows.first().and_then(target), back.clone());
+        if rows >= 2 && frame.cols >= 8 {
+            let last = frame.rows.last().unwrap();
+            prop_assert_eq!(target(last), back);
+            prop_assert!(
+                last.spots
+                    .iter()
+                    .any(|s| matches!(&s.what, What::Words(w, _) if w.as_str().starts_with("Esc")))
+            );
+        }
+    }
+    let selected = inbox.room > 0 && inbox.detail.is_none() && inbox.current().is_some();
+    prop_assert_eq!(frame.main().is_some(), selected);
+    if let Some(at) = frame.main() {
+        prop_assert_eq!(
+            target(&frame.rows[at]),
+            Some(Tap(format!("inbox.row/{}", inbox.selected)))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_selected_reply_and_back_stay_reachable_across_resizes() {
+    for (cols, rows) in [(80, 24), (20, 8), (8, 3), (4, 1), (1, 1), (0, 0)] {
+        let mut s = listed(80, 24);
+        no_write(press(&mut s, Code::Down, 2_000));
+        s.resize(cols, rows);
+        let frame = s.frame().clone();
+        check_focus(s.inbox.as_ref().unwrap(), &frame, rows).unwrap();
+        no_write(press(&mut s, Code::Esc, 3_000));
+        assert!(s.inbox.is_none());
+        s.resize(80, 24);
+        let home = s.frame();
+        assert_eq!(
+            home.main().map(|at| home.rows[at].which),
+            Some(Which::Prompt)
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "desktop")]
+fn opening_a_reply_keeps_terminal_keys_until_the_reader_closes() {
+    for cols in [40, 140] {
+        let mut s = listed(cols, 30);
+        assert!(!s.can_switch());
+        let (n, _) = action(press(&mut s, Code::Enter, 2_000));
+        assert!(!s.can_switch());
+        no_write(press(&mut s, Code::Esc, 3_000));
+        assert!(s.can_switch());
+        let item = answer("b", "Retired open");
+        s.daemon(
+            FromDaemon::Reply(
+                n,
+                HomeReply::Reply {
+                    item: Box::new(item),
+                },
+            ),
+            3_300,
+        );
+        assert!(!text(&mut s).contains("Retired open"));
+        no_write(s.effects());
+    }
+}
+
 #[test]
 fn a_reply_needs_a_visible_answer_before_it_counts_as_read() {
     let mut s = listed(60, 20);

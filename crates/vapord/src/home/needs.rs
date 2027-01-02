@@ -813,25 +813,29 @@ async fn take(
 
 // [queue.person-answers] A pane draft may wrap the version shown on Home. The
 // store rechecks the id and version in the same operation as each read or write.
-async fn decision_version(state: &DaemonState, id: &str, seen: String) -> Result<Timestamp, No> {
-    let seen = state.notifications().menus.below.original(id, seen)?;
-    let row = find(state, id.to_owned()).await?;
+async fn decision_version(
+    state: &DaemonState,
+    id: String,
+    seen: String,
+) -> Result<(NotificationRow, Timestamp), No> {
+    let seen = state.notifications().menus.below.original(&id, seen)?;
+    let row = find(state, id).await?;
     row.decision().ok_or_else(changed)?;
     let version = Timestamp::from_millis(seen.parse().map_err(|_| changed())?);
     if version.millis().to_string() != seen {
         return Err(changed());
     }
-    Ok(version)
+    Ok((row, version))
 }
 
 pub(crate) async fn compare(state: &DaemonState, need: String, seen: String) -> Reply {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let version = decision_version(state, &need, seen).await?;
+    let (row, version) = decision_version(state, need, seen).await?;
     let state = state.clone();
     crate::blocking::run(move || {
         let db = state.vapor_store().map_err(|_| failed())?;
         let pair = db
-            .decision_images(&need, version)
+            .decision_images(&row.id, version)
             .map_err(|_| failed())?
             .ok_or_else(changed)?;
         Ok(HomeReply::Comparison {
@@ -851,11 +855,11 @@ pub(crate) async fn request_info(
     seen: String,
     text: String,
 ) -> Reply {
-    let version = decision_version(state, &need, seen).await?;
+    let (row, version) = decision_version(state, need, seen).await?;
     let state = state.clone();
     crate::blocking::run(move || {
         let db = state.vapor_store().map_err(|_| failed())?;
-        match records::person_request_info(&state, &db, &need, version, &text)
+        match records::person_request_info(&state, &db, &row, version, &text)
             .map_err(|_| failed())?
         {
             Ok(()) => Ok(HomeReply::Done),

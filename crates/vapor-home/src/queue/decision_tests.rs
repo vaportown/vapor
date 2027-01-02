@@ -658,6 +658,45 @@ fn screen_loads_two_images_once_and_releases_them_on_escape() {
     }
 }
 
+// [screen.restart] The upgrade grace period protects a question, including during a disconnect.
+#[test]
+fn restart_gives_the_person_a_minute_to_finish_requesting_info() {
+    let mut screen = at_the_queue((80, 28), feed([question()]));
+    screen.input(pressed(Code::Right), 3_000);
+    screen.input(pressed(Code::Enter), 3_500);
+    let words = "What happens after";
+    screen.input(Input::Paste(words.into()), 4_000);
+    assert!(in_queue(screen.frame(), "Send question").is_some());
+    assert_eq!(screen.restart_at(), 64_000);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Away".into(),
+            stuck: true,
+        },
+        5_000,
+    );
+    screen.frame();
+    assert_eq!(screen.restart_at(), 64_000);
+    assert!(
+        !serde_json::to_string(&screen.save(None))
+            .unwrap()
+            .contains(words)
+    );
+}
+
+// [screen.restart] An answer that Home can restore does not hold an upgrade.
+#[test]
+fn a_saved_answer_does_not_delay_restart() {
+    let mut screen = at_the_queue((80, 28), feed([name()]));
+    screen.input(Input::Paste("Saved answer".into()), 4_000);
+    assert!(
+        screen.saved_parts()["queue"]
+            .to_string()
+            .contains("Saved answer")
+    );
+    assert_eq!(screen.restart_at(), 0);
+}
+
 // [queue.person-answers] [screen.guard] Two presses only ask the agent once.
 #[test]
 fn screen_requests_information_without_answering_or_saving_the_question() {
@@ -771,6 +810,74 @@ fn only_a_deliberate_nonempty_question_can_leave_the_editor() {
     );
 }
 
+fn stopped_question() -> Screen {
+    let mut screen = at_the_queue((80, 28), feed([question()]));
+    screen.input(pressed(Code::Right), 3_000);
+    screen.input(pressed(Code::Enter), 3_500);
+    assert!(in_queue(screen.frame(), "Send question").is_some());
+    screen.input(Input::PasteStopped("first fragment ".into()), 4_000);
+    assert!(screen.paste_stopped());
+    assert!(in_queue(screen.frame(), "first fragment").is_some());
+    screen
+}
+
+// [queue.changed] [screen.guard] Both terminal encodings of a delayed paste are private.
+#[test]
+fn a_stopped_question_never_continues_in_the_prompt_or_another_revision() {
+    for offline in [true, false] {
+        for tail in [
+            pressed(Code::Char('x')),
+            Input::Paste("private remainder".into()),
+        ] {
+            let mut screen = stopped_question();
+            let (event, ms) = if offline {
+                (
+                    FromDaemon::Offline {
+                        words: "Away".into(),
+                        stuck: true,
+                    },
+                    4_001,
+                )
+            } else {
+                // A revision waits for the typing pause. A lost feed interrupts immediately.
+                let mut changed = question();
+                changed.seen = "2".into();
+                (feed([changed]), 4_501)
+            };
+            screen.daemon(event, ms);
+            // The rest can arrive before the first disconnected or replaced frame is shown.
+            screen.input_at(tail, ms + 1, ms + 1);
+            screen.input_at(Input::PasteEnd, ms + 2, ms + 2);
+            assert!(!screen.paste_stopped());
+            assert_eq!(
+                screen.saved_parts()["prompt"]["field"]["text"],
+                "",
+                "offline {offline}"
+            );
+            let saved = serde_json::to_string(&screen.save(None)).unwrap();
+            assert!(!saved.contains("first fragment") && !saved.contains("private remainder"));
+            let frame = screen.frame();
+            assert!(in_queue(frame, "Send question").is_none());
+            assert!(!asked(&mut screen).iter().any(|request| matches!(
+                request,
+                HomeRequest::Answer { .. }
+                    | HomeRequest::RequestInfo { .. }
+                    | HomeRequest::Start { .. }
+            )));
+        }
+    }
+}
+
+// [queue.person-answers] A slow paste can finish in the same follow-up editor.
+#[test]
+fn a_stopped_question_can_finish_in_its_original_editor() {
+    let mut screen = stopped_question();
+    screen.input(pressed(Code::Char('x')), 4_002);
+    screen.input(Input::PasteEnd, 4_003);
+    assert!(in_queue(screen.frame(), "first fragment x").is_some());
+    assert_eq!(screen.saved_parts()["prompt"]["field"]["text"], "");
+}
+
 // [queue.show-all] [screen.guard] A lost feed removes images even during inspection.
 #[test]
 fn disconnection_ends_inspection_and_keeps_an_unsent_question_local() {
@@ -816,6 +923,26 @@ fn disconnection_ends_inspection_and_keeps_an_unsent_question_local() {
         let (col, row) = in_queue(screen.frame(), "Request info").unwrap();
         screen.input(Input::Tap { col: col + 2, row }, 6_500);
         assert!(in_queue(screen.frame(), "How much memory?").is_some());
+    }
+}
+
+// [queue.person-answers] A mission result and a pending follow-up both wait for review.
+#[test]
+fn a_result_and_a_waiting_decision_need_no_answer() {
+    let mut waiting = question();
+    waiting.decision.as_mut().unwrap().requested = true;
+    waiting.reply = Reply::Pane;
+    let result = finished_mission("DNS verified.");
+    for items in [[result.clone(), waiting.clone()], [waiting, result]] {
+        let mut home = home(items);
+        let queue = entered(&home);
+        for width in [27, PHONE, WIDE] {
+            let words = heading(&queue, &home, width);
+            assert!(words.contains("Updates") && words.contains('2'), "{words}");
+            assert!(!words.contains("Needs you"), "{words}");
+        }
+        home.needs.push(keys());
+        assert!(heading(&entered(&home), &home, WIDE).contains("Needs you"));
     }
 }
 

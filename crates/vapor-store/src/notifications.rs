@@ -1246,11 +1246,12 @@ impl VaporStore {
                 if ended && row.has_question_deadline() {
                     continue;
                 }
-                // A mission's question outlives the session that asked it, until the mission
-                // is archived.
+                // [queue.person-answers] A mission can receive an answer after
+                // exit. Only the asking session can revise a decision.
                 if ended
                     && !from_reports
                     && let Some(mission) = &row.content.refs.mission
+                    && !row.decision().is_some_and(|d| d.requested)
                     && crate::missions::keeps_questions(conn, mission)?
                 {
                     continue;

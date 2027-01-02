@@ -229,8 +229,17 @@ impl Decisions {
         self.drafts.values().any(|d| !d.field.is_empty())
     }
 
+    pub(super) fn question(&self) -> Option<&Revision> {
+        let (at, Panel::Question) = self.panel.as_ref()? else {
+            return None;
+        };
+        Some(at)
+    }
+
     pub(super) fn editing(&self) -> bool {
-        matches!(&self.panel, Some((at, Panel::Question)) if self.drafts.get(at).is_some_and(|d| !d.sent))
+        self.question()
+            .and_then(|at| self.drafts.get(at))
+            .is_some_and(|d| !d.sent)
     }
 
     pub(super) fn field(&mut self) -> Option<&mut Field> {
