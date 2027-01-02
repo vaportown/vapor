@@ -507,6 +507,26 @@ def check_menu_focus():
         home.waiting = None
 
 
+def native_checkpoint(app, name):
+    """Render the synthetic test window alone. Nothing reads a display or the clipboard."""
+    folder = os.environ.get("VAPOR_GTK_TEST_SNAPSHOTS")
+    if not folder:
+        return
+    window = app.window
+    assert window.get_mapped() and app.home.visible
+    width, height = window.get_width(), window.get_height()
+    assert 0 < width <= 4096 and 0 < height <= 4096
+    gtk = host["Gtk"]
+    snapshot = gtk.Snapshot.new()
+    gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
+    node = snapshot.to_node()
+    assert node is not None, name
+    texture = window.get_renderer().render_texture(node, None)
+    data = texture.save_to_png_bytes().get_data()
+    with (Path(folder) / (name + ".png")).open("xb") as out:
+        out.write(data)
+
+
 def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
@@ -733,6 +753,7 @@ def native(binary, role="history"):
                 and not home.waiting and not home.queue)
 
     def paste_text(app):
+        native_checkpoint(app, "overview")
         home = app.home
         for name in ("find", "list", "reader", "editor"):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
@@ -801,6 +822,7 @@ def native(binary, role="history"):
         app.window.set_default_size(550, 460)
 
     def widen(app):
+        native_checkpoint(app, "compact-list")
         home = app.home
         assert app.window.get_width() <= 550
         assert home.filter.get_label() == "Filter"
@@ -976,6 +998,7 @@ def native(binary, role="history"):
         assert any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
 
     def cancel_usage(app):
+        native_checkpoint(app, "usage-review")
         home = app.home
         assert home.view["review"]["confirm"] == "Read again"
         assert "local clients" in host["text_of"](home.reader.get_buffer())
@@ -996,6 +1019,7 @@ def native(binary, role="history"):
         assert host["text_of"](home.editor.get_buffer()) == snippet
 
     def cancel_setting(app):
+        native_checkpoint(app, "setting-review")
         home = app.home
         assert home.view["review"]["confirm"] == "Turn off"
         assert "After saving · Off" in host["text_of"](home.reader.get_buffer())
@@ -1015,6 +1039,7 @@ def native(binary, role="history"):
         picker.field.emit("activate")
 
     def open_mission_detail(app):
+        native_checkpoint(app, "missions")
         home = app.home
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
         details = next(button for button in home.reader_buttons if button.get_label() == "Details")
@@ -1253,7 +1278,7 @@ def native(binary, role="history"):
                  (unpinned, done)])
         return
 
-    if role in ("writing", "several", "other"):
+    if role in ("writing", "several", "other", "permission"):
         prompt = "Keep this prompt"
         words = "SQLite\nfor the café"
         effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
@@ -1331,10 +1356,11 @@ def native(binary, role="history"):
             assert not home.editor.get_editable()
 
         def check(app):
+            native_checkpoint(app, role + "-review")
             home = app.home
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
-            assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1]}[role]
+            assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1], "permission": [1]}[role]
             # Hold the acknowledgment. An old editor or menu must not send
             # an intent while Home is still calculating the new frame.
             home.waiting = {"op": "resize"}
@@ -1344,7 +1370,13 @@ def native(binary, role="history"):
                 assert not home.queue and not home.picker
             finally:
                 home.waiting = None
-            if role != "several":
+            if role == "permission":
+                assert panel["permission"] and not panel["written"]
+                source = host["text_of"](home.reader.get_buffer())
+                assert "make **check**\nverify 'café'" in source
+                assert "could not verify" in source and "Your decision · Reject" in source
+                assert home.review.get_label() == "Send decision"
+            elif role != "several":
                 assert panel["written"]
                 expect = "Postgres\n" + words if role == "other" else words
                 assert expect in host["text_of"](home.reader.get_buffer())
@@ -1377,7 +1409,9 @@ def native(binary, role="history"):
         steps = [(lambda app, _: app.window.get_mapped(), focus),
                  (ready_to_type, paste(prompt)),
                  (has_text(prompt), lambda app: app.home.navigate("requests"))]
-        if role == "several":
+        if role == "permission":
+            steps.extend((received, action) for action in (inline("Choose 1"), choose("Reject")))
+        elif role == "several":
             steps.extend((received, action) for action in (inline("Select 3"), choose("Postgres"),
                                                             inline("Select 1"), inline("Remove 2")))
         else:
@@ -1640,9 +1674,9 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            for role in ("review", "writing", "several", "other", "article"):
+            for role in ("review", "writing", "several", "other", "article", "permission"):
                 subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
-        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article"):
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission"):
             native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))

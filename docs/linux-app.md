@@ -57,7 +57,9 @@ While writing a reply or reviewing a message, Ctrl+F and the Find button search 
 
 Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. If Vapor offers **Review in terminal**, finish there.
 
-In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response. Approvals open in the terminal.
+In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response.
+
+For a permission, choose **Review permission** when available. Check the sender and full request. Select a decision and check whether it also applies to future requests. **Send decision** becomes available after you’ve seen the complete review. Choosing another option starts the review again. **Cancel** leaves the request open. Some clients require you to finish in **Terminal**.
 
 After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
 

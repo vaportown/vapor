@@ -159,7 +159,7 @@ const PAID_USAGE_STEMS: [&str; 13] = [
 ];
 
 /// Rows above the screen's last row searched for the menu.
-const PAID_MENU_REACH: usize = 18;
+const PAID_MENU_REACH: usize = vapor_core::limits::MENU_ROWS - 1;
 
 /// Marks a client draws in front of the highlighted (or every) choice of a menu.
 const CHOICE_MARKS: [char; 10] = ['❯', '›', '>', '▶', '→', '*', '●', '◉', '○', '◯'];
@@ -243,29 +243,37 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     if antigravity_screen::limit_menu(&rows) {
         return true;
     }
-    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
-    if !pointed_number && !rows.iter().any(|row| hint(row)) {
-        return false;
+    use vapor_core::limits::{MENU_ROWS, MenuRow, menu_items};
+    let mut facts = [MenuRow::Blank; MENU_ROWS];
+    for (tag, &row) in facts.iter_mut().zip(&rows) {
+        *tag = if row.is_empty() {
+            MenuRow::Blank
+        } else if hint(row) {
+            MenuRow::Hint
+        } else if let Some(rest) = marked(row) {
+            if numbered(rest) {
+                MenuRow::PointedNumber
+            } else {
+                MenuRow::Item
+            }
+        } else if numbered(row) {
+            MenuRow::Item
+        } else {
+            MenuRow::Text
+        };
     }
-
-    // Each choice with the rows a narrow terminal wrapped it onto.
-    let mut choices: Vec<String> = Vec::new();
-    let mut open = false;
-    for row in &rows {
-        if row.is_empty() || hint(row) {
-            open = false;
-            continue;
+    let Some(items) = menu_items(&facts[..rows.len()]) else {
+        // Keep automatic keys out of an unreadable menu.
+        return true;
+    };
+    items.into_iter().any(|span| {
+        let mut compact = String::new();
+        for row in &rows[span] {
+            for word in row.to_lowercase().split_whitespace() {
+                compact.push_str(word);
+                compact.push(' ');
+            }
         }
-        if numbered(row) || marked(row).is_some() {
-            choices.push(row.to_lowercase());
-            open = true;
-        } else if open && let Some(choice) = choices.last_mut() {
-            choice.push(' ');
-            choice.push_str(&row.to_lowercase());
-        }
-    }
-    choices.iter().any(|choice| {
-        let compact = choice.split_whitespace().collect::<Vec<_>>().join(" ") + " ";
         PAID_USAGE_STEMS.iter().any(|stem| compact.contains(stem))
     })
 }

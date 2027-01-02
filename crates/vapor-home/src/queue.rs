@@ -602,21 +602,66 @@ fn answers(need: &Need) -> &[Answer] {
     }
 }
 
-/// Only ordinary questions can use the native answer editor. Keep approvals,
-/// opening another app and resuming a client's own field on their original route.
+/// Only a fixed menu can express a permission. The reader preserves every
+/// source character and uses no Markdown on this route. A request whose
+/// text can hide or reorder the command needs the original pane.
+#[cfg(feature = "desktop")]
+fn permission_form(need: &Need) -> Option<vapor_core::presentation::AnswerForm> {
+    use vapor_core::presentation::{AnswerForm, permission_menu};
+    let Reply::One { answers } = &need.reply else {
+        return None;
+    };
+    if need.from.trim().is_empty() || !permission_menu(answers) {
+        return None;
+    }
+    let fields = [
+        Some(need.from.as_str()),
+        Some(need.text.as_str()),
+        need.detail.as_deref(),
+    ];
+    let mut room = 64 * 1024usize;
+    for field in fields
+        .into_iter()
+        .flatten()
+        .chain(answers.iter().filter_map(|a| a.covers.as_deref()))
+    {
+        room = room.checked_sub(field.len())?;
+        if field.chars().any(|ch| {
+            ch != '\n'
+                && (vapor_core::typed_input::refusal(ch).is_some()
+                    || matches!(
+                        ch,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{200b}' | '\u{feff}' | '\u{2060}'
+                    ))
+        }) {
+            return None;
+        }
+    }
+    Some(AnswerForm {
+        choices: answers.len(),
+        multiple: false,
+        writable: false,
+    })
+}
+
+/// Free-form answers belong only to ordinary questions. Opening another
+/// app or resuming a client's own field stays on its original route.
 #[cfg(feature = "desktop")]
 pub(crate) fn desktop_form(need: &Need) -> Option<vapor_core::presentation::AnswerForm> {
     use vapor_core::presentation::AnswerForm;
-    if need.kind != NeedKind::Question
-        || need.held.is_some()
-        || need.care
-        || need.unchecked
+    if need.held.is_some()
         || need.failed
         || need.id.is_empty()
         || need.seen.is_empty()
         || need.text.trim().is_empty()
         || need.text.len() + need.detail.as_deref().unwrap_or_default().len() > 64 * 1024
     {
+        return None;
+    }
+    if need.kind == NeedKind::Permission {
+        return permission_form(need);
+    }
+    if need.kind != NeedKind::Question || need.care || need.unchecked {
         return None;
     }
     if need.reply == Reply::Text {

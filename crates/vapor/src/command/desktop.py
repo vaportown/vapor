@@ -1568,10 +1568,13 @@ class Overview:
         if not self.view or self.marked or self.refused or self.switching() or self.view.get("review") or self.replying():
             return
         self.finish_edit()
-        offered = {"prompt": "launch", "requests": "question"}.get(route)
+        if self.view.get("question") and self.view.get("permission"):
+            return
+        request = "permission" if self.view.get("permission") else "question"
+        offered = {"prompt": "launch", "requests": request}.get(route)
         if offered and self.view.get(offered) and not self.editing():
             if text_of(self.editor.get_buffer()) == self.view["draft"]["text"]:
-                self.enqueue({"op": "review", "kind": "prompt" if route == "prompt" else "question",
+                self.enqueue({"op": "review", "kind": "prompt" if route == "prompt" else request,
                               "frame": self.packet["frame"], "revision": self.packet["revision"]})
             return
         self.terminal(route)
@@ -1673,7 +1676,8 @@ class Overview:
 
         self.review.set_sensitive(False)
         self.schedule_report()
-        self.show_choices(popover, "Change answers" if panel.get("multiple") else "Choose an answer", choices, pick)
+        title = "Change answers" if panel.get("multiple") else "Choose an answer"
+        self.show_choices(popover, "Choose a decision" if panel.get("permission") else title, choices, pick)
 
     def show_terminal(self):
         if not self.view:
@@ -2285,6 +2289,10 @@ class Overview:
         if self.review_key:
             panel = view["review"]
             choices = panel.get("choices", [])
+            if panel.get("permission") and (
+                    not 2 <= len(panel["options"]) <= 4 or panel.get("multiple") or panel.get("written")
+                    or panel.get("writing") or panel["confirm"] != "Send decision"):
+                raise ValueError("invalid permission review")
             if (links or (choices and panel.get("writing"))
                     or len({link["choice"] for link in choices}) != len(choices)
                     or any(not 0 <= link["choice"] < len(panel["options"])
@@ -2348,7 +2356,9 @@ class Overview:
                                         ["Review before sending" if panel else "Session reader"])
         if panel and panel["options"]:
             n = panel["picked"]
-            if panel.get("multiple"):
+            if panel.get("permission"):
+                self.answers.set_label("Choose a decision" if n is None else panel["options"][n])
+            elif panel.get("multiple"):
                 count = len(panel["selected"])
                 self.answers.set_label(f"Change answers… ({count} selected)" if count else "Choose answers…")
             else:
@@ -2524,6 +2534,8 @@ class Overview:
             self.review.set_sensitive(self.refused or (available and enabled and (preview or (not panel and can_review))))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
                      4: "Open in terminal"}.get(action, "Review prompt…")
+            if action == 3 and view.get("permission"):
+                label = "Review permission…"
             if replying:
                 label = "Review queue…" if buttons["queue"] else "Review reply…"
                 if not draft["editable"]:

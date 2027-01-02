@@ -221,7 +221,21 @@ jobs:
           export GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none
           terminal=$(python3 -IB scripts/desktop-fixture.py --desktop)
           python3 -IB scripts/test-desktop-pipes.py "$terminal"
+          export VAPOR_GTK_TEST_SNAPSHOTS="$RUNNER_TEMP/home-linux"
+          mkdir -m 700 "$VAPOR_GTK_TEST_SNAPSHOTS"
           dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py --native "$terminal"
+          for screen in overview compact-list missions usage-review setting-review permission-review several-review other-review writing-review; do
+            test -s "$VAPOR_GTK_TEST_SNAPSHOTS/$screen.png"
+          done
+      - name: Keep synthetic Linux views for review
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: home-linux
+          path: ${{ runner.temp }}/home-linux/*.png
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   # A Mac needs ten minutes to compile everything, so three of them share the packages.
   mac:
@@ -256,7 +270,21 @@ jobs:
           terminal=$(python3 -I scripts/desktop-fixture.py --quick-build)
           native=$(python3 -IB scripts/desktop-fixture.py --desktop --quick-build)
           python3 -IB scripts/test-desktop-pipes.py "$native"
+          export VAPOR_MAC_TEST_SNAPSHOTS="$RUNNER_TEMP/home-mac"
+          mkdir -m 700 "$VAPOR_MAC_TEST_SNAPSHOTS"
           VAPOR_MAC_TEST_TERMINAL="$terminal" VAPOR_MAC_TEST_NATIVE_TERMINAL="$native" swift test --package-path macos/VaporApp
+          for screen in overview compact-list missions usage-review setting-review permission-review several-review other-review writing-review; do
+            test -s "$VAPOR_MAC_TEST_SNAPSHOTS/$screen.png"
+          done
+      - name: Keep synthetic Mac views for review
+        if: matrix.part == 'rest' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: home-mac
+          path: ${{ runner.temp }}/home-mac/*.png
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
         if: matrix.part == 'core'
       - run: bash scripts/ci.sh tests ${{ matrix.part }}

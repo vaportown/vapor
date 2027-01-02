@@ -7,6 +7,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+vapor-core = { workspace = true }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 

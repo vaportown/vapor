@@ -527,3 +527,168 @@ fn switching_apps_retains_the_whole_answer_but_no_authority_to_send() {
     );
     no_writes(&mut screen);
 }
+
+fn decision() -> (Screen, State, String) {
+    let (mut screen, mut state) = open();
+    replace(&mut screen, &mut state, 0, 0, PROMPT);
+    let mut need = sample::busy().needs[0].clone();
+    assert_eq!(need.kind, NeedKind::Permission);
+    let Reply::One { answers } = &mut need.reply else {
+        unreachable!()
+    };
+    answers.push(Answer {
+        id: "allow_always".into(),
+        label: "Always allow".into(),
+        covers: Some("View the notes in /src/茶\nincluding updates".into()),
+        opens: false,
+    });
+    need.care = true;
+    need.unchecked = true;
+    need.held = None;
+    need.detail = Some("The task is still open.".into());
+    need.text = "make **check** &&\n  verify --location '茶'".repeat(40);
+    screen.home.needs = vec![need];
+    screen.effects();
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.permission && !view.question);
+    assert!(
+        state
+            .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+            .is_err()
+    );
+    state
+        .review_offer(
+            &screen,
+            state.frame,
+            state.revision,
+            review::Kind::Permission,
+        )
+        .unwrap();
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    let panel = view.review.as_ref().unwrap();
+    assert!(panel.permission && !panel.ready && panel.selected.is_empty());
+    assert_eq!(panel.confirm, "Send decision");
+    assert!(panel.picked.is_none() && !panel.writing);
+    assert_eq!(panel.choices.len(), 3);
+    assert!(
+        view.reader
+            .iter()
+            .any(|p| p.text == screen.home.needs[0].text && p.role == 4)
+    );
+    assert!(
+        view.reader
+            .iter()
+            .any(|p| p.text.starts_with("High-risk permission"))
+    );
+    assert!(
+        view.reader
+            .iter()
+            .any(|p| p.text.contains("could not verify"))
+    );
+    let key = panel.key.clone();
+    (screen, state, key)
+}
+
+// [queue.person-answers] [queue.answer-once] [screen.guard]
+#[test]
+fn a_permission_needs_a_fresh_read_of_the_whole_decision_after_every_choice() {
+    let (mut screen, mut state, key) = decision();
+    read_all(&mut screen, &mut state, &key);
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    let frame = state.frame;
+    state.choose(&mut screen, frame, &key, 2).unwrap();
+    state.update(&mut screen);
+    assert!(state.choose(&mut screen, frame, &key, 0).is_err());
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(
+        view.reader
+            .iter()
+            .filter(|p| p.text.contains("including updates"))
+            .count(),
+        2
+    );
+    assert!(!view.review.as_ref().unwrap().ready);
+    state
+        .exposed(&screen, state.frame, &key, Some(visible(25, 100)))
+        .unwrap();
+    screen.ms += presentation::HOLD_MS;
+    state.update(&mut screen);
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    read_all(&mut screen, &mut state, &key);
+    state.choose(&mut screen, state.frame, &key, 1).unwrap();
+    state.update(&mut screen);
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    no_writes(&mut screen);
+    read_all(&mut screen, &mut state, &key);
+    submitted(
+        &mut screen,
+        &mut state,
+        &key,
+        Given::One("reject_once".into()),
+    );
+}
+
+// [queue.changed] Changing even an unchosen scope invalidates the receipt.
+#[test]
+fn changed_permissions_cannot_reuse_the_old_selection() {
+    for change in 0..7 {
+        let (mut screen, mut state, key) = decision();
+        state.choose(&mut screen, state.frame, &key, 0).unwrap();
+        state.update(&mut screen);
+        read_all(&mut screen, &mut state, &key);
+        let need = &mut screen.home.needs[0];
+        let Reply::One { answers } = &mut need.reply else {
+            unreachable!()
+        };
+        match change {
+            0 => need.text.push('!'),
+            1 => answers[2].covers = Some("A wider scope".into()),
+            2 => need.seen.push('!'),
+            3 => answers.swap(0, 1),
+            4 => need.held = Some("Wait".into()),
+            5 => need.care = false,
+            _ => need.unchecked = false,
+        }
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().review.is_none());
+        no_writes(&mut screen);
+        assert_eq!(screen.desktop_draft().text, PROMPT);
+    }
+}
+
+// [queue.unsure] [queue.person-answers]
+#[test]
+fn a_client_only_or_ambiguous_menu_never_offers_a_native_decision() {
+    let mut base = sample::busy().needs[0].clone();
+    base.held = None;
+    assert!(queue::desktop_form(&base).is_some());
+    for change in 0..12 {
+        let mut need = base.clone();
+        let Reply::One { answers } = &mut need.reply else {
+            unreachable!()
+        };
+        match change {
+            0 => need.reply = Reply::Pane,
+            1 => answers[0].label = "Reject".into(),
+            2 => answers[0].opens = true,
+            3 => answers[0].covers = Some("More than one".into()),
+            4 => answers[0].id = "other".into(),
+            5 => need.text.push('\u{202e}'),
+            6 => need.detail = Some("\0".into()),
+            7 => need.from = "  ".into(),
+            8 => need.held = Some("Look in the client".into()),
+            9 => answers.truncate(1),
+            10 => answers.push(Answer {
+                id: "allow_always".into(),
+                label: "Always allow".into(),
+                opens: false,
+                covers: None,
+            }),
+            _ => answers.push(answers[1].clone()),
+        }
+        assert!(queue::desktop_form(&need).is_none(), "{change}");
+    }
+}

@@ -160,7 +160,7 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         answering = kind in ("writing", "other", "several")
         replying = kind in ("reply", "queue", "steer")
-        if replying or answering or kind in ("setting", "refresh"):
+        if replying or answering or kind in ("setting", "refresh", "permission"):
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Keep this prompt", typing=False)
         if replying:
@@ -179,6 +179,11 @@ class Window:
                      insert="Collect the notes\nfor the café", typing=False)
         if kind in ("setting", "refresh"):
             self.ask("browse", frame=self.packet["frame"], page=6 if kind == "setting" else 5)
+        elif kind == "permission":
+            view = self.ask("browse", frame=self.packet["frame"], page=3)
+            assert view["permission"] and not view["question"] and view["controls"]["action"] == 3
+            self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"],
+                     kind="question", error="terminal")
         elif not replying:
             assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
 
@@ -209,6 +214,13 @@ class Window:
             name = "question" if answering else "reply" if kind == "queue" else kind
             view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind=name)
             assert not view["review"]["ready"] and view["review"]["picked"] is None
+            if kind == "permission":
+                panel = view["review"]
+                assert panel["permission"] and panel["confirm"] == "Send decision"
+                assert panel["options"] == ["Allow once", "Reject"] and not panel["selected"]
+                assert any(p["text"] == "make **check**\nverify 'café'" and p["role"] == 4
+                           and not p.get("runs") for p in view["reader"])
+                assert view["draft"]["text"] == "Keep this prompt"
             return view["review"]["key"]
 
         retired = offer()
@@ -223,7 +235,7 @@ class Window:
         if answering:
             key = self.answer(kind, offer, key)
         frame = self.packet["frame"]
-        if kind == "question":
+        if kind in ("question", "permission"):
             panel = self.ask("choose", frame=frame, key=key, index=1)["review"]
             assert not panel["ready"] and panel["picked"] == 1
             frame = self.packet["frame"]
@@ -463,7 +475,7 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"Home passed at {columns} columns.")
-    for kind in ("question", "prompt", "reply", "queue", "steer"):
+    for kind in ("question", "prompt", "reply", "queue", "steer", "permission"):
         with tempfile.TemporaryDirectory() as profile:
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 144,
                             "review" if kind in ("question", "prompt") else kind)

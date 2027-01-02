@@ -1670,7 +1670,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             // Home already names the exact review, including settings.
             let heading = view.reader.first.flatMap { $0.role == 0 ? $0.text : nil }
             info.stringValue = writing ? draft.model : (heading ?? "Review")
-            if panel.written == true && panel.options.isEmpty {
+            if panel.permission == true {
+                info.stringValue = "Review the full request and your decision"
+                answers.title = panel.picked.map { panel.options[$0] } ?? "Choose a decision…"
+            } else if panel.written == true && panel.options.isEmpty {
                 answers.title = "Edit answer…"
             } else if panel.multiple == true {
                 answers.title = panel.checked.isEmpty ? "Choose answers…" : "Change answers… (\(panel.checked.count) selected)"
@@ -1682,7 +1685,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             answers.setAccessibilityLabel(answers.title)
         } else {
             let names = ["Review prompt…", "Review in terminal", "Review prompt…", "Review answer…", "Open in terminal"]
-            action.title = names[view.controls?.action ?? (view.launch == true ? 2 : 1)]
+            let index = view.controls?.action ?? (view.launch == true ? 2 : 1)
+            action.title = index == 3 && view.permission == true ? "Review permission…" : names[index]
         }
         if replying && reviewing == nil && !model.refused {
             action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")

@@ -22,6 +22,9 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_menu_v1(rows: *mut u8, len: usize) -> u8;
+    fn vapor_consent_v1(facts: u8) -> u8;
+    fn vapor_rollout_v1(facts: u8, bucket: u8, percent: u8) -> u8;
     fn vapor_counts_v1(layout: u8, values: *mut u64, len: usize) -> u8;
     fn vapor_record_v1(state: u8, kind: u8, facts: u8) -> u8;
     fn vapor_recent_v1(flags: u8) -> u8;
@@ -75,6 +78,7 @@ unsafe extern "C" {
     fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_delivery_v1(launch: u8, phase: u8, event: u8) -> u8;
+    fn vapor_permission_v1(items: *const u8, len: usize) -> u8;
     fn vapor_answer_v1(count: u8, caps: u8, stage: u8, selected: u16, action: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_typeset_v1(source: *const u8, source_len: usize, out: *mut u64, out_len: usize)
@@ -204,6 +208,35 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+pub(crate) fn menu(rows: &mut [u8]) -> bool {
+    // SAFETY: This unique slice is borrowed for the call only. The host
+    // checks the shape of every returned range before reading its text.
+    let result = unsafe {
+        (
+            vapor_menu_v1(rows.as_mut_ptr(), rows.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    result == (1, 0)
+}
+
+pub(crate) fn consent(facts: u8) -> Option<u8> {
+    // SAFETY: Scalar input only. A trap never grants permission to report.
+    let (tag, trap) = unsafe { (vapor_consent_v1(facts), vaporpolicy_rt_last_trap_code()) };
+    (trap == 0 && (1..=6).contains(&tag)).then_some(tag)
+}
+
+pub(crate) fn rollout(facts: u8, bucket: u8, percent: u8) -> Option<u8> {
+    // SAFETY: Only the version comparison flags and rollout numbers cross.
+    let (tag, trap) = unsafe {
+        (
+            vapor_rollout_v1(facts, bucket, percent),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && (1..=6).contains(&tag)).then_some(tag)
 }
 
 pub(crate) fn counts(layout: u8, mut values: [u64; 5]) -> Option<[u64; 5]> {
@@ -789,6 +822,41 @@ pub struct AnswerForm {
     pub choices: usize,
     pub multiple: bool,
     pub writable: bool,
+}
+
+/// A decision to *show* a fixed menu, never to act on it. Only the
+/// existing client wording maps to these choices. Any lasting choice
+/// has to disclose its scope in the same review as the command.
+pub fn permission_menu(items: &[vapor_proto::home::Answer]) -> bool {
+    let mut tags = [0u8; 4];
+    let Some(tags) = tags.get_mut(..items.len()) else {
+        return false;
+    };
+    let mut scoped = false;
+    for (tag, item) in tags.iter_mut().zip(items) {
+        if item.opens {
+            return false;
+        }
+        let scope = item.covers.as_deref();
+        *tag = match (item.id.as_str(), item.label.as_str(), scope) {
+            ("allow_once", "Allow once", None) => 1,
+            ("reject_once", "Reject", None) => 2,
+            ("allow_always", "Always allow", Some(s)) if !s.trim().is_empty() => 3,
+            ("reject_always", "Always reject", Some(s)) if !s.trim().is_empty() => 4,
+            ("approve", "Approve", None) => 5,
+            ("decline", "Decline", None) => 6,
+            _ => return false,
+        };
+        scoped |= scope.is_some();
+    }
+    // SAFETY: A bounded slice of local option tags, borrowed for this call only.
+    let result = unsafe {
+        (
+            vapor_permission_v1(tags.as_ptr(), tags.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    result == (if scoped { 2 } else { 1 }, 0)
 }
 
 impl AnswerForm {
