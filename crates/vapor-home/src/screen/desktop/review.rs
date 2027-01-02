@@ -6,6 +6,7 @@
 use super::super::detail::Message;
 use super::{Draft, Screen, State, Which};
 use crate::settings::Preference;
+use crate::usage::{Recovery, RecoveryKey};
 use crate::{
     cursor::Field,
     queue::{desktop_form, desktop_given},
@@ -28,6 +29,8 @@ pub(super) enum Kind {
     // Only a frame-bound link can supply a setting.
     #[serde(skip)]
     Preference(Setting),
+    #[serde(skip)]
+    Recovery(RecoveryKey),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +45,14 @@ enum Offer {
     Answer(Box<Need>),
     Message(Box<Message>),
     Preference(Box<Preference>),
+    Recovery(Box<Recovery>),
 }
 
 impl Offer {
     fn kind(&self) -> Kind {
         match self {
             Offer::Launch { .. } => Kind::Prompt,
+            Offer::Recovery(recovery) => Kind::Recovery(recovery.key),
             Offer::Preference(preference) => Kind::Preference(preference.key),
             Offer::Answer(_) => Kind::Question,
             Offer::Message(message) if message.timing == Timing::Steer => Kind::Steer,
@@ -112,6 +117,14 @@ pub(super) struct Panel {
 }
 
 impl Screen {
+    pub(super) fn recovery_menu(&self, draft: &Draft) -> Option<crate::usage::RecoveryMenu<'_>> {
+        self.check_review(draft)?;
+        if draft.reply.is_some() {
+            return None;
+        }
+        self.parts[Which::Usage as usize].desktop_recovery_menu(&self.home, self.now)
+    }
+
     pub(super) fn preference(&self, key: Setting, draft: &Draft) -> Option<Box<Preference>> {
         match self.desktop_offer(Kind::Preference(key), draft)? {
             Offer::Preference(offer) => Some(offer),
@@ -119,7 +132,7 @@ impl Screen {
         }
     }
 
-    fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
+    fn check_review(&self, draft: &Draft) -> Option<()> {
         if !self.connected()
             || self.missed
             || !self.can_switch()
@@ -136,6 +149,11 @@ impl Screen {
         {
             return None;
         }
+        Some(())
+    }
+
+    fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
+        self.check_review(draft)?;
         let home = &self.home;
         match kind {
             Kind::Reply | Kind::Steer => {
@@ -180,6 +198,12 @@ impl Screen {
                     release: model.release.clone(),
                     prompt: draft.text.trim_end().trim_start_matches('\n').into(),
                 })
+            }
+            Kind::Recovery(key) => {
+                let offer = self.parts[Which::Usage as usize]
+                    .desktop_recovery_menu(home, self.now)?
+                    .offer(key)?;
+                Some(Offer::Recovery(Box::new(offer)))
             }
             Kind::Preference(key) => {
                 let offer = self.parts[Which::Usage as usize].desktop_preference(home, key)?;
@@ -365,6 +389,13 @@ impl Review {
         let multiple =
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let confirm = match &self.offer {
+            Offer::Recovery(offer) => {
+                line(0, "Review login action".into());
+                line(2, offer.subject.clone());
+                line(1, offer.description.into());
+                line(4, "Your prompt and launch choices stay here.".into());
+                offer.action
+            }
             Offer::Preference(offer) => {
                 line(0, "Review setting".into());
                 line(2, offer.key.label().into());
@@ -657,6 +688,13 @@ impl State {
         }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
+            Offer::Recovery(offer) => {
+                let part = Which::Usage;
+                (
+                    part,
+                    screen.parts[part as usize].desktop_recover(&screen.home, screen.now, &offer),
+                )
+            }
             Offer::Preference(offer) => {
                 let part = Which::Usage;
                 (

@@ -74,6 +74,17 @@ impl Link for StandIn {
             role => {
                 let home = match role.split_once(' ') {
                     #[cfg(feature = "desktop")]
+                    _ if role == "refresh" => {
+                        let mut home = sample::busy();
+                        home.usage.logins.truncate(1);
+                        let login = &mut home.usage.logins[0];
+                        login.id = "only-recipient".into();
+                        login.name = "Synthetic reading".into();
+                        login.state = vapor_proto::home::LoginState::Unknown;
+                        login.antigravity = None;
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
                     _ if role == "setting" => {
                         use vapor_proto::settings::{Row, Setting};
                         let mut home = sample::busy();
@@ -187,7 +198,15 @@ impl Link for StandIn {
         #[cfg(feature = "desktop")]
         if matches!(
             self.role.as_str(),
-            "review" | "reply" | "queue" | "steer" | "writing" | "several" | "other" | "setting"
+            "review"
+                | "reply"
+                | "queue"
+                | "steer"
+                | "writing"
+                | "several"
+                | "other"
+                | "setting"
+                | "refresh"
         ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
             use vapor_proto::session_approval::Subject;
@@ -240,6 +259,10 @@ impl Link for StandIn {
                         _ => "unexpected",
                     }
                 }
+                HomeRequest::Login {
+                    id,
+                    act: vapor_proto::home::LoginAct::ReadAgain,
+                } if self.role == "refresh" && id == "only-recipient" => "refresh",
                 HomeRequest::Set {
                     to,
                     confirm: false,

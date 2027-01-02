@@ -197,6 +197,8 @@ jobs:
       - run: python3 -IB scripts/check-blood.py
       - run: cargo clippy --locked -p vapor-core --features blood --all-targets -- -D warnings
       - run: cargo test --locked -p vapor-core --features blood --lib
+      - run: cargo clippy --locked -p vapor-providers --features vapor-core/blood --all-targets -- -D warnings
+      - run: "cargo test --locked -p vapor-providers --features vapor-core/blood --lib -- recent:: used::"
       - run: cargo clippy --locked -p vapor-home --features desktop --all-targets -- -D warnings
       - run: cargo test --locked -p vapor-home --features desktop --lib
       - run: cargo clippy --locked -p vapor-notify --features blood --all-targets -- -D warnings

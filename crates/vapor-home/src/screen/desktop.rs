@@ -532,7 +532,7 @@ struct Overview {
 
 impl Overview {
     fn reader_actions(&self) -> &[reader::Link] {
-        if matches!(self.controls.page, 3 | 6) {
+        if matches!(self.controls.page, 3 | 5 | 6) {
             &self.actions
         } else {
             &self.links
@@ -917,7 +917,7 @@ impl Screen {
             title: s.title.clone(),
             status: pages::session_status(s),
         });
-        let (links, actions) = if matches!(controls.page, 3 | 6) {
+        let (links, actions) = if matches!(controls.page, 3 | 5 | 6) {
             (Vec::new(), doc.links)
         } else {
             (doc.links, Vec::new())
@@ -1253,6 +1253,13 @@ impl State {
                         }
                         let version = version.clone();
                         self.show_request(screen, &version)?;
+                    }
+                    Target::Recovery(offer) => {
+                        if view.controls.page != 5 {
+                            return Err("section");
+                        }
+                        let kind = review::Kind::Recovery(offer.key);
+                        self.review_offer(screen, frame, self.revision, kind)?;
                     }
                     Target::Preference(offer) => {
                         if view.controls.page != 6 {
@@ -1891,6 +1898,7 @@ mod tests {
     mod preferences;
     mod questions;
     mod receipts;
+    mod recovery;
     mod reference;
 
     fn open() -> (Screen, State) {
@@ -4046,7 +4054,10 @@ mod tests {
         let (mut screen, mut state) = open();
         screen.effects();
         match kind {
-            review::Kind::Reply | review::Kind::Steer | review::Kind::Preference(_) => {
+            review::Kind::Reply
+            | review::Kind::Steer
+            | review::Kind::Recovery(_)
+            | review::Kind::Preference(_) => {
                 unreachable!()
             }
             review::Kind::Prompt => {

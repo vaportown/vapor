@@ -77,7 +77,7 @@ struct DesktopPacket: Decodable {
 
         var validLinks: Bool {
             if self.actions != nil {
-                guard links?.isEmpty != false, let page = controls?.page, [3, 6].contains(page) else { return false }
+                guard links?.isEmpty != false, let page = controls?.page, [3, 5, 6].contains(page) else { return false }
             }
             if review != nil && !pageActions.isEmpty { return false }
             let actions = readerActions

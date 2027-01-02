@@ -6,8 +6,9 @@
 #[cfg(feature = "blood")]
 pub use crate::blood::{
     AnswerAction, AnswerForm, AnswerStage, AnswerState, Availability, Control, Delivery,
-    DeliveryEvent, Layout, Navigation, Panes, Paragraph, Reader, ReaderItem, correspond, layout,
-    navigation, paint, path_tail, read_to, reference, replace, row_cues, sections, style,
+    DeliveryEvent, Layout, LoginOption, Navigation, Panes, Paragraph, Reader, ReaderItem,
+    correspond, layout, login_menu, navigation, paint, path_tail, read_to, reference, replace,
+    row_cues, sections, style,
 };
 
 /// A display value, the value to save, and whether one change can be
