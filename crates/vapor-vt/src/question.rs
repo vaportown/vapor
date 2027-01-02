@@ -499,22 +499,30 @@ fn async_boundary(row: &str) -> bool {
     }
 }
 
-const ASYNC_KEYS: [&str; 4] = [
+// Codex prints modifier glyphs on macOS and key names on Linux.
+// Match whole shortcuts in one notation. Preserve what the client
+// actually drew in the form revision, including any changed keys.
+const ASYNC_KEYS: [&str; 8] = [
     "enter submit ⌃] skip ⇧→ main prompt",
     "enter submit ⌃] skip ⇧→ main prompt ⇧← next question",
     "enter submit ⌃] skip ⇧→ prev question",
     "enter submit ⌃] skip ⇧→ prev question ⇧← next question",
+    "enter submit ^] skip shift+→ main prompt",
+    "enter submit ^] skip shift+→ main prompt shift+← next question",
+    "enter submit ^] skip shift+→ prev question",
+    "enter submit ^] skip shift+→ prev question shift+← next question",
 ];
 
 fn async_hints(binding: &str) -> bool {
     ASYNC_KEYS.contains(&binding)
 }
 
-const REQUEST_ENDINGS: [&str; 6] = [
+const REQUEST_ENDINGS: [&str; 7] = [
     "answer esc to interrupt",
     "answer f12 to interrupt",
     "answer ←/→ to navigate questions esc to interrupt",
     "all ⌃p / ⌃n change question esc to interrupt",
+    "all ^p / ^n change question esc to interrupt",
     "all esc to interrupt",
     "all ←/→ to navigate questions esc to interrupt",
 ];
@@ -597,7 +605,7 @@ fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
             "Press enter to confirm or esc to go back" => {
                 return Some((Kind::Confirm, start, true));
             }
-            _ if parts.contains(" submit ⌃] skip")
+            _ if (parts.contains(" submit ⌃] skip") || parts.contains(" submit ^] skip"))
                 && (parts.ends_with("main prompt")
                     || parts.ends_with("next question")
                     || parts.ends_with("prev question")
@@ -605,7 +613,11 @@ fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
             {
                 let (key, _) = parts.split_once(" submit ")?;
                 if key.split_whitespace().count() == 1 {
-                    let known = async_hints(&parts) || parts == "enter submit ⌃] skip";
+                    let known = async_hints(&parts)
+                        || matches!(
+                            parts.as_str(),
+                            "enter submit ⌃] skip" | "enter submit ^] skip"
+                        );
                     return Some((Kind::Async, start, known));
                 }
             }
@@ -636,14 +648,73 @@ fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
     None
 }
 
+fn fraction(text: &str) -> Option<(usize, usize)> {
+    let (i, n) = text.split_once('/')?;
+    let i = position(i.as_bytes())?;
+    let n = position(n.as_bytes())?;
+    (i <= n).then_some((i, n))
+}
+
+// [queue.unsure] Short panes split the prompt itself across pages.
+// The menu can still look complete. Only a resize may follow this draw.
+fn paged_request(
+    rows: &[String],
+    stop: usize,
+    screen: Option<&crate::VtScreen>,
+    top: usize,
+) -> Option<Question> {
+    let header = rows.first()?.strip_prefix("  ")?;
+    let page = if let Some(compact) = header.strip_prefix("page ") {
+        let (page, question) = compact.split_once(" · Q")?;
+        fraction(question)?;
+        // A windowed menu can put its option counter on a separate row.
+        if !rows[..stop].iter().rev().take(2).any(|s| {
+            matches!(
+                s.as_str(),
+                "  ⌥pgup/⌥pgdn to page" | "  alt+pgup/alt+pgdn to page"
+            )
+        }) {
+            return None;
+        }
+        page
+    } else {
+        let (counter, page) = header.split_once(" · page ")?;
+        if !dialog::numbered_question(&[counter]) {
+            return None;
+        }
+        page.strip_suffix(" (⌥pgup/⌥pgdn)")
+            .or_else(|| page.strip_suffix(" (alt+pgup/alt+pgdn)"))?
+    };
+    let (at, total) = fraction(page)?;
+    if total < 2
+        || !rows[..stop].iter().any(|row| {
+            row.strip_prefix("  › ")
+                .is_some_and(|s| option(s).is_some() || s == "Type your answer (optional)")
+        })
+        || screen.is_some_and(|s| top >= s.rows() || !s.dim_from(top, 0))
+    {
+        return None;
+    }
+    // A later page may start with a continuation. Only the first line
+    // beneath the client's dim page counter can name the question.
+    let title = rows
+        .get(1)
+        .filter(|line| at == 1 && prompt_line(line) && !line.trim().is_empty() && screen.is_some());
+    Some(Question {
+        kind: Kind::Request,
+        original: title
+            .map_or("Codex split this question across pages.", |s| s.trim())
+            .into(),
+        ..request_space(rows.to_vec())
+    })
+}
+
 // A position printed by Codex is evidence about the pointed row alone.
 fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
     let (prefix, rest) = footer.split_once("option ")?;
     let (position_text, suffix) = rest.split_once(' ')?;
-    let (index, count) = position_text.split_once('/')?;
-    let index = position(index.as_bytes())?;
-    let count = position(count.as_bytes())?;
-    if index > count || count > 32 {
+    let (index, count) = fraction(position_text)?;
+    if count > 32 {
         return None;
     }
     match kind {
@@ -651,11 +722,16 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
             if prefix.is_empty()
                 && suffix == "tab to add notes enter to submit answer esc to interrupt" => {}
         Kind::Async
-            if matches!(prefix, "enter submit ⌃] skip " | "f9 submit ⌃] skip ")
-                && matches!(
-                    suffix,
+            if matches!(
+                (prefix, suffix),
+                (
+                    "enter submit ⌃] skip " | "f9 submit ⌃] skip ",
                     "⇧→ main prompt" | "⇧→ prev question" | "⇧← next question"
-                ) => {}
+                ) | (
+                    "enter submit ^] skip " | "f9 submit ^] skip ",
+                    "shift+→ main prompt" | "shift+→ prev question" | "shift+← next question"
+                )
+            ) => {}
         _ => return None,
     }
     Some((index, count))
@@ -811,7 +887,7 @@ fn clipped(lines: &[String]) -> Option<Question> {
             .rev()
             .take(8)
             .any(|s| s.trim().strip_prefix("› ").and_then(option).is_some());
-    let narrow = last == "⌃]…" && lines.iter().rev().nth(1)?.trim() == "ente…";
+    let narrow = matches!(last, "⌃]…" | "^]…") && lines.iter().rev().nth(1)?.trim() == "ente…";
     let region = if warning || narrow {
         let i = lines.iter().rposition(|s| s.trim().starts_with("› "))?;
         &lines[i..]
@@ -884,14 +960,19 @@ fn request_space(private: Vec<String>) -> Question {
 // as answers. Only a separate, final menu or empty editor can put
 // a list in the prompt. Check its actual pointer or dim hint below.
 fn after_examples(rows: &[String], kind: Kind) -> Option<usize> {
-    let last = rows.iter().rposition(|s| !s.trim().is_empty())?;
+    let last = rows
+        .iter()
+        .rposition(|s| !s.trim().is_empty() && (kind == Kind::Async || !is_decorative(s)))?;
     let gap = rows[..last].iter().rposition(|s| s.trim().is_empty())?;
     let field = &rows[gap + 1..=last];
-    if !(field.len() == 1 && field[0] == "  Type your answer") {
+    if !(kind == Kind::Async && field.len() == 1 && field[0] == "  Type your answer") {
         let first = field[0]
             .strip_prefix("  › ")
             .or_else(|| field[0].strip_prefix("    "))?;
-        if option(first)?.0 != 1
+        // A numbered request can scroll. The window and sequence checks
+        // below still require the selected ordinal to match the footer.
+        let (number, _) = option(first)?;
+        if (kind == Kind::Async && number != 1)
             || !field
                 .iter()
                 .any(|s| s.strip_prefix("  › ").and_then(option).is_some())
@@ -899,18 +980,22 @@ fn after_examples(rows: &[String], kind: Kind) -> Option<usize> {
             return None;
         }
     }
+    has_examples(&rows[..gap], kind).then_some(gap + 1)
+}
+
+fn has_examples(rows: &[String], kind: Kind) -> bool {
     let mut example = false;
-    for row in &rows[..gap] {
+    for row in rows {
         if row.trim().is_empty() || prompt_line(row) {
             continue;
         }
         // The numbered request leaves Markdown indentation intact.
         if !(list_item(row) || kind == Kind::Request && option(row.trim_start()).is_some()) {
-            return None;
+            return false;
         }
         example = true;
     }
-    (example && !rows[0].trim().is_empty()).then_some(gap + 1)
+    example && rows.first().is_some_and(|s| !s.trim().is_empty())
 }
 
 fn list_item(line: &str) -> bool {
@@ -982,7 +1067,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let focus = wrapped.map(|(_, focus)| focus);
     let notes = notes_key || focus == Some(WrappedHint::Notes);
     let submit = match (kind, binding.as_str()) {
-        (Kind::Request, "⌃j to submit answer esc to interrupt") => Submit::ControlJ,
+        (
+            Kind::Request,
+            "⌃j to submit answer esc to interrupt" | "^j to submit answer esc to interrupt",
+        ) => Submit::ControlJ,
         (Kind::Async, b) if window.is_some() && b.starts_with("f9 submit ") => Submit::F9,
         _ => Submit::Enter,
     };
@@ -1000,7 +1088,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let start = (floor..stop).rfind(|&i| {
         let row = strip_box_frame(&visible[i]);
         match kind {
-            Kind::Request => request_boundary(&visible[i..stop]),
+            Kind::Request => {
+                request_boundary(&visible[i..stop])
+                    || row.starts_with("page ") && row.contains(" · Q")
+            }
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_boundary(row),
@@ -1065,7 +1156,6 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         });
     }
     let listed = match (start, kind) {
-        (Some(i), Kind::Request) if binding.contains("tab to add notes ") => Some(i),
         (Some(i), Kind::Async) => Some(i + 1),
         (None, Kind::Async) if !navigation => queue.and_then(|head| {
             (head + 2 < stop && visible[head + 1].trim().is_empty()).then_some(head + 2)
@@ -1124,6 +1214,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     {
         return None;
     }
+    if kind == Kind::Request
+        && (known || notes_key || window.is_some())
+        && let Some(paged) = paged_request(region, stop - start, screen, bottom - region.len())
+    {
+        return Some(paged);
+    }
     let header = strip_box_frame(region.first()?);
     // A pointed line can be the person's editor, even when its text
     // looks like a numbered option. In an editor require the client's
@@ -1176,6 +1272,18 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         Some(request_header(content)?)
     } else {
         None
+    };
+    // [queue.first] Opening notes changes the footer, not where the
+    // numbered menu begins. Locate the menu above the verified editor.
+    // A standalone text field has no menu, even after a numbered list.
+    let listed = if kind == Kind::Request {
+        let field = match placeholder {
+            Some(i) if !notes => has_examples(&content[..i], kind).then_some(i),
+            _ => after_examples(&content[..placeholder.unwrap_or(content.len())], kind),
+        };
+        field.map(|i| start..start + i)
+    } else {
+        listed
     };
     let details = if kind == Kind::Request && !editor {
         description_column(content)

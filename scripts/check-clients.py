@@ -130,6 +130,17 @@ CLIENTS = {
             for i, q in enumerate(("Question about input/output?", "Which lexer should stay?"))]}),
             "question Question about input/output?" + CODEX_ANSWERS,
             "vapor-vt/src/question.rs", ("\x1b[C", "question Which lexer should stay?" + CODEX_ANSWERS)),
+         "notes after a numbered list": Dialog("Ask me", ("request_user_input", {"questions": [
+             dict(id="q", header="Scope", question=PARSER["question"] + "\n\n1. Read it\n2. Compare it\n3. Test it",
+                  options=[dict(label="Old", description="Previous."), dict(label="New", description="Proposed.")])]}),
+             "question Which parser should stay? | Old | New | None of the above", "vapor-vt/src/question.rs",
+             ("\x1b[B\x1b[B\r", "notes 3 Which parser should stay?")),
+         "a question across pages": Dialog("Ask me", ("request_user_input", {"questions": [
+             dict(id="q1", header="Lexer", question="Which lexer should stay?", options=PARSER["options"]),
+             dict(id="q2", header="Parser", options=PARSER["options"],
+                  question=PARSER["question"] + "\n\n" + "\n".join(f"{i}. Compare the samples" for i in range(1, 45)))]}),
+             "question Which lexer should stay? | Old | New | None of the above", "vapor-vt/src/question.rs",
+             ("\x1b[C", "expand Which parser should stay?")),
          "a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
             {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
             "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),

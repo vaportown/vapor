@@ -1274,6 +1274,14 @@ struct Queue {
     count: u32,
 }
 
+// Codex displays Shift+Left differently on macOS and Linux. Use
+// the same two labels in the fast scan and the exact gutter check.
+fn answer_gutter(row: &str) -> Option<usize> {
+    let row = row.trim_end().strip_suffix(" to answer")?;
+    let text = row.trim_start_matches(' ');
+    matches!(text, "⇧←" | "shift+←").then_some(row.len() - text.len())
+}
+
 /// Require all three adjacent rows in their live position. A status update or
 /// later turn below the shortcut puts the old queue back in history.
 fn question_above(lines: &[String], editor: usize) -> Option<(usize, u32)> {
@@ -1286,11 +1294,7 @@ fn question_above(lines: &[String], editor: usize) -> Option<(usize, u32)> {
     let count_row = lines[end - 1].trim_end();
     let count_text = count_row.trim_start_matches(' ');
     let indent = count_row.len() - count_text.len();
-    let shortcut = lines[end].trim_end();
-    if !matches!(indent, 2 | 3)
-        || shortcut.get(indent..) != Some("  ⇧← to answer")
-        || !shortcut.starts_with(&count_row[..indent])
-    {
+    if !matches!(indent, 2 | 3) || answer_gutter(&lines[end]) != Some(indent + 2) {
         return None;
     }
     let (count, noun) = count_text.strip_prefix("? ")?.split_once(' ')?;
@@ -1372,7 +1376,7 @@ fn queue(lines: &[String]) -> Option<Queue> {
         .iter()
         .rev()
         .take(EDITOR_REACH + ACTIVITY_REACH)
-        .any(|line| line.trim_end().ends_with("    ⇧← to answer"))
+        .any(|line| matches!(answer_gutter(line), Some(4 | 5)))
     {
         return None;
     }

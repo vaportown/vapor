@@ -12,7 +12,7 @@ use vapor_vt::{
     VtScreen,
     approval::read_visible_approval,
     claude_panel, claude_side_question_open, client_prompts, client_rows,
-    question::{Control, codex_prompt, read_live_question},
+    question::{Control, Recovery, codex_prompt, read_live_question},
     read_folder_question_lines,
 };
 
@@ -62,6 +62,12 @@ fn main() {
             Control::Preview | Control::QueuedDraft => println!("preview {prompt}"),
             Control::Reveal => println!("queued {prompt}"),
             Control::Text => println!("text {prompt}"),
+            Control::Notes { selected } => println!("notes {selected} {prompt}"),
+            Control::Recover(Recovery::Expand)
+                if question.kind == vapor_vt::question::Kind::Request =>
+            {
+                println!("expand {prompt}")
+            }
             _ => {}
         }
     } else if client == ClaudeCode && claude_side_question_open(&lines) {

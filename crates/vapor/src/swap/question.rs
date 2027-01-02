@@ -119,7 +119,15 @@ fn notes_row(panel: &Question, n: usize) -> Option<usize> {
         return None;
     }
     let number = format!("{n}. ");
-    let row = panel.body.lines().position(|s| s.starts_with(&number))?;
+    // The prompt can contain the same number or even the same hint.
+    // Use the menu boundary the reader found before removing the pointer.
+    let prompt = panel.choice_prompt()?.lines().count();
+    let row = prompt
+        + panel
+            .body
+            .lines()
+            .skip(prompt)
+            .position(|s| s.starts_with(&number))?;
     let hint = "None of the above Optionally, add details in notes (tab)";
     panel
         .body
@@ -166,9 +174,9 @@ impl Questions {
     }
 
     fn form(id: u64, size: (usize, usize), panel: &Question) -> Option<Form> {
-        if panel.control == Control::Recover(Recovery::Expand)
-            && look::question_size(size).is_none()
-        {
+        let clipped = panel.control == Control::Recover(Recovery::Expand)
+            && look::question_size(size).is_none();
+        if clipped && panel.kind != Kind::Request {
             return Some(Form {
                 id,
                 original:
@@ -237,6 +245,9 @@ impl Questions {
                 Control::Notes { selected } => {
                     Input::WithOther(vec![format!("Choose option {selected} without notes")])
                 }
+                // A paged prompt can outgrow even the largest redraw.
+                // Keep its public title and let the person page in Codex.
+                Control::Recover(Recovery::Expand) if clipped => Input::InPane,
                 Control::Recover(action) => Input::Choices(vec![
                     match action {
                         Recovery::Expand => "Expand question",
@@ -606,8 +617,29 @@ impl Questions {
                         && (view.at_empty_prompt || at_work(view.classification))
                 }
             };
-            if quiet && before != epoch && current.as_ref().map_or(next, |p| live.advanced(p)) {
-                let reveal = live.panel.kind == Kind::Queue;
+            // [queue.changed] Opening notes can push a complete question
+            // onto several pages. Verify the transition on a private redraw.
+            // A page alone never acknowledges the choice or sends a key.
+            let fresh = quiet && before != epoch;
+            if fresh
+                && current.as_ref().is_some_and(|p| {
+                    p.kind == Kind::Request && p.control == Control::Recover(Recovery::Expand)
+                })
+                && live.notes_choice().is_some()
+                && live
+                    .answer
+                    .as_ref()
+                    .is_some_and(|a| a.current(continuous_millis()))
+                && pty.expand_question(local)
+            {
+                live.owner.size = (pty.screen.rows(), pty.screen.cols());
+                live.phase = Phase::Sent(epoch);
+                return;
+            }
+            let expanded_notes = pty.looks.question()
+                && current.as_ref().is_some_and(|p| live.opened_notes(p, true));
+            if fresh && (expanded_notes || current.as_ref().map_or(next, |p| live.advanced(p))) {
+                let reveal = live.panel.kind == Kind::Queue || expanded_notes;
                 if !reveal {
                     pty.looks.finish_question();
                 }
@@ -860,13 +892,13 @@ impl Offered {
     }
 
     fn recovered(&self, new: &Question) -> bool {
+        if self.expanding() {
+            // The question can change as the client redraws. A new panel
+            // is evidence of expansion only, never of an answer.
+            return new.kind == self.panel.kind;
+        }
         if new.kind != Kind::Async {
             return false;
-        }
-        if self.expanding() {
-            // The queue can change as the client redraws. A new panel
-            // is evidence of expansion only, never of an answer.
-            return true;
         }
         let Control::Recover(action) = self.panel.control else {
             return false;
@@ -920,6 +952,51 @@ impl Offered {
             .zip(new.choice_prompt())
             .is_some_and(|(old, new)| old == new)
     }
+    // Only the last write-in option opens notes. The first action
+    // of a partial menu chooses whichever option is pointed at.
+    fn notes_choice(&self) -> Option<(usize, usize)> {
+        let Value::Choice(n) = self.answer.as_ref()?.value else {
+            return None;
+        };
+        let selected = match &self.panel.control {
+            Control::Choices { labels, .. } if n == labels.len() => n,
+            Control::Window { selected, total } if n == 1 && selected == total => *selected,
+            _ => return None,
+        };
+        Some((selected, notes_row(&self.panel, selected)?))
+    }
+
+    fn opened_notes(&self, current: &Question, expanded: bool) -> bool {
+        let Control::Notes { selected } = current.control else {
+            return false;
+        };
+        let Some((choice, i)) = self.notes_choice() else {
+            return false;
+        };
+        let Some(j) = notes_row(current, selected) else {
+            return false;
+        };
+        if choice != selected {
+            return false;
+        }
+        let old = self.panel.body.lines();
+        let new = current.body.lines();
+        if expanded {
+            // A wider view can rewrap the prompt and option descriptions.
+            // Both final hints were checked in full by notes_row.
+            self.panel
+                .choice_prompt()
+                .zip(current.choice_prompt())
+                .is_some_and(|(a, b)| a.split_whitespace().eq(b.split_whitespace()))
+                && old
+                    .take(i)
+                    .flat_map(str::split_whitespace)
+                    .eq(new.take(j).flat_map(str::split_whitespace))
+        } else {
+            i == j && old.take(i + 1).eq(new.take(i + 1))
+        }
+    }
+
     fn advanced(&self, current: &Question) -> bool {
         let old = &self.panel;
         if old.kind == Kind::Queue {
@@ -958,29 +1035,8 @@ impl Offered {
         if current.control == Control::Preview {
             return false;
         }
-        // Codex opens a second editor when the person chooses its write-in
-        // row. Acknowledge only that transition. The note needs its own send.
-        if let Control::Notes { selected } = current.control
-            && let Some(Value::Choice(n)) = self.answer.as_ref().map(|a| &a.value)
-        {
-            let last = match &old.control {
-                Control::Choices { labels, .. } => *n == selected && selected == labels.len(),
-                // The first action chooses the pointed row of a partial list.
-                Control::Window {
-                    selected: at,
-                    total,
-                } => *n == 1 && *at == selected && selected == *total,
-                _ => false,
-            };
-            return last
-                && notes_row(old, selected).is_some_and(|i| {
-                    notes_row(current, selected) == Some(i)
-                        && old
-                            .body
-                            .lines()
-                            .take(i + 1)
-                            .eq(current.body.lines().take(i + 1))
-                });
+        if matches!(current.control, Control::Notes { .. }) {
+            return self.opened_notes(current, false);
         }
         let counter = |p: &Question| {
             p.body.lines().next().and_then(|s| {
@@ -1791,6 +1847,94 @@ mod tests {
         assert!(!opens(
             &notes.replace("› 2.", "  2.").replace("  1.", "› 1.")
         ));
+    }
+
+    // [queue.unsure] The last option opens an editor. A numbered example
+    // must never turn it into a final answer, or do the reverse.
+    #[test]
+    fn notes_open_on_the_option_and_never_on_a_number_in_the_prompt() {
+        let prompt =
+            "  Question 1/1 (1 unanswered)\n  Which target?\n\n  1. Read it\n  2. Compare it";
+        let hint = "None of the above  Optionally, add details in notes (tab)";
+        let menu = format!(
+            "{prompt}\n\n  › 1. Desktop\n    2. {hint}\n\n  tab to add notes | enter to submit answer | esc to interrupt"
+        );
+        let live = offer(&menu, Value::Choice(2));
+        let form = Questions::form(1, live.owner.size, &live.panel).unwrap();
+        assert!(matches!(form.input, Input::Menu { answers: 1, .. }));
+
+        let notes = format!(
+            "{prompt}\n\n    1. Desktop\n  › 2. {hint}\n  ────────\n  › Add notes\n  ────────\n  tab or esc to clear notes | enter to submit answer"
+        );
+        let opened = read_question(Codex, &rows(&notes)).unwrap();
+        assert!(live.advanced(&opened));
+        let form = Questions::form(2, live.owner.size, &opened).unwrap();
+        assert!(matches!(form.input, Input::WithOther(_)));
+        for changed in ["Compare it", "Desktop"] {
+            let other = notes.replace(changed, "Changed");
+            assert!(!live.advanced(&read_question(Codex, &rows(&other)).unwrap()));
+        }
+
+        let mut writing = offer(&notes, Value::Text("Try both".into()));
+        writing.phase = Phase::Typing;
+        let echo = notes.replace("Add notes", "Try both");
+        assert!(matches!(
+            writing.step(None, Codex, &rows(&echo)),
+            Step::Enter
+        ));
+        let changed = echo.replace("Desktop", "Watch");
+        assert!(matches!(
+            writing.step(None, Codex, &rows(&changed)),
+            Step::Stop
+        ));
+
+        let ordinary = menu.replace(hint, "Phone").replace("Compare it", hint);
+        let plain = offer(&ordinary, Value::Choice(2));
+        let form = Questions::form(3, plain.owner.size, &plain.panel).unwrap();
+        assert!(matches!(form.input, Input::Answers(_)));
+        assert!(!plain.advanced(&opened));
+    }
+
+    // [queue.changed] An incomplete page can request a redraw only.
+    // Opening notes is confirmed against the full question after redraw.
+    #[test]
+    fn a_partial_prompt_cannot_confirm_or_submit_the_write_in() {
+        let page = "  page 1/2 · Q1/1\n  Which target?\n\n  › 1. Desktop\n    2. Phone\n\n  ⌥pgup/⌥pgdn to page\n  tab to add notes\n  enter to submit answer\n  esc to interrupt";
+        let expand = offer(page, Value::Choice(1));
+        let full = read_question(Codex, &rows(Q)).unwrap();
+        let limit = Questions::form(1, (80, 200), &expand.panel).unwrap();
+        assert!(matches!(limit.input, Input::InPane));
+        assert!(!limit.accepts(&Value::Choice(1)));
+        assert!(matches!(
+            expand.step(Some(&expand.panel), Codex, &[]),
+            Step::Recover(Recovery::Expand)
+        ));
+        assert!(expand.recovered(&full));
+        assert!(matches!(expand.step(Some(&full), Codex, &[]), Step::Stop));
+        let changed = read_question(Codex, &rows(&page.replace("Phone", "Tablet"))).unwrap();
+        assert!(matches!(
+            expand.step(Some(&changed), Codex, &[]),
+            Step::Stop
+        ));
+
+        let menu = Q.replace("Which target?", "Which target?\nWhich build?")
+            .replace("2. Phone", "2. None of the above  Optionally,\n                          add details in notes (tab)");
+        let live = offer(&menu, Value::Choice(2));
+        assert!(!live.advanced(&expand.panel));
+        let wide = menu
+            .replace("Which target?\nWhich build?", "Which target? Which build?")
+            .replace(",\n                          add", ", add")
+            .replace("› 1.", "  1.")
+            .replace("  2.", "› 2.")
+            .replace(
+                "tab to add notes | enter to submit answer | esc to interrupt",
+                "› Add notes\ntab or esc to clear notes | enter to submit answer",
+            );
+        let opens = |s: &str| live.opened_notes(&read_question(Codex, &rows(s)).unwrap(), true);
+        assert!(opens(&wide));
+        for change in ["Desktop", "Which build?", "above"] {
+            assert!(!opens(&wide.replace(change, "Changed")));
+        }
     }
 
     #[test]

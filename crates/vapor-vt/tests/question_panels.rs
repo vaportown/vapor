@@ -201,6 +201,64 @@ fn collapsed(announcement: &str, count: &str) -> String {
     )
 }
 
+// [queue.first] [queue.unsure] Codex uses a different set of labels
+// on Linux. The shortcuts must still describe the same complete form.
+#[test]
+fn both_codex_key_labels_identify_the_queue_and_the_open_editor() {
+    let queue = collapsed("? Which parser?", "1 question");
+    let keys = "enter submit ⌃] skip ⇧→ main prompt";
+    let menu = "  Which parser?\n\n  › 1. Old\n    2. New\n    3. Other";
+    for linux in [false, true] {
+        let draw = |s: &str| {
+            if linux {
+                s.replace('⇧', "shift+").replace('⌃', "^")
+            } else {
+                s.to_owned()
+            }
+        };
+        let frame = draw(&queue);
+        let q = read(&frame).unwrap();
+        assert_eq!(q.original, "Which parser?");
+        assert!(q.control == Control::Reveal);
+        assert!(read(&draw(&queue.replace("    ⇧", "   ⇧"))).is_none());
+        assert!(read(&frame.replace("←", "→")).is_none());
+        let text = format!("  Which parser?\n\n  Type your answer\n\n  {keys}");
+        assert!(read(&draw(&text)).unwrap().control == Control::Text);
+        for (position, nav) in [
+            ("", ""),
+            ("1 of 2\n", " ⇧← next question"),
+            ("2 of 3\n", " ⇧← next question"),
+            ("3 of 3\n", ""),
+        ] {
+            let mut form = format!("{position}{menu}\n\n  {keys}{nav}");
+            if position.starts_with(['2', '3']) {
+                form = form.replace("main prompt", "prev question");
+            }
+            let q = read(&draw(&form)).unwrap();
+            assert!(
+                matches!(q.control, Control::Choices { labels, .. } if labels == ["Old", "New", "Other"])
+            );
+            let broken = draw(&form)
+                .replace("prompt", "pr\nompt")
+                .replace("question", "que\nstion");
+            assert!(read(&broken).unwrap().control == Control::Preview);
+        }
+        let part = format!(
+            "{}\n\n  enter submit ⌃] skip\n  option 1/4 ⇧→ main prompt",
+            menu.trim_end_matches("\n    3. Other")
+        );
+        assert!(matches!(
+            read(&draw(&part)).unwrap().control,
+            Control::Window {
+                selected: 1,
+                total: 4
+            }
+        ));
+    }
+    let mixed = format!("{menu}\n\n  enter submit ^] skip ⇧→ main prompt");
+    assert!(read(&mixed).unwrap().control == Control::Preview);
+}
+
 // [queue.unsure] History can fill the editor without any typing, even
 // with the exact words Codex shows on an empty line.
 #[test]
@@ -633,6 +691,107 @@ fn the_last_field_follows_the_examples_in_a_codex_prompt() {
     }
 }
 
+// [queue.first] Opening notes changes the shortcut and leaves the
+// numbered list in place. A plain text field has no options at all.
+#[test]
+fn numbered_examples_stay_in_the_prompt_when_codex_opens_an_editor() {
+    use vapor_vt::question::read_live_question;
+
+    let prompt = "  Question 1/1 (1 unanswered)\n  Which parser?\n\n  1. Read it\n  2. Compare it";
+    for (menu, selected) in [("  › 1. Old\n    2. New", 1), ("    1. Old\n  › 2. New", 2)] {
+        for rule in ["", "  ────────────\n"] {
+            let notes = format!(
+                "{prompt}\n\n{menu}\n{rule}  › Add notes\n{rule}  tab or esc to clear notes | enter to submit answer"
+            );
+            let q = read(&notes).unwrap();
+            assert!(q.control == Control::Notes { selected });
+            assert!(q.choice_prompt().unwrap().ends_with("2. Compare it"));
+            assert!(read(&notes.replace("Add notes", "3. Private draft")).is_none());
+
+            let mut screen = VtScreen::new(30, 80, 0);
+            screen.feed(notes.replace('\n', "\r\n").as_bytes());
+            let q = read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines());
+            assert!(q.is_none_or(|q| q.control == Control::Preview));
+        }
+    }
+    let window = format!(
+        "{prompt}\n\n    2. New\n  › 3. Both\n\n  option 3/3 | tab to add notes | enter to submit answer | esc to interrupt"
+    );
+    let q = read(&window).unwrap();
+    assert!(matches!(
+        q.control,
+        Control::Window {
+            selected: 3,
+            total: 3
+        }
+    ));
+    assert!(q.choice_prompt().unwrap().ends_with("2. Compare it"));
+    assert!(read(&window.replace("3/3", "2/3")).unwrap().control == Control::Preview);
+
+    let text = format!(
+        "{prompt}\n\n  › Type your answer (optional)\n\n  enter to submit answer | esc to interrupt"
+    );
+    let q = read(&text).unwrap();
+    assert!(q.control == Control::Text);
+    assert!(q.choice_prompt().is_none());
+    assert!(q.original.contains("2. Compare it"));
+    assert!(read(&text.replace("Type your answer (optional)", "1. Private draft")).is_none());
+}
+
+// [queue.first] [queue.unsure] A complete menu beside a partial prompt
+// cannot authorize an answer. A later page cannot supply the first line.
+#[test]
+fn paged_codex_questions_ask_for_space_before_offering_answers() {
+    use vapor_vt::question::read_live_question;
+    let live = |frame: &str| {
+        let mut screen = VtScreen::new(24, 120, 0);
+        screen.feed(frame.replace('\n', "\r\n").as_bytes());
+        read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines())
+    };
+    for key in ["⌥pgup/⌥pgdn", "alt+pgup/alt+pgdn"] {
+        for (header, paging) in [
+            (
+                String::from("page 1/3 · Q2/2"),
+                format!("  {key} to page\n"),
+            ),
+            (
+                format!("Question 2/2 (2 unanswered) · page 1/3 ({key})"),
+                String::new(),
+            ),
+        ] {
+            let title = format!(
+                "› Earlier message\n\n  \x1b[2m{header}\x1b[m\n  Which parser?\n\n  1. Example"
+            );
+            for end in [
+                format!(
+                    "\n\n{paging}  tab to add notes | enter to submit all | ←/→ to navigate questions | esc to interrupt"
+                ),
+                format!(
+                    "\n  ────────────\n  › Private note\n  ────────────\n{paging}  tab or esc to clear notes | enter to submit answer"
+                ),
+            ] {
+                let panel = format!("{title}\n\n  › 1. Old\n    2. New{end}");
+                let q = live(&panel).unwrap();
+                assert!(q.kind == Kind::Request && q.control == Control::Recover(Recovery::Expand));
+                assert_eq!(q.original, "Which parser?");
+                assert!(q.body.is_empty() && q.choice_prompt().is_none());
+                let next = live(&panel.replace("1/3", "2/3")).unwrap();
+                assert!(next.control == Control::Recover(Recovery::Expand));
+                assert!(!next.original.contains("parser") && !next.original.contains("Private"));
+                for invalid in [
+                    panel.replace(key, "unrelated"),
+                    panel.replace("\x1b[2m", ""),
+                    panel.replace("1/3", "4/3"),
+                    panel.replace("  › 1.", "    1."),
+                    format!("{panel}\n› Ask Codex to do anything"),
+                ] {
+                    assert!(live(&invalid).is_none(), "{invalid:?}");
+                }
+            }
+        }
+    }
+}
+
 // [queue.unsure] A paste can imitate the last block of a question.
 // Neither a fake menu nor a placeholder can publish the draft above it.
 #[test]
@@ -834,6 +993,7 @@ proptest::proptest! {
         choices in 0..5usize,
         paragraph in proptest::bool::ANY,
         seconds in 1..=20u8,
+        linux in proptest::bool::ANY,
         chunk in 1usize..80,
     ) {
         let mut text = format!("? Which version of\n  {word}?");
@@ -845,6 +1005,7 @@ proptest::proptest! {
             text.push_str(&format!("\n\n  • Version {n}\n    continued"));
         }
         let bytes = collapsed(&text, &format!("1 question · {seconds}s"))
+            .replace("⇧←", if linux { "shift+←" } else { "⇧←" })
             .replace("Ask Codex to do anything", &format!("draft {draft}"))
             .replace('\n', "\r\n");
         let mut screen = VtScreen::new(40, 80, 0);
