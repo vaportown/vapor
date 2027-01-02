@@ -910,15 +910,16 @@ impl Screen {
             })?;
             doc
         };
+        let offered = state
+            .review
+            .as_ref()
+            .filter(|review| review.has_source(&doc, selected_session));
         doc.available(
             self,
             connected && draft.reply.is_none() && state.review.is_none(),
         );
         let mut reader = doc.rows;
-        let mut review = state
-            .review
-            .as_ref()
-            .map(|review| review.panel(self, &mut reader));
+        let mut review = offered.map(|review| review.panel(self, &mut reader));
         if let Some(panel) = &mut review
             && panel.resolution
         {
@@ -1849,7 +1850,19 @@ impl State {
         }
         let next = if can_present {
             screen.desktop_visits.begin(self.frame + 1);
-            let projection = screen.desktop_overview(self);
+            let mut projection = screen.desktop_overview(self);
+            // Rebuild once with the underlying reader's controls after a
+            // live update withdrew the action the person was reviewing.
+            if self.review.is_some()
+                && projection
+                    .as_ref()
+                    .is_some_and(|view| view.review.is_none())
+            {
+                self.review = None;
+                self.error = Some("changed");
+                self.changed = true;
+                projection = screen.desktop_overview(self);
+            }
             if projection.is_none() {
                 self.requested = false;
                 self.acknowledged = self.visible && self.view.is_none();

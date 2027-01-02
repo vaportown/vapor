@@ -216,7 +216,16 @@ fn old_or_disconnected_readers_cannot_reopen_history() {
     state.update(&mut screen);
     assert!(link(&state).is_none());
     state.receipts = true;
-    screen.lost_feed();
+    state.update(&mut screen);
+    assert!(link(&state).is_some());
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Local service disconnected".into(),
+            stuck: false,
+        },
+        2020,
+    );
+    assert!(!screen.connected());
     state.update(&mut screen);
     assert!(link(&state).is_none());
     no_writes(&mut screen);

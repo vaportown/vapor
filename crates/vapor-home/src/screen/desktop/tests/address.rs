@@ -178,3 +178,101 @@ fn no_hidden_links_and_no_new_protocols() {
     assert_eq!(page.add(s, 3, &many).len(), 6);
     assert!(page.add(s, 4, DESTINATION).is_empty());
 }
+// [screen.guard] A retained moment is not enough. The original reader
+// has to offer this address in the current filter or mission.
+#[test]
+fn a_link_loses_its_review_when_the_reader_no_longer_lists_its_source() {
+    for worker in [false, true] {
+        let (mut screen, mut state, _) = article();
+        if worker {
+            screen.home.recent[0].session = "m0-w0".into();
+            state.update(&mut screen);
+            state
+                .handle(
+                    &mut screen,
+                    Intent::Browse {
+                        frame: state.frame,
+                        page: 4,
+                    },
+                )
+                .unwrap();
+            state.update(&mut screen);
+            let index = state
+                .view
+                .as_ref()
+                .unwrap()
+                .workers
+                .iter()
+                .position(|w| w.worker.session == "m0-w0")
+                .unwrap();
+            state
+                .handle(
+                    &mut screen,
+                    Intent::Worker {
+                        frame: state.frame,
+                        index,
+                    },
+                )
+                .unwrap();
+        } else {
+            state.filter = 2;
+        }
+        state.update(&mut screen);
+        let index = state
+            .view
+            .as_ref()
+            .unwrap()
+            .reader_actions()
+            .iter()
+            .position(|a| matches!(a.to, reader::Target::Address(_)))
+            .unwrap();
+        screen.effects();
+        let key = inspect(&mut screen, &mut state, index);
+        read_all(&mut screen, &mut state, &key);
+        if worker {
+            screen
+                .home
+                .missions
+                .iter_mut()
+                .find(|m| m.id == "m0")
+                .unwrap()
+                .workers
+                .retain(|id| id != "m0-w0");
+        } else {
+            screen.home.sessions[0].state = SessionState::Closed;
+        }
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        state.update(&mut screen);
+        assert!(state.review.is_none());
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        assert_eq!(screen.desktop_draft().text, "Stay here");
+        no_writes(&mut screen);
+    }
+}
+
+// [screen.guard] Loss and a fresh snapshot can both arrive before the
+// next display. Neither a held confirmation nor a consumed one survives.
+#[test]
+fn restoring_the_same_message_never_rearms_a_browser_action() {
+    for opened in [false, true] {
+        let (mut screen, mut state, index) = article();
+        let key = inspect(&mut screen, &mut state, index);
+        read_all(&mut screen, &mut state, &key);
+        if opened {
+            state.confirm(&mut screen, state.frame, &key).unwrap();
+            assert!(matches!(
+                screen.effects().as_slice(),
+                [Effect::OpenLink(..)]
+            ));
+            state.update(&mut screen);
+        }
+        let saved = screen.home.clone();
+        screen.missed_feed();
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(saved))), 5000);
+        state.update(&mut screen);
+        assert!(state.review.is_none());
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        assert_eq!(screen.desktop_draft().text, "Stay here");
+        no_writes(&mut screen);
+    }
+}

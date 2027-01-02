@@ -107,6 +107,7 @@ pub(super) struct Viewport {
 
 pub(super) struct Review {
     offer: Offer,
+    reader_epoch: u64,
     key: String,
     answer: AnswerState,
     given: Option<Given>,
@@ -301,12 +302,32 @@ impl Review {
         matches!(&self.offer, Offer::Defaults(d, _) if d.saving)
     }
 
+    // Validate against the current document before the panel hides its
+    // actions. A stored message can outlive a filter match or a worker.
+    pub(super) fn has_source(
+        &self,
+        doc: &super::reader::Document,
+        selected: Option<&vapor_proto::home::Session>,
+    ) -> bool {
+        match &self.offer {
+            Offer::Address(item) => doc.links.iter().any(|link| {
+                matches!(
+                    &link.to, super::reader::Target::Address(target) if target == item
+                )
+            }),
+            Offer::Reopen(item) => selected == Some(&item.session),
+            _ => true,
+        }
+    }
+
     pub(super) fn still_current(&self, screen: &Screen) -> bool {
+        // A gap and a replacement snapshot can arrive between two frames.
+        // The old confirmation cannot authorize a restored reader.
         if let Offer::Reopen(item) = &self.offer {
-            return item.current(screen);
+            return self.reader_epoch == screen.desktop_reader_epoch && item.current(screen);
         }
         if let Offer::Address(item) = &self.offer {
-            return item.current(screen);
+            return self.reader_epoch == screen.desktop_reader_epoch && item.current(screen);
         }
         if screen
             .desktop_offer(self.offer.kind(), &screen.desktop_draft())
@@ -835,6 +856,7 @@ impl State {
         }
         self.review = Some(Review {
             offer,
+            reader_epoch: screen.desktop_reader_epoch,
             key: crate::prompt::new_key(),
             answer: AnswerState::default(),
             given: None,
@@ -906,6 +928,7 @@ impl State {
         }
         self.review = Some(Review {
             offer,
+            reader_epoch: screen.desktop_reader_epoch,
             key: crate::prompt::new_key(),
             answer,
             given,

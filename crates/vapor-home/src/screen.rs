@@ -339,6 +339,8 @@ pub struct Screen {
     #[cfg(feature = "desktop")]
     desktop_browser: Option<(String, vapor_core::browser::Browser)>,
     #[cfg(feature = "desktop")]
+    desktop_reader_epoch: u64,
+    #[cfg(feature = "desktop")]
     desktop_visits: desktop::visits::Book,
     effects: Vec<Effect>,
 
@@ -467,6 +469,8 @@ impl Screen {
             desktop_pin: None,
             #[cfg(feature = "desktop")]
             desktop_browser: None,
+            #[cfg(feature = "desktop")]
+            desktop_reader_epoch: 0,
             #[cfg(feature = "desktop")]
             desktop_visits: Default::default(),
             effects: Vec::new(),
@@ -3412,6 +3416,7 @@ impl Screen {
         {
             self.desktop_pin = None;
             self.desktop_browser = None;
+            self.desktop_reader_epoch = self.desktop_reader_epoch.wrapping_add(1);
             self.desktop_visits = Default::default();
             if let Some(ticket) = &mut self.desktop_delivery {
                 ticket.interrupt();
@@ -3459,6 +3464,7 @@ impl Screen {
                 {
                     self.desktop_pin = None;
                     self.desktop_browser = None;
+                    self.desktop_reader_epoch = self.desktop_reader_epoch.wrapping_add(1);
                     self.desktop_visits = Default::default();
                 }
                 // The feed has stopped trying. Clear even a notice still waiting
