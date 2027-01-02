@@ -73,12 +73,8 @@ pub(crate) fn monitor_help() -> Result<String, String> {
     generated_text!("monitor_help")
 }
 
-pub(crate) fn desktop() -> Result<String, String> {
-    decode(
-        include_bytes!(concat!(env!("OUT_DIR"), "/desktop.z")),
-        include!(concat!(env!("OUT_DIR"), "/desktop.len")),
-    )
-}
+pub(crate) const DESKTOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/desktop.z"));
+pub(crate) const DESKTOP_SIZE: usize = include!(concat!(env!("OUT_DIR"), "/desktop.len"));
 
 pub(crate) fn desktop_entry() -> Result<String, String> {
     decode(

@@ -39,6 +39,7 @@ pub mod recording;
 pub mod rotation;
 pub mod script;
 pub mod secrets;
+pub mod setup;
 pub mod shepherd;
 pub mod shepherd_sweep;
 pub mod strength;

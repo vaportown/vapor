@@ -46,6 +46,7 @@ final class DesktopChannel: @unchecked Sendable {
             environment[key] = "\(info.st_dev):\(info.st_ino)"
         }
         environment["VAPOR_DESKTOP_DELIVERY"] = environment["VAPOR_DESKTOP_VIEWS"]
+        environment["VAPOR_DESKTOP_SETUP"] = environment["VAPOR_DESKTOP_VIEWS"]
     }
 
     func read(_ receive: @escaping (Data?) -> Void) {

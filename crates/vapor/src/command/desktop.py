@@ -159,7 +159,7 @@ class HomeChannel:
                 raise
         except OSError:
             self.close()
-            return ["VAPOR_DESKTOP_INTENTS=", "VAPOR_DESKTOP_VIEWS=", "VAPOR_DESKTOP_DELIVERY="], [], []
+            return ["VAPOR_DESKTOP_INTENTS=", "VAPOR_DESKTOP_VIEWS=", "VAPOR_DESKTOP_DELIVERY=", "VAPOR_DESKTOP_SETUP="], [], []
         os.set_blocking(self.reader, False)
         os.set_blocking(self.writer, False)
         self.source = GLib.io_add_watch(
@@ -171,6 +171,7 @@ class HomeChannel:
             env.append(f"VAPOR_DESKTOP_{name}={stat.st_dev}:{stat.st_ino}")
             if name == "VIEWS":
                 env.append(f"VAPOR_DESKTOP_DELIVERY={stat.st_dev}:{stat.st_ino}")
+                env.append(f"VAPOR_DESKTOP_SETUP={stat.st_dev}:{stat.st_ino}")
         return env, [intents, views], [60, 61]
 
     def ready(self, *_):
@@ -434,6 +435,12 @@ def page_actions(view):
     if links or page not in (3, 5, 6):
         raise ValueError("unexpected page actions")
     return view["actions"]
+
+
+def review_instruction(panel):
+    if panel.get("saving"):
+        return "Saving defaults…"
+    return "Review before saving" if panel.get("defaults") else "Review before sending"
 
 
 def reader_block(paragraphs, start, end, links=()):
@@ -1643,6 +1650,8 @@ class Overview:
 
     def cancel_review(self):
         if self.view and not self.marked and not self.switching() and (panel := self.view.get("review")):
+            if panel.get("saving"):
+                return
             self.finish_edit()
             self.enqueue({"op": "cancel", "key": panel["key"]})
 
@@ -1694,6 +1703,8 @@ class Overview:
         self.review.set_sensitive(False)
         self.schedule_report()
         title = "Change answers" if panel.get("multiple") else "Choose an answer"
+        if panel.get("defaults"):
+            title = "Change a default"
         self.show_choices(popover, "Choose a decision" if panel.get("permission") else title, choices, pick)
 
     def show_terminal(self):
@@ -1713,6 +1724,8 @@ class Overview:
             route = "resume"
         elif panel := self.view.get("review"):
             route = "requests" if panel["options"] or panel.get("writing") or panel.get("written") else "prompt"
+            if panel.get("defaults"):
+                route = "resume"
         buffer = self.editor.get_buffer()
         before = text_of(buffer)
 
@@ -2089,7 +2102,10 @@ class Overview:
             self.review.set_hexpand(narrow)
             self.review.set_halign(Gtk.Align.END if narrow else Gtk.Align.FILL)
         self.destination.set_visible(self.choosing(self.destination) or (not reviewing and bool(self.view.get("destinations"))))
-        self.cancel.set_visible(reviewing)
+        self.cancel.set_visible(reviewing and not panel.get("saving"))
+        later = reviewing and panel.get("defaults")
+        self.cancel.set_label("Later" if later else "Cancel")
+        self.cancel.set_tooltip_text("Return to the prompt without saving" if later else "Cancel review")
         choosing = reviewing and not panel.get("writing")
         self.unread.set_visible(choosing and not panel["complete"])
         self.answers.set_visible(self.choosing(self.answers) or (choosing and bool(panel["options"])))
@@ -2307,6 +2323,15 @@ class Overview:
         if self.review_key:
             panel = view["review"]
             choices = panel.get("choices", [])
+            if panel.get("saving") and not panel.get("defaults"):
+                raise ValueError("unexpected saving indicator")
+            if panel.get("defaults"):
+                saving = panel.get("saving")
+                if (panel.get("permission") or panel.get("multiple") or panel.get("written")
+                        or panel.get("writing") or panel["picked"] is not None or panel.get("selected")
+                        or len(choices) != len(panel["options"]) or (saving and (panel["ready"] or choices))
+                        or panel["confirm"] != ("Saving…" if saving else "Save defaults")):
+                    raise ValueError("invalid setup review")
             if panel.get("permission") and (
                     not 2 <= len(panel["options"]) <= 4 or panel.get("multiple") or panel.get("written")
                     or panel.get("writing") or panel["confirm"] != "Send decision"):
@@ -2371,10 +2396,12 @@ class Overview:
             self.exposure = None
             self.review_key = key
             self.reader.update_property([Gtk.AccessibleProperty.LABEL],
-                                        ["Review before sending" if panel else "Session reader"])
+                                        [review_instruction(panel) if panel else "Session reader"])
         if panel and panel["options"]:
             n = panel["picked"]
-            if panel.get("permission"):
+            if panel.get("defaults"):
+                self.answers.set_label("Change a default…")
+            elif panel.get("permission"):
                 self.answers.set_label("Choose a decision" if n is None else panel["options"][n])
             elif panel.get("multiple"):
                 count = len(panel["selected"])
@@ -2526,7 +2553,7 @@ class Overview:
                 message = buttons.get("status") or route
             writing = bool(panel and panel.get("writing"))
             if panel and view["connected"]:
-                message = draft["model"] if writing else "Review before sending"
+                message = draft["model"] if writing else review_instruction(panel)
             if self.packet["error"]:
                 message = "The view changed. Check it and try again."
             if self.refused:
@@ -2608,8 +2635,8 @@ class Overview:
                 message = "Close the menu to review"
             elif area is None:
                 message = "Enlarge the window or use Terminal"
-            elif panel["complete"]:
-                message = "Review before sending"
+            elif panel.get("saving") or panel["complete"]:
+                message = review_instruction(panel)
             else:
                 message = f'{min(100, panel["through"] * 100 // area["height"])}% shown'
             self.info.set_text(message)

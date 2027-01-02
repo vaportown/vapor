@@ -99,10 +99,14 @@ impl Link for StandIn {
                         home
                     }
                     #[cfg(feature = "desktop")]
-                    _ if role == "setting" => {
+                    _ if matches!(role, "setting" | "defaults") => {
                         use vapor_proto::settings::{Row, Setting};
                         let mut home = sample::busy();
-                        home.settings.confirmed = true;
+                        home.settings.confirmed = role == "setting";
+                        if role == "defaults" {
+                            home.settings.quality = None;
+                            home.needs.clear();
+                        }
                         home.settings.rows = vec![
                             Row {
                                 setting: Setting::ContinueTurns,
@@ -232,6 +236,7 @@ impl Link for StandIn {
                 | "several"
                 | "other"
                 | "setting"
+                | "defaults"
                 | "refresh"
         ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
@@ -289,6 +294,16 @@ impl Link for StandIn {
                     id,
                     act: vapor_proto::home::LoginAct::ReadAgain,
                 } if self.role == "refresh" && id == "only-recipient" => "refresh",
+                HomeRequest::Set {
+                    to,
+                    confirm: true,
+                    quality: None,
+                    local_model: None,
+                } if self.role == "defaults"
+                    && to == [(vapor_proto::settings::Setting::ContinueTurns, false)].into() =>
+                {
+                    "defaults"
+                }
                 HomeRequest::Set {
                     to,
                     confirm: false,

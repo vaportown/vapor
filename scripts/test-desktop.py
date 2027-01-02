@@ -1312,6 +1312,47 @@ def native(binary, role="history"):
                  (unpinned, done)])
         return
 
+    if role == "defaults":
+        effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
+        retired = []
+
+        def presented(app, _):
+            home = app.home
+            return (home.visible and home.review_key and not home.picker and not home.waiting and not home.queue
+                    and home.width == app.window.get_width() and home.reader.get_mapped() and not home.resizing())
+
+        def turn(app):
+            home = app.home
+            panel = home.view["review"]
+            assert panel["defaults"] and not panel["saving"] and len(panel["options"]) == 1
+            assert home.review.get_label() == "Save defaults" and home.cancel.get_label() == "Later"
+            assert home.answers.get_label() == "Change a default…" and not home.editor.get_editable()
+            assert host["review_instruction"](panel) == "Review before saving"
+            assert "Managed" in host["text_of"](home.reader.get_buffer())
+            choice, = home.reader_buttons
+            assert choice.get_label().startswith("Turn off ")
+            retired.append((panel["key"], choice))
+            choice.emit("clicked")
+            assert home.switching()
+
+        def defer_setup(app):
+            home = app.home
+            key, old = retired[0]
+            assert home.review_key != key and home.view["review"]["options"][0].startswith("Turn on ")
+            old.emit("clicked")
+            assert not home.switching() and not effects.exists()
+            home.cancel.emit("clicked")
+
+        def deferred(app):
+            assert not app.home.review_key and not effects.exists()
+            app.quit()
+
+        journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"], [
+            (lambda app, _: app.window.get_mapped(), focus), (presented, turn),
+            (presented, defer_setup), (ready_to_type, deferred),
+        ])
+        return
+
     if role in ("writing", "several", "other", "permission"):
         prompt = "Keep this prompt"
         words = "SQLite\nfor the café"
@@ -1710,9 +1751,9 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            for role in ("review", "writing", "several", "other", "article", "permission"):
+            for role in ("review", "writing", "several", "other", "article", "permission", "defaults"):
                 subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
-        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission"):
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission", "--native-defaults"):
             native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))
