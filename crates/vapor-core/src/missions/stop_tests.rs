@@ -201,8 +201,9 @@ impl Bed {
     }
 }
 
+// [missions.stop] A completed report is available without an archive decision.
 #[test]
-fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
+fn auto_stop_keeps_the_report_without_asking_for_an_answer() {
     let mut bed = Bed::new(StopPolicy::default());
     bed.wait(120);
     bed.answer_turn(
@@ -229,7 +230,7 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
         "The manager marked the brief complete. Scheduled checks stopped."
     );
     assert!(!bed.notices[0].failed);
-    assert_eq!(bed.notices[0].choices, vec![ARCHIVE, "Keep in Missions"]);
+    assert!(bed.notices[0].choices.is_empty());
     assert!(bed.notices[0].body.contains("propagated and verified"));
 
     // Subsequent looks schedule nothing further.
@@ -237,6 +238,20 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     assert_eq!(bed.mission.status, Status::Paused);
     assert_eq!(bed.mission.check_at, None);
     assert_eq!(bed.manager.turn, None);
+}
+
+// [missions.chat] A new edit can need approval after the previous brief stopped.
+#[test]
+fn a_stopped_mission_surfaces_a_new_request_without_starting_work() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.answer_turn("Verified.", true, 15 * MINUTE, vec![]);
+    let state = |asked| shown(&bed.mission, &bed.manager, asked, |_| None);
+    assert_eq!(state(false), MissionState::Done);
+    assert_eq!(state(true), MissionState::NeedsYou);
+    assert_eq!(state(false), MissionState::Done);
+    assert!(bed.mission.done);
+    assert_eq!(bed.mission.check_at, None);
 }
 
 fn finding(n: u32, state: &str, detail: &str) -> Act {
@@ -1187,6 +1202,11 @@ fn check_limit_pauses_asks_and_expires_to_failed_with_problem_notice() {
     assert_eq!(bed.asks.len(), 1);
     assert_eq!(bed.asks[0].key, STOP_LIMIT);
     assert_eq!(bed.asks[0].choices, vec!["Allow 2 more checks", END_FAILED]);
+    // The answer can reach the mailbox before the manager reads the log.
+    assert_eq!(
+        shown(&bed.mission, &bed.manager, false, |_| None),
+        MissionState::Paused
+    );
     assert_eq!(bed.asks[0].expires, Some(bed.now + ASK_EXPIRY));
 
     // Question expires unanswered -> mission ends as failed with a Problem notice.
@@ -1526,10 +1546,7 @@ fn extending_or_resuming_clears_auto_stop_status_line() {
     });
     bed.wait(120);
     bed.answer_turn("Still waiting.", false, 15 * MINUTE, vec![]);
-    assert_eq!(
-        bed.mission.status_line,
-        "Paused at check limit; waiting for your answer."
-    );
+    assert_eq!(bed.mission.status_line, "Paused at the check limit.");
 
     bed.push_entry(
         Author::Person,

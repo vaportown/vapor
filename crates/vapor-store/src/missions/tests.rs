@@ -2046,10 +2046,10 @@ fn archive_after_answer(role: Role) {
             .is_none()
     );
     answer(&db, &ask, "choose", Some("SQLite"));
-    assert!(act().unwrap().is_some());
+    assert!(matches!(act(), Err(vapor_notify::Refusal::Invalid(_))));
     assert_eq!(
         db.mission_record(&mission.id).unwrap().unwrap().status,
-        Status::Archived
+        Status::Paused
     );
 }
 
@@ -2279,8 +2279,10 @@ fn a_long_mission_result_fits_the_notice_or_points_to_the_log() {
     assert!(content.detail.unwrap().contains("vapor mission show m-dns"));
 }
 
+// [missions.stop] A completed brief has no mailbox action, even if a
+// manager supplied the choices an older daemon used to offer.
 #[test]
-fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_paused() {
+fn completed_briefs_leave_the_queue_without_archiving_or_answering() {
     let db = store();
     let m1 = start(&db, "finish-archive");
     let mut s1 = step(&m1);
@@ -2297,11 +2299,37 @@ fn lifecycle_notice_archive_action_archives_mission_and_keep_paused_leaves_it_pa
     assert!(db.step_mission(HOST, &s1, NOW).unwrap());
     let notice = open_questions(&db).pop().unwrap();
     assert_eq!(notice.content.need, Need::Review);
-    answer(&db, &notice, "choose", Some("Archive"));
+    assert!(!notice.content.counts());
+    assert!(notice.content.request.is_none());
+    assert!(db.needs_you().unwrap().is_empty());
+    assert_eq!(db.notification_page(None, false).unwrap().0, 0);
+    let before = db.mission_record(&m1.id).unwrap().unwrap();
+    let stale = Step::Answer {
+        given: Given {
+            action: "choose".into(),
+            value: Some("Archive".into()),
+            text: None,
+        },
+        seen: Some(notice.life.updated),
+    };
+    assert!(
+        db.notification_step(by_vapor(HOST, NOW + 1), &notice.id, &stale)
+            .unwrap()
+            .is_err()
+    );
     let after = db.mission_record(&m1.id).unwrap().unwrap();
-    assert_eq!(after.status, Status::Archived);
+    assert_eq!(before, after);
+    assert_eq!(after.status, Status::Paused);
+    assert!(after.done);
     assert_eq!(after.check_at, None);
+    db.reconcile_mission_results(HOST, NOW + 2, |_, _| false)
+        .unwrap();
+    assert_eq!(db.notification(&notice.id).unwrap(), Some(notice));
+}
 
+#[test]
+fn a_failed_mission_can_be_kept_paused() {
+    let db = store();
     // Choosing Keep paused resolves the notice without archiving.
     let m2 = start(&db, "finish-keep");
     let mut s2 = step(&m2);
@@ -2499,13 +2527,13 @@ fn interrupting_the_withdrawal_rolls_back_the_brief_and_keeps_the_result() {
             .is_err()
     );
     assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
-    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&notice));
+    assert_eq!(open_questions(&db), std::slice::from_ref(&notice));
     assert!(
         db.reconcile_mission_results(HOST, NOW + 2, |_, _| true)
             .is_err()
     );
     assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), m);
-    assert_eq!(db.needs_you().unwrap(), [notice]);
+    assert_eq!(open_questions(&db), [notice]);
 }
 
 // [queue.changed] Older writers could leave Archive open over a changed brief.
@@ -2528,7 +2556,7 @@ fn startup_retires_a_success_with_pending_assignments() {
     let (m, result) = stop_for_review(&db, false);
     db.reconcile_mission_results(HOST, NOW, |_, _| false)
         .unwrap();
-    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+    assert_eq!(open_questions(&db), std::slice::from_ref(&result));
     db.reconcile_mission_results(HOST, NOW + 1, |saved, history| {
         assert_eq!(saved, "{}");
         assert!(matches!(history, StopHistory::Finished([])));
@@ -2583,9 +2611,12 @@ fn startup_retires_success_for_a_late_report_beyond_the_first_page() {
             reports.iter().any(|seq| *seq != read)
         };
         db.reconcile_mission_results(HOST, NOW, pending).unwrap();
-        assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+        assert_eq!(open_questions(&db), std::slice::from_ref(&result));
         if author == Author::Vapor {
-            answer(&db, &result, "choose", Some("Keep paused"));
+            db.write_missions(|conn| {
+                notifications::clear_in(conn, &by_vapor(HOST, NOW), &result.key)
+            })
+            .unwrap();
         }
         add(line(author, EntryKind::Problem, "Build failed."));
         let before = db.mission_record(&m.id).unwrap().unwrap();
@@ -2808,7 +2839,7 @@ fn startup_retires_a_stop_after_a_person_changes_auto_stop() {
                 .unwrap()
             };
             recover(None);
-            assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+            assert_eq!(open_questions(&db), std::slice::from_ref(&result));
             // Older daemons changed the policy without touching done or the notice.
             db.write_missions(|c| set_auto_stop(c, &m.id, policy))
                 .unwrap();
@@ -2819,7 +2850,7 @@ fn startup_retires_a_stop_after_a_person_changes_auto_stop() {
             );
             if !failed {
                 recover(Some(seq));
-                assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+                assert_eq!(open_questions(&db), std::slice::from_ref(&result));
             }
             recover(None);
             assert!(
@@ -2956,7 +2987,7 @@ fn startup_results_leave_room_for_questions_and_history() {
     assert_eq!(count, 1);
     assert_eq!(rows, [worker]);
     assert_eq!(db.notification_page(None, true).unwrap(), (1, vec![]));
-    assert_eq!(db.needs_you_count().unwrap(), 3);
+    assert_eq!(db.needs_you_count().unwrap(), 2);
     assert_eq!(db.notification(&success.id).unwrap(), Some(success));
     db.write_missions(|conn| notifications::clear_in(conn, &by_vapor(HOST, NOW + 1), &failure.key))
         .unwrap();
@@ -3068,7 +3099,7 @@ fn unreadable_results_wait_for_the_missing_entry_before_review() {
         } else {
             assert!(visible.life.resolution.is_some());
         }
-        assert_eq!(db.needs_you_count().unwrap(), 1 + u64::from(good));
+        assert_eq!(db.needs_you_count().unwrap(), 1);
         assert_eq!(db.notification(&worker.id).unwrap(), Some(worker));
     }
 }
@@ -3145,7 +3176,8 @@ fn a_repaired_log_restores_only_a_verified_success() {
                 .unwrap();
             assert_eq!(db.needs_you_count().unwrap(), 0);
         } else {
-            assert_eq!(db.needs_you().unwrap(), [result]);
+            assert_eq!(open_questions(&db), [result]);
+            assert!(db.needs_you().unwrap().is_empty());
             assert!(db.mission_reviewable(id, None).unwrap());
         }
     }
@@ -3208,14 +3240,14 @@ fn startup_retires_only_superseded_mission_results() {
         choices: vec![],
     });
     assert!(db.step_mission(HOST, &report, NOW).unwrap());
-    let mut expected = db.needs_you().unwrap();
-    assert_eq!(expected.len(), 3);
-    expected.retain(|n| n.id != stale.id);
+    let expected = db.needs_you().unwrap();
+    assert_eq!(open_questions(&db).len(), 3);
     assert_eq!(expected.len(), 2);
     for now in [NOW + 1, NOW + 2] {
         db.reconcile_mission_results(HOST, now, |_, _| false)
             .unwrap();
         assert_eq!(db.needs_you().unwrap(), expected);
+        assert!(db.unresolved_notification(&stale.key).unwrap().is_none());
     }
 }
 
@@ -3320,7 +3352,7 @@ fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
             let (stopped, old) = stop_for_review(&db, false);
             db.add_to_mission(&m.id, &issue, NOW + 1).unwrap();
             assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), stopped);
-            assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&old));
+            assert_eq!(open_questions(&db), std::slice::from_ref(&old));
             issue.key = Some(key.into());
             db.add_to_mission(&m.id, &issue, NOW + 2).unwrap();
             assert!(db.needs_you().unwrap().is_empty());
@@ -3375,7 +3407,7 @@ fn a_returned_message_retires_success_before_the_next_look() {
 
 // [queue.changed] [missions.stop]
 #[test]
-fn a_rename_or_a_failed_edit_preserves_the_result_and_its_actions() {
+fn a_rename_or_a_failed_edit_preserves_the_result_until_manual_archive() {
     let db = store();
     let (m, notice) = stop_for_review(&db, false);
     let edit = |change| db.edit_mission(&m.id, &change, Author::Person, None, NOW + 1);
@@ -3391,9 +3423,10 @@ fn a_rename_or_a_failed_edit_preserves_the_result_and_its_actions() {
         })
         .is_err()
     );
-    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&notice));
+    assert_eq!(open_questions(&db), [notice]);
     assert!(db.mission_record(&m.id).unwrap().unwrap().done);
-    answer(&db, &notice, "choose", Some("Archive"));
+    db.set_mission(HOST, &m.id, MissionAct::Archive, NOW + 2)
+        .unwrap();
     assert_eq!(
         db.mission_record(&m.id).unwrap().unwrap().status,
         Status::Archived

@@ -280,6 +280,22 @@ fn summary(
     summary
 }
 
+// [missions.stop] Keep as much of the final report in Missions as the
+// old notice could show. Keep shorter previews for work in progress and archives.
+fn status_preview(mission: &MissionRecord) -> String {
+    if mission.status != Status::Paused || !mission.done {
+        return start_of(&mission.status_line, WORDS);
+    }
+    let mut text = start_of(&mission.status_line, vapor_notify::record::MAX_BODY);
+    if text != mission.status_line {
+        text.push_str(&format!(
+            "\nFull report · vapor mission show {}",
+            mission.id
+        ));
+    }
+    text
+}
+
 fn on_the_screen(
     listed: &Listed,
     sessions: &[Session],
@@ -318,7 +334,7 @@ fn on_the_screen(
         folder: mission.folder.clone(),
         state: current,
         summary: summary(listed, mission, &manager, current, sessions),
-        status: start_of(&mission.status_line, WORDS),
+        status: status_preview(mission),
         findings: manager
             .expected_findings
             .into_iter()
@@ -463,7 +479,7 @@ fn fill_briefs(
     if row.brief == start_of(&m.brief, brief) {
         row.brief.clone_from(&m.brief);
     }
-    if row.status == start_of(&m.status_line, WORDS) {
+    if row.status == status_preview(&m) {
         row.status.clone_from(&m.status_line);
     }
     row.waiting.clear();

@@ -896,13 +896,12 @@ fn answers(answers: &[(&str, &str)]) -> Vec<Answer> {
         .collect()
 }
 
+const REPORT_COUNTS: &str = "2 unassigned, 2 verified";
+
 /// A finished report with two findings left for later work.
-pub fn mission_result() -> Home {
-    use vapor_core::missions::stop::{ARCHIVE, COMPLETION_TITLE, KEEP_RESULT};
+pub fn mission_report() -> Home {
     use vapor_proto::home::FindingLine;
     let mut home = quiet();
-    let counts = "2 unassigned, 2 verified";
-    let details = format!("Current findings · {counts}");
     let mut mission = missions().remove(0);
     mission.title = "Review upload retries".into();
     mission.brief = "Check whether a longer delay prevents duplicate uploads.".into();
@@ -911,14 +910,16 @@ pub fn mission_result() -> Home {
     mission.updated = NOW;
     mission.state = MissionState::Done;
     mission.next_check = None;
+    mission.auto_stop = Some(Default::default());
     mission.chat = None;
     mission.workers.clear();
     mission.status = "Kept the retry limit. A longer wait can send the same file twice. [Report](file:///work/reports/uploads.md)".into();
     mission.findings = [
-        details.clone(),
-        format!("Details · vapor mission show {}", mission.id),
+        format!("Current findings · {REPORT_COUNTS}"),
         "Unassigned · P2 Duplicate uploads".into(),
         "Unassigned · P2 Missing retry receipts".into(),
+        "Open chat to plan repairs for unassigned findings.".into(),
+        format!("Details · vapor mission show {}", mission.id),
     ]
     .into_iter()
     .map(|text| FindingLine {
@@ -926,6 +927,15 @@ pub fn mission_result() -> Home {
         mission: None,
     })
     .collect();
+    home.missions.push(mission);
+    home
+}
+
+/// An older daemon asks whether to archive the mission.
+pub fn mission_result() -> Home {
+    use vapor_core::missions::stop::{ARCHIVE, COMPLETION_TITLE, KEEP_RESULT};
+    let mut home = mission_report();
+    let mission = &home.missions[0];
     home.needs.push(Need {
         id: "report".into(),
         from: mission.title.clone(),
@@ -934,10 +944,10 @@ pub fn mission_result() -> Home {
         session: None,
         client: None,
         text: format!(
-            "{COMPLETION_TITLE}\nFindings at completion · {counts}\n{}",
+            "{COMPLETION_TITLE}\nFindings at completion · {REPORT_COUNTS}\n{}",
             mission.status
         ),
-        detail: Some(details),
+        detail: Some(mission.findings[0].text.clone()),
         held: None,
         care: false,
         unchecked: false,
@@ -949,7 +959,6 @@ pub fn mission_result() -> Home {
         until: None,
         seen: "1".into(),
     });
-    home.missions.push(mission);
     home
 }
 
