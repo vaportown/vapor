@@ -427,6 +427,11 @@ fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
         assert!(escalation.contains("new authority"));
         // The person's list cuts a long text, and its last sentence with it.
         assert!(escalation.contains("Put the question itself first"));
+        // [queue.person-answers] The manager gets the same guidance as an interactive session.
+        assert!(rules.contains("counterexample"));
+        assert!(rules.contains("same input"));
+        assert!(rules.contains("materially changes"));
+        assert!(rules.contains("Separate permissions"));
         assert!(!rules.contains("Ask only if delay would cause harm or"));
     }
 }

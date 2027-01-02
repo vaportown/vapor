@@ -12,7 +12,7 @@ use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
 /// Rows that look like the person's words and aren't begin like this.
-const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
+pub(super) const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
 
 /// A saved fragment can end in a later, empty row. Remember only
 /// whether the matching message supplied text and could be an answer.

@@ -637,6 +637,9 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         } => Feature::HomeSettings,
         HomeRequest::Open { .. } => Feature::HomeOpen,
         HomeRequest::ArchivePane { .. }
+        | HomeRequest::Compare { .. }
+        | HomeRequest::RequestInfo { .. }
+        | HomeRequest::Replies { .. }
         | HomeRequest::ReadAnswer { .. }
         | HomeRequest::Input { .. }
         | HomeRequest::Reclaim { .. }

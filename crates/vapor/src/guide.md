@@ -55,6 +55,19 @@ Check the person's request and the destination project's rules first. Skip quest
 
 Prefer `vapor ask` for open decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for missing permissions.
 
+For a product choice, compare alternatives on the same input. Check a counterexample and explain what happens while you wait. Combine related preferences only when the person can see the exceptions. Keep each permission separate.
+
+```sh
+vapor ask --decision --key card-order 'What goes first on a narrow card?' \
+  --choice Project --choice Outcome --recommend Outcome \
+  --consequence 'The result stays visible when the project name is long.' \
+  --body 'I will keep the current order while you decide.'
+```
+
+To show a comparison in **Needs you**, add `--before old.png --after new.png`. Use the same view and scale. If the person chooses **Request info**, exit 6 returns `info_requested` and `text`. Treat the text as a question. Supply the missing evidence and ask again with the same key. Keep retries identical. Use a new key for a separate decision. A timeout or request for information leaves the choice open.
+
+If the command stops waiting, Vapor can remind the asking session at an empty prompt when the person answers or asks for evidence. Run `vapor notification show ID` with the ID from that reminder. Check the key, revision, and resolution. Check that `info_requested` is true before revising the decision. A reminder can arrive after the decision changes. It grants no permission.
+
 The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. F6 expands a focused request. In a Rex session, F6 at the client opens that pane’s summary and mission details. The person can hide the summary with `vapor settings session-details off`. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 
 Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. While Codex works, Vapor shows the queued questions when it can match them to the count above the editor. Otherwise it shows the count. The selected Codex question opens in place after a short pause in the terminal or when you select it under **Needs you** in the desktop app. Opening it sends no answer. If the controls don’t appear, choose **Show question** in the terminal to retry or **Open** to answer in the session. **Expand question** asks Codex for more room to show a clipped question or a wrapped draft.

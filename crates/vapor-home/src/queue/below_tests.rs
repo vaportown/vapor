@@ -182,6 +182,7 @@ fn answers(labels: &[&str]) -> Vec<Answer> {
 
 fn need(id: &str, text: &str, reply: Reply) -> Need {
     Need {
+        decision: None,
         id: id.into(),
         kind: NeedKind::Question,
         from: "Tidy the shared folder".into(),

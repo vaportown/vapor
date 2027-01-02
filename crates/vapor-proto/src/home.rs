@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=19` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=20` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -18,9 +18,18 @@ use crate::settings::{LocalChoice, Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod replies;
+
+/// [queue.show-all] Bound both wire images and decoded buffers, per picture.
+pub const DECISION_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const DECISION_IMAGE_PIXELS: u32 = 2 * 1024 * 1024;
+pub const DECISION_IMAGE_SIDE: u32 = 4096;
+/// [queue.person-answers] Maximum length in Unicode scalar values of a request for evidence.
+pub const DECISION_INFO_CHARS: usize = 4000;
+
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 19;
+pub const FORMAT: u32 = 20;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -1209,8 +1218,34 @@ pub enum Reply {
     Pane,
 }
 
+/// [queue.person-answers] A product question can stay open while the person asks for evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub comparison: bool,
+    pub requested: bool,
+    /// Only present while Edit draft gives the answer its own version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+/// Two bounded PNGs encoded in base64. Only the selected screen receives them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Comparison {
+    pub before: String,
+    pub after: String,
+}
+
+impl std::fmt::Debug for Comparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Comparison")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
     pub id: String,
     pub kind: NeedKind,
     /// The title of the session, mission, or login that asks.
@@ -1280,6 +1315,18 @@ pub fn question_control(seen: &str, id: &str) -> bool {
 }
 
 impl Need {
+    /// [queue.changed] Copying an answer uses the pane version. Comparing
+    /// evidence, asking for more, and notifying use the original decision.
+    #[must_use]
+    pub fn review_seen(&self) -> &str {
+        if crate::below::pane_draft(&self.seen)
+            && let Some(seen) = self.decision.as_ref().and_then(|d| d.original.as_deref())
+        {
+            return seen;
+        }
+        &self.seen
+    }
+
     #[must_use]
     pub fn queued_question(&self) -> bool {
         self.kind == NeedKind::Question
@@ -1291,6 +1338,15 @@ impl Need {
     #[must_use]
     pub fn question_menu(&self) -> bool {
         self.seen.starts_with(MENU)
+    }
+
+    /// [queue.person-answers] The person sent a follow-up. Only the asker has work to do.
+    pub const fn waiting_for_info(&self) -> bool {
+        matches!(self.kind, NeedKind::Question)
+            && matches!(&self.decision, Some(d) if d.requested)
+            && !self.care
+            && !self.unchecked
+            && !self.failed
     }
 }
 
@@ -1419,9 +1475,11 @@ impl Mission {
         if !matches!(self.state, MissionState::NeedsYou | MissionState::Paused) {
             return None;
         }
-        needs
-            .iter()
-            .find(|need| need.mission.as_ref() == Some(&self.id) && need.kind.waits_for_person())
+        needs.iter().find(|need| {
+            need.mission.as_ref() == Some(&self.id)
+                && need.kind.waits_for_person()
+                && !need.waiting_for_info()
+        })
     }
 }
 
@@ -2324,6 +2382,18 @@ pub enum SessionInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum HomeRequest {
+    Replies {
+        action: replies::Action,
+    },
+    Compare {
+        need: String,
+        seen: String,
+    },
+    RequestInfo {
+        need: String,
+        seen: String,
+        text: AnswerDraft,
+    },
     Input {
         action: SessionInput,
     },
@@ -2527,6 +2597,19 @@ impl std::fmt::Debug for AnswerDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    Replies {
+        page: Box<replies::Page>,
+    },
+    Reply {
+        item: Box<replies::Item>,
+    },
+    Marked {
+        revision: u64,
+        read: bool,
+    },
+    Comparison {
+        images: Box<Comparison>,
+    },
     /// A copy requested from the private question editor in the session.
     PaneDraft {
         text: AnswerDraft,

@@ -24,6 +24,7 @@ pub(crate) mod automatic;
 pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
+pub(crate) use chapters::permitted_on_disk;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()

@@ -233,10 +233,19 @@ fn files(profile: &Path, folder: &str, fits: impl Fn(&Name) -> bool) -> Option<V
 #[must_use]
 pub fn saved_rollout(profile: &Path, id: &str) -> Option<PathBuf> {
     let found = files(profile, "sessions", |name| name.conversation == id)?;
+    newest_rollout(&found).map(|(file, _)| file.to_owned())
+}
+
+/// The selected file and its own ID, from the matching files of one
+/// conversation. Replies supplies a bounded directory listing.
+pub(crate) fn newest_rollout(found: &[PathBuf]) -> Option<(&Path, &str)> {
     let last = found.iter().max_by(|a, b| Name::of(a).cmp(&Name::of(b)))?;
-    let own = |file: &Path| Name::of(file).map(|name| name.own.to_owned());
-    let copies = found.iter().filter(|file| own(file) == own(last)).count();
-    (copies == 1).then(|| last.clone())
+    let own = Name::of(last)?.own;
+    let copies = found
+        .iter()
+        .filter(|file| Name::of(file).is_some_and(|name| name.own == own))
+        .count();
+    (copies == 1).then_some((last.as_path(), own))
 }
 
 /// When conversation `id` was written in this login. A file that the person's going back to an

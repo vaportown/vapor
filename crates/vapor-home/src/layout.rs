@@ -115,6 +115,7 @@ pub enum What {
     Words(Safe, Tone),
     Bar { left: u8, tone: Tone },
     Curve(Slice),
+    Preview(crate::pictures::Preview),
     Mark(Mark),
     Switch { on: bool, tone: Tone },
     Keycap(Safe),
@@ -478,6 +479,11 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     let width = usize::from(slice.cells);
                     (What::Curve(slice), width, None)
                 }
+                Piece::Preview {
+                    preview,
+                    cells,
+                    tap,
+                } => (What::Preview(preview), usize::from(cells), Some(tap)),
                 Piece::Mark(mark) => (What::Mark(mark), mark.cells().into(), None),
                 Piece::Switch { on, tone, tap } => (What::Switch { on, tone }, 4, tap),
                 Piece::Keycap(label) => {
@@ -518,6 +524,7 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
             What::Words(text, tone) => (text.as_str(), *tone),
             What::Bar { .. }
             | What::Curve(_)
+            | What::Preview(_)
             | What::Mark(_)
             | What::Switch { .. }
             | What::Keycap(_) => ("", Tone::Dim),

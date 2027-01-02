@@ -5,11 +5,11 @@
 
 mod rollout;
 mod turn_status;
-pub(crate) use rollout::same_history;
 pub use rollout::{
     conversation_of, folder_of, last_written, named_conversation, on_the_screen, only_opens,
     place_conversation, saved_rollout, takes_value, without_folder,
 };
+pub(crate) use rollout::{newest_rollout, same_history};
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 
@@ -842,14 +842,19 @@ pub(crate) fn withheld_input(row: &Value) -> bool {
     if !crate::questions::available(row) || !crate::questions::available(item) {
         return true;
     }
-    let mixed = |text: &str| {
-        text.contains("<send_user_message_question_reply>")
-            && !vapor_core::followup::is_question_reply(text)
-    };
     let content = if event {
         &item["message"]
     } else {
         &item["content"]
+    };
+    withheld_content(content)
+}
+
+/// The same form can also be echoed inside a UserMessage item.
+pub(crate) fn withheld_content(content: &Value) -> bool {
+    let mixed = |text: &str| {
+        text.contains("<send_user_message_question_reply>")
+            && !vapor_core::followup::is_question_reply(text)
     };
     if let Some(text) = content.as_str() {
         return mixed(text);
@@ -1000,6 +1005,22 @@ fn public_text(s: &str, user: bool) -> bool {
                 ]
                 .iter()
                 .any(|prefix| s.starts_with(prefix))))
+}
+
+/// Only a recognized context refresh can leave the previous request
+/// in place when a completed user message has no visible text.
+pub(crate) fn context_only(content: &Value) -> bool {
+    let context = |s: &str| {
+        let s = s.trim();
+        !s.is_empty() && !public_text(s, true)
+    };
+    content.as_str().is_some_and(context)
+        || content.as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|part| part["text"].as_str().is_some_and(context))
+        })
 }
 
 pub(crate) fn extract_text_content(content: &Value, user: bool) -> Option<String> {

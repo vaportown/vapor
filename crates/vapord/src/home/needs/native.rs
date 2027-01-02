@@ -389,6 +389,7 @@ async fn present(
     };
     let since = DaemonState::now_secs();
     let need = Need {
+        decision: None,
         id: id.clone(),
         // An OpenCode field awaiting a later review has no receipt of its own.
         seen: if wrapper.is_some() && !permission {

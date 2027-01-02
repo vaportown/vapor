@@ -10,6 +10,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod doing;
+pub mod replies;
 mod tail;
 mod tasks;
 mod workflows;

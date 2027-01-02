@@ -137,13 +137,16 @@ impl Action {
     fn available(mission: &Mission, home: &Home, now: Secs) -> impl Iterator<Item = Self> {
         let restricted = crate::picker::restricted(home);
         let report = report_pause(mission, now);
-        // [missions.chat] Archiving closes the tabs and withdraws the
-        // question. Check the same condition for drawing, keys, and taps.
-        let asking = request(mission, home).is_some();
+        // [missions.chat] Archive closes the tabs and withdraws open
+        // questions, even when the agent owes the next response.
+        let pending = home
+            .needs
+            .iter()
+            .any(|need| need.mission.as_ref() == Some(&mission.id) && need.kind.waits_for_person());
         Self::of(mission)
             .iter()
             .copied()
-            .filter(move |action| !asking || *action != Self::Set(MissionAct::Archive))
+            .filter(move |action| !pending || *action != Self::Set(MissionAct::Archive))
             .filter(move |action| {
                 !restricted
                     || !matches!(

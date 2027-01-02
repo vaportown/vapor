@@ -336,6 +336,7 @@ fn home() -> Home {
 
 fn need(id: &str, text: &str) -> vapor_proto::home::Need {
     vapor_proto::home::Need {
+        decision: None,
         id: id.into(),
         kind: NeedKind::Question,
         from: "Rotate the keys".into(),
@@ -2421,6 +2422,36 @@ fn idle_highlights_only_the_new_request_with_no_answer_selected() {
         s.needs(3, items, 9500);
         s.screen.settle(80000);
         assert_eq!(jump(&mut s.screen), None);
+    }
+}
+
+#[test]
+fn neither_reading_replies_nor_waiting_for_evidence_takes_focus() {
+    for width in [40, 80, 160] {
+        for reading in [true, false] {
+            let (mut stage, mut next) = idle_screen(width);
+            if reading {
+                stage.press(Code::F6, 500);
+                assert!(stage.screen.inbox.is_some());
+            } else {
+                next.kind = NeedKind::Question;
+                next.decision = Some(vapor_proto::home::Decision {
+                    requested: true,
+                    comparison: true,
+                    original: None,
+                });
+            }
+            stage.needs(2, vec![next], 1000);
+            stage.screen.settle(7000);
+            assert_eq!(jump(&mut stage.screen), None);
+            assert_eq!(stage.screen.inbox.is_some(), reading);
+            if reading {
+                assert!(stage.screen.rex_report(7000).is_some());
+                assert!(stage.text().join(" ").contains("Needs you"));
+            } else {
+                assert!(stage.screen.rex_report(7000).is_none());
+            }
+        }
     }
 }
 

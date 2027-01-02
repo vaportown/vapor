@@ -644,6 +644,7 @@ fn apply_mutation(home: &mut Home, m: &HomeMutation) {
             home.needs = match rev {
                 None => Vec::new(),
                 Some(r) => vec![Need {
+                    decision: None,
                     id: format!("n-{r}"),
                     kind: NeedKind::Question,
                     from: "Task".into(),
