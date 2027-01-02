@@ -5411,12 +5411,66 @@ fn mission_result_shows_current_ownership_before_a_long_report() {
         assert!(text.contains("3 unassigned"), "{cols}: {text}");
         assert!(text.contains("2 P0"), "{cols}: {text}");
         let owner = text.find("Owner m-fix · working");
-        let report = text.find("The manager marked");
+        let report = text.find("The audit examined");
         assert!(
             owner.is_some_and(|a| report.is_none_or(|b| a < b)),
             "{cols}: {text}"
         );
     }
+}
+
+// [missions.stop] [queue.changed] Preserve a different snapshot, even for the same notice.
+#[test]
+fn the_result_shows_matching_counts_once_and_preserves_a_different_snapshot() {
+    use vapor_core::missions::stop::COMPLETION_TITLE;
+    let mut result = finished_mission("");
+    let counts = "2 unassigned, 2 verified";
+    result.text = format!("{COMPLETION_TITLE}\nFindings at completion · {counts}\nNo rollout.");
+    let mut shown = |current: &str| {
+        result.detail = Some(format!("Current findings · {current}"));
+        let mut rows = details(&result, WIDE.into(), Tone::Dim);
+        rows.extend(request_rows(&result, WIDE.into()));
+        let text = drawn(rows);
+        assert!(text.contains("No rollout."), "{text}");
+        text
+    };
+    let same = shown(counts);
+    assert_eq!(same.matches("2 unassigned").count(), 1, "{same}");
+    assert!(same.contains("Current findings"));
+    let older = shown("2 unassigned\n2 verified\nDetails · vapor mission show m-done");
+    assert!(!older.contains("Findings at completion"), "{older}");
+    let more = shown("2 unassigned, 2 verified\n1 deferred");
+    assert!(more.contains("Findings at completion"), "{more}");
+    let updated = shown("1 unassigned, 3 verified");
+    assert!(updated.contains("Current findings · 1 unassigned, 3 verified"));
+    assert!(updated.contains("Findings at completion · 2 unassigned, 2 verified"));
+}
+
+// [missions.stop] A repair can finish with a link back to the original report.
+#[test]
+fn a_linked_report_keeps_the_link_without_repeating_matching_counts() {
+    use vapor_core::missions::stop::COMPLETION_TITLE;
+    let mut result = sample::mission_result().needs.remove(0);
+    let link = "Report m-source · brief complete";
+    let mut body = |then: &str, current: &str| {
+        result.text =
+            format!("{COMPLETION_TITLE}\nFindings at completion · {then}\nKept the limit.");
+        result.detail = Some(format!("Current findings · {current}"));
+        result_body(&result).unwrap().to_owned()
+    };
+    let same = body("1 verified", &format!("1 verified\n{link}"));
+    assert_eq!(same, "Kept the limit.");
+    let pending = format!("1 unassigned · 1 P1 pending\n{link}\n1 verified");
+    let then = "1 unassigned, 1 verified · 1 P1 pending";
+    assert_eq!(body(then, &pending), "Kept the limit.");
+    let escalated = pending.replace("P1", "P0");
+    assert!(body(then, &escalated).contains("Findings at completion"));
+    let linked = format!("1 unassigned\n{link}\nOwner m-fix · working\n1 verified");
+    assert_eq!(body("1 unassigned, 1 verified", &linked), "Kept the limit.");
+    assert!(body("1 unassigned", &linked).contains("Findings at completion"));
+    assert!(body("2 verified", &linked).contains("Findings at completion"));
+    let detail = drawn(details(&result, WIDE.into(), Tone::Dim));
+    assert!(detail.contains(link) && detail.contains("Owner m-fix · working"));
 }
 
 // [missions.chat] [queue.first] [screen.widths] [screen.tap]
@@ -5832,6 +5886,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_reader() {
     }
 }
 
+// [missions.stop] [queue.person-answers] Reading or resizing a result cannot select Archive.
 #[test]
 fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
     let finished = finished_mission("DNS propagation verified.");
@@ -5862,13 +5917,15 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
         let rendered = drawn(queue.lines(&home, &view));
         assert!(rendered.contains("○ Verify DNS"), "{width}: {rendered}");
         assert!(rendered.contains("Mission finished"), "{width}: {rendered}");
-        assert!(rendered.contains("[Archive]"), "{width}: {rendered}");
+        assert!(rendered.contains("Archive"), "{width}: {rendered}");
+        assert!(!rendered.contains("[Archive]"), "{width}: {rendered}");
         assert!(rendered.contains("Keep paused"), "{width}: {rendered}");
         assert!(rendered.contains("Open mission"), "{width}: {rendered}");
         if width == WIDE {
             assert!(rendered.contains("✗ Check release"), "{width}: {rendered}");
         } else {
-            // On a phone, Down reaches Open mission before the next notice.
+            // Select the first option before moving down to Open mission.
+            press_in(&mut queue, &home, &[Code::Right], &view);
             assert_eq!(press_in(&mut queue, &home, &[Code::Down], &view), Did::Done);
             let selected = drawn(queue.lines(&home, &view));
             assert_eq!(queue.on, Some(Choice::Open), "{width}: {selected}");
@@ -5880,7 +5937,11 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
         assert!(second.contains("Mission failed"), "{width}: {second}");
     }
     let mut queue = entered(&home);
-    let sent = press_in(&mut queue, &home, &[Code::Enter], &cx(WIDE));
+    assert!(!matches!(
+        press(&mut queue, &home, &[Code::Enter]),
+        Did::And(Then::Ask(_))
+    ));
+    let sent = press_in(&mut queue, &home, &[Code::Right, Code::Enter], &cx(WIDE));
     assert_eq!(
         sent,
         Did::And(Then::Ask(HomeRequest::Answer {
@@ -5888,6 +5949,150 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             seen: "1".into(),
             given: Given::One("0".into()),
         }))
+    );
+}
+
+// [missions.stop] The collapsed row gives the outcome. The foot explains each choice.
+#[test]
+fn a_result_names_the_outcome_and_where_to_read_the_findings() {
+    let home = sample::mission_result();
+    let mut mixed = home.clone();
+    mixed.needs.insert(0, store());
+    let rows = draw(&entered(&mixed), &mixed, WIDE);
+    assert!(rows.contains("Kept the retry limit."), "{rows}");
+    assert!(!rows.contains("The manager marked"), "{rows}");
+    let mut queue = entered(&home);
+    for (effect, action) in [
+        ("Close the mission’s tabs", "↵ archive"),
+        ("Dismiss this notice", "↵ keep"),
+        ("Show findings", "↵ open"),
+    ] {
+        press(&mut queue, &home, &[Code::Right]);
+        let words = foot(&queue, &home, WIDE);
+        assert!(words.contains(effect) && words.contains(action), "{words}");
+    }
+}
+
+// [queue.changed] [missions.stop] Neither a key nor an earlier tap can archive a replacement.
+#[test]
+fn a_revised_report_needs_its_own_archive_choice() {
+    let mut home = sample::mission_result();
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right]);
+    let old = queue.lines(&home, &cx(WIDE));
+    assert!(drawn(old.clone()).contains("[Archive]"));
+    home.needs[0].seen = "2".into();
+    home.needs[0].text.push_str(" New evidence.");
+    queue.changed(&home, &cx(WIDE));
+    assert!(!draw(&queue, &home, WIDE).contains("[Archive]"));
+    let tap = tap_in(&mut queue, &home, &old, "Archive", &cx(WIDE));
+    assert!(!matches!(tap, Did::And(Then::Ask(_))));
+    let enter = press(&mut queue, &home, &[Code::Enter]);
+    assert!(!matches!(enter, Did::And(Then::Ask(_))));
+}
+
+// [missions.stop] [queue.first] [screen.widths] [screen.tap]
+#[test]
+fn a_result_alone_explains_the_choice_without_asking_for_an_answer() {
+    let words = |frame: &Frame, which| {
+        frame
+            .rows
+            .iter()
+            .filter(|row| row.which == which)
+            .flat_map(|row| &row.spots)
+            .map(|s| says(&s.what))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let home = sample::mission_result();
+    let result = home.needs[0].clone();
+    let start = |cols| {
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+        at_the_queue((cols, 36), all)
+    };
+    for cols in [40, 60, 80, 122, 219] {
+        let mut screen = start(cols);
+        let frame = screen.frame();
+        let text = words(frame, Which::Queue);
+        assert!(
+            text.to_lowercase().contains("mission results"),
+            "{cols}: {text}"
+        );
+        assert!(text.contains("No reply needed"), "{cols}: {text}");
+        assert!(text.contains("Kept the retry limit."), "{cols}: {text}");
+        assert!(place(frame, "Keep in Missions").is_some(), "{cols}: {text}");
+        assert!(place(frame, "Later").is_none(), "{cols}: {text}");
+        assert_eq!(lit(frame), None, "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let text = words(screen.frame(), Which::Queue);
+        assert!(text.contains("Archive closes"), "{cols}: {text}");
+        assert!(text.contains("Neither starts work."), "{cols}: {text}");
+        assert!(
+            text.replace(' ', "").contains("/work/reports/uploads.md"),
+            "{cols}: {text}"
+        );
+        screen.resize(80, 30);
+        screen.frame();
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);
+        let (col, row) = place(screen.frame(), "Keep in Missions").unwrap();
+        screen.input(Input::Tap { col, row }, 5_000);
+        assert!(asked(&mut screen).contains(&HomeRequest::Answer {
+            need: result.id.clone(),
+            seen: result.seen.clone(),
+            given: Given::One("1".into())
+        }));
+        let mut screen = start(cols);
+        let (col, row) = place(screen.frame(), "Open mission").unwrap();
+        screen.input(Input::Tap { col, row }, 3_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, home.missions[0].id);
+        let text = words(frame, Which::Missions);
+        assert!(text.contains("Duplicate uploads"), "{cols}: {text}");
+        assert!(text.contains("Missing retry receipts"), "{cols}: {text}");
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+    let mut mixed = at_the_queue((80, 30), feed([store(), result]));
+    let text = words(mixed.frame(), Which::Queue);
+    assert!(text.to_lowercase().contains("needs you"), "{text}");
+}
+
+// [missions.stop] [queue.first] [screen.tap] A covered queue counts requests separately.
+#[test]
+fn a_covered_result_does_not_count_as_a_request_for_an_answer() {
+    let mut home = sample::busy();
+    let result = sample::mission_result().needs.remove(0);
+    let other = Need {
+        id: "second".into(),
+        ..result.clone()
+    };
+    home.needs = vec![result];
+    let mut screen = Screen::new(screen::parts(), None, None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(54, 8);
+    let feed = |home: &Home| FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+    screen.daemon(feed(&home), 0);
+    screen.frame();
+    screen.input(pressed(Code::Tab), 1_000);
+    assert!(place(screen.frame(), "1 result").is_some());
+    home.needs.push(other);
+    home.version += 1;
+    screen.daemon(feed(&home), 2_000);
+    assert!(place(screen.frame(), "2 results").is_some());
+    home.needs.insert(0, store());
+    home.version += 1;
+    screen.daemon(feed(&home), 3_000);
+    let (col, row) = place(screen.frame(), "1 needs you").unwrap();
+    screen.input(Input::Tap { col, row }, 4_000);
+    let frame = screen.frame();
+    assert_eq!(frame.rows[frame.target().unwrap()].key, key(&home.needs[0]));
+    assert!(
+        !asked(&mut screen)
+            .iter()
+            .any(|r| matches!(r, HomeRequest::Answer { .. }))
     );
 }
 

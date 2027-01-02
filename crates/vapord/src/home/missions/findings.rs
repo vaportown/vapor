@@ -5,7 +5,7 @@
 //! owner's latest disposition only when both ends of the link agree.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use vapor_core::missions::findings::{for_screen, link_state};
+use vapor_core::missions::findings::{for_screen, link_state, summary};
 use vapor_proto::home::FindingLine;
 use wire::{Disposition, Findings};
 
@@ -108,8 +108,6 @@ impl Reports {
             text,
             mission: None,
         };
-        let (current, outcomes) = for_screen(&items);
-        let mut lines = vec![plain(format!("Current findings · {current}"))];
         let mut pairs = BTreeSet::new();
         for item in items.values() {
             if let Some(to) = &item.to {
@@ -125,6 +123,14 @@ impl Reports {
             }
         }
         let count = pairs.len();
+        // With no owner to bring forward, keep the counts together in
+        // the same order as the snapshot from the day the brief ended.
+        let (current, outcomes) = if count == 0 {
+            (summary(&items), None)
+        } else {
+            for_screen(&items)
+        };
+        let mut lines = vec![plain(format!("Current findings · {current}"))];
         for (kind, other) in pairs.into_iter().take(4) {
             lines.push(FindingLine {
                 text: format!("{kind} {other} · {}", link_state(links.get(other))),
@@ -138,6 +144,21 @@ impl Reports {
             lines.push(plain(outcomes));
         }
         lines.push(plain(format!("Details · vapor mission show {id}")));
+        // [missions.stop] Name the most urgent follow-ups in Open mission.
+        // Keep reproduction steps and the full list in the command above.
+        if matches!(self.0.get(id), Some((MissionState::Done, _))) {
+            let mut pending: Vec<_> = items
+                .values()
+                .filter(|item| item.state == Disposition::Reported && item.to.is_none())
+                .collect();
+            pending.sort_by_key(|item| item.priority);
+            for item in pending.into_iter().take(2) {
+                lines.push(plain(format!(
+                    "Unassigned · {:?} {}",
+                    item.priority, item.title
+                )));
+            }
+        }
         lines
     }
 }

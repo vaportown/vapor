@@ -56,6 +56,40 @@ fn the_command_line_keeps_one_copyable_address_per_destination() {
     assert_eq!(report("Run `cargo test`."), "Run cargo test.");
 }
 
+// [missions.stop] [sessions.chapters] A local report has no browser action to reveal its path.
+#[test]
+fn named_local_reports_keep_a_copyable_path_without_a_web_action() {
+    let path = "/work/reports/週次-check.md";
+    let text = format!("Stopped. [**Report**](file://{path})");
+    assert_eq!(report(&text), format!("Stopped. Report ({path})"));
+    for width in [12, 40, 60, 80] {
+        let rows = lines(&text, width);
+        assert!(shown(&rows).replace('\n', "").contains(path), "{rows:?}");
+        assert!(
+            rows.iter()
+                .flat_map(|row| &row.left)
+                .all(|p| !matches!(p, Piece::Text { tap: Some(_), .. }))
+        );
+    }
+    assert_eq!(plain(&format!("[{path}](file://{path})")), path);
+    assert_eq!(
+        plain(&format!("[file://{path}](file://{path})")),
+        format!("file://{path}")
+    );
+    assert_eq!(
+        plain("[Report](file:///work/a%20b.md)"),
+        "Report (file:///work/a%20b.md)"
+    );
+    assert_eq!(plain("[Unsafe](file:///work/\u{202e}name)"), "Unsafe");
+    assert_eq!(plain("[Other](file:////server/share/log)"), "Other");
+    assert_eq!(plain("[Remote](file://server/share/log)"), "Remote");
+    assert_eq!(plain("[Other](javascript:alert)"), "Other");
+    assert_eq!(
+        plain("[Notes](file:///work/a.md?view=full#L2)"),
+        "Notes (/work/a.md)"
+    );
+}
+
 #[test]
 fn pr_numbers_labels_and_punctuation_survive_wrapping() {
     let pr = "https://github.com/demo/app/pull/42/files?diff=split#hunk";
@@ -264,6 +298,18 @@ fn marks_survive_color_changes_and_incremental_terminal_writes() {
 }
 
 proptest! {
+    // [sessions.chapters] Wrapping a local report never creates a web action.
+    #[test]
+    fn local_paths_stay_text(path in "[a-zA-Z0-9_é鍵%#./?\u{202e}-]{1,160}", width in 4usize..90) {
+        let rows = lines(&format!("[Report](file:///{path})"), width);
+        for row in rows {
+            let text = row.text();
+            prop_assert!(text.width() <= width);
+            prop_assert_eq!(Safe::new(&text).as_str().to_owned(), text);
+            prop_assert!(row.left.iter().all(|part| matches!(part, Piece::Text { tap: None, .. })), "{row:?}");
+        }
+    }
+
     #[test]
     fn partial_and_mixed_width_input_stays_inside_the_column(
         text in "[\\n\\r\\t **`_~\\\\|#><&/a-zA-Z0-9\\[\\]()é鍵👩‍🚀-]{0,180}",
