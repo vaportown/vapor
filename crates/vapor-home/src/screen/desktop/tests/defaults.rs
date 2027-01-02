@@ -56,6 +56,10 @@ fn welcome(native: bool) -> (Screen, State) {
     screen.settle(1000);
     screen.effects();
     assert!(screen.starting());
+    // The terminal may be drawn first, including at narrow widths.
+    screen.resize(60, 30);
+    screen.prepare();
+    assert_eq!(screen.open, Some(Which::Setup));
     state.update(&mut screen).unwrap();
     (screen, state)
 }
@@ -86,6 +90,8 @@ fn only_a_capable_host_can_present_defaults_and_later_never_saves() {
             state.update(&mut screen);
             assert!(state.view.as_ref().unwrap().review.is_none());
             assert_eq!(screen.focus, Which::Prompt);
+            assert!(state.view.as_ref().unwrap().draft.editable);
+            assert_eq!(screen.open, None);
         } else {
             assert!(state.view.is_none());
             assert_eq!(screen.focus, Which::Setup);
@@ -160,6 +166,8 @@ fn changes_to_a_default_bind_the_request_to_the_new_full_notice() {
     let view = state.view.as_ref().unwrap();
     assert!(view.review.is_none());
     assert_eq!(view.delivery.as_ref().unwrap().title, "Defaults saved");
+    assert!(view.draft.editable);
+    assert_eq!(screen.open, None);
     no_writes(&mut screen);
 }
 

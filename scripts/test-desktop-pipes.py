@@ -301,6 +301,12 @@ class Window:
 
     # [settings.first-run] Use the real first-run list and the real numbered reply.
     def check_defaults(self, later):
+        def type_after_setup():
+            text = "Write the café notes"
+            edited = self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
+                              insert=text, typing=False)
+            assert edited["draft"]["text"] == text and not edited["review"]
+
         self.receive(lambda p: p["ack"] == 0)
         self.ask("visible", active=True)
         self.ask("overview", width=480, zoom=100, compact=True)
@@ -320,6 +326,8 @@ class Window:
         if later:
             view = self.ask("cancel", key=new["key"])
             assert not view["review"] and view["draft"]["editable"] and not self.effects.exists()
+            type_after_setup()
+            assert not self.effects.exists()
             return
         self.ask("confirm", frame=self.packet["frame"], key=new["key"], error="not_ready")
         self.send("exposed", frame=self.packet["frame"], key=new["key"],
@@ -341,6 +349,7 @@ class Window:
                               and not p["overview"]["review"] and p["overview"]["delivery"]
                               and not p["overview"]["delivery"]["waiting"])
         assert result["overview"]["delivery"]["title"] == "Defaults saved"
+        type_after_setup()
         assert self.effects.read_text().splitlines() == ["defaults"]
 
     def check_mission_reports(self, view):

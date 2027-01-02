@@ -1716,6 +1716,12 @@ impl State {
         if self.current(screen) && screen.desktop_composer().is_none() {
             screen.return_unsent();
         }
+        // A terminal frame may already have opened Setup before the
+        // first native overview. Its cached panel would otherwise keep
+        // the prompt read-only until the terminal draws another frame.
+        if self.requested && screen.open == Some(Which::Setup) && !screen.starting() {
+            screen.sync_open_part();
+        }
         self.sync_defaults(screen);
         self.expire(screen);
         let can_present = self.requested && self.can_present(screen);
