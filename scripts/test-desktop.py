@@ -1142,6 +1142,15 @@ def native(binary, role="history"):
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
             assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1]}[role]
+            # Hold the acknowledgment. An old editor or menu must not send
+            # an intent while Home is still calculating the new frame.
+            home.waiting = {"op": "resize"}
+            try:
+                home.reopen_answer()
+                home.show_answers(home.answers.get_popover())
+                assert not home.queue and not home.picker
+            finally:
+                home.waiting = None
             if role != "several":
                 assert panel["written"]
                 expect = "Postgres\n" + words if role == "other" else words

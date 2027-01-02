@@ -1413,7 +1413,7 @@ class Overview:
             self.enqueue({"op": "preview", "key": panel["key"], "frame": self.packet["frame"]})
 
     def reopen_answer(self):
-        if not self.view or self.unsaved() or self.switching():
+        if not self.view or self.unsaved() or self.switching() or self.resizing() or self.covered():
             return
         panel = self.view.get("review")
         if panel and panel.get("written") and not panel["options"]:
@@ -1421,7 +1421,7 @@ class Overview:
             self.enqueue({"op": "choose", "index": 0, "key": panel["key"], "frame": self.packet["frame"]})
 
     def show_answers(self, popover):
-        if not self.view or not (panel := self.view.get("review")):
+        if not self.view or self.resizing() or not (panel := self.view.get("review")):
             return
         epoch, key = self.packet["epoch"], panel["key"]
         options = panel["options"]
@@ -1437,6 +1437,7 @@ class Overview:
             if (self.view and not self.refused and self.packet["epoch"] == epoch
                     and (current := self.view.get("review"))
                     and current["key"] == key and current["options"] == options and not self.switching()
+                    and not self.resizing()
                     and not current.get("writing") and current.get("selected") == panel.get("selected")
                     and current.get("written") == panel.get("written")):
                 self.review.set_sensitive(False)
@@ -2182,8 +2183,8 @@ class Overview:
             self.editor.set_editable((not panel or writing) and draft["editable"] and available)
             self.hint.set_text("Write your answer…" if writing else "Write a reply…" if replying else "Describe a new task…")
             label = draft["model"] if replying or writing else "New session prompt"
-            self.edit_answer.set_sensitive(available)
-            self.answers.set_sensitive(available or self.choosing(self.answers))
+            self.edit_answer.set_sensitive(available and not self.resizing())
+            self.answers.set_sensitive((available and not self.resizing()) or self.choosing(self.answers))
             self.editor.set_tooltip_text(label)
             self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.new_prompt.set_sensitive(available and bool(buttons.get("back")))
