@@ -194,6 +194,29 @@ Keep timing thresholds and the separate Trail limit in `budgets.json`.
    At release, compare standard and official builds. Set the base from the integrated measurements and remove only the files it includes in the same commit.
    Leave parallel additions in place. Review the new limits and run the release checks again.
 
+## Promote the CLI
+
+A tag push publishes a prerelease. For a stable release, use the packaged upgrade trials and signed downloads.
+A separate hands-on trial is optional. Check the current stable CLI tag on GitHub and vapor.town.
+Before cutting the next version, pin its predecessor and the download checksums in `scripts/trial/old.py`.
+Keep the stable tag, the candidate tag, the full reviewed commit on main, and the Release run ID.
+
+With Python 3.11 or later, OpenSSL 3 or later, curl, and GitHub CLI with attestations, start with a dry run.
+
+```sh
+python3 -IB scripts/promote-release.py "$tag" --from-tag "$stable" --commit "$commit" --run "$run"
+```
+
+The command checks the CI and Release runs, including installation and recovery with signed Mac programs.
+It verifies the manifest against both updaters, compares all downloads with GitHub, and verifies the archive provenance.
+A skipped signature check stops promotion even if Release succeeded.
+
+When the request includes a stable release, run the same command with `--publish`. It repeats verification
+and checks the release, tag, and channels again before changing Latest. If interrupted, read GitHub Latest
+and the candidate's prerelease flag before retrying. Verify the CLI version and manifest URL at
+`https://vapor.town/api/update/check?product=vapor&channel=stable`. The site caches release listings for ten minutes.
+Leave a failed candidate out of stable and fix it in a new release. Never replace published files or move a tag.
+
 ## Write for the reader
 
 Read [WRITING.md](WRITING.md) and [STYLE.md](STYLE.md) before editing prose, help, errors, or screen text.

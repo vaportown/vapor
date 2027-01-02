@@ -41,10 +41,18 @@ RELEASES = {
               "aarch64-apple-darwin": "96c2e44b2bd46b5fe3e25bbe9097dd82d4b40d04e992237374f5ace56835735a",
               "x86_64-unknown-linux-gnu": "db88961ad116abc15a1779042f59350af1bbcaa7aba766c9dd7d90629c4e2831",
               "aarch64-unknown-linux-musl": "c61eb369429e4148f245d0a65d3c7c24b72f7a46432a2d2317432497abbc05ca"},
+    "0.8.14": {"SHA256SUMS": "92d6d606cf5e22e44c1b675a1217b7237219e18543e1a3c5f1ce7c6c482a8c9f",
+               "aarch64-apple-darwin": "87b5198b73f9028575ec176e6a0dc1ab2e2dd089d7239fb964b0f76c0788fffd",
+               "x86_64-unknown-linux-gnu": "704191548358c3888388705ff10729628975b209f5c4203048b865c64dd853eb",
+               "aarch64-unknown-linux-musl": "aff8cba1712b4faa75709937907b43afb1dc6b2b1fcf00ee7ef1155d41d8b26f"},
+    "0.8.28": {"SHA256SUMS": "185eda4ab408dba620386d0be064f3c4ee10f7544f5584aa6b3a25b0a740f320",
+               "aarch64-apple-darwin": "565e6a4d6a4d34cb4f7392e1a9fd8cb618d9da1b8891138eb4823b03ac571ae1",
+               "x86_64-unknown-linux-gnu": "50faaa1a25e58f31480989fd78abb15c048a7bc6e790e7a8f4fe32bbc2f84c2c",
+               "aarch64-unknown-linux-musl": "3e92258b008c3a076e4b9998814775f6fd05725fc93dc004609a77f139d07b6e"},
 }
 # Rex can replace a release with a candidate of the same version. The updater
 # requires a version increase, so keep its journeys on the earlier 0.8 release.
-STABLE = next(reversed(RELEASES))
+STABLE = "0.8.28"
 LAST = "0.8.2"
 
 

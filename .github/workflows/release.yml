@@ -259,9 +259,9 @@ jobs:
             dist/vapor-release.json
             dist/vapor-release.json.sig
 
-      # A pushed tag must not reach everybody. Installed copies update themselves to the highest
-      # release that is neither a draft nor a prerelease. After trying this one, a person runs
-      # `gh release edit <tag> --prerelease=false --latest`.
+      # Keep tag publication separate from stable updates. After this run, use
+      # scripts/promote-release.py to verify the published downloads, signed
+      # upgrade trial and current channels. See "Promote the CLI" in AGENTS.md.
       - name: Publish it as a prerelease
         env:
           GH_TOKEN: ${{ github.token }}
