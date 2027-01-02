@@ -30,7 +30,7 @@ fn starts(dir: &Path, env: &[(&str, &str)]) -> LivePty {
     let _ = fs::remove_file(dir.join("ready"));
     let folder = ("CLAUDE_CONFIG_DIR", dir.to_str().unwrap());
     let env = env.iter().chain([&folder]);
-    let spec = SpawnSpec {
+    let mut spec = SpawnSpec {
         program: program.to_string_lossy().into_owned(),
         argv: Vec::new(),
         env: env.map(|(k, v)| ((*k).into(), (*v).into())).collect(),
@@ -39,7 +39,7 @@ fn starts(dir: &Path, env: &[(&str, &str)]) -> LivePty {
     };
     let login = claude_account("claude:a", dir, AccountReadiness::Ready);
     let size = TermSize { rows: 24, cols: 80 };
-    let program = SessionProgram::prepare(&login, &spec.program).unwrap();
+    let program = SessionProgram::prepare(&login, &mut spec).unwrap();
     let pty = LivePty::spawn(&spec, program, login, size, Default::default()).unwrap();
     eventually("the client starts", || dir.join("ready").exists());
     pty

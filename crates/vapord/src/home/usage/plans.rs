@@ -38,7 +38,7 @@ pub(super) struct Series {
 /// third-party groups. A change of group ends a measurement even on the same plan.
 fn bucket(kind: ProviderKind, usage: &UsageSnapshot) -> Option<String> {
     if kind != ProviderKind::Antigravity {
-        return Some("weekly".into());
+        return Some(crate::trail::long_bucket(kind, usage).into());
     }
     let [group] = usage.groups.as_slice() else {
         return None;
@@ -408,6 +408,17 @@ mod tests {
         facts.plans = plans.snapshot(now);
         assert_eq!(speed(&facts), None);
         assert_eq!(facts.read(&history, now).clients[0].left, Some(50));
+    }
+
+    // [usage.forecast] Keep the monthly meter out of the same login's weekly training data.
+    #[test]
+    fn grok_measurements_keep_the_period_reported_by_the_cli() {
+        let mut usage = login("a", 6_000, 86_400).usage.unwrap();
+        let bucket_name = |usage: &UsageSnapshot| bucket(ProviderKind::Grok, usage);
+        usage.weekly.as_mut().unwrap().window_secs = WEEK;
+        assert_eq!(bucket_name(&usage).as_deref(), Some("weekly"));
+        usage.weekly.as_mut().unwrap().window_secs = 30 * 24 * HOUR;
+        assert_eq!(bucket_name(&usage).as_deref(), Some("monthly"));
     }
 
     // [usage.forecast] [usage.login]

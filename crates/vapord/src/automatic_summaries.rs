@@ -129,7 +129,7 @@ impl Change {
                 fallbacks,
                 ..
             } => {
-                if !matches!(source.as_str(), "all" | "claude")
+                if vapor_proto::settings::SummarySources::parse(&source).is_none()
                     || !(1..=10_000).contains(&daily_fuel)
                     || !(1..=100.min(daily_fuel)).contains(&turn_fuel)
                 {

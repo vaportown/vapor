@@ -65,7 +65,12 @@ fn read(
         account: a.id.clone(),
         provider: a.provider,
     };
-    let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+    let within = if a.provider == ProviderKind::Grok {
+        crate::grok::CHECK_WITHIN
+    } else {
+        PROBE_TIMEOUT
+    };
+    let deadline = deadline.min(Instant::now() + within);
     for attempt in 0..2 {
         let stamp = Instant::now();
         if stamp >= deadline {
@@ -139,7 +144,12 @@ pub(super) fn probe_all<'a>(
             "Model discovery supports up to {MAX_JOBS} harnesses"
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let within = if jobs.iter().any(|(_, a)| a.provider == ProviderKind::Grok) {
+        crate::grok::CHECK_WITHIN
+    } else {
+        Duration::from_secs(20)
+    };
+    let deadline = Instant::now() + within;
     let total = jobs.len();
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let collected = Mutex::new(Vec::with_capacity(total));

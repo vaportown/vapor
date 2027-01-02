@@ -44,7 +44,7 @@ pub fn snapshot(
     let dir = profile.join("agent-host/sessions").join(session);
     fs::create_dir_all(&dir).unwrap();
     let db = open_raw_for_tests(dir.join("session.sqlite")).unwrap();
-    db.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)")
+    db.execute_batch("CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
         .unwrap();
     let mut root = Vec::new();
     for row in [request("private"), answer("private")].iter().chain(rows) {

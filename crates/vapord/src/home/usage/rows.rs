@@ -1698,7 +1698,7 @@ mod tests {
 
     // [usage.login] Having a meter is different from being able to use the model.
     #[test]
-    fn a_login_without_the_grok_beta_contributes_no_room_to_the_forecast() {
+    fn a_login_without_a_supported_grok_model_contributes_no_room_to_the_forecast() {
         use vapor_providers::grok::UNLISTED;
         let ready = row("ready", ProviderKind::Grok, 5_000, DAY);
         let alone = read(std::slice::from_ref(&ready), false).outlook;

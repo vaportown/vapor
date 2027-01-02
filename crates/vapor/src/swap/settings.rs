@@ -417,6 +417,16 @@ impl LivePty {
         &mut self,
         host: &mut impl std::io::Write,
     ) -> Result<bool, String> {
+        // A rule may have arrived while the replacement started. Check
+        // again before it can receive any work. [limit.safe]
+        if self.provider == vapor_proto::ProviderKind::Grok
+            && !vapor_providers::grok::can_leave_login(
+                &self.account,
+                std::path::Path::new(&self.cwd),
+            )
+        {
+            return Ok(false);
+        }
         let allowed = self.ask_settings(host, false, |s| s.switch_logins, |_| true)?;
         Ok(allowed != Allowed::No)
     }

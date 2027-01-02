@@ -260,7 +260,9 @@ fn decode(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
                         let action = match client {
                             Client::Codex => "Set codex to astra, sol, or terra.",
                             Client::Claude => "Set claude to fable, opus, or sonnet.",
-                            Client::Grok => "Use grok = \"grok\" for Grok 5 Beta.",
+                            Client::Grok => {
+                                "Use grok = \"grok\" for the newest supported release on this login."
+                            }
                             _ => "Set agy to neon, carbon, helium, claude-opus, or claude-sonnet.",
                         };
                         prefs.problems.insert(client, at(raw, value.span(), action));

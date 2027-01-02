@@ -154,12 +154,14 @@ pub fn remember(choices: &mut Choices, choice: &Choice) {
 
 /// The release number to append to the family name in the model picker or a session.
 pub fn version_number(family: Family, mut version: Vec<u32>) -> Option<String> {
-    // The name Grok 5 Beta includes the version before the channel.
-    if family == Family::Grok {
-        return None;
-    }
-    // The last part is the date of a snapshot.
+    // Some callers have already removed the snapshot date.
     version.truncate(3);
+    if family == Family::Grok {
+        return crate::mission_routing::GrokRelease::ALL
+            .into_iter()
+            .find(|release| version == release.version()[..3])
+            .map(|release| release.label().to_owned());
+    }
     while version.len() > 1 && version.last() == Some(&0) {
         version.pop();
     }
@@ -221,6 +223,18 @@ pub fn family_for(client: Client, model: &str) -> Option<Family> {
     if let Some((family, _)) = release_for(client, model) {
         return Some(family);
     }
+    // A substring like "grok" can also name a non-subscription endpoint.
+    if client == Client::Grok {
+        let label = model.split(" · ").next()?;
+        let known = label.eq_ignore_ascii_case(Family::Grok.name())
+            || label.split_once(' ').is_some_and(|(family, version)| {
+                family.eq_ignore_ascii_case(Family::Grok.name())
+                    && crate::mission_routing::GrokRelease::ALL
+                        .into_iter()
+                        .any(|r| version.eq_ignore_ascii_case(r.label()))
+            });
+        return known.then_some(Family::Grok);
+    }
     let words: Vec<&str> = model
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -274,10 +288,31 @@ mod tests {
 
     #[test]
     fn grok_beta_display_and_exact_release_choose_the_same_model() {
-        for name in ["Grok 5 Beta", "grok-5-beta", "Grok 5 Beta · high"] {
+        for name in [
+            "Grok 5 Beta",
+            "grok-5-beta",
+            "Grok 5 Beta · high",
+            "Grok 4.7",
+            "Grok 4.7 · xhigh",
+            "grok-4.7",
+        ] {
             assert_eq!(family_for(Client::Grok, name), Some(Family::Grok));
         }
-        for name in ["grok-5-beta-paid", "grok-5", "Grok 4", "xai/grok-5-beta"] {
+        for (id, expected) in [("grok-4.7", "4.7"), ("grok-5-beta", "5 Beta")] {
+            let (family, version) = release(id).unwrap();
+            // The daemon compares the release without the date field.
+            let number = version[..3].to_vec();
+            assert_eq!(version_number(family, number).as_deref(), Some(expected));
+            assert_eq!(version_number(family, version).as_deref(), Some(expected));
+        }
+        for name in [
+            "grok-5-beta-paid",
+            "grok-5",
+            "Grok 4",
+            "xai/grok-5-beta",
+            "grok-4.6",
+            "Grok 4.7 Fast",
+        ] {
             assert_eq!(family_for(Client::Grok, name), None);
         }
     }

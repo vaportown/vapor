@@ -579,7 +579,7 @@ pub fn metered_options<'a>(kind: ProviderKind, options: impl Iterator<Item = &'a
         }
         ["--model", model] if kind == ProviderKind::Grok => ours(model),
         ["--model", model, "--effort", effort] if kind == ProviderKind::Grok => {
-            ours(model) && crate::grok::effort(effort)
+            ours(model) && crate::grok::accepts(Some(model), Some(effort))
         }
         ["--model", model, "--effort", effort] if kind == ProviderKind::Claude => {
             EFFORTS.contains(effort) && ours(model)

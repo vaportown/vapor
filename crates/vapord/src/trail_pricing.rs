@@ -171,7 +171,7 @@ mod tests {
                 tokens: [100_000, 0, 0, 0, 0],
             },
             Probe {
-                provider: "xai",
+                provider: "grok",
                 model: "other",
                 tokens: [100_000, 0, 0, 0, 0],
             },
@@ -179,6 +179,11 @@ mod tests {
                 provider: "google",
                 model: "second",
                 tokens: [0, 0, 0, 0, 100_000],
+            },
+            Probe {
+                provider: "xai",
+                model: "grok-4.7",
+                tokens: [0, 100_000, 0, 0, 0],
             },
             Probe {
                 provider: "anthropic",
@@ -189,7 +194,8 @@ mod tests {
         let price = json!({"microfuel":12,"basis":"base"});
         let missing = json!({"microfuel":null,"reason":"unpriced_call"});
         let last = json!({"microfuel":34,"basis":"local"});
-        let reply = json!([price, missing, last]);
+        let cached = json!({"microfuel":23,"basis":"base"});
+        let reply = json!([price, missing, cached, last]);
         vapor_test_support::write_executable(
             &bin,
             format!(
@@ -203,21 +209,24 @@ echo '{reply}'
         );
         assert_eq!(
             rates(&bin, &probes).await,
-            Some(vec![Some(12), None, None, Some(34)])
+            Some(vec![Some(12), None, None, Some(23), Some(34)])
         );
         let body = std::fs::read(bin.with_extension("input")).unwrap();
         let sent: Vec<Value> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 4);
         assert_eq!(sent[0]["model"], "first");
         assert_eq!(sent[1]["model"], "second");
-        assert_eq!(sent[2]["model"], "last");
-        assert_eq!(sent[2]["cache_write"], 100_000);
-        assert_eq!(sent[2]["cache_write_1h"], 100_000);
+        assert_eq!(sent[2]["provider"], "xai");
+        assert_eq!(sent[2]["model"], "grok-4.7");
+        assert_eq!(sent[2]["cache_read"], 100_000);
+        assert_eq!(sent[3]["model"], "last");
+        assert_eq!(sent[3]["cache_write"], 100_000);
+        assert_eq!(sent[3]["cache_write_1h"], 100_000);
         for broken in [
-            json!([price, missing]),
-            json!([price, missing, last, last]),
-            json!([price, {"microfuel":42}, last]),
-            json!([price, {"microfuel":null,"reason":"no_usage"}, last]),
+            json!([price, missing, last]),
+            json!([price, missing, cached, last, last]),
+            json!([price, missing, {"microfuel":42}, last]),
+            json!([price, {"microfuel":null,"reason":"no_usage"}, cached, last]),
         ] {
             assert!(decode_rates(broken.to_string().as_bytes(), &probes).is_none());
         }

@@ -364,18 +364,22 @@ def grok():
         out({"status": "authenticated" if signed_in else "unauthenticated", "isAuthenticated": signed_in, "email": LOGIN.get("email")})
     elif not signed_in:
         return 1
-    elif ARGS == ["--model", "grok-5-beta", "usage", "--json"]:
+    elif ARGS in (["--model", model, "usage", "--json"] for model in ("grok-4.7", "grok-5-beta")):
         out({"status": "ok", "plan": "Pro", "period": "weekly", "usedPercent": used("week"), "resetsAt": stamp(reset("week", 604800)),
              "payAsYouGo": {"mode": LOGIN.get("extra", "disabled")}, "partialFailure": None})
     elif ARGS == ["models"]:
         print("Available models:")
-        for model in LOGIN.get("offers", ["grok-5-beta"]):
+        for model in LOGIN.get("offers", ["grok-4.7", "grok-4.6"]):
             print(f"  - {model}")
     elif "--" in ARGS and sys.stdin.isatty() and opt("--session-id") and os.environ.get("VAPOR_SESSION_ID"):
         prompt = " ".join(ARGS[ARGS.index("--") + 1:])
         steps = plan(prompt, [])
         note("prompt", prompt=prompt, conversation=opt("--session-id"), args=ARGS)
-        out(f"Grok 5 Beta received {prompt}")
+        model = opt("--model")
+        if model not in LOGIN.get("offers", ["grok-4.7", "grok-4.6"]):
+            raise ValueError("Grok started a model missing from this login")
+        name = {"grok-5-beta": "Grok 5 Beta", "grok-4.7": "Grok 4.7"}[model]
+        out(f"{name} received {prompt}")
         for what, *more in steps:
             if what == "ask":
                 answer = subprocess.check_output(question(*more), stdin=subprocess.DEVNULL, text=True)

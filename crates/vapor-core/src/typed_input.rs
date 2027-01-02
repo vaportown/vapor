@@ -284,6 +284,25 @@ pub fn quote_screen_copy(text: &str, draw: &mut dyn FnMut() -> Option<u64>) -> O
     ))
 }
 
+/// A short, one-line handoff for editors that scroll instead of showing
+/// the length of a paste. The file supplies data. The line chooses the action.
+/// [limit.other-client]
+pub const COMPACT_HANDOFF: &str = "Vapor handoff ";
+pub const COMPACT_RESUME: &str = "Check progress. Resume unfinished active_prompt only.";
+pub const COMPACT_RECAP: &str = "Recap the last final answer only.";
+
+#[must_use]
+pub fn compact_handoff(line: &str) -> Option<(&str, &str)> {
+    let (path, instruction) = line
+        .strip_prefix(COMPACT_HANDOFF)?
+        .strip_prefix('`')?
+        .split_once("`. ")?;
+    (!path.contains('`')
+        && path.ends_with(".json")
+        && matches!(instruction, COMPACT_RESUME | COMPACT_RECAP))
+    .then_some((path, instruction))
+}
+
 /// `path` in backticks for a prompt, with every character that could make the prompt
 /// refused, end the quote, or hide in it (a backtick, a backslash, any character
 /// [`refusal`] refuses, and the invisible ones) written as a visible `\u{...}` escape.

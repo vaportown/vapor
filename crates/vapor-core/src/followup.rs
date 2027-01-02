@@ -693,6 +693,7 @@ pub fn is_vapor_automated_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim_start();
     trimmed.starts_with(FOLLOWUP_PREFIX)
         || trimmed.starts_with("Vapor:")
+        || crate::typed_input::compact_handoff(trimmed).is_some()
         || trimmed.starts_with("Continue the interrupted turn from the last confirmed result.")
         || trimmed.starts_with("Record the required Mission checkpoint for this pass.")
         || (trimmed.starts_with("You are continuing an active coding session in ")
@@ -1209,6 +1210,12 @@ mod tests {
         ));
         assert!(is_vapor_automated_prompt(
             "Continue this Vapor session in `/Users/dev/src/vapor` (handoff `h-123`, claude -> antigravity).\nPublic handoff bundle: `/Users/dev/h.json`."
+        ));
+        assert!(is_vapor_automated_prompt(
+            "Vapor handoff `/tmp/handoff-0a1b.json`. Check progress. Resume unfinished active_prompt only."
+        ));
+        assert!(!is_vapor_automated_prompt(
+            "Vapor handoff `/tmp/handoff-0a1b.json`. Review the file for me."
         ));
         assert!(!is_vapor_automated_prompt("Please finish step 3."));
         assert!(!is_vapor_automated_prompt(

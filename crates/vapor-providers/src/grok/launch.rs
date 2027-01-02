@@ -4,7 +4,7 @@
 //! Accepted arguments for a Grok subscription and the subset that may
 //! follow a session to another login or client.
 
-use super::{GROK_5_BETA, effort};
+use super::{GrokRelease, accepts};
 use crate::trail;
 
 /// The native commands and aliases must never become the first prompt.
@@ -59,6 +59,8 @@ struct Options<'a> {
     prompt: &'a [String],
     single: Option<&'a str>,
     output: Option<&'a str>,
+    pin: Option<GrokRelease>,
+    level: Option<&'a str>,
 }
 
 fn options<'a>(model: Option<&str>, extra: &'a [String]) -> Result<Options<'a>, String> {
@@ -105,17 +107,32 @@ fn options<'a>(model: Option<&str>, extra: &'a [String]) -> Result<Options<'a>, 
                 };
                 session = Some((command, id.to_owned()));
             }
-            "--permission-mode" | "--add-dir" | "--rules"
-            | "--system-prompt" | "--system-prompt-file" | "--system-prompt-override"
-            | "--sandbox" | "--allow" | "--deny" | "--tools" | "--disallowed-tools" => {
+            "--permission-mode"
+            | "--add-dir"
+            | "--rules"
+            | "--system-prompt"
+            | "--system-prompt-file"
+            | "--system-prompt-override"
+            | "--sandbox"
+            | "--allow"
+            | "--deny"
+            | "--tools"
+            | "--disallowed-tools" => {
                 let value = next()?;
                 // Only known permission modes have a translation for other clients.
                 portable &= name == "--permission-mode"
-                    && crate::mode::Mode::claude(value).is_some_and(|m| m != crate::mode::Mode::Free);
+                    && crate::mode::Mode::claude(value)
+                        .is_some_and(|m| m != crate::mode::Mode::Free);
                 argv.extend([name.to_owned(), value.to_owned()]);
             }
-            "--no-memory" | "--disable-web-search" | "--no-subagents" | "--fullscreen"
-            | "--no-alt-screen" | "--verbatim" if value.is_none() => {
+            "--no-memory"
+            | "--disable-web-search"
+            | "--no-subagents"
+            | "--fullscreen"
+            | "--no-alt-screen"
+            | "--verbatim"
+                if value.is_none() =>
+            {
                 portable &= matches!(name, "--fullscreen" | "--no-alt-screen");
                 argv.push(arg.to_owned());
             }
@@ -125,17 +142,17 @@ fn options<'a>(model: Option<&str>, extra: &'a [String]) -> Result<Options<'a>, 
                 }
                 prompt = &extra[extra.len() - 1..];
             }
-            _ => return Err("Choose Grok 5 Beta and use each Grok session option once. Put the prompt after --.".into()),
+            _ => return Err("Use each Grok session option once. Put the prompt after --.".into()),
         }
     }
     if single.is_some() && !prompt.is_empty() || single.is_none() && output.is_some() {
         return Err("Use -p with one prompt for single-turn output.".into());
     }
-    if release.is_some_and(|s| s != GROK_5_BETA) || level.is_some_and(|s| !effort(s)) {
-        return Err("Choose grok-5-beta with low, medium, high, or max effort.".into());
+    if !accepts(release, level) {
+        return Err("Choose grok-4.7 or grok-5-beta. Both accept low, medium, or high effort. Use xhigh for 4.7 or max for 5 Beta.".into());
     }
-    if release.is_some() {
-        argv.extend(["--model".into(), GROK_5_BETA.into()]);
+    if let Some(id) = release {
+        argv.extend(["--model".into(), id.into()]);
     }
     if let Some(effort) = level {
         argv.extend(["--effort".into(), effort.into()]);
@@ -147,7 +164,31 @@ fn options<'a>(model: Option<&str>, extra: &'a [String]) -> Result<Options<'a>, 
         prompt,
         single,
         output,
+        pin: release.and_then(GrokRelease::parse),
+        level,
     })
+}
+
+/// Read only parsed options. Prompt text can itself contain --model or --effort.
+pub(super) fn requested(args: &[String]) -> Result<(Option<GrokRelease>, Option<&str>), String> {
+    let opts = options(None, args)?;
+    Ok((opts.pin, opts.level))
+}
+
+/// Rank the logins for a direct command with the same options that will
+/// reach the selected client. A literal prompt cannot choose a model.
+pub fn choice(model: Option<&str>, extra: &[String]) -> Option<vapor_proto::dispatch::Started> {
+    use vapor_proto::{
+        dispatch::Started,
+        home::{Effort, Family},
+    };
+    let opts = options(model, extra).ok()?;
+    let effort = opts
+        .level
+        .and_then(|word| Effort::ALL.into_iter().find(|level| level.name() == word));
+    let mut start = Started::new(Family::Grok, effort);
+    start.release = opts.pin.map(|release| release.id().to_owned());
+    Some(start)
 }
 
 /// Keep a session on Grok when another client could lose the person's
@@ -163,6 +204,7 @@ fn portable(extra: &[String], inherited: impl Fn(&str) -> bool) -> bool {
     // Settings on the process can impose the same restrictions as flags.
     // Only check for presence. A handoff must never include these values.
     const LOCAL: &[&str] = &[
+        "GROK_AGENT_HOST_EXECUTE_WORKFLOWS",
         "GROK_AUTO_PERMISSION_MODE",
         "GROK_DEFAULT_SELECTED_PERMISSION",
         "GROK_DISABLE_ZDR_INCOMPATIBLE_TOOLS",
@@ -174,6 +216,11 @@ fn portable(extra: &[String], inherited: impl Fn(&str) -> bool) -> bool {
         "GROK_SUBAGENTS_MAX_DEPTH",
         "GROK_WEB_FETCH",
         "GROK_WEB_FETCH_ALLOW_LOCAL",
+        "GROK_WEB_FETCH_PROXY",
+        "GROK_WRITE_FILE",
+        "GROK_RESPECT_GITIGNORE",
+        "GROK_GOAL",
+        "GROK_LSP_TOOLS",
     ];
     !LOCAL.iter().copied().any(inherited) && options(None, extra).is_ok_and(|o| o.portable)
 }
@@ -194,19 +241,12 @@ pub fn resume_id(extra: &[String]) -> Option<String> {
 pub(super) fn arguments(model: Option<&str>, extra: &[String]) -> Result<Vec<String>, String> {
     let Options {
         flags: mut argv,
-        portable: _,
         session,
         prompt,
         single,
         output,
+        ..
     } = options(model, extra)?;
-    if !argv.iter().any(|arg| arg == "--model") {
-        let at = argv
-            .iter()
-            .position(|a| a == "--effort")
-            .unwrap_or(argv.len());
-        argv.splice(at..at, ["--model".into(), GROK_5_BETA.into()]);
-    }
     let (flag, id) = session.unwrap_or_else(|| ("--session-id", trail::random_conversation_id()));
     argv.extend([flag.into(), id]);
     if let Some(format) = output {
@@ -239,6 +279,7 @@ mod tests {
         assert!(portable(&args, |_| false));
         for key in [
             "GROK_SANDBOX",
+            "GROK_AGENT_HOST_EXECUTE_WORKFLOWS",
             "GROK_DEFAULT_SELECTED_PERMISSION",
             "GROK_MEMORY",
             "GROK_DISABLE_ZDR_INCOMPATIBLE_TOOLS",
@@ -246,6 +287,10 @@ mod tests {
             "GROK_SUBAGENTS",
             "GROK_AUTO_PERMISSION_MODE",
             "GROK_WEB_FETCH",
+            "GROK_WRITE_FILE",
+            "GROK_RESPECT_GITIGNORE",
+            "GROK_GOAL",
+            "GROK_WEB_FETCH_PROXY",
         ] {
             assert!(!portable(&args, |name| name == key));
         }
@@ -275,13 +320,29 @@ mod tests {
                 .windows(2)
                 .any(|words| words == ["--single", "one request"])
         );
-        assert!(
-            launch
-                .windows(2)
-                .any(|words| words == ["--model", GROK_5_BETA])
-        );
+        assert_eq!(requested(&launch).unwrap(), (None, Some("low")));
         assert!(replacement(&single).is_none());
         assert!(arguments(None, &["-p", "one", "--", "two"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn grok_resolves_only_unpinned_starts_and_preserves_the_literal_prompt() {
+        let literal = ["--", "--model", "grok-5-beta"].map(String::from);
+        let open = arguments(None, &literal).unwrap();
+        assert_eq!(open[0], "--session-id");
+        assert_eq!(open[2..], literal);
+        let explicit = arguments(Some("grok-4.7"), &["--effort=xhigh".into()]).unwrap();
+        assert_eq!(explicit[..4], ["--model", "grok-4.7", "--effort", "xhigh"]);
+        assert!(arguments(Some("grok-4.7"), &["--effort=max".into()]).is_err());
+        assert!(arguments(Some("grok-5-beta"), &["--effort=xhigh".into()]).is_err());
+        for bad in [
+            "grok-4.6",
+            "grok-4.7-fast",
+            "grok-4.7@other",
+            "grok-5-beta-paid",
+        ] {
+            assert!(arguments(Some(bad), &[]).is_err());
+        }
     }
 
     #[test]
@@ -304,7 +365,7 @@ mod tests {
             );
         }
         let args = arguments(
-            None,
+            Some("grok-5-beta"),
             &["--effort=max", "--", "--model", "other"].map(String::from),
         )
         .unwrap();

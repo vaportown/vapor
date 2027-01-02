@@ -3,7 +3,7 @@
 
 //! The model families that Vapor knows, and the release that a model's ID names.
 use serde::{Deserialize, Serialize};
-use vapor_proto::{ModelTier, ProviderKind};
+use vapor_proto::{ModelTier, ProviderKind, home::Effort};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,7 +21,57 @@ pub enum ModelFamily {
     Grok,
 }
 
-pub const GROK_5_BETA: &str = "grok-5-beta";
+/// The unified CLI lists third-party models, custom endpoints, and previous
+/// generations together. Only these exact releases have a subscription route.
+/// Keep the order oldest to newest. [prompt.models]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GrokRelease {
+    FourSeven,
+    FiveBeta,
+}
+
+impl GrokRelease {
+    pub const ALL: [Self; 2] = [Self::FourSeven, Self::FiveBeta];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::FourSeven => "grok-4.7",
+            Self::FiveBeta => "grok-5-beta",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FourSeven => "4.7",
+            Self::FiveBeta => "5 Beta",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.id() == id)
+    }
+
+    pub fn efforts(self) -> &'static [Effort] {
+        use Effort::{High, Low, Max, Medium, Xhigh};
+        match self {
+            Self::FourSeven => &[Low, Medium, High, Xhigh],
+            Self::FiveBeta => &[Low, Medium, High, Max],
+        }
+    }
+
+    pub fn supports(self, effort: &str) -> bool {
+        self.efforts().iter().any(|level| level.name() == effort)
+    }
+
+    pub(crate) fn version(self) -> [u32; 4] {
+        match self {
+            Self::FourSeven => [4, 7, 0, 0],
+            Self::FiveBeta => [5, 0, 0, 0],
+        }
+    }
+}
+
+pub const GROK_5_BETA: &str = GrokRelease::FiveBeta.id();
 
 impl ModelFamily {
     pub fn tier(self) -> ModelTier {
@@ -56,7 +106,7 @@ impl ModelFamily {
             ("gemini", "hydrogen") => Self::Hydrogen,
             ("gemini", "helium") => Self::Helium,
             ("gemini", "carbon") => Self::Carbon,
-            ("grok", "beta") => Self::Grok,
+            ("grok", "grok") => Self::Grok,
             _ => return None,
         };
         (!version.is_empty() || id == "gemini-helium").then_some((family, version))
@@ -69,8 +119,8 @@ pub(crate) fn release_parts(id: &str) -> Option<(&str, &str, Vec<u32>)> {
     if !id.is_ascii() || id.len() > 100 {
         return None;
     }
-    if id.starts_with("grok-") && id != GROK_5_BETA {
-        return None;
+    if id.starts_with("grok-") {
+        return Some(("grok", "grok", GrokRelease::parse(id)?.version().to_vec()));
     }
     // Some catalogs publish a dated snapshot as the only exact release ID.
     // Compare major, minor, and patch before any snapshot date.
@@ -147,13 +197,19 @@ fn valid_stamp(date: &str) -> Option<u32> {
 // [prompt.models] The subscription catalog must advertise this exact release.
 #[test]
 fn grok_release_does_not_accept_other_billing_routes() {
-    assert!(ModelFamily::release("grok-5-beta").is_some());
+    let (family, previous) = ModelFamily::release("grok-4.7").expect("latest 4");
+    assert_eq!(family, ModelFamily::Grok);
+    let (next, beta) = ModelFamily::release("grok-5-beta").expect("beta");
+    assert_eq!(next, family);
+    assert!(beta > previous);
     for id in [
         "grok-5",
         "grok-5-beta-fast",
         "xai/grok-5-beta",
         "auto",
-        "grok-4.7",
+        "grok-4.6",
+        "grok-4.7-fast",
+        "grok-4.7-20270101",
     ] {
         assert_eq!(ModelFamily::release(id), None);
     }
