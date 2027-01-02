@@ -207,6 +207,20 @@ pub(crate) fn unresolved(conn: &SqliteConn, key: &str) -> Result<Option<Notifica
     by(conn, "key = ?1 AND state <> 'resolved'", key)
 }
 
+/// [missions.chat] Match the questions, approvals, and sign-ins that
+/// NeedKind::waits_for_person links from a mission. Reports can stay open.
+pub(crate) fn mission_waits_for_person(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    Ok(!conn
+        .query_cached(
+            &format!(
+                "SELECT 1 FROM notifications WHERE mission=?1 AND {NEEDS_PERSON}
+                 AND need IN ('question','permission','auth') LIMIT 1"
+            ),
+            &[id.into()],
+        )?
+        .is_empty())
+}
+
 fn write(
     conn: &SqliteConn,
     row: &NotificationRow,

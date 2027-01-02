@@ -1098,6 +1098,58 @@ async fn retry_interrupted_mission_recovery_before_showing_its_archive_action() 
     );
 }
 
+// [missions.stop] [queue.changed] Upgrade the queue without treating the
+// earlier Archive choice as an answer or touching a separate question.
+#[tokio::test]
+async fn recovery_clears_a_completed_brief_without_answering_or_archiving() {
+    use vapor_notify::Reason;
+    let (_dir, state, ref id) = mission_fixture();
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    let mut manager = vapor_core::missions::Manager::default();
+    manager.stop.outcome = Some(vapor_core::missions::StopOutcome::Finished);
+    raw.execute(
+        "UPDATE missions SET status='paused',done=1,check_at=NULL,status_line='Report saved.',manager=?1 WHERE id=?2",
+        [manager.json(), id.clone()],
+    ).unwrap();
+    let before = db.list_missions(Some(id), 20).unwrap();
+    let request = open_result(&state, id);
+    let other = ask(&state, "Which account?", None, 2, TEXT);
+    let question = db.notification(&other).unwrap().unwrap();
+    let notice = db.notification(&request).unwrap().unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_cleanup BEFORE UPDATE ON notifications
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+    )
+    .unwrap();
+    assert!(records::reconcile_at_start(&state).is_err());
+    assert_eq!(db.notification(&request).unwrap(), Some(notice.clone()));
+    assert_eq!(
+        read(&state).iter().map(|n| &n.id).collect::<Vec<_>>(),
+        [&other]
+    );
+    raw.execute_batch("DROP TRIGGER fail_cleanup").unwrap();
+    records::tick(&state, now()).unwrap();
+    let retired = db.notification(&request).unwrap().unwrap();
+    let resolution = retired.life.resolution.as_ref().unwrap();
+    assert_eq!(resolution.reason, Reason::Cleared);
+    assert!(resolution.action.is_none() && resolution.value.is_none());
+    assert!(
+        answer(
+            &state,
+            request.clone(),
+            notice.life.updated.millis().to_string(),
+            Given::One("0".into())
+        )
+        .await
+        .is_err()
+    );
+    records::reconcile_at_start(&state).unwrap();
+    assert_eq!(db.notification(&request).unwrap(), Some(retired));
+    assert_eq!(db.needs_you().unwrap(), [question]);
+    assert_eq!(db.list_missions(Some(id), 20).unwrap(), before);
+}
+
 #[tokio::test]
 async fn an_error_can_be_told_from_finished_work() {
     let state = state();

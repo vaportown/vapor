@@ -110,7 +110,7 @@ Open **More options** and choose **Open Vapor in Rex** or press Command+O to bri
 
 ## Notifications
 
-The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. A banner names the type of request. The command, question, and session title stay in Vapor. Click a banner to bring Vapor forward. In the native view, **Needs you** selects the same request if it is still open. A click cannot answer it or switch away from a reply or review. If the request changed or you restarted Vapor, check **Needs you** for the current list.
+The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and failed missions. Completed briefs stay in **Missions** without a banner. A banner names the type of request. The command, question, and session title stay in Vapor. Click a banner to bring Vapor forward. In the native view, **Needs you** selects the same request if it is still open. A click cannot answer it or switch away from a reply or review. If the request changed or you restarted Vapor, check **Needs you** for the current list. Answered or archived items lose their banners.
 
 The first connection updates the badge without announcing earlier requests. Banners stay quiet with the menu bar view open or the window or Rex in front. If a new question arrives then, the app requests a banner when you leave those views, provided the question remains open. Check **Needs you** for the full queue even when macOS silences banners.
 

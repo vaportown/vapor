@@ -3,7 +3,7 @@
 
 //! Auto-stopping missions: shut a mission off once its brief is met, pause and ask the person
 //! when a check or time bound is reached (defaulting to ending as failed if unanswered), and
-//! open a lifecycle notice in Needs You when a mission finishes or ends as failed.
+//! keep the final report with the mission when no answer is needed.
 
 use super::*;
 pub use vapor_proto::missions::LIFECYCLE;
@@ -24,8 +24,10 @@ pub const END_FAILED: &str = "End as failed";
 /// How long Vapor waits for an answer to a bound question before ending the mission as failed.
 pub const ASK_EXPIRY: Secs = 24 * HOUR;
 
-const PAUSED_CHECKS: &str = "Paused at check limit; waiting for your answer.";
-const PAUSED_DEADLINE: &str = "Paused at deadline; waiting for your answer.";
+// [missions.stop] Store why the mission paused. Only the open question
+// can tell the reader whether the person can answer it.
+const PAUSED_CHECKS: &str = "Paused at the check limit.";
+const PAUSED_DEADLINE: &str = "Paused at the deadline.";
 const FAILED_EXPIRED: &str = "Ended as failed after no answer before the deadline.";
 const FAILED_LIMIT: &str = "Ended as failed after reaching the auto-stop limit.";
 
@@ -33,6 +35,9 @@ fn is_stop_status(line: &str) -> bool {
     matches!(
         line,
         PAUSED_CHECKS | PAUSED_DEADLINE | FAILED_EXPIRED | FAILED_LIMIT
+        // Clear the pause on resume across an upgrade too.
+        | "Paused at check limit; waiting for your answer."
+        | "Paused at deadline; waiting for your answer."
     )
 }
 
@@ -501,7 +506,7 @@ impl Work<'_> {
                 title: COMPLETION_TITLE.into(),
                 body: summary,
                 failed: false,
-                choices: vec![ARCHIVE.into(), KEEP_RESULT.into()],
+                choices: Vec::new(),
             });
             return;
         }

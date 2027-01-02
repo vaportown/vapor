@@ -125,7 +125,7 @@ pub struct NewQuestion {
     pub expires: Option<Secs>,
 }
 
-/// A mission lifecycle notice in Needs You (finished work or failed stop).
+/// A mission report or a notice about a failed stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewNotice {
     pub key: String,
@@ -1308,9 +1308,7 @@ fn ask(
 }
 
 impl NewNotice {
-    fn content(&self, mission: &str) -> Content {
-        const BODY: usize = vapor_notify::record::MAX_BODY;
-        let title = notification_title(&self.title);
+    fn request(&self) -> Request {
         let (answer, actions) = if self.choices.len() >= vapor_notify::record::MIN_OPTIONS {
             (
                 Some(Answer {
@@ -1333,6 +1331,20 @@ impl NewNotice {
                 }],
             )
         };
+        Request {
+            answer,
+            actions,
+            answer_path: AnswerPath::Mailbox,
+            expires: None,
+        }
+    }
+
+    fn content(&self, mission: &str) -> Content {
+        const BODY: usize = vapor_notify::record::MAX_BODY;
+        let title = notification_title(&self.title);
+        // [missions.stop] A finished brief needs no answer. Keep scheduled
+        // progress reports and failures separate even when choices are empty.
+        let finished = self.key == LIFECYCLE && !self.failed;
         // A long result must not prevent the transaction from pausing the mission.
         let (body, detail) = if self.body.chars().count() > BODY {
             let preview = self.body.chars().take(BODY - 1).chain(['…']).collect();
@@ -1354,16 +1366,15 @@ impl NewNotice {
                 how: How::Declared,
                 signal: "manager".into(),
             },
-            urgency: Urgency::Active,
+            urgency: if finished {
+                Urgency::Passive
+            } else {
+                Urgency::Active
+            },
             title,
             body,
             detail,
-            request: Some(Request {
-                answer,
-                actions,
-                answer_path: AnswerPath::Mailbox,
-                expires: None,
-            }),
+            request: (!finished).then(|| self.request()),
             group: None,
             refs: Refs {
                 mission: Some(mission.into()),
@@ -1599,7 +1610,10 @@ impl VaporStore {
                 let Some(id) = result.result_mission() else {
                     continue;
                 };
-                if result.stale_mission_result(conn)?
+                // [missions.stop] Older versions asked whether to archive a
+                // completed brief. Clear that request without choosing an answer.
+                if (result.content.need == Need::Review && result.content.counts())
+                    || result.stale_mission_result(conn)?
                     || (result.content.need == Need::Error
                         && work_after_failure(
                             conn,
@@ -2332,6 +2346,30 @@ impl VaporStore {
             set_checks(conn, id, pins)?;
         }
         get(conn, id)
+    }
+
+    /// [missions.chat] A tap can arrive after a new request. Check the
+    /// sessions with live client prompts and the saved questions in the
+    /// transaction that would withdraw them. Explicit commands use set_mission.
+    pub fn archive_mission_from_home(
+        &self,
+        host: &str,
+        id: &str,
+        native_sessions: &[String],
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        const WAIT: &str = "Review the request in Needs you before archiving this mission.";
+        self.write_missions(|conn| {
+            if notifications::mission_waits_for_person(conn, id)? {
+                return Err(WAIT.into());
+            }
+            for session in native_sessions {
+                if of_session(conn, session)?.as_deref() == Some(id) {
+                    return Err(WAIT.into());
+                }
+            }
+            Self::set_mission_in(conn, host, id, MissionAct::Archive, now)
+        })
     }
 
     /// Pauses, resumes, archives, or reopens a mission. Doing it twice changes nothing.
