@@ -7,7 +7,7 @@
 use crate::VaporClient;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
-use vapor_notify::question::{ASK, Field, WAIT_SECS};
+use vapor_notify::question::{ASK, Field, WAIT_SECS, WITH_TEXT};
 use vapor_proto::{ProviderKind, below::part_of_form};
 
 struct Form<'a> {
@@ -93,7 +93,7 @@ async fn ask(client: &VaporClient, field: &Field) -> Option<Vec<String>> {
     let (status, bytes) = crate::shared::send(
         client,
         "POST",
-        ASK,
+        &format!("{ASK}?{WITH_TEXT}"),
         Some(&bytes),
         Duration::from_secs(WAIT_SECS + 5),
     )

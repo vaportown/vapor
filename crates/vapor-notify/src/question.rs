@@ -216,6 +216,10 @@ impl Answer {
 /// no permission or terminal controls in this protocol.
 pub const ASK: &str = "/v2/question/ask";
 pub const OPENCODE: &str = "/v2/question/opencode";
+/// [queue.answer-once] Older hooks and brokers accept only labels for
+/// checkboxes. Signal support in the query so old daemons can ignore it
+/// without rejecting a field or requiring a second submission.
+pub const WITH_TEXT: &str = "with_text=1";
 pub const PERMIT_TOOL: &str = "Allow once";
 pub const DECLINE_TOOL: &str = "Decline";
 pub const WAIT_SECS: u64 = 270;

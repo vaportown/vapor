@@ -6660,6 +6660,43 @@ fn typing_while_a_draft_opens_never_starts_a_session() {
     }
 }
 
+// [queue.first] Editing shortcuts during a slow draft read belong to
+// the requested answer. Enter cannot send text the person hasn't seen.
+#[test]
+fn a_native_write_in_replays_edits_typed_while_opening() {
+    for (code, expected) in [
+        ('u', "South"),
+        ('w', "Go South"),
+        ('h', "Go NortSouth"),
+        ('d', "Go NorthSouth"),
+        ('k', "Go NorthSouth"),
+    ] {
+        let mut question = unfinished();
+        question.seen = vapor_proto::below::terminal_version(1, 2, true);
+        let mut screen = at_the_queue((40, 26), feed([question.clone()]));
+        let number = tap_edit_draft(&mut screen, 3_000);
+        screen.input(
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::plain(Code::Char(code))
+            }),
+            3_100,
+        );
+        screen.input(Input::Paste("South".into()), 3_200);
+        screen.input(pressed(Code::Enter), 3_300);
+        screen.settle(4_000);
+        assert!(asked(&mut screen).is_empty());
+        let reply = HomeReply::PaneDraft {
+            text: vapor_proto::home::AnswerDraft("Go North".into()),
+            picks: vec![],
+        };
+        screen.daemon(FromDaemon::Reply(number, reply), 4_100);
+        assert!(in_queue(screen.frame(), expected).is_some(), "ctrl+{code}");
+        screen.input(pressed(Code::Enter), 5_000);
+        assert_eq!(asked(&mut screen), vec![said(&question, expected)]);
+    }
+}
+
 // [queue.changed] A resize holds back Enter while the highlighted
 // action moves. Editing the loaded answer in that interval must never
 // put those keystrokes into a new session.
@@ -6727,6 +6764,39 @@ fn correct_an_unverifiable_edit_in_the_same_field() {
         assert!(in_queue(screen.frame(), "North wind").is_some());
         screen.input(pressed(Code::Enter), 6_000);
         assert_eq!(asked(&mut screen), vec![said(&question, "North wind")]);
+    }
+}
+
+// [queue.changed] A terminal answer must be one line and fit the
+// client's byte limit. Keep the editor open to correct it. The broker
+// and hook have a separate channel that can take multiple lines.
+#[test]
+fn a_native_write_in_keeps_an_unsendable_edit_in_the_same_field() {
+    for cols in [40, 80, 120] {
+        for extra in ["\nwind".to_owned(), "東".repeat(1_332)] {
+            let mut q = unfinished();
+            q.seen = vapor_proto::below::terminal_version(1, 2, true);
+            let mut screen = at_the_queue((cols, 32), feed([q.clone()]));
+            let number = tap_edit_draft(&mut screen, 3_000);
+            let reply = HomeReply::PaneDraft {
+                text: vapor_proto::home::AnswerDraft("North".into()),
+                picks: vec![],
+            };
+            screen.daemon(FromDaemon::Reply(number, reply), 3_100);
+            screen.input(Input::Paste(extra), 3_200);
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);
+            assert!(
+                screen
+                    .frame()
+                    .rows
+                    .iter()
+                    .any(|r| r.which == Which::Queue && r.cursor.is_some())
+            );
+            screen.input(pressed(Code::All), 5_000);
+            screen.input(Input::Paste("South".into()), 5_100);
+            screen.input(pressed(Code::Enter), 6_000);
+            assert_eq!(asked(&mut screen), vec![said(&q, "South")]);
+        }
     }
 }
 

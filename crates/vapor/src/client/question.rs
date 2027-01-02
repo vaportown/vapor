@@ -18,13 +18,13 @@ impl VaporClient {
         session: &str,
         field: vapor_notify::question::OpenCode,
     ) -> Option<vapor_notify::question::Selection> {
-        use vapor_notify::question::{OPENCODE, WAIT_SECS};
+        use vapor_notify::question::{OPENCODE, WAIT_SECS, WITH_TEXT};
         let token = self.reports.session_approval_token(session).await?;
         let body = serde_json::to_vec(&field).ok()?;
         let (status, data) = self
             .v2_send(
                 "POST",
-                OPENCODE,
+                &format!("{OPENCODE}?{WITH_TEXT}"),
                 Some(&body),
                 Some(&token),
                 Duration::from_secs(WAIT_SECS + 5),

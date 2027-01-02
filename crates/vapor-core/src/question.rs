@@ -231,6 +231,23 @@ fn score(s: &str) -> i32 {
     sum
 }
 
+/// [queue.changed] Run the same check in the editor and at dispatch
+/// so a refused answer stays available for correction in Needs you.
+#[must_use]
+pub fn terminal_edit_problem(text: &str) -> Option<&'static str> {
+    if text.len() > 4000 {
+        Some("Use up to 4,000 bytes, or choose Open to finish in the client.")
+    } else if text.is_empty()
+        || text.trim() != text
+        || text.contains('\t')
+        || crate::typed_input::check(text).is_err()
+    {
+        Some("Write one line, or choose Open to finish in the client.")
+    } else {
+        None
+    }
+}
+
 /// [queue.unsure] The session can hand an answer to the person's local
 /// editor on request. Never export a partial or redacted draft.
 #[must_use]

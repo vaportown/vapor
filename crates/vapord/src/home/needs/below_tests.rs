@@ -1072,42 +1072,76 @@ async fn a_pane_draft_crosses_the_private_poll_only_for_an_open_editor() {
     assert_eq!(heard, br#"["Use East and West"]"#);
 }
 
-// [queue.answer-once] A choice and custom text are separate values
-// even when the person's answer includes punctuation or newlines.
+// [queue.answer-once] A previous hook or broker accepts only the named
+// options. Do not mark a combined answer done if it would discard it.
 #[tokio::test]
-async fn a_native_write_in_preserves_a_checked_label_and_one_custom_value() {
-    let state = state();
+async fn a_native_write_in_requires_a_reader_that_accepts_text_with_checks() {
     use super::super::{OTHER, answer, wire};
-    let session = Session::new(&state, "many").await;
-    let agent = session.agent;
-    let info = json!({"prompt":"Which sizes?","labels":["Small","Large"],"many":true});
-    let call = post(&state, wrapper(), &agent, "/v2/question/ask", &info);
-    let person = async {
-        let item = until(&state, |ns| !ns.is_empty()).await.remove(0);
-        let wire::Reply::Several { answers } = &item.reply else {
-            panic!("missing checkboxes")
+    use vapor_notify::question::{ASK, OPENCODE, Selection};
+
+    for (broker, custom) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = state();
+        let session = Session::on(
+            &state,
+            "many",
+            if broker { "opencode" } else { "claude:work" },
+            None,
+        )
+        .await;
+        let field = json!({"prompt":"Which sizes?","labels":["Small","Large"],"many":true});
+        let (token, base, body) = if broker {
+            (
+                session.token,
+                OPENCODE,
+                json!({"field":{"field":field,"staged":true}}),
+            )
+        } else {
+            (session.agent, ASK, field)
         };
-        assert_eq!(answers.last().unwrap().id, OTHER);
-        let edit = |picks: Vec<usize>, text: &str| {
-            serde_json::from_value(json!({"with_text":{"picks":picks,"text":text}})).unwrap()
+        let path = if custom {
+            format!("{base}?with_text=1")
+        } else {
+            base.into()
         };
-        let send = |given| answer(&state, item.id.clone(), item.seen.clone(), given);
-        for bad in [
-            edit(vec![2], "Medium"),
-            edit(vec![0, 0], "Medium"),
-            edit(vec![0], "Small"),
-            edit(vec![0], " "),
-        ] {
-            assert!(send(bad).await.is_err());
+        let call = post(&state, wrapper(), &token, &path, &body);
+        let person = async {
+            let item = until(&state, |ns| !ns.is_empty()).await.remove(0);
+            let wire::Reply::Several { answers } = &item.reply else {
+                panic!("missing checkboxes")
+            };
+            assert_eq!(answers.last().unwrap().id == OTHER, custom);
+            let edit = |picks: Vec<usize>, text: &str| Given::WithText {
+                picks,
+                text: text.into(),
+            };
+            let send = |given| answer(&state, item.id.clone(), item.seen.clone(), given);
+            for bad in [
+                edit(vec![2], "Medium"),
+                edit(vec![0, 0], "Medium"),
+                edit(vec![0], "Small"),
+                edit(vec![0], " "),
+            ] {
+                assert!(send(bad).await.is_err());
+            }
+            let combined = edit(vec![1], "One,\nplus two");
+            assert_eq!(send(combined).await.is_ok(), custom);
+            if !custom {
+                assert!(send(Given::Several(vec!["1".into()])).await.is_ok());
+            }
+        };
+        let ((status, body), ()) = tokio::join!(call, person);
+        assert_eq!(status, StatusCode::OK);
+        let values = if broker {
+            serde_json::from_slice::<Selection>(&body).unwrap().values
+        } else {
+            serde_json::from_slice::<Vec<String>>(&body).unwrap()
+        };
+        if custom {
+            assert_eq!(values, ["Large", "One,\nplus two"]);
+        } else {
+            assert_eq!(values, ["Large"]);
         }
-        assert!(send(edit(vec![1], "One,\nplus two")).await.is_ok());
-    };
-    let ((status, body), ()) = tokio::join!(call, person);
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Vec<String>>(&body).unwrap(),
-        ["Large", "One,\nplus two"]
-    );
+    }
 }
 
 // [queue.changed] Marking a draft must keep a staged OpenCode field

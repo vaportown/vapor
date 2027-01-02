@@ -635,7 +635,11 @@ impl VtScreen {
             && self.drift == 0
             && !self.lost
             && !self.dim
-            && (self.cursor_col > 11 || !(self.bold || self.states[self.cursor_row].bold.is_some()))
+            // Bold past column three matters only on Grok's menu rail.
+            // Keep ordinary styled output on the ASCII path.
+            && (self.cursor_col > 11
+                || !(self.bold || self.states[self.cursor_row].bold.is_some())
+                || self.cursor_col > 2 && self.grid[self.cursor_row][2] != '┃')
             && self.states[self.cursor_row].dim == (0, 0)
             && (0x20..=0x7e).contains(&first)
         {

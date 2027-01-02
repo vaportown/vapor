@@ -187,11 +187,18 @@ pub fn terminal_version(nonce: u128, form: u64, answers: bool) -> String {
     format!("{prefix}{nonce:032x}-{form}")
 }
 
+/// A terminal editor needs a single line. Hooks, OpenCode, and
+/// mailbox replies can carry multiple lines.
+#[must_use]
+pub fn terminal_answers(need: &Need) -> bool {
+    need.seen.starts_with(ANSWERS)
+}
+
 /// The hook, broker and terminal receive option indices separately
 /// from a write-in. A mailbox receives the complete written answer.
 #[must_use]
 pub fn structured_choices(need: &Need) -> bool {
-    need.id.starts_with("native-") || need.seen.starts_with(ANSWERS)
+    need.id.starts_with("native-") || terminal_answers(need)
 }
 
 /// Whether another question follows the answer to this one at once.

@@ -90,12 +90,9 @@ impl Live {
             | Value::Several {
                 text: Some(text), ..
             } = &value
-            && (!q::valid_text(text) || vapor_core::typed_input::check(text).is_err())
+            && let Some(why) = vapor_core::question::terminal_edit_problem(text)
         {
-            return Err(No::new(
-                Refusal::Failed,
-                "Write one line, or choose Open to finish in the client.",
-            ));
+            return Err(No::new(Refusal::Failed, why));
         }
         if !self.form.accepts(&value) {
             return Err(changed());

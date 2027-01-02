@@ -139,10 +139,73 @@ struct Place {
 
 /// [queue.person-answers] Keep typing with the field that requested
 /// the draft, even when the client needs another frame to return it.
-#[derive(Debug)]
+#[derive(Default)]
 struct Opening {
     version: (String, String),
-    typed: Field,
+    edits: Vec<DraftEdit>,
+    bytes: usize,
+}
+
+enum DraftEdit {
+    Key(Key),
+    Paste(String),
+}
+
+impl std::fmt::Debug for Opening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opening")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Opening {
+    /// [queue.first] Apply edits to the returned text in arrival order.
+    /// Ctrl+U belongs to that text even before the first paste arrives.
+    fn push(&mut self, edit: DraftEdit) -> Did {
+        let cost = match &edit {
+            DraftEdit::Key(_) => 1,
+            DraftEdit::Paste(s) => s.len().max(1),
+        };
+        if self.bytes.saturating_add(cost) > vapor_core::typed_input::MAX_TYPED_BYTES {
+            return Did::And(Then::Say(FULL.into()));
+        }
+        self.bytes += cost;
+        self.edits.push(edit);
+        Did::Done
+    }
+
+    fn apply(self, field: &mut Field, cx: &Cx) -> bool {
+        let cx = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
+        for edit in self.edits {
+            match edit {
+                DraftEdit::Key(key) => {
+                    field.key(key, &cx);
+                }
+                DraftEdit::Paste(text) => {
+                    if !field.paste(&text) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn edit_key(key: Key) -> bool {
+    matches!(
+        key.code,
+        Code::Erase | Code::Backspace | Code::Delete | Code::All | Code::Cut | Code::Undo
+    ) || key.ctrl
+        && matches!(
+            key.code,
+            Code::Char('u' | 'w' | 'h' | 'd' | 'k' | 'a' | 'e' | 'j' | 'x' | 'y' | 'z' | 'Z')
+        )
+        || key.alt && matches!(key.code, Code::Char('d' | 'b' | 'f'))
 }
 
 /// An item that was answered here.
@@ -1552,10 +1615,10 @@ impl Queue {
         draft(need).is_some() && !self.written.contains_key(&version(need))
     }
 
-    fn opening(&mut self, shown: &Shown<'_>) -> Option<&mut Field> {
+    fn opening(&mut self, shown: &Shown<'_>) -> Option<&mut Opening> {
         let pending = self.reading.as_mut()?;
         (shown.choice() == Some(Choice::Write) && is(shown.need, &pending.version))
-            .then_some(&mut pending.typed)
+            .then_some(pending)
     }
 
     fn begin_writing(&mut self, need: &Need) -> Did {
@@ -1569,7 +1632,7 @@ impl Queue {
         }
         self.reading = Some(Box::new(Opening {
             version: version(need),
-            typed: Field::default(),
+            ..Opening::default()
         }));
         ask(HomeRequest::ReadAnswer {
             need: need.id.clone(),
@@ -1597,6 +1660,11 @@ impl Queue {
                         "Choose Open to type this answer in Codex.".into(),
                     ));
                 }
+            }
+            if vapor_proto::below::terminal_answers(need)
+                && let Some(why) = vapor_core::question::terminal_edit_problem(own)
+            {
+                return Did::And(Then::Say(why.into()));
             }
             if matches!(need.reply, Reply::Several { .. })
                 && vapor_proto::below::structured_choices(need)
@@ -2369,12 +2437,14 @@ impl Part for Queue {
             }
         }
         let chooses = self.can_choose(&shown, cx);
-        if let Some(field) = self.opening(&shown) {
-            if key.code == Code::Enter {
-                return Did::Done;
+        if let Some(pending) = self.opening(&shown) {
+            if key.letter().is_some()
+                || edit_key(key)
+                || key.code == Code::Enter && (key.alt || key.shift)
+            {
+                return pending.push(DraftEdit::Key(key));
             }
-            if key.letter().is_some() || matches!(key.code, Code::Backspace | Code::Delete) {
-                field.key(key, cx);
+            if key.code == Code::Enter {
                 return Did::Done;
             }
         }
@@ -2384,9 +2454,7 @@ impl Part for Queue {
             // [queue.changed] After a resize, the first Enter can be
             // held back while the buttons move. Editing a draft we
             // already opened must not clear the new-session prompt.
-            let edits = self.written.contains_key(&version(need))
-                && (matches!(key.code, Code::Erase | Code::Backspace | Code::Delete)
-                    || key.ctrl && matches!(key.code, Code::Char('u' | 'w' | 'h' | 'd' | 'k')));
+            let edits = self.written.contains_key(&version(need)) && edit_key(key);
             let starts = self.chose_write(need) && (key.letter().is_some() || speaks || edits);
             if self.writing || starts {
                 let field = self.written.entry(version(need)).or_default();
@@ -2682,9 +2750,8 @@ impl Part for Queue {
             });
         }
         let shown = self.shown(need, home, cx);
-        if let Some(field) = self.opening(&shown) {
-            field.paste(text);
-            return Did::Done;
+        if let Some(pending) = self.opening(&shown) {
+            return pending.push(DraftEdit::Paste(text.to_owned()));
         }
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
         let takes = self.writing || self.chose_write(need);
@@ -2986,7 +3053,7 @@ impl Part for Queue {
             let mut field = Field::default();
             if field.set(&text.0) && field.text() == text.0 {
                 field.move_to_end();
-                let fits = field.paste(pending.typed.text());
+                let fits = pending.apply(&mut field, cx);
                 if let Some(room) = room {
                     self.draft_room.insert(revision.clone(), room);
                 }

@@ -15,6 +15,9 @@ pub(super) struct Reader {
     pages: Option<Pages>,
     need: Option<Need>,
     frame: Option<(u64, (usize, usize))>,
+    // [queue.changed] A poll or cursor move cannot give an earlier
+    // answer to a different request with identical wording.
+    claimed: Option<(u64, String)>,
     answer: Option<(String, Vec<usize>)>,
 }
 
@@ -35,6 +38,7 @@ impl Reader {
             *self = Self {
                 need: active.cloned(),
                 pages: self.pages.take(),
+                claimed: self.claimed.take(),
                 ..Self::default()
             };
         }
@@ -126,7 +130,17 @@ impl Rows {
             return;
         }
         source.frame = frame;
-        let answer = frame.and_then(|_| source.read(screen));
+        let answer = frame.and_then(|(epoch, _)| {
+            if let Some((draw, owner)) = &source.claimed
+                && *draw == epoch
+                && source.need.as_ref().is_none_or(|n| n.seen != *owner)
+            {
+                return None;
+            }
+            let answer = source.read(screen)?;
+            source.claimed = Some((epoch, source.need.as_ref()?.seen.clone()));
+            Some(answer)
+        });
         if answer != source.answer {
             source.answer = answer;
             state.version += 1;
@@ -354,6 +368,17 @@ mod tests {
             rows.ask(vec![]);
             assert!(rows.told().borrow().writing.is_empty());
             assert!(rows.requests().unwrap().try_recv().is_err());
+            // [queue.changed] A new request with identical wording cannot
+            // take the draft from the last draw of the previous request.
+            let mut next = need;
+            next.id = format!("native-{:032x}", 2);
+            next.seen = vapor_proto::below::opencode_version(2, many);
+            rows.ask(vec![next]);
+            rows.opencode(&screen);
+            assert!(rows.told().borrow().writing.is_empty());
+            see(&rows, &mut screen, &panel(many, "Fresh"));
+            assert_eq!(rows.told().borrow().writing.len(), 1);
+            assert!(get().is_none());
         }
     }
 }

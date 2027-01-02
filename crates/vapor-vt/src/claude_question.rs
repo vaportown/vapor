@@ -179,11 +179,13 @@ pub(crate) fn read(lines: &[String], screen: Option<&crate::VtScreen>) -> Option
         return Some(Question::preview(Kind::Claude, label.clone(), label));
     }
     let write_in = options.pop()?;
-    if editing {
-        if selected != Some(options.len() + 1) {
-            return None;
-        }
-    } else if drawn.is_none() && !matches!(write_in[..], [label] if eq_norm_words(label, WRITE_IN))
+    // [queue.unsure] Claude focuses the editor as soon as the pointer
+    // reaches it. With a selection footer the last row could instead
+    // be a named answer, and pressing Enter there would submit it.
+    if editing != (selected == Some(options.len() + 1))
+        || !editing
+            && drawn.is_none()
+            && !matches!(write_in[..], [label] if eq_norm_words(label, WRITE_IN))
     {
         return None;
     }

@@ -304,6 +304,38 @@ fn claude_away(frame: &str) -> String {
         + "\x1b[6;3H"
 }
 
+// [queue.unsure] If Claude omits the write-in, the final row can be
+// a named answer. With a selection footer, Enter would submit it.
+#[test]
+fn claude_cannot_focus_a_missing_write_in_by_accepting_the_last_name() {
+    let last =
+        claude_away(&draw(ProviderKind::Claude, "")).replace("    3. Type something else\r\n", "");
+    for frame in [
+        last.clone(),
+        last.replace("1. Original", "1. [ ] Original")
+            .replace("2. Fit", "2. [ ] Fit\r\n       Submit")
+            .replace("enter to select", "space to toggle"),
+    ] {
+        let mut s = Session::new(ProviderKind::Claude);
+        assert!(s.see(&frame).is_empty());
+        if let Some(form) = s.link.shown().0 {
+            let pick = if frame.contains("toggle") {
+                Value::Several {
+                    picks: vec![0],
+                    text: None,
+                }
+            } else {
+                Value::Choice(1)
+            };
+            if form.accepts(&pick) {
+                s.answer(pick);
+                assert!(s.see(&frame).is_empty(), "Enter would submit Fit");
+            }
+            assert!(!form.accepts(&Value::ReadDraft));
+        }
+    }
+}
+
 // [queue.answer-once] Selecting a replacement must not put a digit
 // in the editor or attach the old text to the named choice.
 #[test]
