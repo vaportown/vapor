@@ -237,6 +237,8 @@ pub(crate) fn payer(status: &Value) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ProbeScope<'a> {
     pub collect_identity: bool,
+    /// An explicit request cannot use a reading saved before the call.
+    pub refresh: bool,
     /// Limit native calls without changing which profiles share a login
     /// or how many Antigravity slots are enrolled.
     pub rotation: Option<&'a BTreeSet<AccountId>>,
@@ -334,11 +336,12 @@ pub(crate) async fn probe_observations(
     let trouble: Arc<Mutex<BTreeMap<AccountId, String>>> = Arc::default();
     let ProbeScope {
         collect_identity,
+        refresh,
         rotation,
         payers,
         plans,
     } = scope;
-    let capacity = Arc::new(if rotation.is_none() {
+    let capacity = Arc::new(if rotation.is_none() && !refresh {
         load_vapor_usage_json(home_dir)
     } else {
         None
@@ -390,7 +393,7 @@ pub(crate) async fn probe_observations(
         let id = account.id.clone();
         let last_payer = payers.and_then(|payers| payers.known().get(&id).cloned());
         let last_plan = plans.and_then(|plans| plans.stamp(&id));
-        let released = payers.is_some_and(|payers| payers.released().contains(&id));
+        let direct = refresh || payers.is_some_and(|payers| payers.released().contains(&id));
         let failed = move |why: &str| {
             let mut trouble = trouble.lock().unwrap_or_else(|e| e.into_inner());
             trouble.insert(id.clone(), why.to_owned());
@@ -547,7 +550,7 @@ pub(crate) async fn probe_observations(
                     same_payer = signed_in.is_some() && signed_in == last_payer;
                     // The legacy file names no payer. For a client we can ask, use it only
                     // while the account that supplied the previous meter is still signed in.
-                    if released
+                    if direct
                         || (!same_payer
                             && (scope.is_some() || default_claude || last_payer.is_some()))
                     {
@@ -557,7 +560,7 @@ pub(crate) async fn probe_observations(
                         let reading = match &before {
                             Some(status) if signed_in.is_some() => {
                                 read_claude(
-                                    &bin, &folder, &account, status, now_secs, until, released,
+                                    &bin, &folder, &account, status, now_secs, until, direct,
                                 )
                                 .await
                             }
@@ -849,11 +852,11 @@ async fn read_claude(
     status: &Value,
     now_secs: u64,
     until: Instant,
-    released: bool,
+    direct: bool,
 ) -> Result<ClaudeUsageReport, String> {
-    // A cached meter may predate the hold. Require a successful request
-    // from this profile, with the same payer before and after it.
-    if released || vapor_providers::interrupted::account_held(account) {
+    // A cached meter can predate a hold or the request to read again.
+    // Require a successful answer from this profile in either case.
+    if direct || vapor_providers::interrupted::account_held(account) {
         let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
         return timeout_at(until, answer)
             .await
@@ -2588,6 +2591,27 @@ fi
             known.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
             BasisPoints::ZERO
         );
+        // [usage.actions] The automatic pass can use that recent file.
+        // An explicit read needs an answer to this request, even when
+        // the saved and cached timestamps agree.
+        let explicit = DaemonState::new(Default::default(), None, None);
+        explicit.upsert_account(known.clone()).await.unwrap();
+        let refresh = || async {
+            let rows = explicit
+                .refresh_usage(ProviderKind::Claude, Programs::installed())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.into_iter().next().unwrap().account.usage
+        };
+        fs::write(profile.join("usage"), "bad response").unwrap();
+        assert!(refresh().await.is_none(), "returned a cached allowance");
+        fs::remove_file(profile.join("usage")).unwrap();
+        assert_eq!(
+            refresh().await.unwrap().weekly.unwrap().used,
+            BasisPoints(7100)
+        );
+
         // An unnamed payer is no evidence of either a sign-out or an account change.
         let cache = home.join(".config/vapor");
         fs::create_dir_all(&cache).unwrap();
@@ -4449,7 +4473,11 @@ while IFS= read -r line; do
     *'"method":"account/read"'*)
         reply='"result":{"account":{"type":"chatgpt","email":"switched@example.test","planType":"promax"}}' ;;
     *'"method":"account/rateLimits/read"'*)
-        reply='"result":{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1899999999}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
+        if [ -f "$CODEX_HOME/limits" ]; then
+            reply='"result":'$(cat "$CODEX_HOME/limits")
+        else
+            reply='"result":{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1899999999}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}'
+        fi ;;
     *) printf '{"id":%s}\n' "$id"; continue ;;
     esac
     printf '{"id":%s,%s}\n' "$id" "$reply"
@@ -4556,6 +4584,33 @@ done
                 let cached = snap.accounts[0].usage.as_ref().unwrap();
                 assert_eq!(cached.five_hour.as_ref().unwrap().used, BasisPoints(500));
             }
+        }
+
+        // [usage.actions] A successful RPC can return no current allowance.
+        // A full window, on the other hand, is a usable reading.
+        for (answer, expected) in [
+            (r#"{}"#, None),
+            (
+                r#"{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1}}}"#,
+                None,
+            ),
+            (
+                r#"{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1899999999}}}"#,
+                Some(BasisPoints::FULL),
+            ),
+        ] {
+            fs::write(codex_dir.join("limits"), answer).unwrap();
+            let rows = state
+                .refresh_usage(
+                    ProviderKind::Codex,
+                    programs("missing-agy", "missing-claude", codex_bin.to_str().unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let usage = rows.into_iter().next().unwrap().account.usage;
+            assert_eq!(usage.is_some(), expected.is_some(), "{answer}");
+            assert_eq!(usage.and_then(|u| u.weekly).map(|w| w.used), expected);
         }
 
         let _ = fs::remove_dir_all(&home);

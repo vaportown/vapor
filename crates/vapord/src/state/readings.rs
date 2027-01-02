@@ -5,7 +5,7 @@
 //! its time. But a session that waits for a login goes on only once a reading shows room.
 
 use super::*;
-use vapor_core::ranking::{account_limit_until, lifts_at};
+use vapor_core::ranking::{account_limit_until, left_at, lifts_at};
 use vapor_proto::{ModelUsage, RefreshedLogin, UsageSnapshot};
 
 /// Only native meters accepted by this pass. Two passes can share a
@@ -75,6 +75,7 @@ impl DaemonState {
                 )
                 .await?;
             let ledger = state.inner.ledger.read().await;
+            let now = Self::now_secs();
             let mut result = Vec::with_capacity(selected.len());
             for id in selected.keys() {
                 let Some(mut account) = ledger
@@ -91,7 +92,10 @@ impl DaemonState {
                 let details = match fresh.remove(id) {
                     Some((version, usage, details))
                         if ledger.account_revision(id) == Some(version)
-                            && account.usage.as_ref() == Some(&usage) =>
+                            && account.usage.as_ref() == Some(&usage)
+                            // Zero left is a reading. An empty reply or a
+                            // window that reset during the pass is not.
+                            && left_at(&account, now).is_some() =>
                     {
                         details
                     }

@@ -3728,6 +3728,7 @@ impl DaemonState {
             programs,
             crate::probe::ProbeScope {
                 collect_identity: true,
+                refresh: readings.is_some(),
                 rotation,
                 payers: Some(self.usage_payers()),
                 plans: Some(&self.usage_notes().plans),

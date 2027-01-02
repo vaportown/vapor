@@ -18,7 +18,7 @@ From a subscription session, inspect the requested folder offline before explain
 vapor connections here --json
 ```
 
-Read `clients.codex`, `clients.claude`, or `clients.agy` for the requested client. A null top-level `connection` means the folder has no binding. Check the client’s `route` before suggesting a start.
+Read `clients.codex`, `clients.claude`, `clients.agy`, or `clients.grok` for the requested client. A null top-level `connection` means the folder has no binding. Check the client’s `route` before suggesting a start.
 
 - For `folder`, `admin_default`, or `personal_default`, report the reason, connection name, model, and payer label. Show the person the client’s `command`. A parent folder sets the rule when `inherited` is true.
 - For `login`, read the client’s `subscription`. Report `preferred_model` as a saved preference and `available_model` as Home’s current offer. This does not contact a provider. Check `reason` first. A null preference with a valid setting means Automatic. With `unverified`, availability is unknown. Compare `saved_effort`, `default_effort`, and `available_effort` only when present. With `unavailable`, leave the alternative for the person to review in Home. For `invalid`, `changed`, `no_login`, or `used_up`, explain why a start needs attention. A connection always uses its own model.
