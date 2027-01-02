@@ -269,3 +269,121 @@ fn a_new_codex_preview_waits_while_another_question_returns() {
         assert_eq!(actions(&mut screen), [reveal(&preview)]);
     }
 }
+
+// [queue.next] Entering from below lands on the bottom visible row,
+// even when a reorder pushed the open question past the first page.
+#[test]
+fn entering_from_below_finds_the_bottom_of_the_displayed_queue() {
+    for client in Client::ALL {
+        for cols in [40, 80, 120, 220] {
+            let need = field(client);
+            let name = queue::key(&need);
+            let mut screen = on_a_day(requests([need.clone()]), cols, 32);
+            hold(&mut screen, 0);
+            let others = (0..8).map(|i| Need {
+                id: format!("peer-{i}"),
+                ..neighbor()
+            });
+            screen.daemon(all(requests(others.chain([need]))), 1_000);
+            assert!(queue_text(&mut screen).contains("Phone"));
+            assert_eq!(screen.focus, Which::Prompt);
+            assert_eq!(screen.lines(Which::Queue).last().unwrap().key, name);
+            screen.move_from(Which::Queue, From::Below);
+            let lines = screen.lines(Which::Queue);
+            let selected = lines.iter().find(|row| row.marked).unwrap();
+            assert_eq!(selected.key, name, "{client:?} {cols}");
+            assert!(actions(&mut screen).is_empty());
+        }
+    }
+}
+
+fn tap_heading(screen: &mut Screen, now: u64) {
+    let heading = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|row| {
+            row.which == Which::Queue && row.region == Region::Main && row.form == Form::Rule
+        })
+        .expect("queue heading");
+    let tap = Input::Tap {
+        col: 10,
+        row: heading.y,
+    };
+    screen.input(tap, now);
+}
+
+// [queue.next] The heading cannot select a neighbor in the gap
+// between a withdrawn Codex preview and its replacement.
+#[test]
+fn tapping_the_heading_waits_for_an_opening_question() {
+    let (mut screen, _) = opened_preview();
+    screen.daemon(all(requests([withdrawn(), neighbor()])), 800);
+    assert!(queue_text(&mut screen).contains("Opening question"));
+    tap_heading(&mut screen, 1_500);
+    let shown = queue_text(&mut screen);
+    assert!(
+        shown.contains("Opening question") && !shown.contains("Postgres"),
+        "{shown}"
+    );
+    assert!(actions(&mut screen).is_empty());
+    screen.daemon(all(requests([neighbor(), editor()])), 2_000);
+    assert!(queue_text(&mut screen).contains("Tablet"));
+    assert!(actions(&mut screen).is_empty());
+}
+
+// [queue.next] Expanding the list keeps the current question open
+// even when a feed refresh moved another one to the top.
+#[test]
+fn tapping_the_heading_preserves_the_expanded_question() {
+    for client in Client::ALL {
+        for count in [1, 5] {
+            let need = field(client);
+            let mut screen = on_a_day(requests([need.clone()]), 80, 32);
+            hold(&mut screen, 0);
+            let others = (0..count).map(|i| Need {
+                id: format!("peer-{i}"),
+                ..neighbor()
+            });
+            screen.daemon(all(requests(others.chain([need]))), 1_000);
+            for now in [2_000, 3_000] {
+                assert!(queue_text(&mut screen).contains("Phone"));
+                tap_heading(&mut screen, now);
+                assert_eq!(screen.focus, Which::Queue);
+                let shown = queue_text(&mut screen);
+                assert!(shown.contains("Phone"), "{client:?} {count}\n{shown}");
+                assert!(actions(&mut screen).is_empty());
+            }
+        }
+    }
+}
+
+// [queue.show-all] When the side pane cannot fit all the buttons,
+// scrolling through its text must still reach the printed options.
+#[test]
+fn the_side_preview_keeps_every_printed_option_when_buttons_do_not_fit() {
+    for client in Client::ALL {
+        let need = field(client);
+        let name = queue::key(&need);
+        let mut screen = on_a_day(requests([neighbor(), need.clone()]), 220, 32);
+        hold(&mut screen, 0);
+        for rows in [4, 40] {
+            let cx = Cx {
+                rows,
+                width: 60,
+                ..screen.cx(Which::Queue)
+            };
+            let lines = screen.parts[Which::Queue as usize].preview(&name, &screen.home, &cx);
+            let text = lines.iter().map(Line::text).collect::<Vec<_>>().join("\n");
+            assert!(text.contains("Which target?"), "{client:?} {rows}\n{text}");
+            if rows == 4 {
+                assert!(text.contains(&need.text), "{client:?} {rows}\n{text}");
+            } else {
+                for option in ["Tablet", "Phone"] {
+                    assert_eq!(text.matches(option).count(), 1, "{client:?} {rows}\n{text}");
+                }
+            }
+        }
+        assert!(actions(&mut screen).is_empty());
+    }
+}
