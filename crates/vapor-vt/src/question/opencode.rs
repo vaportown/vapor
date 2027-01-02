@@ -14,55 +14,92 @@ fn same(a: &str, b: &str) -> bool {
 
 fn option(row: &str, number: usize, many: bool) -> Option<(bool, &str)> {
     let row = row.strip_prefix(&format!("{number}. "))?;
-    if !many {
-        return Some((false, row));
+    if many {
+        checkbox(row)
+    } else {
+        Some((false, row))
     }
+}
+
+fn checkbox(row: &str) -> Option<(bool, &str)> {
     if let Some(label) = row.strip_prefix("[✓] ") {
         return Some((true, label));
     }
     Some((false, row.strip_prefix("[ ] ")?))
 }
 
-/// The key bar wraps by columns on a narrow terminal. The last row of
-/// the form tells an active editor from a checked answer in the menu.
-fn layout<'a>(body: &'a [&'a str], many: bool, title: &str) -> Option<(&'a [&'a str], bool)> {
-    let (body, editing, tabs) = match body {
-        [body @ .., "", "enter submit  esc close"] if !many => (body, true, false),
-        [body @ .., "", "⇆ tab  enter confirm  esc close"] if !many => (body, true, true),
-        [body @ .., "", "⇆ tab  enter done  esc close"] if many => (body, true, true),
-        [body @ .., "", "↑↓ select  enter submit  esc dismiss"] if !many => {
-            (body, false, false)
-        }
-        [
-            body @ ..,
-            "",
-            "⇆ tab  ↑↓ select  enter confirm  esc dismiss",
-        ] if !many => (body, false, true),
-        [body @ .., "", "⇆ tab  ↑↓ select  enter toggle  esc dismiss"] if many => {
-            (body, false, true)
-        }
-        [body @ .., "", top, bottom]
-            if !many && same(top, "↑↓ enter submit esc") && same(bottom, "select dismiss") =>
-        {
-            (body, false, false)
-        }
-        [body @ .., "", top, bottom]
-            if same(top, "⇆ ↑↓ enter esc")
-                && same(
-                    bottom,
-                    if many {
-                        "tab select toggle dismiss"
-                    } else {
-                        "tab select confirm dismiss"
-                    },
-                ) =>
-        {
-            (body, false, true)
-        }
-        _ => return None,
+/// OpenCode wraps each shortcut in its own column. Check every key
+/// and its label, even if only one word moved to the next line.
+fn shortcuts(bar: &[&str], many: bool) -> Option<(bool, bool)> {
+    let [top, lower @ ..] = bar else {
+        return None;
     };
+    let tabs = top.starts_with('⇆');
+    let editing = !top.contains("↑↓");
+    if many && !tabs
+        || lower.len() > 2
+        || lower.iter().any(|s| !s.is_ascii() || s.trim().is_empty())
+    {
+        return None;
+    }
+    let enter = match (many, tabs, editing) {
+        (true, _, true) => "done",
+        (true, _, false) => "toggle",
+        (false, true, _) => "confirm",
+        (false, false, _) => "submit",
+    };
+    let keys = [
+        tabs.then_some(("⇆", "tab")),
+        (!editing).then_some(("↑↓", "select")),
+        Some(("enter", enter)),
+        Some(("esc", if editing { "close" } else { "dismiss" })),
+    ];
+    let mut keys = keys.into_iter().flatten().peekable();
+    let mut start = 0;
+    while let Some((key, label)) = keys.next() {
+        let end = match keys.peek() {
+            Some((next, _)) => top.find(next)?,
+            None => top.len(),
+        };
+        if end != top.len() && !top[..end].ends_with("  ") {
+            return None;
+        }
+        let head = top.get(start..end)?.trim_end().strip_prefix(key)?;
+        let mut remaining = if head.is_empty() {
+            label
+        } else {
+            label.strip_prefix(head.strip_prefix(' ')?)?
+        };
+        // Each arrow occupies one cell. Continuations are ASCII.
+        let left = top[..start].chars().count();
+        let right = if end == top.len() {
+            usize::MAX
+        } else {
+            top[..end].chars().count()
+        };
+        for row in lower {
+            let part = row.get(left..right.min(row.len())).unwrap_or("").trim_end();
+            remaining = remaining.strip_prefix(part)?;
+        }
+        if !remaining.is_empty() {
+            return None;
+        }
+        start = end;
+    }
+    Some((editing, tabs))
+}
+
+fn layout<'a>(
+    body: &'a [&'a str],
+    many: bool,
+    title: &str,
+) -> Option<(&'a [&'a str], bool, usize)> {
+    let at = body.iter().rposition(|s| s.is_empty())?;
+    let bar = &body[at + 1..];
+    let (editing, tabs) = shortcuts(bar, many)?;
+    let body = &body[..at];
     if !tabs {
-        return Some((body, editing));
+        return Some((body, editing, bar.len()));
     }
     let [tabs, "", body @ ..] = body else {
         return None;
@@ -71,12 +108,12 @@ fn layout<'a>(body: &'a [&'a str], many: bool, title: &str) -> Option<(&'a [&'a 
     if !tabs.ends_with("  Submit") || !tabs.split("  ").any(|name| same(name, title)) {
         return None;
     }
-    Some((body, editing))
+    Some((body, editing, bar.len()))
 }
 
-/// Read the active custom reply, including any other boxes checked on
-/// that page. On an incomplete redraw the original options remain with
-/// the broker, which rechecks the live form before posting any answer.
+/// Read the active custom reply, including the boxes checked on that
+/// page. Empty text means the field shows its original hint.
+/// A missing or incomplete editor cannot prove that a draft was cleared.
 #[must_use]
 pub fn opencode_write_in(
     screen: &VtScreen,
@@ -93,7 +130,22 @@ pub fn opencode_write_in(
         return None;
     }
     let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    let top = (end.saturating_sub(MAX_ROWS)..end).rfind(|&i| lines[i] == "  ┃  Questions")?;
+    let (top, rail) =
+        (end.saturating_sub(MAX_ROWS)..end)
+            .rev()
+            .find_map(|i| match lines[i].as_str() {
+                "  ┃  Questions" => Some((i, "  ┃")),
+                " ┃  Questions" => Some((i, " ┃")),
+                _ => None,
+            })?;
+    let margin = rail.chars().count() + 2;
+    // Some column widths reserve a third row for two lines of
+    // shortcuts. Both padding rows must carry the same rail.
+    let end = if lines[end] == rail && lines[end - 1] == rail {
+        end - 1
+    } else {
+        end
+    };
     let rows = &lines[top..=end];
     if rows.iter().map(String::len).sum::<usize>() > MAX_BYTES {
         return None;
@@ -101,10 +153,11 @@ pub fn opencode_write_in(
     let frame = rows
         .iter()
         .map(|s| {
-            if s == "  ┃" {
+            let line = s.strip_prefix(rail)?;
+            if line.is_empty() {
                 Some("")
             } else {
-                s.strip_prefix("  ┃  ")
+                line.strip_prefix("  ")
             }
         })
         .collect::<Option<Vec<_>>>()?;
@@ -112,7 +165,7 @@ pub fn opencode_write_in(
         return None;
     };
     let (title, expected) = prompt.split_once('\n')?;
-    let (body, active) = layout(body, many, title)?;
+    let (body, active, footer) = layout(body, many, title)?;
     let first = body.iter().position(|s| s.starts_with("1. "))?;
     let mut offered = body[..first].join(" ");
     let mut rest = &body[first..];
@@ -150,19 +203,18 @@ pub fn opencode_write_in(
     let digits = number.to_string().len();
     let mut indent = digits + 2 + if many { 4 } else { 0 };
     // OpenCode can wrap the period of the number onto the next
-    // line when a long unbroken word fills a multiselect row.
+    // line when a word or the hint fills a multiselect row.
     let split = many && rest.len() > 1 && rest[1].starts_with(".     ") && digits == 1;
-    let mut first = if split {
+    let (selected, mut first) = if split {
         indent -= 1;
-        rest.first()?.strip_prefix(&format!("{number} [✓] "))?
+        checkbox(rest.first()?.strip_prefix(&format!("{number} "))?)?
     } else {
-        let (selected, text) = option(rest.first()?, number, many)?;
-        if many && !selected {
-            return None;
-        }
-        text
+        option(rest.first()?, number, many)?
     };
-    let marked = !active && !many;
+    if active && many && !selected {
+        return None;
+    }
+    let marked = !active && !many && first.ends_with('✓');
     if marked {
         first = first.strip_suffix('✓')?;
     }
@@ -171,21 +223,92 @@ pub fn opencode_write_in(
     for (i, line) in rest[1..].iter().enumerate() {
         parts.push(line.strip_prefix(if split && i == 0 { ".     " } else { &pad })?);
     }
-    let column = indent + 5;
-    let row = end.checked_sub(rest.len() + 2)?;
+    let column = indent + margin;
+    let row = end.checked_sub(rest.len() + 1 + footer)?;
     if active {
         editing(screen, row, column, &parts)?;
     }
     let width = screen
         .cols()
-        .saturating_sub(column + 5 + usize::from(marked));
+        .saturating_sub(column + margin + usize::from(marked));
+    if parts.iter().any(|s| super::text_width(s) > width) {
+        return None;
+    }
     let text = unwrapped(&parts, width)?;
+    // A paste can skip the draw with the cursor on the empty field.
+    // An unmarked row proves it was empty only for an exact hint.
+    if !active && !selected && !marked {
+        return (text == "Type your own answer").then_some((String::new(), picks));
+    }
+    if active && screen.cursor() == (row, column) && text == "Type your own answer" {
+        return Some((String::new(), picks));
+    }
     if !safe(&text)
         || super::folded_answer(&text)
         || text.trim().is_empty()
-        || text == "Type your own answer" && (!active || screen.cursor() == (row, column))
+        || !active && text == "Type your own answer"
     {
         return None;
     }
     Some((text, picks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // [queue.changed] A single key description can wrap before the
+    // others. All the labels have to belong to their own columns.
+    #[test]
+    fn opencode_checks_every_key_on_wrapped_menus() {
+        for bar in [
+            &["↑↓ select  enter submit  esc dismiss"][..],
+            &["↑↓ select  enter        esc dismiss", "           submit"],
+            &[
+                "↑↓        enter submit  esc",
+                "select                  dismiss",
+            ],
+            &["↑↓        enter       esc", "select    submit      dismiss"],
+        ] {
+            let mut form = vec!["Choose", ""];
+            form.extend_from_slice(bar);
+            assert!(layout(&form, false, "Format").is_some(), "{bar:?}");
+            assert!(layout(&form, true, "Format").is_none());
+        }
+        for bar in [
+            &[
+                "⇆ tab  ↑↓ select  enter        esc dismiss",
+                "                  toggle",
+            ][..],
+            &[
+                "⇆ tab  ↑↓        enter toggle  esc",
+                "       select                  dismiss",
+            ],
+            &[
+                "⇆   ↑↓     enter   esc",
+                "ta  selec  toggle  dismi",
+                "b   t              ss",
+            ],
+        ] {
+            let mut form = vec!["Target  Submit", "", "Choose", ""];
+            form.extend_from_slice(bar);
+            assert!(layout(&form, true, "Target").is_some(), "{bar:?}");
+            assert!(layout(&form, false, "Target").is_none());
+        }
+        for wrong in [
+            "submit",
+            "           submit extra",
+            "           confirm",
+            "",
+        ] {
+            assert!(
+                layout(
+                    &["Choose", "", "↑↓ select  enter        esc dismiss", wrong],
+                    false,
+                    "Format"
+                )
+                .is_none()
+            );
+        }
+    }
 }

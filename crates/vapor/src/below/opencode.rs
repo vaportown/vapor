@@ -5,6 +5,8 @@
 //! terminal supplies the person's edit, never the destination or a key.
 
 use super::Rows;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 use tokio::sync::watch;
 use vapor_notify::question::Field;
 use vapor_proto::home::{Need, Reply};
@@ -13,11 +15,12 @@ use vapor_vt::VtScreen;
 #[derive(Default)]
 pub(super) struct Reader {
     pages: Option<Pages>,
-    need: Option<Need>,
+    need: Option<Arc<Need>>,
     frame: Option<(u64, (usize, usize))>,
-    // [queue.changed] A poll or cursor move cannot give an earlier
-    // answer to a different request with identical wording.
-    claimed: Option<(u64, String)>,
+    // [queue.changed] A redraw above the form must not reassign a
+    // previous draft. Remember a local comparison value, not the words.
+    key: RandomState,
+    claimed: Option<(u64, Arc<Need>)>,
     answer: Option<(String, Vec<usize>)>,
 }
 
@@ -34,26 +37,23 @@ impl Reader {
             .chain(asks.editor.as_deref())
             .filter(|n| vapor_proto::below::opencode_field(n));
         let active = candidates.next().filter(|_| candidates.next().is_none());
-        if active != self.need.as_ref() {
-            *self = Self {
-                need: active.cloned(),
-                pages: self.pages.take(),
-                claimed: self.claimed.take(),
-                ..Self::default()
-            };
+        if active != self.need.as_deref() {
+            self.need = active.cloned().map(Arc::new);
+            self.frame = None;
+            self.answer = None;
         }
     }
 
     pub(super) fn draft(&self) -> Option<(&Need, &str, &[usize])> {
         let (text, picks) = self.answer.as_ref()?;
-        Some((self.need.as_ref()?, text, picks))
+        Some((self.need.as_deref()?, text, picks))
     }
 
     fn read(&self, screen: &VtScreen) -> Option<(String, Vec<usize>)> {
         let rows = screen.visible_lines();
         let read = |prompt: &str, labels: &[&str], many: bool| {
             vapor_vt::question::opencode_write_in(screen, &rows, prompt, labels, many)
-                .filter(|(text, _)| vapor_core::question::shareable(text))
+                .filter(|(text, _)| text.is_empty() || vapor_core::question::shareable(text))
         };
         // The form API doesn't report the tab being edited. Match the
         // complete page against all fields before choosing one, even if
@@ -69,7 +69,10 @@ impl Reader {
                     read(&field.prompt, &labels, field.many).map(|answer| (index, field, answer))
                 });
             let hit = matches.next().filter(|_| matches.next().is_none());
-            let index = hit.as_ref().map(|(i, _, _)| *i);
+            let index = hit
+                .as_ref()
+                .filter(|(_, _, (text, _))| !text.is_empty())
+                .map(|(i, _, _)| *i);
             pages.active.send_if_modified(|current| {
                 if *current == index {
                     return false;
@@ -81,7 +84,34 @@ impl Reader {
         } else {
             None
         };
-        let need = self.need.as_ref()?;
+        // A fresh menu can appear and accept a paste before the next
+        // poll reaches us. The old field can prove the editor was emptied.
+        // Only a live need can take an answer.
+        let need = self
+            .need
+            .as_ref()
+            .or_else(|| self.claimed.as_ref().map(|(_, n)| n))?;
+        let (labels, many) = Self::options(need)?;
+        let answer = if let Some((_, field, answer)) = page {
+            (field.prompt == need.text && field.many == many && field.labels == labels)
+                .then_some(answer)?
+        } else {
+            read(&need.text, &labels, many)?
+        };
+        // Compare the visible form. OpenCode can omit the title, so
+        // unequal broker descriptions can match the same terminal draw.
+        if let Some((previous, owner)) = &self.claimed
+            && owner.seen != need.seen
+            && *previous == self.key.hash_one(&answer.0)
+            && let Some((labels, many)) = Self::options(owner)
+            && read(&owner.text, &labels, many).is_some()
+        {
+            return None;
+        }
+        Some(answer)
+    }
+
+    fn options(need: &Need) -> Option<(Vec<&str>, bool)> {
         let (answers, many) = match &need.reply {
             Reply::One { answers } => (answers, false),
             Reply::Several { answers } => (answers, true),
@@ -97,11 +127,7 @@ impl Reader {
             return None;
         }
         let labels = named.iter().map(|a| a.label.as_str()).collect::<Vec<_>>();
-        if let Some((_, field, answer)) = page {
-            return (field.prompt == need.text && field.many == many && field.labels == labels)
-                .then_some(answer);
-        }
-        read(&need.text, &labels, many)
+        Some((labels, many))
     }
 }
 
@@ -121,7 +147,7 @@ impl Rows {
         if source.pages.take_if(|p| p.active.is_closed()).is_some() {
             source.frame = None;
         }
-        if source.need.is_none() && source.pages.is_none() {
+        if source.need.is_none() && source.pages.is_none() && source.claimed.is_none() {
             return;
         }
         let frame = (screen.frame_complete() && screen.drawn_since_resize())
@@ -130,15 +156,27 @@ impl Rows {
             return;
         }
         source.frame = frame;
-        let answer = frame.and_then(|(epoch, _)| {
-            if let Some((draw, owner)) = &source.claimed
-                && *draw == epoch
-                && source.need.as_ref().is_none_or(|n| n.seen != *owner)
+        let answer = frame.and_then(|_| {
+            // Between requests, skip copying the screen unless it has
+            // a possible Questions heading in the OpenCode rail.
+            if source.need.is_none()
+                && source.pages.is_none()
+                && !screen.grid().iter().any(|row| {
+                    matches!(
+                        row.as_slice(),
+                        [' ', '┃', ' ', ' ', 'Q', ..] | [' ', ' ', '┃', ' ', ' ', 'Q', ..]
+                    )
+                })
             {
                 return None;
             }
             let answer = source.read(screen)?;
-            source.claimed = Some((epoch, source.need.as_ref()?.seen.clone()));
+            if answer.0.is_empty() {
+                source.claimed = None;
+                return None;
+            }
+            let need = source.need.as_ref()?;
+            source.claimed = Some((source.key.hash_one(&answer.0), Arc::clone(need)));
             Some(answer)
         });
         if answer != source.answer {
@@ -327,6 +365,146 @@ mod tests {
         assert!(tab.borrow().is_none());
     }
 
+    // [queue.changed] The single-page menu omits the title. A change
+    // to that invisible title cannot make an old edit new.
+    #[test]
+    fn changing_an_unshown_opencode_title_cannot_reclaim_the_old_words() {
+        let mut n = field(false);
+        let rows = asking(vec![n.clone()]);
+        let mut screen = VtScreen::new(32, 82, 0);
+        see(&rows, &mut screen, &panel(false, "Watch"));
+        assert_eq!(rows.told().borrow().writing.len(), 1);
+        n.id = format!("native-{:032x}", 2);
+        n.seen = vapor_proto::below::opencode_version(2, false);
+        n.text = n.text.replace("Target", "Another");
+        rows.ask(vec![n]);
+        rows.opencode(&screen);
+        assert!(rows.told().borrow().writing.is_empty());
+    }
+
+    // [queue.changed] A character left at the old right edge on
+    // resize is outside the editor. Wait for a complete redraw.
+    #[test]
+    fn opencode_does_not_copy_a_stale_cell_past_the_right_margin() {
+        let rows = asking(vec![field(false)]);
+        let mut screen = VtScreen::new(32, 48, 0);
+        let line = "Check the choice and then check the";
+        let frame = panel(false, &format!("{line}\n   end"));
+        let frame = frame.rsplit_once("\x1b[").unwrap().0.to_owned() + "\x1b[11;12H";
+        see(
+            &rows,
+            &mut screen,
+            &frame.replace(line, &format!("{line}    X")),
+        );
+        assert!(rows.told().borrow().writing.is_empty());
+        see(&rows, &mut screen, &frame);
+        assert_eq!(rows.told().borrow().writing.len(), 1);
+    }
+
+    // [queue.changed] OpenCode tightens both margins and wraps the
+    // key bar on a compact terminal. Never join rows from two widths.
+    #[test]
+    fn compact_opencode_frames_require_one_rail_and_preserve_repeat_edits() {
+        for (cols, many) in [(40, false), (40, true), (32, false), (32, true), (30, true)] {
+            let mut n = field(many);
+            let rows = asking(vec![n.clone()]);
+            let mut screen = VtScreen::new(32, cols, 0);
+            let frame = panel(many, "Watch")
+                .replace("  ┃", " ┃")
+                .replace(";14H", ";13H")
+                .replace(";18H", ";17H");
+            let frame = if cols <= 32 {
+                frame.replace(
+                    "⇆ tab  enter done  esc close",
+                    "⇆     enter      esc\r\n ┃  tab   done       close",
+                )
+            } else {
+                frame
+            };
+            see(&rows, &mut screen, &frame);
+            assert_eq!(rows.told().borrow().writing.len(), 1);
+            see(&rows, &mut screen, &frame.replacen(" ┃  3.", "  ┃  3.", 1));
+            assert!(rows.told().borrow().writing.is_empty());
+            rows.ask(vec![]);
+            let keys = match (cols, many) {
+                (30, true) => {
+                    "⇆   ↑↓    enter  esc\r\n ┃  ta  sele  toggl  dismi\r\n ┃  b   ct    e      ss"
+                }
+                (32, false) => "↑↓      enter    esc\r\n ┃  select  submit   dismiss\r\n ┃",
+                (32, true) => {
+                    "⇆   ↑↓     enter   esc\r\n ┃  ta  selec  toggle  dismi\r\n ┃  b   t              ss"
+                }
+                (_, false) => "↑↓        enter       esc\r\n ┃  select    submit      dismiss",
+                (_, true) => "⇆     ↑↓      enter     esc\r\n ┃  tab   select  toggle    dismiss",
+            };
+            let hint = if cols <= 32 && many {
+                "Type your own\n       answer"
+            } else {
+                "Type your own answer"
+            };
+            let menu = panel(many, hint)
+                .replace("  ┃", " ┃")
+                .replace("3. [✓]", "3. [ ]")
+                .replace("⇆ tab  enter done  esc close", keys)
+                .replace("enter submit  esc close", keys);
+            let menu = if cols == 30 {
+                menu.replace("3. [ ]", "3 [ ]")
+                    .replace("       answer", ".     answer")
+            } else {
+                menu
+            };
+            see(&rows, &mut screen, &menu);
+            see(&rows, &mut screen, &frame);
+            assert!(rows.told().borrow().writing.is_empty());
+            n.id = format!("native-{:032x}", 2);
+            n.seen = vapor_proto::below::opencode_version(2, many);
+            rows.ask(vec![n]);
+            rows.opencode(&screen);
+            assert_eq!(rows.told().borrow().writing.len(), 1);
+        }
+    }
+
+    // [queue.changed] A quick paste can open the editor and fill it
+    // in one draw. Only the menu ever showed the empty field.
+    #[test]
+    fn opencode_can_repeat_the_same_words_without_a_focused_hint_draw() {
+        for (many, delayed) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut n = field(many);
+            let rows = asking(vec![n.clone()]);
+            let mut screen = VtScreen::new(32, 82, 0);
+            let frame = panel(many, "Watch");
+            see(&rows, &mut screen, &frame);
+            let before = rows.told().borrow().writing.clone();
+            assert_eq!(before.len(), 1);
+            n.id = format!("native-{:032x}", 2);
+            n.seen = vapor_proto::below::opencode_version(2, many);
+            // The client can draw and fill the next question before
+            // the broker reports the new field to this terminal.
+            rows.ask(if delayed { vec![] } else { vec![n.clone()] });
+            let hint = panel(many, "Type your own answer")
+                .replace("3. [✓] ", "3. [ ] ")
+                .replace(
+                    "⇆ tab  enter done  esc close",
+                    "⇆ tab  ↑↓ select  enter toggle  esc dismiss",
+                )
+                .replace(
+                    "enter submit  esc close",
+                    "↑↓ select  enter submit  esc dismiss",
+                );
+            see(&rows, &mut screen, &hint);
+            assert!(rows.told().borrow().writing.is_empty());
+            see(&rows, &mut screen, &frame);
+            if delayed {
+                assert!(rows.told().borrow().writing.is_empty());
+                rows.ask(vec![n]);
+                rows.opencode(&screen);
+            }
+            let after = rows.told().borrow().writing.clone();
+            assert_eq!(after.len(), 1, "many={many}, delayed={delayed}");
+            assert_ne!(after[0].seen, before[0].seen);
+        }
+    }
+
     #[test]
     fn opencode_custom_answer_is_available_only_for_the_matching_live_form() {
         for many in [true, false] {
@@ -376,6 +554,23 @@ mod tests {
             rows.ask(vec![next]);
             rows.opencode(&screen);
             assert!(rows.told().borrow().writing.is_empty());
+            // A status update outside Questions is not a new editor.
+            let (row, col) = screen.cursor();
+            see(
+                &rows,
+                &mut screen,
+                &format!("\x1b[1;1H.\x1b[{};{}H", row + 1, col + 1),
+            );
+            assert!(rows.told().borrow().writing.is_empty());
+            // The person can also enter the same words in a new,
+            // visibly empty editor. Only that field gets the new copy.
+            let hint = panel(many, "Type your own answer")
+                .replace(";29H", ";9H")
+                .replace(";33H", ";13H");
+            see(&rows, &mut screen, &hint);
+            assert!(rows.told().borrow().writing.is_empty());
+            see(&rows, &mut screen, &frame);
+            assert_eq!(rows.told().borrow().writing.len(), 1);
             see(&rows, &mut screen, &panel(many, "Fresh"));
             assert_eq!(rows.told().borrow().writing.len(), 1);
             assert!(get().is_none());

@@ -16,6 +16,8 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 FAULTS = (
     ("[missions.wait] replay a pulse held through cooldown", "mission_watch.blood",
      "if now < allowed", "if now <= allowed"),
+    ("[queue.answer-once] replay a changed choice before confirmation", "answers.blood",
+     "let ready = read && valid", "let ready = valid"),
     ("[screen.guard] replay a toolbar during a reply", "navigation.blood",
      "mode != 1 || page > 7", "(mode & 1u8) == 0 || page > 7"),
     ("[screen.widths] replay a growing prompt", "desktop.blood",
@@ -35,6 +37,7 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[queue.person-answers] every selection needs a separate read and confirmation",
     "vaporpolicy.[field.project] competing writes have one commit point and the last read sees it",
     "vaporpolicy.[field.project] both paths cover every revision and expiry",
     "vaporpolicy.[missions.wait] a gap cannot prove absence or continuous readiness",

@@ -5,9 +5,15 @@
 //! Neither a label nor an index supplied by the host is an operation.
 use super::super::detail::Message;
 use super::{Draft, Screen, State, Which};
+use crate::{
+    cursor::Field,
+    queue::{desktop_form, desktop_given},
+};
 use serde::{Deserialize, Serialize};
-use vapor_core::presentation::{Control, HOLD_MS, Paragraph, held, read_to};
-use vapor_proto::home::{Choice, LoginState, Need, Reply, Target};
+use vapor_core::presentation::{
+    AnswerAction, AnswerStage, AnswerState, Control, HOLD_MS, Paragraph, held, read_to,
+};
+use vapor_proto::home::{Choice, Given, LoginState, Need, Reply, Target};
 use vapor_proto::session_input::Timing;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -44,7 +50,7 @@ impl Offer {
 
     fn options(&self) -> Vec<String> {
         if let Offer::Answer(need) = self
-            && let Reply::One { answers } = &need.reply
+            && let Reply::One { answers } | Reply::Several { answers } = &need.reply
         {
             return answers.iter().map(|a| a.label.clone()).collect();
         }
@@ -66,7 +72,8 @@ pub(super) struct Viewport {
 pub(super) struct Review {
     offer: Offer,
     key: String,
-    picked: Option<usize>,
+    answer: AnswerState,
+    given: Option<Given>,
     displayed: Option<u64>,
     area: Option<Viewport>,
     prefix: u32,
@@ -77,6 +84,10 @@ pub(super) struct Panel {
     pub(super) key: String,
     pub(super) options: Vec<String>,
     pub(super) picked: Option<usize>,
+    pub(super) selected: Vec<usize>,
+    pub(super) multiple: bool,
+    pub(super) writing: bool,
+    pub(super) written: bool,
     pub(super) ready: bool,
     pub(super) through: u32,
     pub(super) complete: bool,
@@ -160,11 +171,94 @@ impl Screen {
 }
 
 impl Review {
-    fn still_current(&self, screen: &Screen) -> bool {
-        screen
+    pub(super) fn still_current(&self, screen: &Screen) -> bool {
+        if screen
             .desktop_offer(self.offer.kind(), &screen.desktop_draft())
             .as_ref()
-            == Some(&self.offer)
+            != Some(&self.offer)
+        {
+            return false;
+        }
+        let Offer::Answer(need) = &self.offer else {
+            return true;
+        };
+        (!desktop_form(need).is_some_and(|form| form.multiple)
+            || screen.parts[Which::Queue as usize].desktop_selected(need)
+                == Some(self.answer.selected))
+            && self.given == desktop_given(need, self.answer, self.words(screen))
+    }
+
+    fn words<'a>(&self, screen: &'a Screen) -> &'a str {
+        let Offer::Answer(need) = &self.offer else {
+            return "";
+        };
+        screen.parts[Which::Queue as usize]
+            .desktop_words(need)
+            .map_or("", Field::text)
+    }
+
+    pub(super) fn resume_answer(&self, screen: &mut Screen) -> bool {
+        let Offer::Answer(need) = &self.offer else {
+            return false;
+        };
+        let cx = screen.cx(Which::Queue);
+        screen.parts[Which::Queue as usize].resume_answer(&screen.home, &cx, need, self.answer);
+        true
+    }
+
+    pub(super) fn writing(&self) -> bool {
+        self.answer.stage == AnswerStage::Write
+    }
+
+    pub(super) fn answer_draft(&self, screen: &Screen) -> Option<Draft> {
+        let Offer::Answer(need) = &self.offer else {
+            return None;
+        };
+        if !self.writing() {
+            return None;
+        }
+        let field = screen.parts[Which::Queue as usize].desktop_words(need);
+        Some(Draft {
+            answer: Some(self.key.clone()),
+            text: field.map_or("", Field::text).to_owned(),
+            anchor: field.map_or(0, Field::anchor),
+            caret: field.map_or(0, Field::at),
+            model: format!("Answer to {}", need.from),
+            editable: true,
+            ..Draft::default()
+        })
+    }
+
+    pub(super) fn write(
+        &self,
+        screen: &mut Screen,
+        edit: &mut dyn FnMut(&mut Field) -> bool,
+    ) -> bool {
+        let Offer::Answer(need) = &self.offer else {
+            return false;
+        };
+        let cx = screen.cx(Which::Queue);
+        self.writing()
+            && self.still_current(screen)
+            && screen.parts[Which::Queue as usize].desktop_write(&screen.home, &cx, need, edit)
+    }
+
+    fn change(&mut self, screen: &Screen, action: AnswerAction) -> Result<(), &'static str> {
+        let Offer::Answer(need) = &self.offer else {
+            return Err("answer");
+        };
+        let form = desktop_form(need).ok_or("changed")?;
+        let words = self.words(screen);
+        let step = form
+            .advance(self.answer, !words.trim().is_empty(), false, action)
+            .ok_or("answer")?;
+        if self.answer == step {
+            return Ok(());
+        }
+        self.given = desktop_given(need, step, words);
+        self.answer = step;
+        self.unshow();
+        Ok(())
     }
 
     fn seen(&self, ms: u64) -> u32 {
@@ -179,7 +273,7 @@ impl Review {
     }
 
     fn show(&mut self, area: Option<Viewport>, ms: u64) {
-        if self.area == area {
+        if self.writing() || self.area == area {
             return;
         }
         let Some(next) = area.filter(|v| v.width > 0 && v.top < v.bottom && v.bottom <= v.height)
@@ -200,9 +294,15 @@ impl Review {
     }
 
     fn ready(&self, ms: u64) -> bool {
-        self.complete(ms)
-            && self.displayed.is_some_and(|since| held(since, ms))
-            && (self.offer.kind() != Kind::Question || self.picked.is_some())
+        let read = self.complete(ms) && self.displayed.is_some_and(|since| held(since, ms));
+        let Offer::Answer(need) = &self.offer else {
+            return read;
+        };
+        let written = matches!(self.given, Some(Given::Text(_)));
+        self.given.is_some()
+            && desktop_form(need)
+                .and_then(|f| f.advance(self.answer, written, read, AnswerAction::Show))
+                .is_some_and(|a| a.ready)
     }
 
     pub(super) fn wake(&self, ms: u64) -> Option<u64> {
@@ -229,6 +329,11 @@ impl Review {
             }
         };
         let options = self.offer.options();
+        let selected: Vec<usize> = (0..16)
+            .filter(|i| self.answer.selected & (1 << i) != 0)
+            .collect();
+        let multiple =
+            matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let confirm = match &self.offer {
             Offer::Launch {
                 title,
@@ -283,25 +388,58 @@ impl Review {
                 confirm
             }
             Offer::Answer(need) => {
-                line(0, "Review question".into());
+                line(
+                    0,
+                    if self.writing() {
+                        "Write an answer"
+                    } else {
+                        "Review question"
+                    }
+                    .into(),
+                );
                 line(2, need.from.clone());
                 line(1, need.text.clone());
                 if let Some(detail) = &need.detail {
                     line(1, detail.clone());
                 }
+                if multiple {
+                    line(3, "Choose one or more answers".into());
+                }
                 for (n, option) in options.iter().enumerate() {
-                    line(1, format!("{}. {option}", n + 1));
+                    let check = if selected.contains(&n) { "✓ " } else { "" };
+                    line(1, format!("{check}{}. {option}", n + 1));
                 }
-                if let Some(n) = self.picked {
-                    line(2, format!("Your answer · {}", options[n]));
+                match &self.given {
+                    Some(Given::Text(text)) => {
+                        line(2, "Your answer".into());
+                        line(1, text.clone());
+                    }
+                    Some(_) => {
+                        for i in &selected {
+                            line(2, format!("Your answer · {}", options[*i]));
+                        }
+                    }
+                    _ => (),
                 }
-                "Send answer"
+                if self.writing() {
+                    "Review answer…"
+                } else {
+                    "Send answer"
+                }
             }
         };
         Panel {
             key: self.key.clone(),
             options,
-            picked: self.picked,
+            picked: if multiple {
+                None
+            } else {
+                selected.first().copied()
+            },
+            selected,
+            multiple,
+            writing: self.writing(),
+            written: matches!(self.given, Some(Given::Text(_))),
             ready: self.ready(ms),
             through: self.seen(ms),
             complete: self.complete(ms),
@@ -323,10 +461,26 @@ impl State {
         }
         let view = self.check_frame(screen, frame)?;
         let offer = screen.desktop_offer(kind, &view.draft).ok_or("terminal")?;
+        let mut answer = AnswerState::default();
+        let mut given = None;
+        if let Offer::Answer(need) = &offer {
+            answer.selected = screen.parts[Which::Queue as usize]
+                .desktop_selected(need)
+                .ok_or("answer")?;
+            let form = desktop_form(need).ok_or("answer")?;
+            if form.choices == 0 {
+                answer.stage = AnswerStage::Write;
+            }
+            answer = form
+                .advance(answer, false, false, AnswerAction::Show)
+                .ok_or("answer")?;
+            given = desktop_given(need, answer, "");
+        }
         self.review = Some(Review {
             offer,
             key: crate::prompt::new_key(),
-            picked: None,
+            answer,
+            given,
             displayed: None,
             area: None,
             prefix: 0,
@@ -335,11 +489,11 @@ impl State {
     }
 
     pub(super) fn expire(&mut self, screen: &Screen) {
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| !self.current(screen) || !review.still_current(screen))
-        {
+        if self.review.as_ref().is_some_and(|review| {
+            let editing_away =
+                !self.visible && self.requested && self.view.is_some() && review.writing();
+            (!editing_away && !self.current(screen)) || !review.still_current(screen)
+        }) {
             self.review = None;
             self.error = Some("changed");
             self.changed = true;
@@ -375,20 +529,40 @@ impl State {
 
     pub(super) fn choose(
         &mut self,
-        screen: &Screen,
+        screen: &mut Screen,
         frame: u64,
         key: &str,
         index: usize,
     ) -> Result<(), &'static str> {
         let review = self.matching_review(screen, frame, key)?;
-        if index >= review.offer.options().len() {
+        let Offer::Answer(need) = &review.offer else {
             return Err("answer");
-        }
-        if review.picked != Some(index) {
-            review.picked = Some(index);
-            review.unshow();
+        };
+        let form = desktop_form(need).ok_or("answer")?;
+        let op = if index == form.choices && form.writable {
+            AnswerAction::Write
+        } else {
+            AnswerAction::Select(index)
+        };
+        review.change(screen, op)?;
+        // The checks belong to the same versioned draft as the words.
+        // A review may disappear before there is a terminal handoff.
+        if form.multiple
+            && let Offer::Answer(need) = &review.offer
+        {
+            screen.parts[Which::Queue as usize].desktop_ticks(need, review.answer.selected);
         }
         Ok(())
+    }
+
+    pub(super) fn preview_answer(
+        &mut self,
+        screen: &Screen,
+        frame: u64,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        self.matching_review(screen, frame, key)?
+            .change(screen, AnswerAction::Preview)
     }
 
     pub(super) fn confirm(
@@ -429,10 +603,26 @@ impl State {
             Offer::Answer(need) => {
                 let part = Which::Queue;
                 let cx = screen.cx(part);
-                let index = review.picked.ok_or("answer")?;
+                let given = review.given.ok_or("answer")?;
+                let choice = desktop_form(&need)
+                    .and_then(|form| {
+                        form.advance(
+                            review.answer,
+                            matches!(given, Given::Text(_)),
+                            true,
+                            AnswerAction::Submit,
+                        )
+                    })
+                    .ok_or("not_ready")?;
                 (
                     part,
-                    screen.parts[part as usize].desktop_answer(&screen.home, &cx, &need, index),
+                    screen.parts[part as usize].desktop_answer(
+                        &screen.home,
+                        &cx,
+                        &need,
+                        choice,
+                        &given,
+                    ),
                 )
             }
         };
@@ -442,6 +632,9 @@ impl State {
         screen.leave_surface();
         self.requested = false;
         self.acknowledged = false;
+        if part == Which::Prompt {
+            screen.move_to(part);
+        }
         screen.done(part, did);
         Ok(())
     }
