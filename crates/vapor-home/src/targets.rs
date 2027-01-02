@@ -368,6 +368,7 @@ fn words(row: &Row) -> (String, Vec<(u16, u16, Tap)>) {
             What::Words(..)
             | What::Bar { .. }
             | What::Curve(_)
+            | What::Preview(_)
             | What::Mark(_)
             | What::Switch { .. }
             | What::Keycap(_) => None,

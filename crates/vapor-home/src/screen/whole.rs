@@ -3918,6 +3918,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod columns;
+mod inbox;
 mod links;
 pub(super) mod questions;
 mod reading;

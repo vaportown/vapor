@@ -108,7 +108,7 @@ impl Screen {
         let (frame, targets) = self.seen(arrived);
         let tapped = match input {
             Input::Key(key)
-                if self.replies.open()
+                if (self.replies.open() || self.inbox.is_some())
                     && key.ctrl
                     && !key.alt
                     && !key.shift
@@ -138,12 +138,16 @@ impl Screen {
             }
             _ => return false,
         };
-        if self.is_busy() || self.paste_notice.is_some() || self.help.is_some() {
+        if self.is_busy()
+            || self.paste_notice.is_some()
+            || self.paste_stopped()
+            || self.help.is_some()
+        {
             return true;
         }
         // Tab visits each address once, even when a long caption spans several rows.
         let mut links = Links::default();
-        if self.replies.open() {
+        if self.replies.open() || self.inbox.is_some() {
             let mut seen = HashSet::new();
             links.addresses = frame
                 .rows
@@ -171,7 +175,7 @@ impl Screen {
         true
     }
 
-    fn reset_link_targets(&mut self) {
+    pub(super) fn reset_link_targets(&mut self) {
         self.targets = Targets::default();
         self.shown_at = None;
         self.before = None;

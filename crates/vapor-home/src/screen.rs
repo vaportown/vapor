@@ -34,6 +34,7 @@ mod feed;
 mod grids;
 mod help;
 mod idle;
+mod inbox;
 mod letters;
 mod links;
 mod question;
@@ -159,13 +160,19 @@ enum LiveNeeds {
 }
 
 fn client_form(need: &Need) -> bool {
-    need.kind == NeedKind::Permission || need.seen.starts_with("question-")
+    need.kind == NeedKind::Permission
+        || need.seen.starts_with("question-")
+        || need.decision.is_some()
 }
 
 // [queue.unsure] Keep the identity for drafts, but a command, the line the
 // session waits on, and its controls all require a live feed.
 fn hide_client_forms(needs: &mut [Need]) {
     for need in needs.iter_mut().filter(|n| client_form(n)) {
+        if need.decision.is_some() && vapor_proto::below::pane_draft(&need.seen) {
+            need.seen = need.review_seen().to_owned();
+        }
+        need.decision = None;
         need.kind = NeedKind::CheckSession;
         (need.text, need.detail) = (String::new(), None);
         (need.held, need.reply) = (None, Reply::Pane);
@@ -286,6 +293,7 @@ pub struct Screen {
     /// The Rex block that shows this screen.
     block: Option<String>,
     live_needs: LiveNeeds,
+    pub(crate) rex_needs: crate::run::needs::RexNeeds,
     activity: activity::Activity,
     cols: u16,
     rows: u16,
@@ -357,6 +365,7 @@ pub struct Screen {
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     help: Option<help::Help>,
+    inbox: Option<sessions::replies::Inbox>,
     links: Option<links::Links>,
     by_daemon: bool,
     /// A new second has begun since the last frame, and that alone can move rows.
@@ -418,6 +427,7 @@ impl Screen {
             board: false,
             block,
             live_needs: LiveNeeds::Waiting,
+            rex_needs: Default::default(),
             activity: activity::Activity::default(),
             cols: 80,
             rows: 24,
@@ -468,6 +478,7 @@ impl Screen {
             shown_at: None,
             stale: true,
             help: None,
+            inbox: None,
             links: None,
             by_daemon: false,
             ticked: false,
@@ -534,6 +545,9 @@ impl Screen {
         self.scroll.tapped = None;
         if (self.cols, self.rows) != (cols, rows) {
             self.reveal.cancel();
+            if let Some(inbox) = &mut self.inbox {
+                inbox.shown = None;
+            }
             self.list_at = None;
             self.closed = None;
         }
@@ -551,12 +565,12 @@ impl Screen {
     }
 
     /// Take the last accepted queue once per frame, even if the list is out of view.
-    pub(crate) fn take_rex_needs(&mut self) -> Option<&[Need]> {
+    pub(crate) fn rex_report(&mut self, ms: u64) -> Option<String> {
         if self.block.is_none() || self.live_needs != LiveNeeds::Changed {
             return None;
         }
         self.live_needs = LiveNeeds::Reported;
-        Some(&self.home.needs)
+        self.rex_needs.publish(&self.home.needs, ms, self.elsewhere)
     }
 
     /// The person works in another window or pane, as far as the terminal says.
@@ -627,6 +641,7 @@ impl Screen {
     pub(crate) fn paste_stopped(&self) -> bool {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
             || self.links.as_ref().is_some_and(|links| links.stopped)
+            || self.inbox.as_ref().is_some_and(|inbox| inbox.stopped)
     }
 
     /// A restart loses these fields. Allow a minute after the last key to
@@ -929,6 +944,11 @@ impl Screen {
             self.shown_at.get_or_insert(ms);
             return;
         }
+        if self.inbox.is_some() {
+            self.shown_at.get_or_insert(ms);
+            self.inbox_shown(ms);
+            return;
+        }
         self.replies.shown(ms);
         self.shown_at.get_or_insert(ms);
         // A paste notice can cover the reply for as long as the paste takes.
@@ -1002,6 +1022,42 @@ impl Screen {
         &self.frame
     }
 
+    fn comparing(&self) -> bool {
+        self.focus == Which::Queue && self.parts[Which::Queue as usize].inspected().is_some()
+    }
+
+    /// [screen.widths] Images can use the cells past the usual reading width.
+    /// Keep the lists' scroll offsets and tab selection for the return to Home.
+    fn comparison_frame(&self) -> Frame {
+        if self.rows == 0 || self.cols < 4 {
+            return Frame::empty(self.cols);
+        }
+        let which = Which::Queue;
+        let mut margins = Margins::of(self.cols);
+        margins.width = self.cols.saturating_sub(margins.left + 1);
+        let last = self.rows - 1;
+        let cx = Cx {
+            width: margins.width,
+            rows: last.saturating_sub(1),
+            room: Some(last),
+            tall: false,
+            foot: true,
+            tiles: false,
+            beside: None,
+            ..self.cx(which)
+        };
+        let lines = self.lines_in(which, &cx);
+        let mut frame = layout::alone(which, lines, margins, last, &mut Scroll::default());
+        let Foot { left, right } = self.parts[which as usize].foot(&self.home, &cx);
+        let line = Line {
+            form: Form::Foot,
+            key: "foot".into(),
+            ..fit::line(left, right, margins.width)
+        };
+        frame.foot(Region::Main, margins, last, (which, line));
+        frame
+    }
+
     /// Says whether something else is selected of a text to read than before. Only the new rows
     /// show that, and the words about it stand among them, so they need to be laid out once more.
     fn lay_out(&mut self) -> bool {
@@ -1029,6 +1085,19 @@ impl Screen {
                 .map(str::to_owned);
             self.watch_reader(session);
             let frame = self.link_frame();
+            let last = std::mem::replace(&mut self.frame, frame);
+            return self.replaced(last);
+        }
+        if self.inbox.is_some() {
+            self.watch_reader(None);
+            let frame = self.inbox_frame();
+            let last = std::mem::replace(&mut self.frame, frame);
+            return self.replaced(last);
+        }
+        if self.comparing() {
+            self.watch_reader(None);
+            self.side.shown = None;
+            let frame = self.comparison_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             return self.replaced(last);
         }
@@ -1624,10 +1693,15 @@ impl Screen {
     /// Completed briefs have their own count when the last request leaves.
     fn queue_count(&self) -> Option<(Piece, String)> {
         let needs = &self.home.needs;
-        let first = needs.first()?;
-        let requests = needs.iter().filter(|need| !queue::completed(need)).count();
+        let mut ready = needs.iter().filter(|n| !n.waiting_for_info());
+        let first = ready.next()?;
+        let count = 1 + ready.count();
+        let requests = needs
+            .iter()
+            .filter(|n| !n.waiting_for_info() && !queue::completed(n))
+            .count();
         if requests == 0 {
-            let words = match needs.len() {
+            let words = match count {
                 1 => "1 result".into(),
                 count => format!("{count} results"),
             };
@@ -1794,7 +1868,7 @@ impl Screen {
         if preview.is_none() && self.draw_feed(margins) {
             return;
         }
-        let first = self.home.needs.first();
+        let first = self.home.needs.iter().find(|n| !n.waiting_for_info());
         let newest = self
             .home
             .sessions
@@ -1908,7 +1982,8 @@ impl Screen {
     /// for its request.
     fn more(&self, item: Item) -> Option<(Item, Vec<Line>)> {
         let mut needs = self.home.needs.iter();
-        let asks = needs.find(|need| need.session.as_ref() == Some(&item.1));
+        let asks =
+            needs.find(|need| need.session.as_ref() == Some(&item.1) && !need.waiting_for_info());
         let asks = asks.filter(|_| item.0 == Which::Sessions);
         let asks = asks.map(request);
         let all = [asks, Some(item)].into_iter().flatten();
@@ -2152,10 +2227,23 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
+        // [screen.guard] The comparison covers the prompt and every list. A
+        // wheel, a missed tap, or a search shortcut must not act behind it.
+        if self.comparing() {
+            match input {
+                Input::Point { .. } | Input::Wheel { .. } => return,
+                Input::Key(key) if key.ctrl || key.alt => return,
+                Input::Tap { col, row } if !self.is_as_seen((col, row), arrived) => return,
+                _ => {}
+            }
+        }
         if self.link_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);
+        if self.inbox_input(&input, arrived) {
+            return;
+        }
         if !self.replies.open() && self.on_help(&input, arrived) {
             return;
         }
@@ -2788,6 +2876,10 @@ impl Screen {
         if self.frame.rows[at].form == Form::Foot && self.selection_tap(&hit.tap.0, arrived) {
             return;
         }
+        if hit.which == Which::Sessions && hit.tap.0 == "replies" {
+            self.open_inbox();
+            return;
+        }
         let row = &self.frame.rows[at];
         if hit.which == Which::Prompt
             && prompt::paid::shortcut(&hit.tap).is_some()
@@ -3137,7 +3229,7 @@ impl Screen {
     // [queue.changed] Ordinary updates wait for a pause in typing. A lost
     // connection or a suspended poll must disable the answer before Enter.
     fn interrupts_form(&self, from: &FromDaemon) -> bool {
-        let active = |n: &Need| client_form(n) && n.reply != Reply::Pane;
+        let active = |n: &Need| n.decision.is_some() || client_form(n) && n.reply != Reply::Pane;
         let suspended = |next: &Need| {
             queue::suspended_form(next)
                 && self
@@ -3147,7 +3239,9 @@ impl Screen {
                     .any(|n| n.id == next.id && n.seen == next.seen && active(n))
         };
         match from {
-            FromDaemon::Offline { .. } => self.home.needs.iter().any(active),
+            FromDaemon::Offline { .. } => {
+                self.inbox.is_some() || self.home.needs.iter().any(active)
+            }
             FromDaemon::Event(HomeEvent::All(home)) => home.needs.iter().any(suspended),
             FromDaemon::Event(HomeEvent::Change(change)) => {
                 let version = match self.held.back() {
@@ -3235,6 +3329,11 @@ impl Screen {
         }
     }
 
+    /// Events deferred while the person types count against the feed limit.
+    pub(crate) fn holds_feed_events(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub(crate) fn missed_feed(&mut self) {
         self.lost_feed();
         self.missed = true;
@@ -3252,6 +3351,8 @@ impl Screen {
         self.activity = activity::Activity::default();
         self.live_needs = LiveNeeds::Waiting;
         self.reveal.cancel();
+        self.rex_needs.interrupted(self.ms);
+        self.disconnect_inbox();
         // [work.request] Only a live feed can say what to do next.
         self.home.work.clear();
         self.home.work_status = Default::default();
@@ -3367,6 +3468,7 @@ impl Screen {
         };
         match event {
             HomeEvent::All(mut home) => {
+                self.disconnect_inbox();
                 self.activity = activity::Activity::default();
                 keep_previews(&mut home.recent, self.reading_session());
                 self.idle.cancel();
@@ -3379,6 +3481,23 @@ impl Screen {
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(mut change) => {
+                if let Some(inbox) = &mut self.inbox {
+                    // A live Rex pane can finish a turn while Replies is
+                    // open. No session preview is subscribed at this point.
+                    inbox.changed |= change.closed.is_some()
+                        || !change.gone.is_empty()
+                        || change
+                            .recent
+                            .iter()
+                            .any(|r| r.turn.is_some_and(|t| t.answered))
+                        || change.sessions.iter().any(|s| {
+                            s.mission.is_none()
+                                && s.state == SessionState::Done
+                                && self.home.session(&s.id).is_none_or(|old| {
+                                    old.state != s.state || old.updated != s.updated
+                                })
+                        });
+                }
                 // [sessions.open] Drop the preview from the live turn before
                 // applying the final answer, which may arrive in the same event.
                 for session in change.sessions.iter().filter(|s| s.finished()) {
@@ -3457,6 +3576,10 @@ impl Screen {
         if let HomeRequest::Input { action } = request {
             (self.by_daemon, self.stale) = (true, true);
             self.replies.receive(number, action, reply, self.ms);
+            return;
+        }
+        if let HomeRequest::Replies { action } = request {
+            self.receive_inbox(number, action, reply);
             return;
         }
         if self.replies.open()

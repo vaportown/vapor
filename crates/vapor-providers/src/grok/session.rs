@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -97,11 +97,11 @@ impl Snapshot {
             .transpose()?
             .unwrap_or_default();
         drop(self);
-        let rows = messages(path, &meta, false)?;
+        let (start, rows) = messages(path, &meta, false)?;
         if metadata(path)? != meta {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok(selected(meta, rows, turns))
+        Ok(selected(meta, rows, turns, start))
     }
 }
 
@@ -287,11 +287,13 @@ fn words(value: &Value) -> Option<String> {
     crate::message_text(value, |k| k == "text", |s| Some(s)).filter(|s| !s.trim().is_empty())
 }
 
-fn query(row: &Value) -> Option<(String, String)> {
+fn query_id(row: &Value) -> Option<&str> {
     let id = row["providerOptions"]["cursor"]["requestId"].as_str()?;
-    if !trail::uuid(id) {
-        return None;
-    }
+    trail::uuid(id).then_some(id)
+}
+
+fn query(row: &Value) -> Option<(String, String)> {
+    let id = query_id(row)?;
     // The CLI appends the query to the same row as private reminders.
     // Only one complete text part can speak for the person.
     let mut prompts = row["content"].as_array()?.iter().filter_map(|part| {
@@ -310,7 +312,7 @@ fn query(row: &Value) -> Option<(String, String)> {
     (!prompt.trim().is_empty()).then(|| (id.to_owned(), prompt.to_owned()))
 }
 
-fn messages(path: &Path, meta: &Meta, first: bool) -> io::Result<Vec<Value>> {
+fn messages(path: &Path, meta: &Meta, first: bool) -> io::Result<(usize, Vec<Value>)> {
     // SQLite's NOFOLLOW also refuses system aliases above a login (for
     // example /var on macOS). Resolve only the enrolled root. The session
     // directory, its parents below the root, and the DB must all be regular.
@@ -354,12 +356,12 @@ fn messages(path: &Path, meta: &Meta, first: bool) -> io::Result<Vec<Value>> {
     if !db.file_current().unwrap_or(false) {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    Ok(rows)
+    Ok((hashes.len() - page.len(), rows))
 }
 
 pub(crate) fn first_request(path: &Path) -> io::Result<Option<String>> {
     let meta = metadata(path)?;
-    let rows = messages(path, &meta, true)?;
+    let (_, rows) = messages(path, &meta, true)?;
     if metadata(path)? != meta {
         return Err(io::ErrorKind::WouldBlock.into());
     }
@@ -370,9 +372,18 @@ pub(crate) fn first_request(path: &Path) -> io::Result<Option<String>> {
         .map(|(_, text)| text))
 }
 
+struct Receipt {
+    index: usize,
+    position: usize,
+    request: String,
+    at: u64,
+}
+
 struct Exchange {
+    partial: bool,
+    last_request: BTreeMap<String, usize>,
     public: Vec<PublicTurn>,
-    finals: Vec<usize>,
+    finals: Vec<Receipt>,
     ended: Option<(String, u64)>,
     failed_at_ms: Option<u64>,
     output: u64,
@@ -383,7 +394,7 @@ fn exchange(path: &Path) -> io::Result<Exchange> {
     Snapshot::read(path)?.selected(path)
 }
 
-fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>) -> Exchange {
+fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>, start: usize) -> Exchange {
     let receipts: BTreeMap<_, _> = turns
         .iter()
         .map(|turn| (request_id(&turn.turn_id), turn))
@@ -392,24 +403,41 @@ fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>) -> Exchange {
     let mut finals = Vec::new();
     let mut request: Option<String> = None;
     let mut answered = false;
-    for row in rows {
+    let mut position = start;
+    // A resumed branch can replay a request. Check every copy before
+    // publishing replies, including copies after the completion receipt.
+    let mut withheld = BTreeSet::new();
+    let mut last_request = BTreeMap::new();
+    for (offset, row) in rows.into_iter().enumerate() {
         // A subsequent request doesn't close the earlier one. Require
         // a final text response and its own completed receipt. [limit.safe]
         if row["role"] == "user"
             && answered
             && let Some(id) = request.as_deref()
             && let Some(turn) = receipts.get(id)
-            && turn.completed_at(id).is_some()
+            && let Some(at) = turn.completed_at(id)
         {
-            finals.push(public.len() - 1);
+            finals.push(Receipt {
+                index: public.len() - 1,
+                position,
+                request: id.to_owned(),
+                at,
+            });
         }
         answered = false;
         match row["role"].as_str() {
             Some("user") => {
+                if let Some(id) = query_id(&row) {
+                    last_request.insert(id.to_owned(), start + offset);
+                    if !crate::recent::replies::public_message(&row) {
+                        withheld.insert(id.to_owned());
+                    }
+                }
                 let Some((id, text)) = query(&row) else {
                     request = None;
                     continue;
                 };
+                position = start + offset;
                 request = Some(id);
                 public.push(PublicTurn {
                     role: "user".into(),
@@ -417,6 +445,11 @@ fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>) -> Exchange {
                 });
             }
             Some("assistant") if request.is_some() => {
+                if !crate::recent::replies::public_message(&row)
+                    && let Some(id) = &request
+                {
+                    withheld.insert(id.clone());
+                }
                 if let Some(text) = words(&row["content"]) {
                     answered = row["content"]
                         .as_array()
@@ -450,10 +483,18 @@ fn selected(meta: Meta, rows: Vec<Value>, turns: Vec<Turn>) -> Exchange {
             .values()
             .fold(0u64, |sum, usage| sum.saturating_add(usage.output_tokens))
     });
-    if ended.is_some() {
-        finals.push(public.len() - 1);
+    if let Some((id, at)) = &ended {
+        finals.push(Receipt {
+            index: public.len() - 1,
+            position,
+            request: id.clone(),
+            at: *at,
+        });
     }
+    finals.retain(|r| !withheld.contains(&r.request));
     Exchange {
+        partial: start != 0,
+        last_request,
         public,
         finals,
         output,
@@ -477,7 +518,13 @@ pub(crate) fn history(path: &Path, limit: usize) -> Option<HandoffHistory> {
     }
     let mut history = HandoffHistory::new(limit);
     for (i, turn) in exchange.public.into_iter().enumerate() {
-        history.push(turn, exchange.finals.binary_search(&i).is_ok());
+        history.push(
+            turn,
+            exchange
+                .finals
+                .binary_search_by_key(&i, |r| r.index)
+                .is_ok(),
+        );
     }
     Some(history)
 }
@@ -505,6 +552,40 @@ pub(crate) fn completed(path: &Path) -> io::Result<Option<CompletedTurn>> {
         has_active_background: false,
         has_pending_question: false,
     }))
+}
+
+/// [sessions.open] Earlier turns need their own completion receipts.
+/// The live tile and handoffs continue to use only the last turn's status.
+pub(crate) fn replies(
+    path: &Path,
+    history: &mut crate::recent::replies::History,
+) -> io::Result<()> {
+    let exchange = exchange(path)?;
+    history.partial = exchange.partial;
+    let mut prompt = None;
+    let mut receipts = exchange.finals.into_iter().peekable();
+    for (index, turn) in exchange.public.into_iter().enumerate() {
+        if turn.role == "user" {
+            prompt = Some(turn.text);
+        } else if let Some(end) = receipts.next_if(|r| r.index == index)
+            && let Some(asked) = prompt.take()
+        {
+            // The meter names a request, not each replay. Even when the
+            // final attempt is incomplete, never substitute an older one.
+            if exchange.last_request.get(&end.request) != Some(&end.position) {
+                history.partial = true;
+                continue;
+            }
+            history.push(
+                end.position as u64,
+                end.at,
+                &end.request,
+                &asked,
+                &turn.text,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Only the latest message can close a turn. Usage is attached to that

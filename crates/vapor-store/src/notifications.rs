@@ -6,6 +6,9 @@
 //! `notification.*` event in the same transaction, and the request ids that make each
 //! route write idempotent.
 
+mod decision;
+pub use decision::DecisionImages;
+
 use serde_json::{Value, json};
 use vapor_events::{Append, Draft, Origin, Subject, Timestamp, Trust};
 use vapor_notify::machine::{self, Command, Effect, Lifecycle, Refusal};
@@ -22,6 +25,12 @@ const NEEDS_YOU: &str = "needs_you";
 
 // The same active/snoozed person requests counted by every surface, scoped by session for Archive.
 const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgency <> 'passive'";
+// [queue.person-answers] Keep waiting decisions in the list and protect
+// the session from archival. Only the count of requests for the person changes.
+const COUNT_FOR_PERSON: &str = "COUNT(CASE WHEN NOT EXISTS (
+    SELECT 1 FROM _vapor_notification_decisions d
+    WHERE d.notification=notifications.id AND d.requested IS NOT NULL
+    ) THEN 1 END)";
 
 /// Leaves out requests that nobody can answer and that lead nowhere. The removed Files feature
 /// left them, one for each file that it held back. They stay open in the table, because 0.7.84
@@ -546,6 +555,7 @@ pub(crate) fn open_in(
     // a fresh ID, even when the question it lost is still open. Search and
     // open under the same write lock. Explicit keys keep their own scope.
     if content.need == Need::Question
+        && !matches!(content.origin.signal.as_str(), "decision" | "comparison")
         && let (Some(session), Some(request)) = (&content.refs.session, w.request_id)
         && key == format!("session/{session}/ask/{request}")
     {
@@ -634,6 +644,15 @@ fn step_in(
         Step::Acknowledge => Command::Acknowledge,
         Step::Snooze(until) => Command::Snooze { until: *until },
         Step::Due => Command::Due,
+        // [queue.person-answers] Every answer path must name the observed revision.
+        Step::Answer { seen, .. }
+            if row.life.resolution.is_none()
+                && row.decision().is_some_and(|d| {
+                    !decision::person(w) || d.requested || *seen != Some(row.life.updated)
+                }) =>
+        {
+            return Ok(Err(Refusal::Stale));
+        }
         Step::Answer { given, seen } => Command::Answer { given, seen: *seen },
         Step::Resolve(reason) => Command::Resolve { reason: *reason },
     };
@@ -645,6 +664,9 @@ fn step_in(
     if effect != Effect::Nothing {
         write(conn, &row, false, w.now)?;
         record(conn, &row, effect.events(), w)?;
+        if row.life.resolution.is_some() && row.decision().is_some_and(|d| d.requested) {
+            decision::retire_request(conn, &row.id)?;
+        }
         let session = row.content.refs.session.as_deref();
         if caller_only(session, &row.key) {
             return Ok(Ok((row, effect)));
@@ -665,12 +687,7 @@ fn step_in(
             && let Some(session) = session
             && row.key.starts_with(&format!("session/{session}/ask/"))
         {
-            conn.execute(
-                "INSERT OR IGNORE INTO notification_deliveries \
-                 (notification,surface,device,round,state,firing,at) \
-                 VALUES(?1,'session_inbox','',0,'pending','answer',?2)",
-                &[row.id.as_str().into(), int(w.now.millis())],
-            )?;
+            pending_delivery(conn, &row.id, "answer", w.now)?;
         }
     } else if *step == Step::Due {
         // An older Vapor also asked for the clock to send a reminder. Without a new time, the
@@ -698,6 +715,11 @@ impl VaporStore {
         let res = tx_or_refuse(&guard.conn, |conn| {
             if let Some(answer) = repeated(conn, &w, "open", None)? {
                 return Ok(answer);
+            }
+            if decision::reserved(conn, key)? {
+                return Ok(Err(Refusal::Invalid(
+                    "Choose another key. A decision uses this one.".into(),
+                )));
             }
             let (row, opened) = open_in(conn, &w, new_id, key, content)?;
             let response = json!({ "notification": row.view(), "opened": opened });
@@ -885,6 +907,9 @@ impl VaporStore {
                     continue;
                 }
                 if waiting.contains(&row.id) {
+                    if row.decision().is_some_and(|d| d.requested) {
+                        decision::retire_request(conn, &row.id)?;
+                    }
                     conn.execute(
                         "UPDATE notifications SET key='session/'||session||'/waiting/'||id WHERE id=?1",
                         &[row.id.into()],
@@ -894,6 +919,14 @@ impl VaporStore {
                         .map_err(|_| "an open question refused withdrawal".to_owned())?;
                 }
             }
+            // [queue.person-answers] A request from the new conversation cannot replay
+            // an answer given in the previous one.
+            conn.execute(
+                "DELETE FROM _vapor_notification_decisions WHERE notification IN
+                 (SELECT id FROM notifications WHERE session=?1 AND state='resolved'
+                    AND signal IN ('decision','comparison'))",
+                &[session.into()],
+            )?;
             Ok(())
         })
     }
@@ -931,19 +964,26 @@ impl VaporStore {
         })
     }
 
-    /// The clock may have read the answer before a reset or an HTTP receipt.
-    /// Transfer a still-pending answer and retire its delivery in one transaction.
+    /// The clock may have read the answer or evidence request before a reset,
+    /// a replacement, or an HTTP receipt. Transfer only a matching pending
+    /// delivery and retire it in the same transaction.
     pub fn enqueue_ask_answer(&self, put: &InboxPut<'_>, now: u64) -> Result<Queued, String> {
-        let id = put.id.strip_prefix("ask/").ok_or("invalid answer key")?;
+        let (id, firing) = match put.id.strip_prefix("ask/info/") {
+            Some(id) => (id, "request_info"),
+            None => (
+                put.id.strip_prefix("ask/").ok_or("invalid answer key")?,
+                "answer",
+            ),
+        };
         self.write_tx(|conn| {
             let added = conn.execute(
                 "INSERT OR IGNORE INTO session_inbox(id,session,wrapper_session,text,source,state,created)
                  SELECT ?1,?2,?3,?4,'ask','queued',?5 FROM notification_deliveries d
                  JOIN notifications n ON n.id=d.notification
-                 WHERE d.notification=?6 AND d.surface='session_inbox' AND d.firing='answer'
+                 WHERE d.notification=?6 AND d.surface='session_inbox' AND d.firing=?7
                    AND n.session=?2 AND n.title<>''",
                 &[put.id.into(), put.session.into(), put.wrapper_session.into(), put.text.into(),
-                  now.into(), id.into()],
+                  now.into(), id.into(), firing.into()],
             )?;
             if added == 0 && conn.query_cached(
                 "SELECT 1 FROM session_inbox WHERE id=?1 AND session=?2 AND source='ask'",
@@ -951,7 +991,7 @@ impl VaporStore {
             )?.is_empty() {
                 return Ok(Queued::NoSession);
             }
-            forget_answer(conn, id)?;
+            forget_delivery(conn, id, firing)?;
             Ok(if added > 0 { Queued::Queued } else { Queued::AlreadyQueued })
         })
     }
@@ -959,7 +999,7 @@ impl VaporStore {
     /// A direct read can also beat the wrapper to a message already in the inbox.
     pub fn finish_ask_answer(&self, id: &str) -> Result<(), String> {
         self.write_tx(|conn| {
-            forget_answer(conn, id)?;
+            forget_delivery(conn, id, "answer")?;
             conn.execute(
                 "DELETE FROM session_inbox WHERE id='ask/'||?1 AND source='ask' AND state='queued'",
                 &[id.into()],
@@ -989,7 +1029,7 @@ impl VaporStore {
         self.read(|conn| {
             let rows = conn.query(
                 "SELECT 1 FROM notification_commands \
-                 WHERE request_id = ?1 AND notification = ?2 AND verb = 'open'",
+                 WHERE request_id = ?1 AND notification = ?2 AND verb IN ('open','decision')",
                 &[request_id.into(), id.into()],
             )?;
             Ok(!rows.is_empty())
@@ -1015,7 +1055,7 @@ impl VaporStore {
     ) -> Result<(u64, Vec<NotificationRow>), String> {
         self.read(|conn| {
             conn.with_snapshot(|conn| {
-                let count = Self::queue_rows(conn, "COUNT(*)", recovering)?
+                let count = Self::queue_rows(conn, COUNT_FOR_PERSON, recovering)?
                     .first()
                     .map_or(0, |row| row.get_u64(0));
                 let rows = match query {
@@ -1060,7 +1100,7 @@ impl VaporStore {
         .collect()
     }
 
-    // The queue, its count, and the last postponed request all cover the same records.
+    // The full queue includes postponed requests and decisions awaiting evidence.
     fn needs_you_rows(&self, columns: &str) -> Result<Vec<SqlRow>, String> {
         self.read(|conn| Self::queue_rows(conn, columns, false))
     }
@@ -1094,10 +1134,10 @@ impl VaporStore {
             .collect()
     }
 
-    /// Count open requests, including those the person postponed.
+    /// Count requests for the person, including those they postponed.
     pub fn needs_you_count(&self) -> Result<u64, String> {
         Ok(self
-            .needs_you_rows("COUNT(*)")?
+            .needs_you_rows(COUNT_FOR_PERSON)?
             .first()
             .map_or(0, |row| row.get_u64(0)))
     }
@@ -1259,11 +1299,26 @@ impl VaporStore {
     }
 }
 
-fn forget_answer(conn: &SqliteConn, id: &str) -> Result<(), String> {
+fn pending_delivery(
+    conn: &SqliteConn,
+    id: &str,
+    firing: &str,
+    at: Timestamp,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO notification_deliveries
+         (notification,surface,device,round,state,firing,at)
+         VALUES(?1,'session_inbox','',0,'pending',?2,?3)",
+        &[id.into(), firing.into(), int(at.millis())],
+    )?;
+    Ok(())
+}
+
+fn forget_delivery(conn: &SqliteConn, id: &str, firing: &str) -> Result<(), String> {
     conn.execute(
         "DELETE FROM notification_deliveries WHERE notification=?1
-         AND surface='session_inbox' AND firing='answer'",
-        &[id.into()],
+         AND surface='session_inbox' AND firing=?2",
+        &[id.into(), firing.into()],
     )?;
     Ok(())
 }
@@ -1283,6 +1338,8 @@ pub fn fresh_id() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    mod decision;
+
     use super::*;
     use vapor_notify::{AnswerPath, Origin, Request, RequestAction};
 

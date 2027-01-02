@@ -15,7 +15,9 @@ use crate::{
 };
 pub use launch::{COMMANDS, can_switch_clients, choice, conversation, replacement, resume_id};
 use serde::Deserialize;
-pub(crate) use session::{answers, completed, first_request, history, limit_digest, read_at, rows};
+pub(crate) use session::{
+    answers, completed, first_request, history, limit_digest, read_at, replies, rows,
+};
 pub use session::{failed_since, saved_turn, transcript, usage_path};
 use std::{
     ffi::OsString,

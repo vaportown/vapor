@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 19
+public let homeWireFormat: UInt32 = 20
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -111,6 +111,12 @@ public struct Need: Equatable, Sendable, Decodable {
     public let since: UInt64
     public let until: UInt64?
     public let seen: String
+    private struct Decision: Decodable {
+        let requested: Bool
+        let original: String?
+    }
+    let notificationVersion: String
+    private let requested: Bool
 
     public init(
         id: String,
@@ -146,11 +152,18 @@ public struct Need: Equatable, Sendable, Decodable {
         self.since = since
         self.until = until
         self.seen = seen
+        self.notificationVersion = seen
+        self.requested = false
+    }
+
+    // [queue.person-answers] Home keeps this item visible while the agent works.
+    var waitingForInfo: Bool {
+        kind == .question && requested && !care && !unchecked && !failed
     }
 
     /// True when work is blocked waiting for a person's decision or sign-in.
     public var isBlocking: Bool {
-        kind != .review && kind != .missionResult
+        kind != .review && kind != .missionResult && !waitingForInfo
     }
 
     /// Session or mission ID that opens this item in Rex.
@@ -160,7 +173,7 @@ public struct Need: Equatable, Sendable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, from, client, session, mission, text, detail, held
-        case care, unchecked, failed, reply, since, until, seen
+        case care, unchecked, failed, reply, since, until, seen, decision
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,6 +194,9 @@ public struct Need: Equatable, Sendable, Decodable {
         since = try container.decodeIfPresent(UInt64.self, forKey: .since) ?? 0
         until = try container.decodeIfPresent(UInt64.self, forKey: .until)
         seen = try container.decode(String.self, forKey: .seen)
+        let decision = try container.decodeIfPresent(Decision.self, forKey: .decision)
+        requested = decision?.requested ?? false
+        notificationVersion = seen.hasPrefix("question-pane-") ? (decision?.original ?? seen) : seen
     }
 }
 

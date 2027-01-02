@@ -364,6 +364,48 @@ final class VaporAppTests: XCTestCase {
         XCTAssertTrue(routes.remove([banner("2").identifier]).isEmpty)
     }
 
+    // [queue.person-answers] The person has asked the agent for evidence.
+    func testRequestForEvidenceRetiresTheBannerUntilTheRevisedDecisionArrives() throws {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need], front: Bool = false) -> BadgeState {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: front)
+        }
+        func item(_ id: String, requested: Bool, kind: String = "question") throws -> Need {
+            let raw = """
+            {"id":"\(id)","kind":"\(kind)","from":"Build","text":"Which layout?",
+             "seen":"\(requested ? "2" : "1")","reply":{"with":"\(requested ? "pane" : "one")"},
+             "decision":{"requested":\(requested),"comparison":true}}
+            """
+            return try JSONDecoder().decode(Need.self, from: Data(raw.utf8))
+        }
+        let first = try item("q", requested: false)
+        let waiting = try item("q", requested: true)
+        let next = try item("revised", requested: false)
+        _ = show([])
+        XCTAssertEqual(show([first]).blockingCount, 1)
+        let editing = try JSONDecoder().decode(Need.self, from: Data("""
+        {"id":"q","kind":"question","from":"Build","text":"Which layout?",
+         "seen":"question-pane-00000000000000000000000000000007","reply":{"with":"one"},
+         "decision":{"requested":false,"comparison":true,"original":"1"}}
+        """.utf8))
+        XCTAssertEqual(show([editing]).blockingCount, 1)
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: editing).seen, first.seen)
+        XCTAssertEqual(show([first]).blockingCount, 1)
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        XCTAssertEqual(show([waiting], front: true).totalNeeds, 0)
+        XCTAssertFalse(coordinator.hasDeferredQuestions)
+        XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
+        XCTAssertEqual(show([waiting]).totalNeeds, 0)
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        XCTAssertEqual(show([next]).blockingCount, 1)
+        XCTAssertEqual(deliverer.delivered.map(\.needID), ["q", "revised"])
+        let permission = try item("p", requested: true, kind: "permission")
+        XCTAssertEqual(show([waiting, permission]).blockingCount, 1)
+        XCTAssertEqual(deliverer.delivered.last?.needID, "p")
+    }
+
     // [queue.changed] Losing a form and waiting for a receipt both retire its banner.
     func testAnAnswerOrDisconnectWithdrawsTheQuestionWithoutAnotherAlert() {
         for answered in [true, false] {

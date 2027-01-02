@@ -2228,6 +2228,47 @@ fn a_finished_report_leads_to_chat_and_a_new_request_leads_to_the_queue() {
     }
 }
 
+// [missions.chat] [queue.person-answers] An unanswered decision protects
+// the mission from archive while the agent works on the person's question.
+#[test]
+fn waiting_for_evidence_stays_quiet_without_reopening_archive() {
+    let mut home = crate::sample::mission_report();
+    let id = home.missions[0].id.clone();
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.mission = Some(id.clone());
+    need.care = false;
+    need.unchecked = false;
+    need.failed = false;
+    need.decision = Some(vapor_proto::home::Decision {
+        requested: true,
+        comparison: true,
+        original: None,
+    });
+    home.needs.push(need);
+    let archive = Action::Set(MissionAct::Archive);
+    for state in [MissionState::Done, MissionState::Paused] {
+        home.missions[0].state = state;
+        let mission = &home.missions[0];
+        assert!(request(mission, &home).is_none());
+        assert!(!Action::available(mission, &home, NOW).any(|a| a == archive));
+        let cx = tall(60, 25);
+        let mut part = entered(&home, &cx);
+        press_in(&mut part, &home, &cx, &[Code::Enter]);
+        let view = draw(&part, &home, 60);
+        assert!(
+            !view.contains("Review request") && !view.contains("Archive"),
+            "{view}"
+        );
+        assert_eq!(
+            part.tap(&Tap(format!("action archive {id}")), &home, &cx),
+            Did::Done
+        );
+    }
+    home.needs.clear();
+    assert!(Action::available(&home.missions[0], &home, NOW).any(|a| a == archive));
+}
+
 // [missions.stop] [screen.widths] A handoff can change while the report is open.
 #[test]
 fn a_report_shows_ownership_and_verification_while_open() {

@@ -34,7 +34,7 @@ use vapor_os::terminal::{self, Size};
 use vapor_proto::HarnessQuotaHistory;
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
-mod needs;
+pub(crate) mod needs;
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,7 +481,6 @@ fn drive_loop<'a>(
     let mut motion = options.motion && !vapor_os::terminal::desktop_reduces_motion();
     let mut painter = Painter::new(own.theme(options));
     painter.theme.motion = motion;
-    let mut rex_needs = needs::RexNeeds::default();
     let (into, events) = channel();
     let mut prompt = match options.folder.clone() {
         Some(folder) => Prompt::opened_in(TypedIn {
@@ -900,8 +899,7 @@ fn drive_loop<'a>(
                     break gone(e)?;
                 }
                 // A request can change even when no cells did.
-                if let Some(queue) = screen.take_rex_needs()
-                    && let Some(report) = rex_needs.update(queue)
+                if let Some(report) = screen.rex_report(clock.ms())
                     && let Err(e) = host.write(report.as_bytes())
                 {
                     break gone(e)?;
@@ -914,7 +912,7 @@ fn drive_loop<'a>(
         };
     };
     let mut last = painter.close();
-    if let Some(clear) = rex_needs.update(&[]) {
+    if let Some(clear) = screen.rex_needs.update(&[], clock.ms()) {
         last.push_str(&clear);
     }
     if ended == Ended::Exit(Exit::Restart) {
@@ -1144,8 +1142,9 @@ impl Feed {
     }
 
     fn drawn(&mut self, link: &dyn Link, screen: &mut Screen) {
-        // Changes deferred while the person types still count against the limit.
-        if screen.wake_at().is_some() {
+        // [queue.first] Only unconsumed events use the backlog. A focus
+        // check scheduled for later can outlast many complete frames.
+        if screen.holds_feed_events() {
             return;
         }
         let mut progress = self.limit.0.lock().unwrap();
@@ -1383,6 +1382,49 @@ mod tests {
             feed.drawn(&link, &mut screen);
         }
         assert!(feeds.try_recv().is_err());
+    }
+
+    // [queue.first] A focus timer runs for six seconds. A terminal that
+    // draws every request during that interval must keep its feed.
+    #[test]
+    fn a_future_focus_check_does_not_interrupt_an_observed_burst() {
+        let (into, _) = channel();
+        let (opened, _feeds) = channel();
+        let link = Feeds::new(opened);
+        let mut feed = Feed::new(into, FeedLimit::default());
+        feed.open(&link);
+        let mut reader = feed.limit.reader();
+        let mut screen = Screen::new(screen::parts(), None, Some("sample".into()));
+        let mut home = a_question();
+        let question = home.needs.remove(0);
+        let version = home.version;
+        screen.resize(80, 30);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.frame();
+        assert!(screen.rex_report(0).is_none());
+        let mut needs = Vec::new();
+        for i in 0..24 {
+            let ms = 100 + i / 4 * 1000 + i % 4 * 200;
+            let mut next = question.clone();
+            next.id = format!("item-{i}");
+            next.since += i / 4;
+            needs.push(next);
+            assert!(reader.admit(), "stopped on observed request {i}");
+            assert!(feed.accept(1));
+            let delta = HomeChange {
+                version: version + 1 + i,
+                needs: Some(needs.clone()),
+                ..Default::default()
+            };
+            screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(delta))), ms);
+            screen.effects();
+            screen.frame();
+            assert!(screen.wake_at().is_some(), "missing the focus timer");
+            feed.drawn(&link, &mut screen);
+            assert_eq!(screen.rex_report(ms).is_some(), i % 2 == 0);
+        }
+        assert_eq!(screen.rex_needs.waits.summary(67_000), Some([(12, 12); 2]));
+        assert_eq!(screen.rex_needs.waits.lost, [0, 0]);
     }
 
     // [sessions.open] Polling a pinned question has no bearing on how

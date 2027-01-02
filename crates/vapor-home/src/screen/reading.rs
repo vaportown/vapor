@@ -481,7 +481,7 @@ fn words(row: &Row) -> String {
                 let label = label.unwrap_or_default();
                 words.push_str(&format!("{label:0$.0$}", spot.width.into()));
             }
-            What::Bar { .. } | What::Mark(_) | What::Switch { .. } => {
+            What::Bar { .. } | What::Mark(_) | What::Switch { .. } | What::Preview(_) => {
                 words.extend(repeat_n(' ', spot.width.into()));
             }
         }

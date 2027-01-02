@@ -216,6 +216,13 @@ impl Screen {
                             body.push("Select this request again to retry.");
                         }
                     }
+                    if item.decision.is_some() {
+                        body.push(if item.waiting_for_info() {
+                            "Waiting for more information."
+                        } else {
+                            "Open Terminal to review this decision."
+                        });
+                    }
                     let marker = if selected { "Selected  ·  " } else { "" };
                     entries.push((
                         format!(

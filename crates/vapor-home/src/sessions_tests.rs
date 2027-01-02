@@ -402,7 +402,7 @@ fn a_reopened_session_leaves_another_search_alone() {
 fn the_heading_counts_the_sessions_and_opens_the_whole_list() {
     let mut home = busy();
     let mut part = Sessions::default();
-    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working  / find";
+    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working  F6 Replies · / find";
     assert_eq!(head(&part, &home, 75), counts);
     assert_eq!(part.wants(&home, &cx(75)), None);
     // The daemon looks for closed sessions while the open ones are on screen.
@@ -414,7 +414,7 @@ fn the_heading_counts_the_sessions_and_opens_the_whole_list() {
     // It counts the sessions in Rex. The row for the others says how many they are.
     home.sessions.retain(|s| s.place == Place::Elsewhere);
     let shut = Sessions::default();
-    let none = "◎ Sessions  / find";
+    let none = "◎ Sessions  F6 Replies · / find";
     assert_eq!(head(&shut, &home, 75), none);
     home.sessions.clear();
     home.recently_closed = 0;

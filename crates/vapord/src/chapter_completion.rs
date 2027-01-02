@@ -61,7 +61,7 @@ async fn permitted(path: &Path, host: &str, sid: &str) -> Result<bool, ()> {
         .map_err(|_| ())?
 }
 
-pub(super) fn permitted_on_disk(path: &Path, host: &str, sid: &str) -> Result<bool, ()> {
+pub(crate) fn permitted_on_disk(path: &Path, host: &str, sid: &str) -> Result<bool, ()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return match std::fs::symlink_metadata(path.parent().ok_or(())?) {

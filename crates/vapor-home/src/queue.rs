@@ -13,6 +13,7 @@ mod reveal;
 pub use reveal::QuestionStatus;
 use reveal::{OPENING, Revealing};
 pub(crate) use reveal::{codex_question, display_text, reveal_button};
+mod decision;
 
 use crate::controls::{ChoiceRows, PageFocus, Pages, page_key};
 use crate::cursor::{Field, Typed};
@@ -97,6 +98,8 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
+    /// [queue.person-answers] A follow-up never occupies the answer field.
+    decisions: decision::Decisions,
     /// The space in the client editor for the draft of this revision.
     draft_room: HashMap<(String, String), (usize, usize)>,
     /// A read is local to this screen and cannot submit an answer.
@@ -273,6 +276,8 @@ enum Choice {
     ShowAnswers,
     /// The answer at this place.
     Answer(usize),
+    Compare,
+    RequestInfo,
     /// An answer in their own words.
     Write,
     /// Sends the ticked answers or the draft next to Other.
@@ -341,6 +346,11 @@ pub(crate) fn is(need: &Need, version: &(String, String)) -> bool {
 
 pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
+}
+
+/// [queue.changed] A draft can have a newer version than the question.
+pub(crate) fn review_version(need: &Need) -> (String, String) {
+    (need.id.clone(), need.review_seen().to_owned())
 }
 
 fn draft(need: &Need) -> Option<&Answer> {
@@ -608,6 +618,7 @@ fn answers(need: &Need) -> &[Answer] {
 pub(crate) fn desktop_form(need: &Need) -> Option<vapor_core::presentation::AnswerForm> {
     use vapor_core::presentation::AnswerForm;
     if need.kind != NeedKind::Question
+        || need.decision.is_some()
         || need.held.is_some()
         || need.care
         || need.unchecked
@@ -723,6 +734,8 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
         Choice::ShowAll(rows) => return format!("Show all ({})", line_count(rows)),
         Choice::ShowAnswers if need.reply == Reply::Text => "Answer",
         Choice::ShowAnswers => "Show answers",
+        Choice::Compare => "Compare",
+        Choice::RequestInfo => "Request info",
         Choice::Write => draft(need).map_or("Other…", |a| a.label.as_str()),
         Choice::Send => "Send",
         Choice::Later => "Later",
@@ -796,13 +809,16 @@ fn spread(
 ) -> Vec<Line> {
     // The space before the first word and the one after the last stand in the margins.
     let width = usize::from(cx.width) + 2;
+    let numbered = decision::allowed(need);
     let (mut rows, mut row, mut used) = (Vec::new(), Line::default(), 0);
     for (n, choice) in choices.iter().copied().enumerate() {
         if choice == Choice::Write && need.reply == Reply::Text {
             continue;
         }
-        let words = label(choice, need, ticked);
-        let parts = wrap(&words, width - 2, 2);
+        let parts = match choice {
+            Choice::Answer(i) if numbered => decision::answer_rows(i, words(need, i), width - 2),
+            _ => wrap(&label(choice, need, ticked), width - 2, 2),
+        };
         for (part, words) in parts.iter().enumerate() {
             let pill = pill(choice, need, words, on == Some(n));
             if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {
@@ -866,6 +882,7 @@ pub(crate) fn sign(need: &Need) -> Piece {
         _ if need.failed => (Tone::NeedsYou, "✗"),
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
         NeedKind::Permission => (Tone::Caution, "!"),
+        NeedKind::Question if need.waiting_for_info() => (Tone::Dim, "…"),
         NeedKind::Question => (Tone::Text, "?"),
         NeedKind::CheckSession => (Tone::Caution, "▣"),
         NeedKind::SignIn => (Tone::Text, "◇"),
@@ -880,7 +897,7 @@ pub(crate) fn sign(need: &Need) -> Piece {
 /// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
 /// well, and can come first there.
 pub(crate) const fn stops(need: &Need) -> bool {
-    need.kind.waits_for_person()
+    need.kind.waits_for_person() && !need.waiting_for_info()
 }
 
 /// Browser steps share the sign-in wire kind with older screens.
@@ -908,6 +925,8 @@ pub(crate) fn called(need: &Need) -> &'static str {
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
         NeedKind::Permission => "Permission",
+        NeedKind::Question if need.waiting_for_info() => "Waiting for info",
+        NeedKind::Question if need.decision.is_some() => "Decision",
         NeedKind::Question => "Question",
         NeedKind::CheckSession => "Session prompt",
         NeedKind::SignIn if browser(need) => "Browser",
@@ -934,7 +953,14 @@ fn kinds(items: &[&Need], short: bool, most: usize) -> String {
     let counts = all.into_iter().filter_map(|(kind, step, full, brief)| {
         let count = items
             .iter()
-            .filter(|need| need.kind == kind && browser(need) == step)
+            .filter(|need| {
+                let shown = if need.waiting_for_info() {
+                    NeedKind::Review
+                } else {
+                    need.kind
+                };
+                shown == kind && browser(need) == step
+            })
             .count();
         let word = if short { brief } else { full };
         let many = count > 1 && !matches!(kind, NeedKind::Usage | NeedKind::Review);
@@ -1412,6 +1438,7 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        self.decisions.close();
         let items = self.items(home, cx);
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
@@ -1494,6 +1521,7 @@ impl Queue {
             let tone = if opening { Tone::Dim } else { Tone::Caution };
             shown.text.push(row(need, Piece::new(tone, status.text())));
         }
+        self.decisions.decorate(&mut shown, self.below, cx);
         let mut resume = draft(need).is_some();
         // Keep Other as the way back into the editor. A second tap on
         // that same button must never submit the draft.
@@ -1511,7 +1539,10 @@ impl Queue {
         }
         // [missions.stop] Finishing a brief never selects Archive, even
         // when a resize puts the entire report in the side preview.
-        let mut needs_choice = need.care || need.unchecked || need.kind == NeedKind::MissionResult;
+        let mut needs_choice = need.care
+            || need.unchecked
+            || need.kind == NeedKind::MissionResult
+            || need.decision.is_some();
         if self.page.is_none() {
             let long = shown.text.len();
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
@@ -1546,7 +1577,13 @@ impl Queue {
                 .is_some_and(|v| is(need, v) || self.at.as_ref() == Some(v));
         // [queue.first] Enter on a draft opens it. Never substitute the
         // first suggested answer for a write-in that the person began.
-        let first = if free
+        let first = if self.decisions.waiting(need)
+            && !matches!(
+                shown.choices[0],
+                Choice::Compare | Choice::ShowAll(_) | Choice::ShowAnswers
+            ) {
+            None
+        } else if free
             && resume
             && let Some(i) = shown.choices.iter().position(|c| *c == Choice::Write)
         {
@@ -1559,7 +1596,11 @@ impl Queue {
         let on = self.on.and_then(|on| places.position(|c| c.is(on)));
         // A mission or session can leave the feed while its button has the highlight.
         // Never let Enter answer the question in its place.
-        shown.on = if opening || matches!(self.on, Some(Choice::Open | Choice::Read)) {
+        shown.on = if opening
+            || matches!(
+                self.on,
+                Some(Choice::Open | Choice::Read | Choice::Compare | Choice::RequestInfo)
+            ) {
             on
         } else {
             on.or(first)
@@ -1722,6 +1763,9 @@ impl Queue {
                 .map_or(Did::Done, ask);
         }
         let need = shown.need;
+        if self.decisions.waiting(need) {
+            return Did::Done;
+        }
         let opens = opens(need, &given);
         if opens && self.is_sent(need, true, cx) {
             return Did::Done;
@@ -1803,6 +1847,9 @@ impl Queue {
             return self.perform(Choice::ShowAll(shown.text.len()), shown, home, cx);
         }
         let Some(choice) = shown.choice() else {
+            if self.decisions.waiting(shown.need) {
+                return Did::Done;
+            }
             return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
         self.perform(choice, shown, home, cx)
@@ -1811,6 +1858,11 @@ impl Queue {
     fn perform(&mut self, choice: Choice, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
         let need = shown.need;
         match choice {
+            Choice::Compare | Choice::RequestInfo => {
+                self.writing = false;
+                self.on = Some(choice);
+                return self.decisions.begin(need, choice, cx);
+            }
             Choice::ShowAll(_) | Choice::ShowAnswers => {
                 let all = choices(need, None, home, cx);
                 let answers = pills(need, &all, None, &[], cx).len();
@@ -2026,6 +2078,7 @@ impl Queue {
                     Piece::Text { tap, .. } => tap.as_mut(),
                     Piece::Bar { .. }
                     | Piece::Curve(_)
+                    | Piece::Preview { .. }
                     | Piece::Mark(_)
                     | Piece::Switch { .. }
                     | Piece::Keycap(_) => None,
@@ -2162,6 +2215,7 @@ impl Queue {
 impl Queue {
     fn can_select_request(&self, home: &Home) -> bool {
         !self.open
+            && !self.decisions.open()
             && self.page.is_none()
             && !self.is_busy()
             && self.unheard.is_none()
@@ -2336,6 +2390,9 @@ impl Part for Queue {
     }
 
     fn scroll_request(&mut self, name: &str, by: ScrollBy, home: &Home, cx: &Cx) -> bool {
+        if self.decisions.open() {
+            return false;
+        }
         let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
@@ -2353,6 +2410,9 @@ impl Part for Queue {
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
+        if let Some(lines) = self.decisions.lines(home, cx) {
+            return lines;
+        }
         if let Some(at) = self.waiting(home) {
             let mut lines = vec![Line::new(
                 "waiting",
@@ -2446,6 +2506,9 @@ impl Part for Queue {
     }
 
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        if let Some(head) = self.decisions.head() {
+            return Some(head);
+        }
         let (items, _) = self.displayed(home, cx);
         let head = Head::of(Which::Queue);
         // An answer to an earlier question is still there, and closes before anything else.
@@ -2487,6 +2550,14 @@ impl Part for Queue {
             return Some(head.tap(KEYS[0].0));
         }
         let keys = Token::new(Tone::Dim, "←↑↓→ ↵").or(2, "");
+        if !ended && items.iter().all(|n| self.decisions.waiting(n)) {
+            let waiting = Head {
+                name: "Waiting for info",
+                sign: Piece::new(Tone::Dim, "…"),
+                ..head
+            };
+            return Some(waiting.left(vec![count]).right(vec![keys]).tap("rest"));
+        }
         if !ended && items.iter().all(|need| completed(need)) {
             let results = Head {
                 name: RESULTS,
@@ -2501,6 +2572,9 @@ impl Part for Queue {
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         let cx = &under(cx);
+        if let Some(foot) = self.decisions.foot() {
+            return foot;
+        }
         let dim = |text: &str| Token::new(Tone::Dim, text);
         let items = self.items(home, cx);
         let ends = |words| Foot {
@@ -2550,12 +2624,15 @@ impl Part for Queue {
             }
             Some(Choice::ShowAll(rows)) => (line_count(rows), "↵ show all"),
             Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
+            Some(Choice::Compare) => ("Before and after".into(), "↵ compare"),
+            Some(Choice::RequestInfo) => ("Ask a follow-up".into(), "↵ write"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
                 let does = match &answer.covers {
                     // The answer itself stands in the row below, in full.
                     covers if self.below => covers.clone().unwrap_or_default(),
                     Some(covers) => format!("{}: {covers}", answer.label),
+                    None if decision::allowed(need) => format!("{}. {}", n + 1, answer.label),
                     None => answer.label.clone(),
                 };
                 let enter = match answer.opens {
@@ -2593,6 +2670,7 @@ impl Part for Queue {
             Some(Choice::Open) => ("The session".into(), "↵ open"),
             None if self.opening_question(need, cx) => (OPENING.into(), self.first(&shown, cx).0),
             None if shown.inline.is_some() => (line_count(all), "↵ read"),
+            None if self.decisions.waiting(need) => ("Decision stays open".into(), "←→ choose"),
             None if keep_or_archive(need) => ("Keep or archive".into(), self.first(&shown, cx).0),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
@@ -2701,6 +2779,9 @@ impl Part for Queue {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let cx = &under(cx);
+        if self.decisions.open() {
+            return self.decisions.key(key, home, cx);
+        }
         if let Some(field) = self.waiting_field(home) {
             if key == Key::plain(Code::Esc) {
                 return Did::Pass;
@@ -2938,6 +3019,9 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if self.decisions.open() {
+            return self.decisions.tap(tap, 0, home, &under(cx));
+        }
         if tap.0 == MICROPHONE_TAP {
             self.voice.open_microphone_settings();
             return Did::Done;
@@ -3014,6 +3098,9 @@ impl Part for Queue {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        if self.decisions.open() {
+            return self.decisions.tap(tap, cell, home, &under(cx));
+        }
         if tap.0 == MICROPHONE_TAP {
             return self.tap(tap, home, cx);
         }
@@ -3068,6 +3155,9 @@ impl Part for Queue {
     }
 
     fn has_input(&self, home: &Home, cx: &Cx) -> bool {
+        if self.decisions.open() {
+            return self.decisions.editing();
+        }
         self.waiting(home).is_some()
             || self.finished().is_some()
             || self.input_index(home, cx).is_some()
@@ -3081,6 +3171,13 @@ impl Part for Queue {
             rows: WRITTEN,
             ..under(cx)
         };
+        if self.decisions.open() {
+            if let Some(field) = self.decisions.field() {
+                field.tap_beside(&drawn);
+                return true;
+            }
+            return false;
+        }
         if let Some(field) = self.waiting_field(home) {
             field.tap_beside(&drawn);
             return true;
@@ -3106,6 +3203,9 @@ impl Part for Queue {
     }
 
     fn field(&mut self) -> Option<&mut Field> {
+        if self.decisions.open() {
+            return self.decisions.field();
+        }
         if self.writing {
             return Some(self.written.entry(self.at.clone()?).or_default());
         }
@@ -3113,6 +3213,9 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        if self.decisions.open() {
+            return self.decisions.paste(text);
+        }
         if let Some(field) = self.waiting_field(home) {
             field.paste(text);
             return Did::Done;
@@ -3176,6 +3279,7 @@ impl Part for Queue {
     fn leave(&mut self) {
         self.stop();
         self.revealing = None;
+        self.decisions.close();
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -3187,7 +3291,11 @@ impl Part for Queue {
     }
 
     fn open(&self) -> bool {
-        self.open || self.page.is_some() || self.finished().is_some()
+        self.open || self.page.is_some() || self.finished().is_some() || self.decisions.open()
+    }
+
+    fn inspected(&self) -> Option<&str> {
+        self.decisions.comparing()
     }
 
     fn anchor_choices(&mut self, visible: Range<usize>, cx: &Cx) -> bool {
@@ -3219,7 +3327,9 @@ impl Part for Queue {
     }
 
     fn has_draft(&self) -> bool {
-        !self.finished.is_empty() || self.written.values().any(|field| !field.is_empty())
+        self.decisions.has_draft()
+            || !self.finished.is_empty()
+            || self.written.values().any(|field| !field.is_empty())
     }
 
     fn is_busy(&self) -> bool {
@@ -3264,6 +3374,7 @@ impl Part for Queue {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.decisions.changed(home);
         // A pending Enter needs a live form too. Keep the last dictated words
         // in this draft, even when they arrive after the client reconnects.
         if self.spoken.is_some()
@@ -3308,6 +3419,16 @@ impl Part for Queue {
             .and_then(|(id, _)| items.iter().position(|need| need.id == *id));
         // A replacement can keep the ID and still offer a field of its own.
         let same = selected.filter(|&index| self.is_at(items[index]));
+        if same.is_some_and(|index| self.decisions.waiting(items[index]))
+            && matches!(
+                self.on,
+                Some(Choice::Answer(_) | Choice::Write | Choice::Send | Choice::RequestInfo)
+            )
+        {
+            self.on = None;
+            self.writing = false;
+            self.reading = None;
+        }
         if self.writing
             && let Some(at) = &self.at
             && !same.is_some_and(|i| {
@@ -3407,6 +3528,12 @@ impl Part for Queue {
         if let Some(index) = same {
             self.index = index;
             self.from.clone_from(&items[index].from);
+        } else if let Some(index) = selected.filter(|&i| self.decisions.showing(items[i])) {
+            // [queue.changed] Only the pane's answer draft changed. Keep the
+            // panel and associate the underlying choices with the latest edit.
+            self.index = index;
+            self.at = Some(version(items[index]));
+            self.reading = None;
         } else if self.at.is_some() {
             self.replace_selection(selected.unwrap_or(self.index), home, cx);
         } else {
@@ -3439,6 +3566,12 @@ impl Part for Queue {
         {
             self.reveal_reply(need, seen, &reply);
             return Did::Done;
+        }
+        if matches!(
+            to,
+            HomeRequest::Compare { .. } | HomeRequest::RequestInfo { .. }
+        ) {
+            return self.decisions.reply_to(to, reply, home);
         }
         if let HomeRequest::ReadAnswer { need, seen } = to {
             let revision = (need.clone(), seen.clone());

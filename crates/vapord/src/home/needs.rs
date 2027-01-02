@@ -190,6 +190,7 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
 fn in_order(rows: &mut [NotificationRow]) {
     let priority = |row: &NotificationRow| {
         (
+            row.decision().is_some_and(|d| d.requested),
             row.life.snoozed_until,
             !stops_an_agent(&row.content),
             row.life.opened,
@@ -296,6 +297,7 @@ pub(super) fn waiting_sessions(state: &DaemonState) -> Option<HashSet<String>> {
     let waiting = open.into_iter().filter(|row| {
         row.content.refs.session.is_some()
             && kind(row.content.need).waits_for_person()
+            && !row.decision().is_some_and(|d| d.requested)
             && current_session(state, row).is_ok()
     });
     let mut sessions: HashSet<_> = waiting.filter_map(|row| row.content.refs.session).collect();
@@ -319,6 +321,7 @@ fn need(
     let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
     let mission = refs.mission.clone().or(member);
     let mut need = Need {
+        decision: row.decision(),
         id: row.id.clone(),
         kind: if row.result_mission().is_some() {
             NeedKind::MissionResult
@@ -806,6 +809,62 @@ async fn take(
         }
     });
     done.await.unwrap_or_else(|_| Err(failed()))
+}
+
+// [queue.person-answers] A pane draft may wrap the version shown on Home. The
+// store rechecks the id and version in the same operation as each read or write.
+async fn decision_version(state: &DaemonState, id: &str, seen: String) -> Result<Timestamp, No> {
+    let seen = state.notifications().menus.below.original(id, seen)?;
+    let row = find(state, id.to_owned()).await?;
+    row.decision().ok_or_else(changed)?;
+    let version = Timestamp::from_millis(seen.parse().map_err(|_| changed())?);
+    if version.millis().to_string() != seen {
+        return Err(changed());
+    }
+    Ok(version)
+}
+
+pub(crate) async fn compare(state: &DaemonState, need: String, seen: String) -> Reply {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let version = decision_version(state, &need, seen).await?;
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|_| failed())?;
+        let pair = db
+            .decision_images(&need, version)
+            .map_err(|_| failed())?
+            .ok_or_else(changed)?;
+        Ok(HomeReply::Comparison {
+            images: Box::new(wire::Comparison {
+                before: STANDARD.encode(pair.before),
+                after: STANDARD.encode(pair.after),
+            }),
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err(failed()))
+}
+
+pub(crate) async fn request_info(
+    state: &DaemonState,
+    need: String,
+    seen: String,
+    text: String,
+) -> Reply {
+    let version = decision_version(state, &need, seen).await?;
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let db = state.vapor_store().map_err(|_| failed())?;
+        match records::person_request_info(&state, &db, &need, version, &text)
+            .map_err(|_| failed())?
+        {
+            Ok(()) => Ok(HomeReply::Done),
+            Err(Refused::Invalid(why)) => Err(No::new(Refusal::Failed, why)),
+            Err(Refused::Resolved(_) | Refused::Stale) => Err(changed()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(failed()))
 }
 
 fn changed() -> No {

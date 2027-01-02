@@ -123,7 +123,7 @@ pub(crate) fn validate_exact_inline_line(
 }
 
 /// A cancelled long poll can leave a database read running. Retire its inbox
-/// delivery only when HTTP takes the answer, the last point we can observe
+/// delivery only when HTTP takes the answer or request for evidence, the last point we can observe
 /// with a 0.7.85 caller. Keep the receipt write off the connection thread.
 pub fn ask_answer_response(
     value: serde_json::Value,
@@ -132,8 +132,9 @@ pub fn ask_answer_response(
     use http_body_util::BodyExt;
 
     let answered = value["state"] == "resolved" && value["resolution"]["reason"] == "answered";
+    let follow_up = value["info_requested"] == true && value["resolution"].is_null();
     let response = Json(value).into_response();
-    if !answered || !response.status().is_success() {
+    if !(answered || follow_up) || !response.status().is_success() {
         return response;
     }
     let mut receipt = Some(received);
@@ -149,17 +150,17 @@ pub fn ask_answer_response(
     })
 }
 
+fn ask_id(id: &str) -> bool {
+    id.starts_with("ntf_") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Never type a shortened or edited answer. The full record stays available
 /// even when the answer cannot fit on a single terminal line.
 fn ask_answer_line(row: &NotificationRow) -> Option<String> {
     let resolution = row.life.resolution.as_ref()?;
     if row.content.need != vapor_notify::Need::Question
         || resolution.reason != vapor_notify::Reason::Answered
-        || !row.id.starts_with("ntf_")
-        || !row
-            .id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !ask_id(&row.id)
     {
         return None;
     }
@@ -185,6 +186,21 @@ fn ask_answer_line(row: &NotificationRow) -> Option<String> {
 }
 
 impl DaemonState {
+    /// [queue.person-answers] A reminder can cross a revision while a wrapper
+    /// holds its claim. Read the exact decision before acting. Keep both
+    /// people's words out of the session prompt.
+    pub(crate) fn queue_decision_request(&self, session: &str, id: &str) -> io::Result<Queued> {
+        if !ask_id(id) {
+            return Ok(Queued::NoSession);
+        }
+        let line = format!(
+            "The person requested evidence for a decision. Read `vapor notification show {id}`. \
+             If info_requested is true, revise the evidence with `vapor ask --decision` and the original --key. \
+             The request grants no permission."
+        );
+        self.queue_session_message(session, &format!("ask/info/{id}"), &line)
+    }
+
     /// Deliver an interrupted question's answer only to the original session
     /// record. Retrying after a restart uses the same inbox key.
     pub fn queue_ask_answer(&self, row: &NotificationRow) -> io::Result<Queued> {

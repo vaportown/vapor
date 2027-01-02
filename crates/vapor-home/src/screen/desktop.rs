@@ -1222,8 +1222,17 @@ impl State {
                 if !view.controls.choices.iter().any(|item| item.page == 3) {
                     return Err("missing_request");
                 }
+                // [queue.changed] A pane edit can offer a new draft for
+                // the same decision. Follow only its advertised evidence.
+                // The queue checks the live draft version before selection.
+                let item = screen
+                    .home
+                    .needs
+                    .iter()
+                    .find(|n| n.id == need && n.review_seen() == seen && !n.waiting_for_info())
+                    .ok_or("missing_request")?;
                 let opening = Opening {
-                    version: (need, seen),
+                    version: queue::version(item),
                     page: self.page,
                     worker: self.worker.clone(),
                     mission: self.mission.clone(),
@@ -3816,6 +3825,47 @@ mod tests {
             }
             no_writes(&mut screen);
         }
+    }
+
+    // [queue.changed] The banner points to the decision. Copying an answer
+    // from the session pane has its own version and its own action.
+    #[test]
+    fn a_decision_banner_follows_the_evidence_across_pane_edits() {
+        let (mut screen, mut state) = open();
+        let mut decision = screen.home.needs[1].clone();
+        decision.id = "layout".into();
+        decision.text = "Which layout?".into();
+        decision.seen = vapor_proto::below::pane_version(7, &decision);
+        decision.decision = Some(vapor_proto::home::Decision {
+            original: Some("1".into()),
+            comparison: true,
+            requested: false,
+        });
+        screen.home.needs = vec![screen.home.needs[0].clone(), decision];
+        state.update(&mut screen);
+        screen.effects();
+        let emit = |frame| Intent::Notice {
+            frame,
+            need: "layout".into(),
+            seen: "1".into(),
+        };
+        state.handle(&mut screen, emit(state.frame)).unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.requests[1].selected && !view.requests[0].selected);
+        assert_eq!(
+            view.requests[1].version,
+            queue::version(&screen.home.needs[1])
+        );
+        assert!(view.review.is_none());
+        no_writes(&mut screen);
+
+        let next = &mut screen.home.needs[1];
+        next.seen = vapor_proto::below::pane_version(8, next);
+        next.decision.as_mut().unwrap().original = Some("2".into());
+        state.update(&mut screen);
+        assert!(state.handle(&mut screen, emit(state.frame)).is_err());
+        no_writes(&mut screen);
     }
 
     // [queue.changed] [screen.guard] Banners only select the advertised version.

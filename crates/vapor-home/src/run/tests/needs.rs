@@ -39,6 +39,40 @@ fn clear() -> StatusFrame {
     }
 }
 
+// [queue.first] One burst in one session. Each question stays in the list.
+#[test]
+fn rex_groups_only_ordinary_questions_while_the_first_still_waits() {
+    let mut q = a_question().needs.remove(0);
+    q.until = None;
+    let second = Need {
+        id: "second".into(),
+        text: "Which file?".into(),
+        ..q.clone()
+    };
+    let other = Need {
+        id: "other".into(),
+        session: Some("other".into()),
+        ..second.clone()
+    };
+    let mut items = vec![q, second, other];
+    let first = needs(2, &items[..1]);
+    let same = needs(3, &items[..2]);
+    let another = needs(4, &items);
+    items[0].seen = "revised".into();
+    let events = vec![
+        (0, all(1, sample::quiet())),
+        (100, first),
+        (200, same),
+        (250, another),
+        (300, needs(5, &items)),
+        (800, needs(6, &[])),
+    ];
+    assert_eq!(
+        play_with(&rex(), events, 1_000).statuses,
+        [blocked(), blocked(), blocked(), clear()]
+    );
+}
+
 // [queue.first] [missions.stop] A report survives a question arriving and leaving.
 #[test]
 fn rex_distinguishes_a_completed_report_from_a_request_for_an_answer() {

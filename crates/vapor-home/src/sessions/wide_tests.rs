@@ -95,7 +95,7 @@ fn one_grid_places_project_neighbors_together_across_rex_groups() {
     let home = busy();
     let part = Sessions::default();
     let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working";
+    let counts = "◎ Sessions · !4 · 3 idle · 5 work  Replies";
     assert_eq!(
         (heading(&part, &home).as_str(), wall.field),
         (counts, vec![])
