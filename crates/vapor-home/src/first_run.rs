@@ -1202,22 +1202,37 @@ impl FirstRun {
         };
         // These make the service run, and look at the computer again when they are done.
         let starts = matches!(local.running, Some(Act::Add(_) | Act::SignIn(_)));
-        match here {
-            _ if self.local_setup && facts.has_settings => Next::LocalModel,
-            _ if self.review.is_some() && facts.has_settings => Next::List,
-            _ if rex_trouble(rex).is_some() => Next::Rex(rex),
-            // Before the daemon answers, its empty state says that no login is set up.
-            Some(here) if !facts.set_up && !here.login => Next::Login(here),
-            Some(here) if here.startup == Startup::Install && !starts => Next::Service,
-            _ if !facts.set_up => Next::Nothing,
-            _ if facts.asks && !self.kept => Next::List,
-            _ if local.lacks_key && !self.no_key => Next::Key,
-            _ if local.added_key && (!local.lacks_remote_control || self.no_remote_control) => {
-                Next::Added
-            }
-            _ if local.lacks_remote_control && !self.no_remote_control => Next::RemoteControl,
-            _ if local.enabled_remote_control => Next::RemoteControlEnabled,
-            _ => Next::Nothing,
+        use vapor_core::setup::Step;
+        let setup = vapor_core::setup::Setup {
+            has_settings: facts.has_settings,
+            rex_trouble: rex_trouble(rex).is_some(),
+            inspected: here.is_some(),
+            configured: facts.set_up,
+            login: here.is_some_and(|h| h.login),
+            install: here.is_some_and(|h| h.startup == Startup::Install),
+            starting: starts,
+            asks: facts.asks,
+            lacks_key: local.lacks_key,
+            added_key: local.added_key,
+            lacks_remote_control: local.lacks_remote_control,
+            enabled_remote_control: local.enabled_remote_control,
+            local_setup: self.local_setup,
+            review: self.review.is_some(),
+            kept: self.kept,
+            no_key: self.no_key,
+            no_remote_control: self.no_remote_control,
+        };
+        match setup.step() {
+            Step::LocalModel => Next::LocalModel,
+            Step::Defaults => Next::List,
+            Step::Rex => Next::Rex(rex),
+            Step::Login => here.map_or(Next::Nothing, Next::Login),
+            Step::Service => Next::Service,
+            Step::Key => Next::Key,
+            Step::Added => Next::Added,
+            Step::RemoteControl => Next::RemoteControl,
+            Step::RemoteControlEnabled => Next::RemoteControlEnabled,
+            Step::Nothing => Next::Nothing,
         }
     }
 
@@ -1916,6 +1931,37 @@ impl Page<'_> {
 }
 
 impl Part for FirstRun {
+    #[cfg(feature = "desktop")]
+    fn desktop_defaults(&self, home: &Home) -> Option<settings::Defaults> {
+        if self.review.is_some()
+            || self.closed
+            || self.kept
+            || !self.facts.asks
+            || crate::picker::restricted(home)
+            || !matches!(self.next(&lock(&self.local), Facts::of(home)), Next::List)
+        {
+            return None;
+        }
+        settings::Defaults::new(&home.settings, &self.chosen, self.list(home), self.sent)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_configure(
+        &mut self,
+        home: &Home,
+        defaults: &settings::Defaults,
+        change: Option<usize>,
+    ) -> Option<Did> {
+        if self.sent || self.desktop_defaults(home).as_ref() != Some(defaults) {
+            return None;
+        }
+        let act = match change {
+            Some(index) => Act::Turn(defaults.item(index)?),
+            None => Act::Keep,
+        };
+        Some(self.act(act, home))
+    }
+
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         let local = lock(&self.local);
         let facts = Facts {

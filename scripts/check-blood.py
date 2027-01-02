@@ -14,6 +14,10 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[settings.first-run] replay a sign-in starting the service", "setup.blood",
+     "if inspected && install && !starting", "if inspected && install && (!starting || login)"),
+    ("[settings.first-run] replay a review during a reconnect", "setup.blood",
+     "if settings && (choices & 2u8) != 0", "if settings && !rex && (choices & 2u8) != 0"),
     ("[queue.person-answers] replay an approval with no refusal", "permission.blood",
      "(seen & 3u32) != 3", "(seen & 1u32) != 1"),
     ("[queue.person-answers] replay a repeated permission", "permission.blood",
@@ -88,6 +92,7 @@ TESTS = {
     "vaporpolicy.invalid token counts are rejected without changing any bucket",
     "vaporpolicy.recent activity retires stale replies and keeps repeated final answers",
     "vaporpolicy.[settings.first-run] only setup includes an untouched switch",
+    "vaporpolicy.[settings.first-run] one step even when observations overlap",
     "vaporpolicy.event cursors follow a retained prefix and a filtered suffix",
     "vaporpolicy.event retention is monotone and bounded even at the last position",
     "vaporpolicy.[screen.guard] only an ordinary reading surface can start a reference",

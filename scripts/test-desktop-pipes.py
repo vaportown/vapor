@@ -41,7 +41,8 @@ class Window:
                     "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": role,
                     "VAPOR_HOME_TEST_SAVED": profile + "/saved", "VAPOR_HOME_TEST_RECEIPT": receipt,
                     "VAPOR_DESKTOP_INTENTS": identity(60), "VAPOR_DESKTOP_VIEWS": identity(61),
-                    **({"VAPOR_DESKTOP_DELIVERY": identity(61)} if feedback else {}),
+                    **({"VAPOR_DESKTOP_DELIVERY": identity(61),
+                        "VAPOR_DESKTOP_SETUP": identity(61)} if feedback else {}),
                 })
             finally:
                 os._exit(1)
@@ -298,6 +299,40 @@ class Window:
             time.sleep(0.01)
         assert self.effects.read_text().splitlines() == [kind]
 
+    # [settings.first-run] Use the real first-run list and the real numbered reply.
+    def check_defaults(self, later):
+        self.receive(lambda p: p["ack"] == 0)
+        self.ask("visible", active=True)
+        self.ask("overview", width=480, zoom=100, compact=True)
+        if not self.packet["overview"]:
+            self.receive(lambda p: p["overview"] is not None)
+        view = self.packet["overview"]
+        panel = view["review"]
+        assert panel["defaults"] and not panel["ready"] and not panel["saving"]
+        assert any(p["text"] == "Managed" for p in view["reader"])
+        assert len(panel["options"]) == len(panel["choices"]) == 1
+        assert panel["options"][0].startswith("Turn off ")
+        before = panel["key"]
+        view = self.ask("choose", frame=self.packet["frame"], key=before, index=0)
+        new = view["review"]
+        assert not new["ready"] and new["options"][0].startswith("Turn on ")
+        assert before != new["key"] and not self.effects.exists()
+        if later:
+            view = self.ask("cancel", key=new["key"])
+            assert not view["review"] and view["draft"]["editable"] and not self.effects.exists()
+            return
+        self.ask("confirm", frame=self.packet["frame"], key=new["key"], error="not_ready")
+        self.send("exposed", frame=self.packet["frame"], key=new["key"],
+                  area={"top": 0, "bottom": 100, "height": 100, "width": 480})
+        self.receive(lambda p: p["overview"]["review"]["ready"])
+        save = self.send("confirm", frame=self.packet["frame"], key=new["key"])
+        assert os.write(self.writer, save) == len(save)
+        result = self.receive(lambda p: p["ack"] == self.number and p["overview"]
+                              and not p["overview"]["review"] and p["overview"]["delivery"]
+                              and not p["overview"]["delivery"]["waiting"])
+        assert result["overview"]["delivery"]["title"] == "Defaults saved"
+        assert self.effects.read_text().splitlines() == ["defaults"]
+
     def check_mission_reports(self, view):
         # [missions.list] The native overview shares the terminal's latest update.
         overview = "\n".join(p["text"] for p in view["reader"])
@@ -493,6 +528,14 @@ if __name__ == "__main__":
                 finally:
                     window.close()
                 print(f"One {kind} answer at {width} points reached the stand-in.")
+    for later in (True, False):
+        with tempfile.TemporaryDirectory() as profile:
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "defaults", "done")
+            try:
+                window.check_defaults(later)
+            finally:
+                window.close()
+            print("Deferred defaults." if later else "Saved defaults once.")
     for kind in ("prompt", "question"):
         with tempfile.TemporaryDirectory() as profile:
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "review", feedback=False)

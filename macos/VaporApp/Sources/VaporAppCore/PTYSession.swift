@@ -517,6 +517,7 @@ public final class PTYSession: @unchecked Sendable {
         env.removeValue(forKey: "VAPOR_DESKTOP_INTENTS")
         env.removeValue(forKey: "VAPOR_DESKTOP_VIEWS")
         env.removeValue(forKey: "VAPOR_DESKTOP_DELIVERY")
+        env.removeValue(forKey: "VAPOR_DESKTOP_SETUP")
         env.removeValue(forKey: "VAPOR_DESKTOP_MOTION_PIPE")
         env.removeValue(forKey: "VAPOR_DESKTOP_REDUCE_MOTION")
         env["TERM"] = "xterm-256color"
