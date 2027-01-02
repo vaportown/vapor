@@ -967,6 +967,21 @@ def native(binary, role="history"):
         assert home.reader_buttons[0].get_label() == "Select request"
         home.reader_buttons[0].emit("clicked")
 
+    def review_usage(app):
+        home = app.home
+        assert not home.view["links"]
+        button = next(b for b in home.reader_buttons if b.get_label() == "Review refresh…")
+        assert button.get_focusable()
+        button.emit("clicked")
+        assert any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+
+    def cancel_usage(app):
+        home = app.home
+        assert home.view["review"]["confirm"] == "Read again"
+        assert "local clients" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet
+        home.cancel_review()
+
     def review_setting(app):
         home = app.home
         assert not home.view["links"]
@@ -1577,7 +1592,9 @@ def native(binary, role="history"):
             (lambda app, _: app.home.view["controls"]["page"] == 2, jump_to_session),
             (lambda app, _: app.home.view["controls"]["page"] == 1, use_link(0)),
             (lambda app, _: app.home.view["controls"]["page"] == 0, use_link(5)),
-            (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
+            (lambda app, _: app.home.view["controls"]["page"] == 5, review_usage),
+            (lambda app, _: app.home.view["review"], cancel_usage),
+            (lambda app, _: not app.home.view["review"] and not app.home.covered(), use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), select_heading),
             (lambda app, _: app.home.view["requests"][0]["selected"] and not app.home.covered(),

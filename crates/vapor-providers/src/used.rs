@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::OnceLock;
+use vapor_core::recording::{Count, Entry, Included, Thread};
 use vapor_proto::ProviderKind;
 
 mod agents;
@@ -36,6 +37,19 @@ pub struct Tokens {
     /// Kept for an hour instead of five minutes, which costs more.
     pub cache_write_hour: u64,
     pub output: u64,
+}
+
+impl Tokens {
+    fn split(layout: Included, raw: [u64; 5]) -> Option<Self> {
+        let [input, cache_read, cache_write, cache_write_hour, output] = layout.split(raw)?;
+        Some(Self {
+            input,
+            cache_read,
+            cache_write,
+            cache_write_hour,
+            output,
+        })
+    }
 }
 
 /// One answer of a model.
@@ -346,13 +360,16 @@ impl ClaudeUsage {
             .cache_creation
             .and_then(|w| w.ephemeral_1h_input_tokens)
             .unwrap_or(0);
-        Some(Tokens {
-            input: self.input_tokens.unwrap_or(0),
-            cache_read: self.cache_read_input_tokens.unwrap_or(0),
-            cache_write: written.checked_sub(hour)?,
-            cache_write_hour: hour,
-            output: self.output_tokens.unwrap_or(0),
-        })
+        Tokens::split(
+            Included::LongWritesInTotal,
+            [
+                self.input_tokens.unwrap_or(0),
+                self.cache_read_input_tokens.unwrap_or(0),
+                written,
+                hour,
+                self.output_tokens.unwrap_or(0),
+            ],
+        )
     }
 }
 
@@ -568,13 +585,23 @@ impl CodexUsage {
         let all = self.input_tokens.unwrap_or(0);
         let read = self.cached_input_tokens.unwrap_or(0);
         let write = self.cache_write_input_tokens.unwrap_or(0);
-        Some(Tokens {
-            input: all.checked_sub(read)?.checked_sub(write)?,
-            cache_read: read,
-            cache_write: write,
-            cache_write_hour: 0,
-            output: self.output_tokens.unwrap_or(0),
-        })
+        Tokens::split(
+            Included::CacheInInput,
+            [all, read, write, 0, self.output_tokens.unwrap_or(0)],
+        )
+    }
+}
+
+impl Memory {
+    fn codex_entry(&mut self, entry: Entry) -> Count {
+        let thread = Thread {
+            individual: self.says,
+            fast: self.fast,
+        };
+        let (next, count) = thread.observe(entry);
+        self.says = next.individual;
+        self.fast = next.fast;
+        count
     }
 }
 
@@ -584,44 +611,54 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     let row: CodexRow = serde_json::from_str(line).ok()?;
     let payload = row.payload?;
     if row.kind == "session_meta" {
-        memory.says |= payload.parent_thread_id.is_some();
+        memory.codex_entry(Entry::Metadata {
+            fork: payload.parent_thread_id.is_some(),
+        });
         return None;
     }
     if payload.kind == "thread_settings_applied" {
-        if payload.thread_id == own {
-            let tier = payload.thread_settings.and_then(|its| its.service_tier);
-            memory.fast = matches!(tier.as_deref(), Some("fast" | "priority"));
-        }
+        let tier = payload.thread_settings.and_then(|its| its.service_tier);
+        memory.codex_entry(Entry::Tier {
+            own: payload.thread_id == own,
+            fast: matches!(tier.as_deref(), Some("fast" | "priority")),
+        });
         return None;
     }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
-    if row.kind == "token_usage_record" {
-        if payload.thread_id != own || payload.response_id.is_empty() {
-            return None;
+    let entry = if row.kind == "token_usage_record" {
+        Entry::Answer {
+            own: payload.thread_id == own,
+            named: !payload.response_id.is_empty(),
         }
-        memory.says = true;
-        let (name, model) = (payload.response_id, payload.model);
-        let more = memory.fast.then(|| faster("codex", &name, at, &model));
-        let answer = Answer {
-            id: id("codex", &name),
-            at,
-            model: model.into(),
-            tokens: payload.usage.and_then(CodexUsage::tokens).and_then(known),
-        };
-        return Some([answer].into_iter().chain(more).collect());
-    }
-    // A Codex that writes no such records only has the totals.
-    let answered = payload.kind == "token_count"
-        && payload
-            .info
-            .is_some_and(|info| info.last_token_usage.is_some());
-    let gap = Answer {
-        id: id("codex", own),
-        at,
-        model: String::new(),
-        tokens: None,
+    } else if payload.kind == "token_count" {
+        Entry::Total {
+            answered: payload
+                .info
+                .is_some_and(|info| info.last_token_usage.is_some()),
+        }
+    } else {
+        return None;
     };
-    (answered && !memory.says).then(|| vec![gap])
+    match memory.codex_entry(entry) {
+        Count::Ignore => None,
+        Count::Gap => Some(vec![Answer {
+            id: id("codex", own),
+            at,
+            model: String::new(),
+            tokens: None,
+        }]),
+        Count::Answer => {
+            let (name, model) = (payload.response_id, payload.model);
+            let more = memory.fast.then(|| faster("codex", &name, at, &model));
+            let answer = Answer {
+                id: id("codex", &name),
+                at,
+                model: model.into(),
+                tokens: payload.usage.and_then(CodexUsage::tokens).and_then(known),
+            };
+            Some([answer].into_iter().chain(more).collect())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -756,12 +793,10 @@ pub fn of_run(
             let count = |key: &str| usage[key].as_u64().unwrap_or(0);
             // Unlike its conversations, this counts the cached tokens as input too.
             let (all, read) = (usage["input_tokens"].as_u64()?, count("cache_read_tokens"));
-            one(Tokens {
-                input: all.checked_sub(read)?,
-                cache_read: read,
-                output: count("output_tokens"),
-                ..Tokens::default()
-            })
+            one(Tokens::split(
+                Included::CacheInInput,
+                [all, read, 0, 0, count("output_tokens")],
+            )?)
         }
     }
 }

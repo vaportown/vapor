@@ -15,32 +15,41 @@ fn final_phase(item: &Value) -> bool {
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let event = &row["payload"];
-    if row["type"] == "event_msg" && event["type"] == "task_started" {
-        shelf.clear_reply();
-    } else if shelf.answered {
-        // A client can write the same answer in several formats. A
-        // later start, error or new request still ends that turn.
-        let duplicate = (row["type"] == "event_msg" && event["type"] == "agent_message"
-            || row["type"] == "response_item" && event["role"] == "assistant")
-            && final_phase(event);
-        if !available(event)
-            || matches!(
-                event["type"].as_str(),
-                Some("error" | "turn_failed" | "task_failed")
-            )
-            || (!duplicate && crate::interrupted::codex_turn_activity(row))
-        {
-            shelf.clear_reply();
-        }
+    let message = row["type"] == "event_msg";
+    let start = message && event["type"] == "task_started";
+    let complete = message && event["type"] == "item_completed";
+    if !start && !shelf.answered && !complete {
+        return;
     }
-    if row["type"] == "event_msg" && event["type"] == "item_completed" {
+    // Only decoded facts reach the shared projection. A second rendering
+    // of a final answer and a new request have different effects.
+    let duplicate = shelf.answered
+        && (message && event["type"] == "agent_message"
+            || row["type"] == "response_item" && event["role"] == "assistant")
+        && final_phase(event);
+    let next = vapor_core::recording::Activity::project([
+        start,
+        shelf.answered,
+        !available(event),
+        matches!(
+            event["type"].as_str(),
+            Some("error" | "turn_failed" | "task_failed")
+        ),
+        duplicate,
+        shelf.answered && crate::interrupted::codex_turn_activity(row),
+        complete,
+    ]);
+    if next.clear_reply {
+        shelf.clear_reply();
+    }
+    if next.show_item {
         let done = &event["item"];
         if let Some(what) = did(done) {
             let took = done["duration"]["secs"].as_u64();
             shelf.calls.did(what, took.unwrap_or_default(), shelf.now);
         }
         item(shelf, done);
-        if shelf.answered && !available(event) {
+        if next.withhold_answer {
             shelf.answered = false;
         }
     }
