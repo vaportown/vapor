@@ -146,7 +146,8 @@ The event identifies the harness and native sessions without naming the login. `
 1. Look for `events` in the features on `/v2/meta`. A daemon that predates this endpoint returns 404.
 2. Request a page starting at `after=0`. Process the events and save `log` with `next`. Request `after=<next>` to continue. Use `head` to see how far the log has advanced.
 3. If `log` changes, the database has changed. Start at zero again, as `vapor event tail` does. Shutdown ends page waits and closes streams.
-4. If a page includes a `gap`, record the missing range before processing the remaining events. Fetching the same page again won't recover them.
+4. If a page includes a `gap`, record the missing range before processing the remaining events. Fetching the same page again won't recover them. The gap starts immediately after your saved position. Every returned event follows the gap and has a position at or below `next`.
+5. A filtered page can be empty even if the log advanced. Save `next` after processing the page so the next request skips rows you already checked.
 
 ## How the wrapper reports a session
 

@@ -792,19 +792,15 @@ impl VaporStore {
                     .iter()
                     .map(decode)
                     .collect::<Result<Vec<_>, _>>()?;
-                let next = if events.len() == limit {
-                    events.last().map_or(start, |event| event.seq)
-                } else {
-                    head.max(start)
-                };
-                Ok(Page {
-                    host: host.to_owned(),
-                    log: log_id(conn)?,
+                Page::for_reader(
+                    host.to_owned(),
+                    log_id(conn)?,
                     events,
-                    next,
                     head,
                     gap,
-                })
+                    after,
+                    limit,
+                )
             })
         })
     }

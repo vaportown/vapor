@@ -1542,6 +1542,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "vapor-core",
  "vapor-proto",
 ]
 
@@ -1688,6 +1689,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "vapor-core",
  "vapor-events",
  "vapor-notify",
  "vapor-os",

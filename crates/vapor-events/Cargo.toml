@@ -8,7 +8,11 @@ repository.workspace = true
 
 # The event log's envelope, type registry, and pure log rules. No I/O: the store
 # keeps the rows and the daemon serves them.
+[features]
+blood = ["dep:vapor-core", "vapor-core/blood"]
+
 [dependencies]
+vapor-core = { workspace = true, optional = true }
 vapor-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -33,6 +33,17 @@ unsafe extern "C" {
     ) -> u8;
     fn vapor_forecast_v1(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8;
     fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
+    fn vapor_page_v1(
+        mode: u8,
+        bounds: *const u64,
+        count: usize,
+        rows: *const u64,
+        len: usize,
+        cursor: *mut u64,
+        slots: usize,
+    ) -> u8;
+    fn vapor_retained_v1(aged: u64, head: u64, previous: u64, capacity: u64) -> u64;
+    fn vapor_reservations_v1(op: u8, named: u8, rows: *mut u8, len: usize) -> u8;
     fn vapor_notice_v1(
         op: u8,
         flags: u8,
@@ -276,6 +287,84 @@ pub(crate) fn focus(
     };
     let index = usize::try_from(n.checked_sub(1)?).ok()?;
     (trap == 0 && index < count.max(1)).then_some(index)
+}
+
+/// A supplied cursor is a claim from a peer. With no claim the daemon
+/// asks for the next cursor from the same ordered positions.
+pub fn event_cursor(
+    after: u64,
+    head: u64,
+    gap: Option<(u64, u64)>,
+    limit: usize,
+    rows: &[u64],
+    claimed: Option<u64>,
+) -> Option<u64> {
+    let mode = u8::from(gap.is_some()) + 2 * u8::from(claimed.is_some());
+    let (from, to) = gap.unwrap_or_default();
+    let bounds = [after, head, from, to, u64::try_from(limit).ok()?];
+    let mut next = claimed.unwrap_or(after);
+    // SAFETY: The caller owns all three disjoint slices. The library
+    // writes only the one cursor slot, retaining no references.
+    let (ok, trap) = unsafe {
+        (
+            vapor_page_v1(
+                mode,
+                bounds.as_ptr(),
+                bounds.len(),
+                rows.as_ptr(),
+                rows.len(),
+                &mut next,
+                1,
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (ok == 1
+        && trap == 0
+        && claimed.is_none_or(|n| next == n)
+        && (after..=head.max(after)).contains(&next))
+    .then_some(next)
+}
+
+/// An invalid retention result must not authorize removing another row.
+/// Only a cut required by age or row count may extend the previous one.
+pub fn retained_prefix(aged: u64, head: u64, previous: u64, capacity: u64) -> u64 {
+    // SAFETY: Four integers passed by value, without host state.
+    let (through, trap) = unsafe {
+        (
+            vapor_retained_v1(aged, head, previous, capacity),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap != 0
+        || through < previous
+        || through > head
+        || (through > previous && through > aged && head - through < capacity)
+    {
+        return previous.min(head);
+    }
+    through
+}
+
+/// A whole reservation batch under the store's write lock. A trap or
+/// incomplete output is never an invitation to try the write another way.
+pub fn reservation_batch(op: u8, named: bool, rows: &mut [u8]) -> Option<bool> {
+    // SAFETY: The exclusive slice stays live for the call. The library
+    // writes only this slice and retains no pointer or host capability.
+    let (result, trap) = unsafe {
+        (
+            vapor_reservations_v1(op, named.into(), rows.as_mut_ptr(), rows.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap != 0 || rows.iter().any(|row| !(128..=134).contains(row)) {
+        return None;
+    }
+    match result {
+        1 if rows.iter().all(|row| *row == 128) => Some(true),
+        2 if rows.iter().any(|row| *row != 128) => Some(false),
+        _ => None,
+    }
 }
 
 /// Scalar boundary used by vapor-notify. The caller owns the operation
