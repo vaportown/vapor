@@ -529,11 +529,22 @@ fn any_value() -> impl Strategy<Value = Value> {
 }
 
 proptest! {
+    // [sessions.live] [usage.line] Scanning bytes before validating a
+    // candidate line must preserve matches at every offset.
+    #[test]
+    fn the_line_filter_matches_the_same_words(
+        left in ".{0,120}", right in ".{0,120}", i in 0..=CODEX.words.len(),
+    ) {
+        let word = CODEX.words.get(i).copied().unwrap_or("unused");
+        let text = format!("{left}{word}{right}");
+        prop_assert_eq!(CODEX.matches(text.as_bytes()), CODEX.words.iter().any(|w| text.contains(w)));
+    }
+
     #[test]
     fn any_bytes_are_read_without_a_panic(line in prop::collection::vec(any::<u8>(), 0..200)) {
         for writer in WRITERS {
             writer.read(&line, OWN, &mut Memory::default());
-            agents::Tracker::default().observe(writer, OWN, std::str::from_utf8(&line).unwrap_or_default());
+            agents::Tracker::default().observe(writer, OWN, &line);
         }
     }
 
@@ -547,7 +558,7 @@ proptest! {
         fields(&row, String::new(), &mut paths);
         *row.pointer_mut(at.get(&paths)).unwrap() = value;
         let mut tracker = agents::Tracker::default();
-        tracker.observe(Writer::Codex, OWN, &row.to_string());
+        tracker.observe(Writer::Codex, OWN, row.to_string().as_bytes());
         prop_assert!(tracker.latest.len() <= CALLS);
     }
 
@@ -926,7 +937,7 @@ fn working_agents_follow_the_child_without_inheriting_its_parent() {
     let mut child = agents::Tracker::default();
     let name = "child";
     let observe = |tracker: &mut agents::Tracker, row: &Value| {
-        tracker.observe(Writer::Codex, name, &row.to_string());
+        tracker.observe(Writer::Codex, name, row.to_string().as_bytes());
     };
     let mut meta = codex_meta(name, Some(OWN));
     observe(&mut child, &meta);
@@ -964,12 +975,12 @@ fn a_late_codex_result_cannot_end_another_turn() {
         child.observe(
             Writer::Codex,
             name,
-            &codex_meta(name, Some(OWN)).to_string(),
+            codex_meta(name, Some(OWN)).to_string().as_bytes(),
         );
         let note = |child: &mut agents::Tracker, kind: &str, turn: &str| {
             let row =
                 json!({"type":"event_msg","timestamp":NOON,"payload":{"type":kind,"turn_id":turn}});
-            child.observe(Writer::Codex, name, &row.to_string());
+            child.observe(Writer::Codex, name, row.to_string().as_bytes());
         };
         note(&mut child, "task_started", "first");
         note(&mut child, "turn_started", "second");

@@ -4,7 +4,7 @@
 //! Which helpers are working, from the lines already read for usage. The cursor
 //! remembers only short IDs and times, never what the agents said.
 
-use super::{CALLS, Writer, id};
+use super::{CALLS, Words, Writer, id};
 use crate::claude::BackgroundTracker;
 use crate::completed_turn::agy_agent;
 use crate::interrupted::record_ms;
@@ -64,36 +64,40 @@ impl Tracker {
         self.latest.push(Agent { id, at_ms, running });
     }
 
-    pub(super) fn observe(&mut self, writer: Writer, own: &str, text: &str) {
-        let words: &[&str] = match writer {
+    pub(super) fn observe(&mut self, writer: Writer, own: &str, line: &[u8]) {
+        static CLAUDE: Words = Words::new(&[
+            "agentId",
+            "resumedAgentId",
+            "taskId",
+            "task_id",
+            "<task-notification>",
+        ]);
+        static CODEX: Words = Words::new(&[
+            "session_meta",
+            "SubAgentActivity",
+            "CollabAgentToolCall",
+            "followup_task",
+            "spawn_agent",
+            "task_started",
+            "turn_started",
+            "turn_aborted",
+            "task_aborted",
+        ]);
+        static AGY: Words = Words::new(&["Created the following subagent", " sender="]);
+        static CHILD: Words = Words::new(&["task_complete", "turn_complete", "token_usage_record"]);
+        let words = match writer {
             Writer::ClaudeCalls | Writer::Grok => return,
-            Writer::Claude => &[
-                "agentId",
-                "resumedAgentId",
-                "taskId",
-                "task_id",
-                "<task-notification>",
-            ],
-            Writer::Codex => &[
-                "session_meta",
-                "SubAgentActivity",
-                "CollabAgentToolCall",
-                "followup_task",
-                "spawn_agent",
-                "task_started",
-                "turn_started",
-                "turn_aborted",
-                "task_aborted",
-            ],
-            Writer::Antigravity => &["Created the following subagent", " sender="],
+            Writer::Claude => &CLAUDE,
+            Writer::Codex => &CODEX,
+            Writer::Antigravity => &AGY,
         };
-        let child = ["task_complete", "turn_complete", "token_usage_record"];
-        let has = |word: &&str| text.contains(word);
-        let relevant =
-            words.iter().any(has) || (self.child_since.is_some() && child.iter().any(has));
+        let relevant = words.matches(line) || (self.child_since.is_some() && CHILD.matches(line));
         if !relevant {
             return;
         }
+        let Ok(text) = std::str::from_utf8(line) else {
+            return;
+        };
         let Ok(row) = serde_json::from_str::<Value>(text) else {
             return;
         };

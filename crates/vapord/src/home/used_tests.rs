@@ -23,6 +23,33 @@ const WORK: Tokens = [10_000, 100_000, 0, 10_000, 3_000];
 const HELP: Tokens = [10_000, 0, 10_000, 0, 500];
 const OTHER: Tokens = [10_000, 100_000, 0, 0, 1_000];
 
+// [usage.line] Open Home in the middle of a background scan. Only
+// unfinished work can advance early, and only while a screen is open.
+#[tokio::test(start_paused = true)]
+async fn a_visible_backlog_resumes_without_waiting_a_second_per_batch() {
+    use crate::home::recent::Eyes;
+    use tokio::time::{Instant, timeout};
+
+    let daemon = DaemonState::new(Default::default(), None, None);
+    let mut waiting = Box::pin(pause(&daemon, true));
+    let tick = Duration::from_millis(50);
+    assert!(timeout(tick, &mut waiting).await.is_err());
+    let screen = Eyes::new(&daemon, None);
+    timeout(tick, &mut waiting).await.expect("screen opened");
+    let start = Instant::now();
+    timeout(tick, pause(&daemon, true))
+        .await
+        .expect("next batch");
+    assert!(start.elapsed() > Duration::ZERO);
+    let start = Instant::now();
+    pause(&daemon, false).await;
+    assert!(start.elapsed() >= LOOK);
+    drop(screen);
+    let start = Instant::now();
+    pause(&daemon, true).await;
+    assert!(start.elapsed() >= SOON);
+}
+
 fn time(at: Secs) -> String {
     const FIRST: Secs = NOON - 12 * HOUR - 19 * DAY;
     let (day, rest) = ((at - FIRST) / DAY, (at - FIRST) % DAY);
@@ -100,6 +127,13 @@ fn quote(provider: &str, model: &str, tokens: Tokens) -> Option<u64> {
     let priced = (0..5).all(|kind| tokens[kind] == 0 || prices[kind] > 0);
     let cost: u64 = tokens.iter().zip(prices).map(|(n, p)| n * p * 10).sum();
     (read <= most && priced).then_some(cost)
+}
+
+fn quotes(probes: &[Probe<'_>]) -> Result<Vec<Option<u64>>, ()> {
+    Ok(probes
+        .iter()
+        .map(|p| quote(p.provider, p.model, p.tokens))
+        .collect())
 }
 
 struct Bed {
@@ -225,12 +259,12 @@ impl Bed {
     fn tries(&mut self) -> Result<bool, String> {
         let logins = self.logins();
         let (silent, asked) = (self.silent, &mut self.asked);
-        let mut ask = |provider: &str, model: &str, tokens: Tokens| {
+        let mut ask = |probes: &[Probe<'_>]| {
             *asked += 1;
             if silent {
                 return Err(());
             }
-            Ok(quote(provider, model, tokens))
+            quotes(probes)
         };
         let db = VaporStore::open(&self.dir.path().join("vapor.db"), "host").unwrap();
         let home = self.dir.path().to_owned();
@@ -331,6 +365,37 @@ fn helpers_keep_their_session_across_restarts() {
     }
 }
 
+// [usage.line] [missions.fuel] A path discovered twice keeps its cursor,
+// first owner, and original slot even across a new discovery pass.
+#[test]
+fn discovery_updates_one_cursor_per_path_in_reading_order() {
+    let owner = |root: &str| Owner {
+        login: AccountId("account".into()),
+        root: root.into(),
+    };
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        let mut files = Listing::new(&mut rows);
+        assert!(files.positions.is_none());
+        let reader = || Reader::new(Writer::Codex, "file");
+        files.follow("z".into(), reader(), 10, None);
+        files.follow("a".into(), reader(), 7, None);
+        files.follow("z".into(), reader(), 5, Some(owner("first")));
+        files.follow(
+            "z".into(),
+            Reader::new(Writer::Claude, "other"),
+            6,
+            Some(owner("later")),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path, Path::new("z"));
+        assert_eq!(rows[0].owner.as_ref().unwrap().root, "first");
+        assert_eq!(rows[0].reader, reader());
+        assert_eq!(rows[0].since, 5);
+        assert_eq!(rows[1].path, Path::new("a"));
+    }
+}
+
 // [sessions.live] The chart and token meters have independent cursors. Reading
 // the chart, replaying a file, and interrupting a read cannot change a limit.
 #[test]
@@ -347,16 +412,20 @@ fn session_charts_include_helpers_but_only_once() {
     let files = &bed.books.files[&bed.mission.id];
     let mut reader = history::Session::default();
     let mut budget = 1;
-    assert!(reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
+    assert_eq!(
+        reader.read(files, &chat, NOON..=bed.now, &mut budget, || false),
+        history::Progress::Rebuilding
+    );
     for _ in 0..2 {
         budget = MOST;
-        assert!(!reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
-        let chart = reader
-            .chart("chat", NOON, bed.now, |row| {
-                let key = listed(&row.client, &row.model).unwrap();
-                bed.books.prices[&(key.0, key.1.to_owned())].clone()
-            })
-            .unwrap();
+        assert_eq!(
+            reader.read(files, &chat, NOON..=bed.now, &mut budget, || false),
+            history::Progress::Finished
+        );
+        let chart = reader.totals(NOON, bed.now).unwrap().chart("chat", |row| {
+            let key = listed(&row.client, &row.model).unwrap();
+            bed.books.prices[&(key.0, key.1.to_owned())].clone()
+        });
         assert!(!chart.partial);
         assert_eq!(chart.microfuel.iter().sum::<u64>(), 50_000_000);
         assert_eq!(chart.start, NOON);
@@ -415,10 +484,10 @@ async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
         assert_eq!(chart.microfuel.iter().sum::<u64>(), 40_000_000);
         assert!(!chart.partial);
     };
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     // At the end of a time slice, save the position without pricing a prefix.
     let mut interrupted = Books::default();
-    let mut no_quote = |_: &str, _: &str, _: Tokens| panic!("unfinished chart");
+    let mut no_quote = |_: &[Probe<'_>]| panic!("unfinished chart");
     assert!(interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut no_quote));
     assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
     assert_eq!(interrupted.readers.len(), 1);
@@ -486,13 +555,17 @@ fn a_reopened_conversation_counts_only_the_new_answers_in_the_new_session() {
     let mut reader = history::Session::default();
     let mut budget = MOST;
     let files = &bed.books.files[&bed.mission.id];
-    assert!(!reader.read(files, &reopened, NOON..=bed.now, &mut budget, || false));
+    assert_eq!(
+        reader.read(files, &reopened, NOON..=bed.now, &mut budget, || false),
+        history::Progress::Finished
+    );
     let chart = reader
-        .chart("reopened", began, bed.now, |row| {
+        .totals(began, bed.now)
+        .unwrap()
+        .chart("reopened", |row| {
             let key = listed(&row.client, &row.model).unwrap();
             bed.books.prices[&(key.0, key.1.to_owned())].clone()
-        })
-        .unwrap();
+        });
     assert!(!chart.partial);
     assert_eq!(chart.microfuel.iter().sum::<u64>(), 20_000_000);
 }
@@ -533,7 +606,7 @@ fn the_session_chart_follows_the_selected_reader_only() {
         };
         looks.update(None, view, None);
         assert!(
-            !books.charts(&state, &db, &at, Current, || true, &mut |_, _, _| panic!(
+            !books.charts(&state, &db, &at, Current, || true, &mut |_| panic!(
                 "price already known"
             ))
         );
@@ -584,14 +657,10 @@ fn the_session_chart_follows_the_selected_reader_only() {
         now: now + 9 * DAY,
         ..at
     };
-    assert!(!bed.books.charts(
-        &state,
-        &db,
-        &later,
-        Current,
-        || true,
-        &mut |_, _, _| Err(())
-    ));
+    assert!(
+        !bed.books
+            .charts(&state, &db, &later, Current, || true, &mut |_| Err(()))
+    );
     let older = state.used().charts(&[], &[shown("chat")]);
     assert_eq!(older[0].start, NOON);
     assert_eq!(older[0].microfuel.iter().sum::<u64>(), 60_000_000);
@@ -633,7 +702,9 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
     let file = bed.path(&rollout(4));
     let helper = || db.token_reader(&file.to_string_lossy()).unwrap();
     assert!(helper().is_none());
-    // Keep only the rates across two visits. Ask Trail again when they expire.
+    // A helper outside the meter needs fresh discovery on every visit.
+    // It need not be reread if all the same files are found.
+    bed.large_record(&rollout(4));
     for (elapsed, reprice) in [(0, true), (1, false), (DAY + 1, true)] {
         let at = At {
             now: now + elapsed,
@@ -641,11 +712,11 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
         };
         looks.update(None, detail.clone(), None);
         let mut asked = false;
-        let mut price = |p: &str, m: &str, tokens| {
+        let mut price = |probes: &[Probe<'_>]| {
             asked = true;
-            Ok(quote(p, m, tokens))
+            quotes(probes)
         };
-        assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+        assert!(!books.charts(&state, &db, &at, Current, || elapsed != 1, &mut price));
         let charts = state.used().charts(&[], &[shown("w1")]);
         assert_eq!(charts.len(), 1);
         assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
@@ -689,7 +760,7 @@ fn an_idle_reader_finds_later_helpers_during_catch_up() {
         offset: &|_| 0,
     };
     let mut books = Books::default();
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
     let charts = state.used().charts(&[], &[shown("w1")]);
     assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 48_000_000);
@@ -716,8 +787,9 @@ fn the_first_chart_finds_an_older_helpers_new_answer() {
     task.state = vapor_proto::TaskState::Working;
     let state = DaemonState::new(Default::default(), None, None);
     state.hold_tasks().upsert(task.clone());
-    let _pane = state.used().pane_reader("w1");
-    let now = NOON + 9 * DAY;
+    let pane = state.used().pane_reader("w1");
+    let now = NOON + 9 * DAY - 2;
+    bed.large_record(&rollout(2));
     for n in [2, 4] {
         bed.write(
             &rollout(n),
@@ -738,13 +810,31 @@ fn the_first_chart_finds_an_older_helpers_new_answer() {
         offset: &|_| 0,
     };
     let mut books = Books::default();
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
     let first = state.used().charts(&[], &[shown("w1")]);
-    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    while books
+        .count_sessions(&db, &at, std::slice::from_ref(&task))
+        .unwrap()
+    {}
     assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
     assert_eq!(first[0].microfuel.iter().sum::<u64>(), 32_000_000);
     assert_eq!(first, state.used().charts(&[], &[shown("w1")]));
+    drop(pane);
+    assert!(!books.charts(&state, &db, &at, Current, || false, &mut price));
+    // The rolling week moves every second. Its bars move only at
+    // the next interval. Reuse the counts up to that boundary.
+    let _pane = state.used().pane_reader("w1");
+    let same = At { now: now + 1, ..at };
+    assert!(!books.charts(&state, &db, &same, Current, || false, &mut price));
+    assert_eq!(first, state.used().charts(&[], &[shown("w1")]));
+    let moved = At { now: now + 3, ..at };
+    assert!(books.charts(&state, &db, &moved, Current, || false, &mut price));
+    assert!(!books.charts(&state, &db, &moved, Current, || true, &mut price));
+    assert_ne!(
+        first[0].start,
+        state.used().charts(&[], &[shown("w1")])[0].start
+    );
 }
 
 // [sessions.live] The meter can finish its backlog before it looks for
@@ -772,13 +862,231 @@ fn a_chart_keeps_its_helper_across_the_last_meter_batch() {
     bed.write(&file, &[codex_head(&id(5), Some(&id(2))), answer("first")]);
     bed.large_record(&file);
     bed.write(&file, &[answer("last")]);
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     assert!(books.charts(&state, &db, &at, CatchingUp, || false, &mut price));
     assert!(state.used().charts(&[], &[shown("w1")]).is_empty());
     assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
     let charts = state.used().charts(&[], &[shown("w1")]);
     assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 64_000_000);
     assert!(!charts[0].partial);
+}
+
+// [sessions.live] Only the aggregate for an unchanged chart can survive
+// closing the pane. Fresh marks and prices belong to the new visit.
+#[test]
+fn reopening_a_large_chart_reuses_only_unchanged_counts() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let task = bed.personal_codex(&db);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    let root = rollout(2);
+    bed.large_record(&root);
+    while books
+        .count_sessions(&db, &at, std::slice::from_ref(&task))
+        .unwrap()
+    {}
+    let open = || state.used().pane_reader("w1");
+    let chart = || state.used().charts(&[], &[shown("w1")]);
+    let read = |books: &mut Books, more: bool| {
+        books.charts(&state, &db, &at, Current, || more, &mut quotes)
+    };
+    let pane = open();
+    // The first open can race the meter. Trust its sums on a return
+    // only after rediscovering the complete list of inputs.
+    assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut quotes));
+    let first = chart();
+    assert_eq!(first[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert!(!first[0].partial);
+    drop(pane);
+    assert!(!read(&mut books, false));
+    assert!(books.readers.is_empty() && chart().is_empty());
+    let pane = open();
+    assert!(!read(&mut books, false), "reopening must fit in one batch");
+    assert_eq!(chart(), first);
+    // The saved bars carry counts. A fresher mission price applies even
+    // when the reader can skip all transcript bytes.
+    let key = ("openai", "gpt-6.3-astra".to_owned());
+    let mut newer = books.chart_prices[&key].clone();
+    newer.asked = Some(bed.now + 1);
+    newer.rates = newer.rates.map(|rate| rate.map(|n| n * 2));
+    books.prices.insert(key.clone(), newer);
+    assert!(!read(&mut books, false));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 64_000_000);
+    books.prices.remove(&key);
+    books.chart_prices.clear();
+    // A helper can disappear while a reopened chart is visible. Withdraw
+    // the old total immediately, even if its replacement needs two reads.
+    let helper = bed.path(&rollout(4));
+    let aside = bed.path("aside");
+    std::fs::rename(&helper, &aside).unwrap();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty());
+    assert!(!read(&mut books, true));
+    assert!(chart()[0].partial);
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 16_000_000);
+    std::fs::rename(aside, helper).unwrap();
+    assert!(!read(&mut books, true));
+    assert_eq!(chart(), first);
+    drop(pane);
+    assert!(!read(&mut books, false));
+
+    // A file that joins the session changes the chart even with an
+    // unchanged parent. The partial reread must not publish old bars.
+    bed.write(
+        &rollout(5),
+        &[
+            codex_head(&id(5), Some(&id(2))),
+            codex(&id(5), "joined", NOON + 120, "gpt-6.3-astra", OTHER),
+        ],
+    );
+    while books
+        .count_sessions(&db, &at, std::slice::from_ref(&task))
+        .unwrap()
+    {}
+    let pane = open();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty());
+    assert!(!read(&mut books, true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 48_000_000);
+    // Replace the helper with an equally long file, preserving its
+    // modification time. Its new answer supersedes the previous one.
+    let path = bed.path(&rollout(5));
+    let before = path.metadata().unwrap();
+    let replacement = bed.path("replacement");
+    bed.write(
+        "replacement",
+        &[
+            codex_head(&id(5), Some(&id(2))),
+            codex(&id(5), "second", NOON + 120, "gpt-6.3-astra", OTHER),
+        ],
+    );
+    assert_eq!(replacement.metadata().unwrap().len(), before.len());
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    std::fs::rename(replacement, path).unwrap();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty(), "the live reader also lost an input");
+    assert!(!read(&mut books, true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 48_000_000);
+    // A rewrite can keep the inode and grow. Do not carry the previous
+    // answer into the next aggregate when the client replaces its bytes.
+    std::fs::write(bed.path(&rollout(5)), b"").unwrap();
+    bed.write(
+        &rollout(5),
+        &[
+            codex_head(&id(5), Some(&id(2))),
+            codex(&id(5), "replacement", NOON + 120, "gpt-6.3-astra", OTHER),
+        ],
+    );
+    assert!(!read(&mut books, true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 48_000_000);
+    drop(pane);
+    assert!(!read(&mut books, false));
+
+    // A changed helper must also invalidate the aggregate.
+    bed.write(
+        &rollout(4),
+        &[codex(&id(4), "later", NOON + 180, "gpt-6.3-astra", OTHER)],
+    );
+    let pane = open();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty());
+    assert!(!read(&mut books, true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 64_000_000);
+    drop(pane);
+    assert!(!read(&mut books, false));
+
+    let mut switched = task;
+    switched.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("other");
+    state.hold_tasks().upsert(switched);
+    let _pane = open();
+    assert!(!read(&mut books, false));
+    assert!(chart().is_empty());
+    let expired = At {
+        now: bed.now + 60,
+        ..at
+    };
+    assert!(!books.charts(&state, &db, &expired, Current, || false, &mut quotes));
+    assert!(books.recent.is_none());
+}
+
+// [sessions.live] Matching the end of the old bytes lets a live reader
+// follow an append. It cannot prove that the entire prefix is unchanged.
+#[test]
+fn a_chart_built_by_following_growth_needs_a_full_read_on_return() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let task = bed.personal_codex(&db);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let root = rollout(2);
+    bed.large_record(&root);
+    let mut books = Books::default();
+    while books
+        .count_sessions(&db, &at, std::slice::from_ref(&task))
+        .unwrap()
+    {}
+    let mut read = |more: bool| books.charts(&state, &db, &at, Current, || more, &mut quotes);
+    let chart = || state.used().charts(&[], &[shown("w1")]);
+    let pane = state.used().pane_reader("w1");
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 32_000_000);
+
+    // Overwrite a count in the first record without moving the tail.
+    let mut changed = OTHER;
+    changed[4] = 2_000;
+    let answer = codex(&id(2), "d", NOON + 60, "gpt-6.3-astra", changed);
+    let mut file = std::fs::File::options()
+        .write(true)
+        .open(bed.path(&root))
+        .unwrap();
+    writeln!(file, "{}\n{answer}", codex_head(&id(2), None)).unwrap();
+    bed.write(
+        &root,
+        &[codex(&id(2), "next", NOON + 120, "gpt-6.3-astra", OTHER)],
+    );
+    assert!(!read(false), "the open reader can follow the append");
+    drop(pane);
+    assert!(!read(false));
+    let _pane = state.used().pane_reader("w1");
+    assert!(read(false), "the old prefix needs verification");
+    assert!(chart().is_empty());
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 52_000_000);
+    // Once the full chart is visible, a long ordinary append leaves
+    // it in place until the reader finishes the new answer.
+    let previous = chart();
+    bed.large_record(&root);
+    bed.write(
+        &root,
+        &[codex(&id(2), "later", NOON + 180, "gpt-6.3-astra", OTHER)],
+    );
+    assert!(read(false));
+    assert_eq!(chart(), previous);
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 68_000_000);
 }
 
 // [missions.fuel] A chart can encounter a new model before its price is
@@ -816,15 +1124,16 @@ fn a_missing_chart_price_never_delays_a_mission_price() {
     for _ in 0..2 {
         assert!(
             !bed.books
-                .charts(&state, &db, &at, Current, || true, &mut |_, _, _| {
+                .charts(&state, &db, &at, Current, || true, &mut |probes| {
                     asked += 1;
-                    Ok(None)
+                    assert_eq!(probes.len(), 6);
+                    Ok(vec![None; probes.len()])
                 })
         );
     }
-    assert_eq!(asked, 5);
+    assert_eq!(asked, 1);
     looks.update(None, View::default(), None);
-    let mut no_quote = |_: &str, _: &str, _: Tokens| unreachable!();
+    let mut no_quote = |_: &[Probe<'_>]| unreachable!();
     assert!(
         !bed.books
             .charts(&state, &db, &at, Current, || true, &mut no_quote)
@@ -887,7 +1196,7 @@ fn a_failed_scan_does_not_renew_a_helpers_last_sighting() {
             offset: &|_| 0,
         };
         books
-            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .refresh(&state, &db, &at, &mut |probes| Ok(vec![None; probes.len()]))
             .unwrap();
         let usage = crate::home::usage::screen(
             &state,
@@ -1267,7 +1576,8 @@ fn a_daemon_that_starts_again_goes_on_where_it_was() {
             read_at: &|| bed.now,
             offset: &|_| 0,
         };
-        let stopped = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
+        let stopped =
+            Books::default().look(&bed.db(), &at, &mut |probes| Ok(vec![None; probes.len()]));
         assert!(stopped.is_err());
         bed.sql("DROP TRIGGER stop");
         assert_eq!(bed.db().used_files(&bed.mission.id).unwrap(), before);
@@ -1412,7 +1722,7 @@ fn a_broken_task_does_not_freeze_other_readers() {
     };
     assert!(
         bed.books
-            .refresh(&state, &db, &at, &mut |_, _, _| Ok(None))
+            .refresh(&state, &db, &at, &mut |probes| Ok(vec![None; probes.len()]))
             .is_err()
     );
     assert!(bed.books.whole);
@@ -1455,7 +1765,7 @@ fn a_mission_warning_cannot_hide_a_session_backlog() {
     let _pane = state.used().pane_reader("w1");
     bed.large_record(&chat("one"));
     bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='w2'");
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     assert!(books.refresh(&state, &db, &at, &mut price).is_err());
     assert!(books.whole && books.catching_up);
     let charts = state.used().charts(&[], &[shown("w1")]);
@@ -1482,7 +1792,7 @@ fn a_rate_store_error_cannot_hide_a_readable_session() {
     };
     bed.sql("ALTER TABLE token_files RENAME TO unavailable");
     let mut books = Books::default();
-    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    let mut price = quotes;
     assert!(!books.refresh(&state, &db, &at, &mut price).unwrap());
     assert!(state.used().rates().is_none());
     let charts = state.used().charts(&[], &[shown("w1")]);
@@ -1501,6 +1811,51 @@ fn a_mission_without_any_use_has_no_number() {
 }
 
 #[test]
+fn one_price_batch_covers_shared_models_and_distinct_contexts() {
+    let row = |client: &str, model: &str, largest| UsedDay {
+        client: client.into(),
+        model: model.into(),
+        largest,
+        ..UsedDay::default()
+    };
+    let astra = |n| row("codex", "gpt-6.3-astra", n);
+    let days = [
+        astra(272_001),
+        astra(272_000),
+        astra(272_000),
+        astra(u64::MAX),
+        row("antigravity", "claude-opus-5-6-medium", PROBE),
+        row("claude", "claude-opus-5-6[1m]", PROBE),
+        row("codex", &"x".repeat(129), PROBE),
+    ];
+    let mut prices = Prices::new();
+    let mut available = true;
+    let mut calls = 0;
+    for _ in 0..2 {
+        Price::load(
+            &mut prices,
+            None,
+            days.iter(),
+            NOON,
+            &mut available,
+            &mut |probes| {
+                calls += 1;
+                assert_eq!(probes.len(), 12);
+                quotes(probes)
+            },
+        );
+        let price = Price::lookup(&prices, &days[0]);
+        assert_eq!(price.usual, 272_000);
+        assert_eq!(price.dearer, 272_001);
+        assert!(!amount(&days[1], &price).1);
+        assert!(amount(&days[0], &price).1 && amount(&days[3], &price).1);
+        assert!(available);
+    }
+    assert_eq!(calls, 1);
+    assert_eq!(prices.len(), 2);
+}
+
+#[test]
 fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     let mut bed = Bed::whole();
     let week = |bed: &Bed| bed.books.shown[&bed.mission.id].week;
@@ -1511,6 +1866,7 @@ fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     assert!(week(&bed).unwrap().unsure);
     bed.silent = false;
     assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(bed.asked, 2, "one retry covers the mission's three models");
     assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
     let asked = bed.asked;
     assert_eq!(bed.fuel(), exactly(ALL));
