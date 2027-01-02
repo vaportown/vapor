@@ -8,13 +8,15 @@
 //! the person's terminal hands over their keys first of all: an answer to a question is no
 //! typing in the client, so it never counts as a draft or holds up a switch.
 
+mod opencode;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch};
 use vapor_home::keys::{Input, Parser};
 use vapor_home::queue::below::{Below, CHORD, DETAILS};
 use vapor_home::theme::{Colors, Depth, Rgb};
 use vapor_home::view::{Code, Key};
-use vapor_proto::below::{Asks, Details};
+use vapor_proto::below::{Asks, Details, Draft, Fetch, Writing};
 use vapor_proto::home::{HomeReply, HomeRequest};
 use vapor_vt::{TerminalInput, terminal_inputs};
 
@@ -52,6 +54,8 @@ pub(crate) struct Told {
     pub(crate) hint: u64,
     /// The questions that stand in the terminal.
     pub(crate) shows: Vec<String>,
+    /// The words themselves are never broadcast.
+    pub(crate) writing: Vec<Writing>,
     /// Questions fit in narrower splits than the session reader.
     pub(crate) questions_fit: bool,
     pub(crate) details_fit: bool,
@@ -72,6 +76,10 @@ pub(crate) struct Card {
 
 struct State {
     card: Below,
+    /// Retain a requested copy only until its next edit. Every key
+    /// before the first read belongs to a single offer.
+    copies: Vec<(Writing, Draft)>,
+    opencode: opencode::Reader,
     icon: Option<u32>,
     ink: Option<Rgb>,
     paper: Option<Rgb>,
@@ -128,6 +136,8 @@ impl Rows {
         Self(Arc::new(Shared {
             state: Mutex::new(State {
                 card,
+                copies: Vec::new(),
+                opencode: opencode::Reader::default(),
                 icon,
                 ink: None,
                 paper: None,
@@ -154,6 +164,18 @@ impl Rows {
     }
 }
 
+impl State {
+    // A draft typed below the client takes precedence over a copy
+    // of the same question in the client's own terminal.
+    fn drafts(&self) -> impl Iterator<Item = (&vapor_proto::home::Need, &str, &[usize])> {
+        self.card.drafts().chain(
+            self.opencode
+                .draft()
+                .filter(|(n, _, _)| !self.card.drafts().any(|(card, _, _)| card.id == n.id)),
+        )
+    }
+}
+
 impl Rows {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -168,15 +190,38 @@ impl Rows {
     }
 
     /// Says which questions stand in the terminal, which has the latest card.
-    fn tell(&self, state: &State) {
+    fn tell(&self, state: &mut State) {
         let on_screen = state.above.is_some();
         let shows = state.card.needs().filter(|_| on_screen);
         let shows: Vec<_> = shows.map(|need| need.id.clone()).collect();
         self.0.told.send_if_modified(|told| {
+            let mut writing = Vec::new();
+            for (need, text, picks) in state.drafts() {
+                let old = told
+                    .writing
+                    .iter()
+                    .find(|w| w.need == need.id && w.seen == need.seen);
+                let changed = state
+                    .copies
+                    .iter()
+                    .any(|(w, d)| Some(w) == old && (d.text.0 != text || d.picks != picks));
+                let revision = old
+                    .filter(|_| !changed)
+                    .map_or(state.version, |w| w.revision);
+                writing.push(Writing {
+                    need: need.id.clone(),
+                    seen: need.seen.clone(),
+                    revision,
+                });
+            }
+            state.copies.retain(|(w, _)| writing.contains(w));
             let expanded = on_screen && state.card.reading_details();
             let log_through = state.card.log_through().filter(|_| on_screen);
-            let new =
-                told.shows != shows || told.expanded != expanded || told.log_through != log_through;
+            let new = told.shows != shows
+                || told.writing != writing
+                || told.expanded != expanded
+                || told.log_through != log_through;
+            told.writing = writing;
             told.log_through = log_through;
             told.shows = shows;
             told.expanded = expanded;
@@ -265,7 +310,7 @@ impl Rows {
             state.card.shown(ms);
         }
         if latest || above.is_none() {
-            self.tell(&state);
+            self.tell(&mut state);
         }
     }
 
@@ -276,7 +321,7 @@ impl Rows {
         let mut state = self.state();
         state.card.lost();
         if state.above.take().is_some() {
-            self.tell(&state);
+            self.tell(&mut state);
         }
     }
 
@@ -299,7 +344,12 @@ impl Rows {
     pub(crate) fn set(&self, asks: Asks) {
         let ms = self.ms();
         let mut state = self.state();
+        let had_editor = state.opencode.draft().is_some();
+        state.opencode.set(&asks);
         let changed = state.card.set(asks.needs, ms);
+        if had_editor && state.opencode.draft().is_none() {
+            self.tell(&mut state);
+        }
         if let Some(need) = asks.opened {
             state.came = Some((need, ms));
         }
@@ -321,6 +371,31 @@ impl Rows {
 
     pub(crate) fn told(&self) -> watch::Receiver<Told> {
         self.0.told.subscribe()
+    }
+
+    /// A person in Home asked for this exact question. A changed
+    /// version, an unfinished paste, or a lost form cancels the read.
+    pub(crate) fn draft(&self, fetch: Fetch) -> Option<Draft> {
+        let mut state = self.state();
+        if state.parser.pasting() {
+            return None;
+        }
+        self.tell(&mut state);
+        let who = fetch.writing;
+        if !self.0.told.borrow().writing.contains(&who) {
+            return None;
+        }
+        let (_, text, picks) = state
+            .drafts()
+            .find(|(n, _, _)| n.id == who.need && n.seen == who.seen)?;
+        let draft = Draft {
+            request: fetch.request,
+            text: vapor_proto::home::AnswerDraft(text.to_owned()),
+            picks: picks.to_vec(),
+        };
+        state.copies.retain(|(w, _)| *w != who);
+        state.copies.push((who, draft.clone()));
+        Some(draft)
     }
 
     /// The answers on their way to the daemon. Only one link takes them.

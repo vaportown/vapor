@@ -419,6 +419,7 @@ async fn collect(
     client: &VaporClient,
     session: &str,
     item: &Value,
+    rows: Option<&crate::below::Rows>,
 ) -> Option<(String, Option<Value>)> {
     if item["id"].as_str()?.starts_with("per_") {
         let answer = client
@@ -433,27 +434,39 @@ async fn collect(
         };
     }
     let fields = fields(item)?;
-    let mut result = json!({});
+    let (show, mut tab) = watch::channel(None);
+    if let Some(rows) = rows.filter(|_| fields.len() > 1) {
+        rows.opencode_pages(&fields, show);
+    }
+    let mut answers = vec![None; fields.len()];
     let mut receipt = None;
-    let mut review = "Send these answers together?".to_owned();
-    for (i, f) in fields.iter().enumerate() {
-        let choice = client
-            .ask_opencode(
-                session,
-                OpenCode::Field {
-                    field: f.clone(),
-                    staged: fields.len() > 1,
-                },
-            )
-            .await?;
-        receipt = Some(choice.id);
-        let selected = choice.values;
-        if selected.is_empty()
-            || (!f.many && selected.len() != 1)
-            || f.many && selected.iter().any(|s| !f.labels.contains(s))
-        {
+    // [queue.first] If someone starts a draft on a later tab, open
+    // that field first. Switching tabs can only replace an unanswered
+    // local request. Only the final review can authorize a form POST.
+    while let Some(first) = answers.iter().position(Option::is_none) {
+        let pending = |i: &usize| answers.get(*i).is_some_and(Option::is_none);
+        let index = tab.borrow_and_update().filter(pending).unwrap_or(first);
+        let field = &fields[index];
+        let prompt = OpenCode::Field {
+            field: field.clone(),
+            staged: fields.len() > 1,
+        };
+        let choice = tokio::select! {
+            biased;
+            selected = client.ask_opencode(session, prompt) => selected?,
+            Ok(_) = tab.wait_for(|at| at.is_some_and(|i| i != index && pending(&i))) => continue,
+        };
+        if !field.accepts(&choice.values) {
             return None;
         }
+        receipt = Some(choice.id);
+        answers[index] = Some(choice.values);
+    }
+    drop(tab);
+    let mut review = "Send these answers together?".to_owned();
+    let mut result = json!({});
+    for (i, (f, answer)) in fields.iter().zip(answers).enumerate() {
+        let selected = answer?;
         review.push_str(&format!(
             "\n\n{}\n{}",
             item["fields"][i]["description"].as_str()?,
@@ -524,8 +537,15 @@ impl Endpoint {
         session: &str,
         path: &str,
         item: &Value,
+        rows: Option<&crate::below::Rows>,
     ) -> Delivery {
-        let answer = collect(client, session, item);
+        // [queue.changed] A second, identical form can already be
+        // visible while we are waiting to poll the first. Verify its
+        // server identity before the terminal binds a new edit.
+        let mut checks = rows
+            .filter(|_| path.starts_with("form/"))
+            .map(|r| r.opencode_checks());
+        let answer = collect(client, session, item, rows);
         tokio::pin!(answer);
         let (id, data) = loop {
             tokio::select! {
@@ -533,6 +553,14 @@ impl Endpoint {
                     Some(value)=>break value,
                     None=>return Delivery::Unsent,
                 },
+                Some(ticket) = async {
+                    let checks = checks.as_mut()?;
+                    checks.changed().await.ok()?;
+                    Some(*checks.borrow_and_update())
+                } => {
+                    if !self.current(path,item).await {return Delivery::Unsent;}
+                    if let Some(rows) = rows { rows.opencode_confirm(ticket); }
+                }
                 _=sleep(Duration::from_secs(2))=>{
                     if !self.current(path,item).await {return Delivery::Unsent;}
                 }
@@ -564,6 +592,7 @@ impl Endpoint {
         client: VaporClient,
         session: String,
         mut works: watch::Receiver<Activity>,
+        rows: Option<crate::below::Rows>,
     ) {
         let mut seen = std::collections::HashSet::new();
         let mut empty = 4;
@@ -607,7 +636,9 @@ impl Endpoint {
                     if seen.contains(&path) || !self.current(&path, item).await {
                         continue;
                     }
-                    let delivery = self.relay(&client, &session, &path, item).await;
+                    let delivery = self
+                        .relay(&client, &session, &path, item, rows.as_ref())
+                        .await;
                     if delivery != Delivery::Unsent {
                         seen.insert(path);
                         empty = 0;

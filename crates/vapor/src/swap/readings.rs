@@ -35,7 +35,17 @@ impl Readings {
         let read = || {
             #[cfg(test)]
             self.scans.set(self.scans.get() + 1);
-            let prompts = vapor_vt::client_prompts(provider, lines);
+            let mut prompts = vapor_vt::client_prompts(provider, lines);
+            // [queue.changed] At narrow widths Claude drops its navigation
+            // hint when the cursor leaves the draft. Only a live, styled
+            // question can identify the saved note beside a named choice.
+            if provider == ProviderKind::ClaudeCode
+                && prompts.dialog.is_none()
+                && vapor_vt::question::read_live_question(provider, screen, lines)
+                    .is_some_and(|q| matches!(q.control, vapor_vt::question::Control::Native(_)))
+            {
+                prompts.dialog = Some(vapor_vt::ClientDialog::Question);
+            }
             Editor {
                 prompts,
                 recap_card: codex && vapor_vt::codex_recap_card_lines(lines),

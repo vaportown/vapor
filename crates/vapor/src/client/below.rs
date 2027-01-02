@@ -199,11 +199,18 @@ impl Wrapper<'_> {
     async fn read(self, rows: &Rows, daemon: &impl Daemon) {
         let mut told = rows.told();
         let (mut have, mut seen) = (None, None);
+        let mut after_field = false;
+        let mut draft = None;
         // Since when the daemon hasn't replied. It holds a request for a long time while nothing
         // changes, so its last reply says little.
         let mut away: Option<Instant> = None;
         loop {
-            let Told { hint, shows, .. } = told.borrow_and_update().clone();
+            let Told {
+                hint,
+                shows,
+                writing,
+                ..
+            } = told.borrow_and_update().clone();
             if have.is_none() && seen == Some(hint) {
                 if told.changed().await.is_err() {
                     return;
@@ -216,11 +223,13 @@ impl Wrapper<'_> {
                 instance: self.instance.into(),
                 have,
                 shows: shows.clone(),
+                writing: writing.clone(),
+                draft: draft.take(),
             });
             let reply = tokio::select! {
                 biased;
                 // The person's own screen has to know at once what stands here.
-                _ = told.wait_for(move |told| told.shows != shows) => continue,
+                _ = told.wait_for(move |told| told.shows != shows || told.writing != writing) => continue,
                 reply = daemon.post(READ, read) => reply,
             };
             seen = Some(hint);
@@ -230,9 +239,16 @@ impl Wrapper<'_> {
                 _ => None,
             };
             match reply {
-                Ok(asks) => {
-                    have = (!asks.needs.is_empty()).then_some(asks.version);
+                Ok(mut asks) => {
+                    // [queue.person-answers] A form can disappear between
+                    // fields. Keep one read open across that gap instead
+                    // of waiting for the next hint after the keys move on.
+                    have = (!asks.needs.is_empty() || asks.editor.is_some() || after_field)
+                        .then_some(asks.version);
+                    after_field = asks.needs.iter().any(vapor_proto::below::is_part_of_form);
+                    let fetch = asks.fetch.take();
                     rows.set(asks);
+                    draft = fetch.and_then(|request| rows.draft(request));
                 }
                 Err(No::Yet | No::Unbound | No::Stuck)
                     if have.is_some() && away.is_none_or(|since| since.elapsed() < GONE) =>
@@ -646,6 +662,8 @@ mod tests {
             version,
             needs,
             opened: None,
+            fetch: None,
+            editor: None,
         }
     }
 
@@ -673,6 +691,43 @@ mod tests {
         assert_eq!(held.body["have"], 7);
         assert_eq!(held.body["shows"], json!(["q"]));
         held
+    }
+
+    // [queue.changed] An edit is first announced without its contents.
+    // Asking for its words cannot give an answer or write to the client.
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_draft_reaches_only_the_reader_who_requested_it() {
+        let (rows, mut daemon) = link();
+        let mut first = ask(&rows, &mut daemon).await;
+        rows.wait(PAUSE);
+        assert!(rows.sort(b"\x11", false).is_empty());
+        rows.draw();
+        assert!(rows.sort(b"North", false).is_empty());
+        rows.draw();
+        first.dropped().await;
+        let held = daemon.next().await;
+        let mark = held.body["writing"][0].clone();
+        assert_eq!(mark["need"], "q");
+        assert!(!held.body.to_string().contains("North"));
+        assert!(rows.sort(b" east", false).is_empty());
+        rows.draw();
+        daemon.hears_nothing().await;
+        let mut read = json!(asks(7, folders()));
+        read["fetch"] = json!({"request":123, "writing":mark});
+        held.say(&read);
+        let mut copy = daemon.next().await;
+        assert_eq!(copy.path, READ);
+        assert_eq!(copy.body["draft"]["text"], "North east");
+        assert_eq!(copy.body["draft"]["request"], 123);
+        assert!(rows.sort(b" again", false).is_empty());
+        rows.draw();
+        copy.dropped().await;
+        let changed = daemon.next().await;
+        assert_ne!(changed.body["writing"][0], mark);
+        assert!(changed.body["draft"].is_null());
+        changed.say(&read);
+        let stale = daemon.next().await;
+        assert!(stale.body["draft"].is_null());
     }
 
     #[tokio::test(start_paused = true)]

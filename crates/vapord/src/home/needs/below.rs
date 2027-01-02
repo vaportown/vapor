@@ -7,6 +7,8 @@
 //! there takes the path of one from Vapor's own screen. Only the process that runs the session
 //! may use these routes, because a program inside it could answer its own question.
 
+mod drafts;
+
 use super::menus::wrapper;
 use super::{Need, NeedKind, Reply, failed, in_order, kind, need, reply, touch, wire};
 use crate::events_v2::HostRule;
@@ -56,6 +58,9 @@ struct Rows {
     request: u64,
     needs: Vec<String>,
     ended: Option<Instant>,
+    instance: String,
+    edits: Vec<drafts::Edit>,
+    reset: bool,
 }
 
 impl Rows {
@@ -76,15 +81,26 @@ impl Below {
         rows.is_some_and(|rows| rows.needs.iter().any(|id| id == need))
     }
 
-    fn hold<'a>(&'a self, session: &'a str, needs: Vec<String>) -> Held<'a> {
+    fn hold<'a>(&'a self, session: &'a str, needs: Vec<String>, instance: String) -> Held<'a> {
         let mut sessions = self.lock();
         sessions.rows.retain(|_, rows| rows.count());
         sessions.last += 1;
         let request = sessions.last;
+        let prior = sessions.rows.remove(session);
+        let reset = prior
+            .as_ref()
+            .is_some_and(|r| r.instance != instance && !r.edits.is_empty());
+        let edits = prior
+            .filter(|r| r.instance == instance)
+            .map(|r| r.edits)
+            .unwrap_or_default();
         let rows = Rows {
             request,
             needs,
             ended: None,
+            edits,
+            reset,
+            instance,
         };
         sessions.rows.insert(session.to_owned(), rows);
         Held {
@@ -144,12 +160,23 @@ pub(crate) async fn read(
     body: Bytes,
 ) -> Result<Json<Asks>, StatusCode> {
     let (session, _) = caller(&state, &writer, &rule, peer, &body).await?;
-    let Read { have, shows, .. } =
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Read {
+        have,
+        shows,
+        instance,
+        writing,
+        mut draft,
+        ..
+    } = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    drop(body);
     let until = Instant::now() + Duration::from_secs(HOLD_SECS);
     let mut changes = state.home_signal().subscribe();
     let mut closing = state.event_log().closing();
-    let held = state.notifications().menus.below.hold(&session, shows);
+    let held = state
+        .notifications()
+        .menus
+        .below
+        .hold(&session, shows, instance);
     loop {
         // Before it reads, so that a change during the read brings it back here.
         changes.borrow_and_update();
@@ -157,11 +184,22 @@ pub(crate) async fn read(
         let over = looked >= until;
         let (reader, id) = (state.clone(), session.clone());
         let needs = crate::blocking::run(move || list(&reader, &id)).await;
-        if let Some(needs) = needs.ok().flatten() {
-            let version = version(&needs);
+        if let Some((needs, editor)) = needs.ok().flatten() {
+            let active = editor
+                .as_deref()
+                .map_or(needs.as_slice(), std::slice::from_ref);
+            let version = if editor.is_some() {
+                !version(active)
+            } else {
+                version(active)
+            };
             let opened = held.opened(&needs);
-            if over || opened.is_some() || have != Some(version) {
+            let returning = draft.is_some();
+            let fetch = held.drafts(&state, active, &writing, draft.take());
+            if returning || over || opened.is_some() || fetch.is_some() || have != Some(version) {
                 return Ok(Json(Asks {
+                    fetch,
+                    editor,
                     version,
                     needs,
                     opened,
@@ -267,9 +305,21 @@ pub(in crate::home) async fn caller(
 }
 
 /// In the order of the queue. `None` when the store can't be read.
-fn list(state: &DaemonState, session: &str) -> Option<Vec<Need>> {
+fn list(state: &DaemonState, session: &str) -> Option<(Vec<Need>, Option<Box<Need>>)> {
     if !crate::settings::is_on(state, Setting::SessionQuestions) {
-        return Some(Vec::new());
+        let mut fields = Vec::new();
+        state
+            .notifications()
+            .menus
+            .native
+            .append(state, Some(session), &mut fields);
+        fields.retain(vapor_proto::below::opencode_field);
+        let editor = if fields.len() == 1 {
+            fields.pop().map(Box::new)
+        } else {
+            None
+        };
+        return Some((Vec::new(), editor));
     }
     let db = state.vapor_store().ok()?;
     let mut rows = db.session_needs(session).ok()?;
@@ -281,7 +331,7 @@ fn list(state: &DaemonState, session: &str) -> Option<Vec<Need>> {
         .collect();
     let native = &state.notifications().menus.native;
     native.append(state, Some(session), &mut needs);
-    Some(needs)
+    Some((needs, None))
 }
 
 /// Whether this record is a question that stands below the client of `session`. One that Vapor

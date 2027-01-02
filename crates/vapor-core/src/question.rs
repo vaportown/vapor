@@ -231,6 +231,35 @@ fn score(s: &str) -> i32 {
     sum
 }
 
+/// [queue.changed] Run the same check in the editor and at dispatch
+/// so a refused answer stays available for correction in Needs you.
+#[must_use]
+pub fn terminal_edit_problem(text: &str) -> Option<&'static str> {
+    if text.len() > 4000 {
+        Some("Use up to 4,000 bytes, or choose Open to finish in the client.")
+    } else if text.is_empty()
+        || text.trim() != text
+        || text.contains('\t')
+        || crate::typed_input::check(text).is_err()
+    {
+        Some("Write one line, or choose Open to finish in the client.")
+    } else {
+        None
+    }
+}
+
+/// [queue.unsure] The session can hand an answer to the person's local
+/// editor on request. Never export a partial or redacted draft.
+#[must_use]
+pub fn shareable(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= 4000
+        && text
+            .split('\n')
+            .all(|line| crate::typed_input::check(line).is_ok())
+        && crate::secrets::hidden(text).is_empty()
+}
+
 /// Only ordinary prompt text is a candidate for either local reader.
 #[must_use]
 pub fn eligible(s: &str) -> bool {
@@ -346,6 +375,24 @@ pub fn possible(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [queue.unsure] Keep the original line breaks, including a final one.
+    #[test]
+    fn a_private_answer_is_shared_only_if_its_whole_text_can_be_edited() {
+        assert!(shareable("Both 🧭\nOne more line\n"));
+        assert!(shareable(&"東".repeat(4000)));
+        for refused in [
+            "",
+            " \n ",
+            "a\u{1b}b",
+            "a\rb",
+            "one\npassword=example-marker-123",
+            "\u{202e}abc",
+            &"a".repeat(4001),
+        ] {
+            assert!(!shareable(refused));
+        }
+    }
     // [queue.unsure]
     #[test]
     fn only_uncertain_requests_get_a_second_look() {

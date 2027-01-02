@@ -16,6 +16,10 @@ Vapor puts the question below the client in the pane that asked it. This works w
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
+To continue in Vapor’s terminal, open **Needs you** and choose **Edit draft…**. For example, if you start typing “After lunch” below a question about timing, the list shows the choices and **Edit draft…**. Choose it to bring “After lunch” and any checked options into the editor. Press Enter to send or Esc to return to the choices.
+
+You can also resume a custom answer in a question that Claude Code, Codex, Antigravity, Grok Build, or OpenCode displays itself. Vapor offers **Edit draft…** when it can verify the question and read the answer. If the client hides part of the form, choose **Open** to finish in that session.
+
 You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
 Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. If you see **Show all**, that also opens the full request. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**.

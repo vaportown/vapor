@@ -834,10 +834,10 @@ impl Running {
         let screen = client.clone();
         let id = session.clone();
         async move {
-            let pane = screen.watch_opencode_pane(id, rows);
+            let pane = screen.watch_opencode_pane(id, rows.clone());
             let forms = async {
                 if let Some(endpoint) = endpoint {
-                    let questions = endpoint.watch(client, session, works);
+                    let questions = endpoint.watch(client, session, works, rows);
                     if let Some((stops, send)) = answers {
                         tokio::join!(questions, endpoint.followups(stops, provider, send));
                     } else {
@@ -874,7 +874,7 @@ impl Running {
 fn spawn_tui(home: &Path, cmd: Command) -> Result<crate::swap::direct::Child, String> {
     // The folder can acquire a binding while the server loads the model.
     check_unbound(home, None, &[])?;
-    crate::swap::direct::Child::spawn(cmd)
+    crate::swap::direct::Child::opencode(cmd)
         .map_err(|_| "Could not start OpenCode. Run vapor opencode install.".into())
 }
 
