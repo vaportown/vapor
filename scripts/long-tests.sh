@@ -48,6 +48,7 @@ VAPORD_LONG_RUN=(
   missions::desk::tests::a_worker_waits_until_git_works_again_and_the_log_says_so_once
   missions::desk::tests::a_worktree_waits_across_restart_and_retries_on_the_same_branch
   missions::desk::tests::an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where
+  missions::desk::tests::extra_work::twenty_workers_share_one_login_and_yield_to_ordinary_demand
   missions::desk::tests::tidy_rechecks_a_merged_copy_after_the_manager_forgets_the_worker
   missions::git::tests::a_copy_stays_until_its_work_is_merged
   missions::git::tests::a_manager_gets_only_names_and_counts_outside_its_folder

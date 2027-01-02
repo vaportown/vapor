@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, Step, View, Worker};
 use vapor_proto::home::Secs;
-use vapor_proto::missions::{Act, Author, Checks, Limit, MissionRecord};
+use vapor_proto::missions::{Act, Author, Checks, Limit, MissionRecord, MissionSummary, ScaleWait};
 use vapor_store::VaporStore;
 use vapor_store::locks::Mutex;
 use vapor_store::missions::{Delivery, Managed};
@@ -144,9 +144,74 @@ pub(crate) struct Memory {
     import: Mutex<Option<Retry>>,
     /// Only for the screen. A decision always gets its own fresh fence.
     checks: Mutex<CheckFeed>,
+    scale_wait: Mutex<BTreeMap<String, (u64, ScaleWait)>>,
+    #[cfg(test)]
+    slots: Mutex<Option<usize>>,
 }
 
 impl Memory {
+    #[cfg(test)]
+    pub(super) fn set_extra_slots(&self, n: usize) {
+        *self.slots.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
+    }
+
+    pub(super) fn extra_slots(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = *self.slots.lock().unwrap_or_else(|e| e.into_inner()) {
+            return n;
+        }
+        vapor_os::host::extra_worker_slots().unwrap_or(0)
+    }
+
+    /// [missions.reserve] Recount after checkout and again after probing
+    /// the first login. The saved reservation already includes this worker.
+    pub(super) fn extra_with_room(&self, db: &VaporStore, id: &str) -> Option<Managed> {
+        let slots = self.extra_slots();
+        if slots == 0 {
+            return None;
+        }
+        let mut problems = BTreeMap::new();
+        let all = db.managed_with_problems(&mut problems).ok()?;
+        if !problems.is_empty() {
+            return None;
+        }
+        let mut room = slots;
+        let mut found = None;
+        for row in all {
+            let manager = Manager::decode(&row.manager).ok()?;
+            room = room.checked_sub(manager.scaling.running())?;
+            if row.mission.id == id {
+                found = Some(row);
+            }
+        }
+        found
+    }
+
+    /// [missions.reserve] Keep explanations out of the log and out of the
+    /// admission decision. A revision change or restart drops the hint.
+    pub(super) fn note_scaling(
+        &self,
+        state: &DaemonState,
+        reasons: BTreeMap<String, (u64, ScaleWait)>,
+    ) {
+        let mut saved = self.scale_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved != reasons {
+            *saved = reasons;
+            drop(saved);
+            crate::home::touch(state);
+        }
+    }
+
+    pub(crate) fn show_scaling(&self, m: &MissionRecord, summary: &mut MissionSummary) {
+        if summary.scalable.and_then(|s| s.offers_until()).is_some() {
+            let saved = self.scale_wait.lock().unwrap_or_else(|e| e.into_inner());
+            summary.scale_wait = saved
+                .get(&m.id)
+                .filter(|(revision, _)| *revision == m.revision)
+                .map(|(_, reason)| *reason);
+        }
+    }
+
     /// Retire the display result on the write path. The regular sweep also
     /// notices external writers, such as the standalone Field command.
     pub(crate) fn invalidate_checks(

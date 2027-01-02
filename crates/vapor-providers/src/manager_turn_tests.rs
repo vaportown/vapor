@@ -257,6 +257,8 @@ impl Bench {
                 curve: None,
             }],
             speed: None,
+            expiring: None,
+            same_login_as: Vec::new(),
             usual_speed: None,
             sessions: 0,
             agents: None,
@@ -2164,5 +2166,37 @@ proptest::proptest! {
             return Err(proptest::test_runner::TestCaseError::fail("lost the result"));
         };
         proptest::prop_assert_eq!(reply.status, text);
+    }
+}
+
+// [missions.reserve] [missions.turn] [missions.any-client]
+#[test]
+fn independent_offers_survive_every_manager_reply_format() {
+    let mut answer: Value = serde_json::from_str(ANSWER).unwrap();
+    let mut template = answer["actions"][0].clone();
+    template["do"] = json!("scale");
+    let mut tasks = Vec::new();
+    for n in 0..vapor_core::missions::MAX_ACTIONS {
+        template["by"] = json!(if n % 2 == 0 { "parallel" } else { "earlier" });
+        template["brief"] = json!(format!("Check saved case {n}. Report once."));
+        tasks.push(template.clone());
+    }
+    answer["actions"] = Value::Array(tasks);
+    // A null effort and an omitted effort both mean the client's default.
+    let expected: Vec<Act> = serde_json::from_value(answer["actions"].clone()).unwrap();
+    for provider in CLIENTS {
+        for wrapped in [false, true] {
+            let raw = answer.to_string();
+            let text = if wrapped {
+                format!("```json\n{raw}\n```")
+            } else {
+                raw
+            };
+            let result = hear(provider, said(provider, &text));
+            let Outcome::Answer(reply, _) = result else {
+                panic!("{provider:?}: {result:?}")
+            };
+            assert_eq!(reply.actions, expected, "{provider:?} wrapped {wrapped}");
+        }
     }
 }

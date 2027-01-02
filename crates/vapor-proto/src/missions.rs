@@ -1132,15 +1132,57 @@ pub enum Scaling {
     /// Work history suggests a way to scale. No assignment is available.
     Possible { parallel: bool },
     /// A manager identified work. All checks still apply at launch.
-    Offered { by: ScaleBy, until: Secs },
+    Offered {
+        by: ScaleBy,
+        until: Secs,
+        #[serde(default = "one_assignment")]
+        count: u32,
+    },
     /// This worker was admitted with spare weekly usage.
-    Working { by: ScaleBy, worker: u32 },
+    Working {
+        by: ScaleBy,
+        worker: u32,
+        #[serde(default = "one_assignment")]
+        running: u32,
+        #[serde(default)]
+        offered: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Secs>,
+    },
+}
+
+fn one_assignment() -> u32 {
+    1
 }
 
 impl Scaling {
+    pub fn offers_until(self) -> Option<Secs> {
+        match self {
+            Self::Offered { until, .. } => Some(until),
+            Self::Working { until, .. } => until,
+            Self::Possible { .. } => None,
+        }
+    }
+
     pub fn current(self, now: Secs) -> bool {
         !matches!(self, Self::Offered { until, .. } if until <= now)
     }
+}
+
+/// [missions.reserve] Why the scheduler left an offer waiting on its
+/// last pass. This is advisory and contains no account information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleWait {
+    Settings,
+    Regular,
+    Slot,
+    Mission,
+    Machine,
+    Forecast,
+    Login,
+    Reserved,
+    OtherMission,
 }
 
 /// [missions.list] The list shows new activity without changing the saved status.
@@ -1148,6 +1190,8 @@ impl Scaling {
 pub struct MissionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scalable: Option<Scaling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_wait: Option<ScaleWait>,
     /// The most recent accepted review of this brief, independent of any
     /// later worker report, status warning, or change to the schedule.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1183,11 +1227,22 @@ impl<'de> Deserialize<'de> for MissionSummary {
         let scalable = fields
             .remove("scalable")
             .and_then(|v| serde_json::from_value::<Scaling>(v).ok())
-            .filter(|s| {
-                !matches!(
-                    s,
-                    Scaling::Working { worker: 0, .. } | Scaling::Offered { until: 0, .. }
-                )
+            .filter(|s| match s {
+                Scaling::Possible { .. } => true,
+                Scaling::Working {
+                    worker,
+                    running,
+                    offered,
+                    until,
+                    ..
+                } => {
+                    *worker > 0
+                        && *running > 0
+                        && *running <= *worker
+                        && ((*offered == 0 && until.is_none())
+                            || (*offered > 0 && until.is_some_and(|t| t > 0)))
+                }
+                Scaling::Offered { until, count, .. } => *until > 0 && *count > 0,
             });
         let activity = fields
             .remove("activity")
@@ -1223,7 +1278,12 @@ impl<'de> Deserialize<'de> for MissionSummary {
                 .get("status_first")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
+        let scale_wait = scalable
+            .and_then(Scaling::offers_until)
+            .and_then(|_| fields.remove("scale_wait"))
+            .and_then(|v| serde_json::from_value(v).ok());
         Ok(Self {
+            scale_wait,
             scalable,
             activity,
             review,

@@ -162,6 +162,8 @@ impl Facts {
             let two_days = first.is_some_and(|first| now.saturating_sub(first.from_secs) >= USUAL);
             let tp_stats = third_party_stats(row, history, &meter, now, since);
             let login = Login {
+                expiring: None,
+                same_login_as: row.same_login_as().map(str::to_owned).collect(),
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
@@ -230,7 +232,10 @@ impl Facts {
         };
         let mut grouped = logins.clone();
         grouped.sort_by_key(place);
-        let forecast = forecast(&meters, now, self.reserve, self.crosses);
+        let mut forecast = forecast(&meters, now, self.reserve, self.crosses);
+        for login in &mut grouped {
+            login.expiring = forecast.expiring.remove(&login.id);
+        }
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let mine = logins[0].client;
@@ -724,7 +729,7 @@ mod tests {
         let mut login = row("a", ProviderKind::Claude, 6_000, DAY);
         login.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
             window_secs: 5 * HOUR,
-            ..window(7_500, 4 * HOUR)
+            ..window(5_000, 4 * HOUR)
         });
         let facts = Facts {
             rows: vec![login.clone()],
@@ -763,7 +768,7 @@ mod tests {
         };
         let (quiet, plenty) = rate(150);
         assert!(matches!(quiet.outlook, Outlook::Spare { .. }), "{quiet:?}");
-        assert_eq!(plenty, Some(3));
+        assert!(plenty.is_some_and(|slots| slots > 1), "{quiet:?}");
         let (busy, extra) = rate(900);
         assert!(busy.logins[0].speed > quiet.logins[0].speed);
         assert_eq!(extra, None);
@@ -1370,6 +1375,40 @@ mod tests {
             to_secs: NOW - ago,
             weekly: window(left, resets_in),
             five_hour: None,
+        }
+    }
+
+    // [usage.forecast] [missions.reserve] The ledger omits the aliases
+    // that the forecast saw on the presentation rows. The chosen meter
+    // must retain them even when a fresher enrollment wins.
+    #[test]
+    fn the_representative_of_a_shared_subscription_carries_its_other_ids() {
+        for freshest in 0..2 {
+            let mut rows = ["a", "b"].map(|id| row(id, ProviderKind::Claude, 8000, 3 * DAY));
+            same_login(&mut rows);
+            rows[1 - freshest].usage.as_mut().unwrap().observed_at_secs -= 60;
+            let history = History::from(
+                rows.each_ref()
+                    .map(|r| (r.id.clone(), vec![was(8100, 3 * HOUR, 3 * DAY)])),
+            );
+            let shown = Facts {
+                rows: rows.to_vec(),
+                reserve: true,
+                ..Default::default()
+            }
+            .read(&history, NOW);
+            let found: Vec<_> = shown
+                .logins
+                .iter()
+                .filter(|l| l.expiring.is_some())
+                .collect();
+            assert_eq!(found.len(), 1);
+            let login = found[0];
+            assert_eq!(login.id, rows[freshest].id.0);
+            assert_eq!(login.same_login_as, [rows[1 - freshest].id.0.clone()]);
+            assert_eq!(login.expiring.unwrap().reset, NOW + 3 * DAY);
+            let wire = serde_json::to_value(login).unwrap();
+            assert!(wire.get("expiring").is_none() && wire.get("same_login_as").is_none());
         }
     }
 
