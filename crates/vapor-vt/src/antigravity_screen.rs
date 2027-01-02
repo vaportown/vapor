@@ -902,11 +902,13 @@ fn menu_plan(row: &str) -> Option<&str> {
 
 /// The cursor can move below both paid options. Keep the menu off limits
 /// even when its selection or the refusal above it has changed.
-pub(crate) fn limit_menu(rows: &[&str]) -> bool {
-    let [body @ .., keys, "", _] = rows else {
+pub(crate) fn limit_menu<'a>(rows: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    // A wrapped caption can put the heading above the usual paid choices.
+    let mut tail = rows.rev().take(LIMIT_ROWS);
+    let (Some(_), Some(""), Some(keys)) = (tail.next(), tail.next(), tail.next()) else {
         return false;
     };
-    eq_norm_words(keys, MENU_KEYS) && body.iter().any(|row| menu_plan(row).is_some())
+    eq_norm_words(keys, MENU_KEYS) && tail.any(|row| menu_plan(row).is_some())
 }
 
 /// The menu replaces the shortcuts below an empty editor. It can confirm

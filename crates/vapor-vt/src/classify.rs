@@ -216,14 +216,15 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };
-    let rows: Vec<&str> = lines[last.saturating_sub(PAID_MENU_REACH)..=last]
-        .iter()
-        .map(|line| {
-            line.trim()
-                .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
-                .trim()
-        })
-        .collect();
+    let rows = lines[..=last].iter().map(|line| {
+        line.trim()
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
+            .trim()
+    });
+    if antigravity_screen::limit_menu(rows.clone()) {
+        return true;
+    }
+    let rows: Vec<_> = rows.skip(last.saturating_sub(PAID_MENU_REACH)).collect();
 
     let numbered = |text: &str| {
         text.split_once(['.', ')']).is_some_and(|(digits, rest)| {
@@ -240,9 +241,6 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
-    if antigravity_screen::limit_menu(&rows) {
-        return true;
-    }
     let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {
         return false;
@@ -1483,7 +1481,13 @@ mod tests {
         let frame = crate::samples::ANTIGRAVITY_PRO_UPGRADE_MENU;
         let hint = " Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
         let id = "11111111-2222-4333-8444-555555555555-1234";
-        for text in [frame.replace(hint, ""), frame.to_owned()] {
+        // Stretch the caption until the warning reaches the input guard's first row.
+        let tall = frame.replace(
+            "  You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+            "  You can\r\nupgrade to\r\na Google\r\nAI Ultra\r\nplan to\r\nreceive\r\nhigher\r\nrate\r\nlimits.",
+        );
+        assert_eq!(tall.lines().count(), antigravity_screen::LIMIT_ROWS);
+        for text in [frame.replace(hint, ""), frame.to_owned(), tall.clone()] {
             let mut screen = feed_screen(40, 164, &format!("\x1b[?2026h{text}"));
             assert_eq!(antigravity_limit_id(&screen), None);
             screen.feed(b"\x1b[?2026l");
@@ -1500,6 +1504,7 @@ mod tests {
         assert!(!offers_paid_usage(&screen));
 
         for other in [
+            tall.replace("upgrade to\r\na Google", "upgrade\r\nto\r\na Google"),
             frame.replace(hint, " draft"),
             frame.replace("to cycle)", "to cycle) draft"),
             frame.replace("to cycle)", "to cycle)\r\n"),
