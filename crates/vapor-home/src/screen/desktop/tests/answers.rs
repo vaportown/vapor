@@ -692,3 +692,57 @@ fn a_client_only_or_ambiguous_menu_never_offers_a_native_decision() {
         assert!(queue::desktop_form(&need).is_none(), "{change}");
     }
 }
+
+// [queue.unsure] Every part of a native decision must have a visible reading.
+#[test]
+fn invisible_request_author_detail_or_scope_stays_in_the_original_pane() {
+    let (s, _, _) = decision();
+    let base = &s.home.needs[0];
+    assert!(queue::desktop_form(base).is_some());
+    for ch in [
+        '\u{ad}',
+        '\u{34f}',
+        '\u{61c}',
+        '\u{115f}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{2060}',
+        '\u{2061}',
+        '\u{2062}',
+        '\u{2063}',
+        '\u{2064}',
+        '\u{2065}',
+        '\u{2800}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\r',
+        '\u{e0030}',
+    ] {
+        for field in 0..4 {
+            for text in [ch.to_string(), format!("one{ch}two")] {
+                let mut need = base.clone();
+                match field {
+                    0 => need.from = text,
+                    1 => need.text = text,
+                    2 => need.detail = Some(text),
+                    _ => {
+                        let Reply::One { answers } = &mut need.reply else {
+                            unreachable!()
+                        };
+                        answers.last_mut().unwrap().covers = Some(text);
+                    }
+                }
+                assert!(queue::desktop_form(&need).is_none(), "{field} {ch:?}");
+            }
+        }
+    }
+    let mut need = base.clone();
+    need.text = "\u{fe0f}".into();
+    assert!(queue::desktop_form(&need).is_none());
+    need.text = "check cafe\u{301}\n  --name 茶".into();
+    assert!(queue::desktop_form(&need).is_some());
+}

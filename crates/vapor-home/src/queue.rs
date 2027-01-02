@@ -626,14 +626,18 @@ fn permission_form(need: &Need) -> Option<vapor_core::presentation::AnswerForm> 
         .chain(answers.iter().filter_map(|a| a.covers.as_deref()))
     {
         room = room.checked_sub(field.len())?;
-        if field.chars().any(|ch| {
-            ch != '\n'
-                && (vapor_core::typed_input::refusal(ch).is_some()
-                    || matches!(
-                        ch,
-                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{200b}' | '\u{feff}' | '\u{2060}'
-                    ))
-        }) {
+        // Apply the same test as the command approval reader to the
+        // sender, request, details and every future scope. Some printable
+        // characters have no glyph when the whole field consists of them.
+        if vapor_core::approval::has_hidden_text(field)
+            || field.chars().any(|ch| {
+                ch != '\n' && (ch == '\u{2800}' || vapor_core::typed_input::refusal(ch).is_some())
+            })
+            || !field.chars().any(|ch| {
+                !ch.is_whitespace()
+                    && unicode_width::UnicodeWidthChar::width(ch).is_some_and(|w| w > 0)
+            })
+        {
             return None;
         }
     }
