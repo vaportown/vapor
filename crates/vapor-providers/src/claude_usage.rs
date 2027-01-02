@@ -402,6 +402,7 @@ pub fn probe_claude_usage_sync(
         None => Command::new(claude_bin),
     };
     cmd.current_dir(temp_dir.path())
+        .envs(crate::proxy::client()?)
         .args(CLAUDE_USAGE_FLAGS)
         .args(CLAUDE_USAGE_ARGS)
         .env("TZ", "UTC");

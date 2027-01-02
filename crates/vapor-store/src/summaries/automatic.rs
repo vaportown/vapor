@@ -152,6 +152,9 @@ pub enum SummaryResult {
     Model,
     Capacity,
     Credits,
+    AgyProfile,
+    AgyExtensions,
+    AgyPlan,
     Login,
     Price,
     Meter,
@@ -522,6 +525,9 @@ impl VaporStore {
             SummaryResult::Model => "model",
             SummaryResult::Capacity => "capacity",
             SummaryResult::Credits => "credits",
+            SummaryResult::AgyPlan => "agy-plan",
+            SummaryResult::AgyProfile => "agy-profile",
+            SummaryResult::AgyExtensions => "agy-extensions",
             SummaryResult::Login => "login",
             SummaryResult::Price => "price",
             SummaryResult::Meter => "meter",
@@ -895,6 +901,14 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     db.note_summary(&job, SummaryResult::EstimateLimit, 8600)
         .unwrap();
     assert_eq!(delay(8600).as_deref(), Some("turn-limit"));
+    for (result, explanation) in [
+        (SummaryResult::AgyProfile, "agy-profile"),
+        (SummaryResult::AgyExtensions, "agy-extensions"),
+        (SummaryResult::AgyPlan, "agy-plan"),
+    ] {
+        db.note_summary(&job, result, 8600).unwrap();
+        assert_eq!(delay(8600).as_deref(), Some(explanation));
+    }
     db.note_summary(&job, SummaryResult::Credits, 8600).unwrap();
     assert_eq!(delay(8600).as_deref(), Some("credits"));
     db.note_summary(&job, SummaryResult::Published, 8601)

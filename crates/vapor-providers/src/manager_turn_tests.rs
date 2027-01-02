@@ -1150,13 +1150,27 @@ fn mission_summary_managers_keep_the_services_proxy_and_exclusions() {
     let settings = [
         ("HTTP_PROXY", "http://proxy.invalid:8001"),
         ("https_proxy", "http://proxy.invalid:8002"),
+        ("http_proxy", "http://proxy.invalid:8001"),
+        ("HTTPS_PROXY", "http://proxy.invalid:8002"),
+        ("all_proxy", "http://proxy.invalid:8003"),
         ("ALL_PROXY", "http://proxy.invalid:8003"),
         ("NO_PROXY", "localhost,.example.org"),
         ("no_proxy", "localhost,.example.org"),
     ];
     let Some(mode) = std::env::var_os(CHILD) else {
         let home = test_dir();
-        for mode in ["direct", "proxy"] {
+        for mode in ["direct", "proxy", "saved"] {
+            if mode == "saved" {
+                if !cfg!(unix) {
+                    continue;
+                }
+                let path = home.join(".config/vapor/managed-proxy.json");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = vapor_os::private_file::open(&path, vapor_os::private_file::Create::New)
+                    .unwrap();
+                serde_json::to_writer(file, &settings.into_iter().collect::<BTreeMap<_, _>>())
+                    .unwrap();
+            }
             let mut service = Command::new(std::env::current_exe().unwrap());
             service
                 .env_clear()
@@ -1182,7 +1196,7 @@ fn mission_summary_managers_keep_the_services_proxy_and_exclusions() {
         let env = job.command.get_envs().collect::<BTreeMap<_, _>>();
         for (key, value) in settings {
             let actual = env.get(std::ffi::OsStr::new(key)).copied().flatten();
-            let expected = (mode == "proxy").then_some(std::ffi::OsStr::new(value));
+            let expected = (mode != "direct").then_some(std::ffi::OsStr::new(value));
             assert_eq!(actual, expected, "{provider:?} {key}");
         }
         assert!(!env.contains_key(std::ffi::OsStr::new(CHILD)));

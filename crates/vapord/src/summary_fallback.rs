@@ -363,7 +363,15 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn retryable(reason: &str) -> bool {
     matches!(
         reason,
-        "capacity" | "credits" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+        "capacity"
+            | "credits"
+            | "model"
+            | "meter"
+            | "price"
+            | "agy-plan"
+            | "agy-profile"
+            | "agy-extensions"
+            | automatic::QUOTE_UNAVAILABLE
     )
 }
 
@@ -378,6 +386,9 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
         ("meter", _) | (_, "meter") => "meter",
         ("credits", _) | (_, "credits") => "credits",
+        ("agy-extensions", _) | (_, "agy-extensions") => "agy-extensions",
+        ("agy-profile", _) | (_, "agy-profile") => "agy-profile",
+        ("agy-plan", _) | (_, "agy-plan") => "agy-plan",
         (_, "capacity") => "capacity",
         _ => previous,
     }
@@ -385,11 +396,12 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
 
 // Why no login of one client can write. The order of the skipped logins doesn't matter.
 pub(super) fn why_blocked(blocked: &'static str, skips: &[Skip]) -> &'static str {
-    if skips.contains(&Skip::Credits) {
-        deferral(blocked, "credits")
-    } else {
-        blocked
-    }
+    skips.iter().fold(blocked, |reason, skip| match skip {
+        Skip::Credits => deferral(reason, "credits"),
+        Skip::AgyProfile => deferral(reason, "agy-profile"),
+        Skip::AgyExtensions => deferral(reason, "agy-extensions"),
+        Skip::Other => reason,
+    })
 }
 
 pub(super) fn capacity_may_return(
@@ -490,15 +502,26 @@ fn personal_agy_plan(plan: Option<&str>) -> bool {
     matches!(plan, Some("Google AI Pro" | "Google AI Ultra"))
 }
 
-pub(super) fn can_meter(account: &AccountRecord, meter: &crate::trail::Capacity) -> bool {
-    let plan = meter.identity.plan.as_deref();
-    !meter.identity.key.is_empty()
-        && plan.is_some_and(|s| !s.is_empty())
-        && (account.provider != ProviderKind::Antigravity || personal_agy_plan(plan))
-        && account.usage.as_ref().is_some_and(|usage| {
-            usage.observed_at_secs == meter.at
-                && healthy(account.provider, usage, DaemonState::now_secs())
+pub(super) fn check_meter(
+    account: &AccountRecord,
+    meter: &crate::trail::Capacity,
+    now: u64,
+) -> Result<(), &'static str> {
+    if meter.identity.key.is_empty()
+        || !account.usage.as_ref().is_some_and(|usage| {
+            usage.observed_at_secs == meter.at && healthy(account.provider, usage, now)
         })
+    {
+        return Err("meter");
+    }
+    let plan = meter.identity.plan.as_deref();
+    if account.provider == ProviderKind::Antigravity && !personal_agy_plan(plan) {
+        return Err("agy-plan");
+    }
+    if plan.is_none_or(str::is_empty) {
+        return Err("meter");
+    }
+    Ok(())
 }
 
 // Small automatic calls can use a complete native quota reading while a
@@ -651,6 +674,7 @@ pub(super) async fn confirm(
             let mut cmd = tokio::process::Command::new(bin);
             cmd.current_dir(&home)
                 .env_clear()
+                .envs(vapor_providers::proxy::client().ok()?)
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -874,6 +898,29 @@ mod tests {
         }
         for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
             assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
+        }
+    }
+
+    #[test]
+    fn antigravity_diagnostics_keep_the_turn_retryable_and_respect_missing_costs() {
+        for (skip, reason) in [
+            (Skip::AgyProfile, "agy-profile"),
+            (Skip::AgyExtensions, "agy-extensions"),
+        ] {
+            for skips in [[skip, Skip::Other], [Skip::Other, skip]] {
+                assert_eq!(why_blocked("capacity", &skips), reason);
+                assert_eq!(why_blocked("meter", &skips), "meter");
+            }
+        }
+        for reason in ["agy-profile", "agy-extensions", "agy-plan"] {
+            assert_eq!(deferral("price", reason), "price");
+            assert_eq!(
+                deferral(reason, automatic::QUOTE_UNAVAILABLE),
+                automatic::QUOTE_UNAVAILABLE
+            );
+            assert_eq!(deferral("capacity", reason), reason);
+            assert!(retryable(reason));
+            assert!(summary_failure(reason).is_some());
         }
     }
 
@@ -1190,6 +1237,41 @@ mod tests {
             a,
             json!({"has_reference_price":true,"fit":"unknown","conflicting_observations":0,"buckets":meters}),
         )
+    }
+
+    #[test]
+    fn a_plan_diagnostic_requires_the_same_current_native_usage_and_login() {
+        let (a, _) = fixture(ProviderKind::Antigravity, true);
+        let mut receipt = crate::trail::Capacity {
+            identity: crate::trail::Identity {
+                key: "account".into(),
+                plan: None,
+            },
+            at: NOW,
+            revision: 1,
+            windows: None,
+            idle: vec![],
+        };
+        for plan in [
+            None,
+            Some("Workspace"),
+            Some("Google AI Pro"),
+            Some("Google AI Ultra"),
+        ] {
+            receipt.identity.plan = plan.map(str::to_owned);
+            let expected = if personal_agy_plan(plan) {
+                Ok(())
+            } else {
+                Err("agy-plan")
+            };
+            assert_eq!(check_meter(&a, &receipt, NOW), expected);
+            assert_eq!(check_meter(&a, &receipt, NOW + 301), Err("meter"));
+            receipt.at -= 1;
+            assert_eq!(check_meter(&a, &receipt, NOW), Err("meter"));
+            receipt.at += 1;
+        }
+        receipt.identity.key.clear();
+        assert_eq!(check_meter(&a, &receipt, NOW), Err("meter"));
     }
 
     #[test]

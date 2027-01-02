@@ -35,6 +35,85 @@ time.sleep(30)
 """
 
 class StatusLine(unittest.TestCase):
+    def test_isolated_login_keeps_proxy_routes_and_exclusions_only(self):
+        keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fake agy"
+            routes = {key: f"http://proxy.invalid:{8100+i}" for i, key in enumerate(keys[:3])}
+            routes["NO_PROXY"] = "localhost,.example.org"
+            routes.update({k.lower(): v + (",local.test" if k == "NO_PROXY" else "/") for k, v in routes.items()})
+            check = f"""
+import os
+Path(__file__).with_name("started").touch()
+missing = [k for k, v in {routes!r}.items() if os.environ.get(k) != v]
+Path(__file__).with_name("missing").write_text(",".join(missing))
+assert not missing
+assert "UNRELATED" not in os.environ and "GEMINI_API_KEY" not in os.environ
+assert not any(v in arg for arg in sys.argv for v in {list(routes.values())!r})
+"""
+            binary.write_text(FAKE.replace("# The CLI takes", check + "\n# The CLI takes")
+                              .replace("time.sleep(1.25)", "pass"))
+            binary.chmod(0o700)
+            result = subprocess.run([sys.executable, "-I", str(PROBE), str(binary)],
+                                    env=dict(routes, HOME=directory, PATH=os.defpath,
+                                             UNRELATED="example", GEMINI_API_KEY="fixture"),
+                                    capture_output=True, timeout=12)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue((Path(directory) / "started").exists())
+            self.assertEqual((Path(directory) / "missing").read_text(), "")
+            self.assertEqual(json.loads(result.stdout)["email"], "builder@example.org")
+            self.assertTrue((Path(directory) / "closed").exists())
+            self.assertNotIn(b"proxy.invalid", result.stdout + result.stderr)
+
+    def test_login_child_reaches_proxy_and_bypasses_it_for_an_excluded_host(self):
+        from contextlib import ExitStack
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        seen = []
+
+        class Destination(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.server.name, self.path))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.server.name.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+            def local(name):
+                server = cleanup.enter_context(HTTPServer(("127.0.0.1", 0), Destination))
+                server.name = name
+                thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+                thread.start()
+                cleanup.callback(thread.join)
+                cleanup.callback(server.shutdown)
+                return server.server_port
+
+            proxy, direct = local("proxy"), local("direct")
+            binary = Path(directory) / "fake agy"
+            # Both addresses are loopback, even if the client ignores its settings.
+            check = f"""
+import urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler(urllib.request.getproxies_environment()))
+assert opener.open("http://127.0.0.2:{direct}/limit", timeout=2).read() == b"proxy"
+assert opener.open("http://127.0.0.1:{direct}/login", timeout=2).read() == b"direct"
+"""
+            binary.write_text(FAKE.replace("# The CLI takes", check + "\n# The CLI takes")
+                              .replace("time.sleep(1.25)", "pass"))
+            binary.chmod(0o700)
+            result = subprocess.run([sys.executable, "-I", str(PROBE), str(binary)],
+                                    env=dict(HOME=directory, PATH=os.defpath, no_proxy="127.0.0.1",
+                                             http_proxy=f"http://127.0.0.1:{proxy}"),
+                                    capture_output=True, timeout=12)
+            self.assertEqual(seen, [("proxy", f"http://127.0.0.2:{direct}/limit"),
+                                    ("direct", "/login")])
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout)["email"], "builder@example.org")
+            self.assertNotIn(b"127.0.0.", result.stdout + result.stderr)
+
     def test_authentication_and_quota_are_required_in_one_frame(self):
         # Check each rejection before another frame could overwrite its result.
         # Only the valid callback needs to start inside the PTY's eight seconds.

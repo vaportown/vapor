@@ -143,6 +143,7 @@ enum Command {
     PoolRenew {
         account_id: String,
     },
+    DaemonProxy(vapor_providers::proxy::Action),
     DaemonInstall(InstallOptions),
     DaemonStart,
     DaemonRestart {
@@ -247,6 +248,7 @@ impl Command {
             Self::PoolClaimReset { .. } => "harness claim-reset",
             Self::HarnessLogin(_) => "harness login",
             Self::PoolRenew { .. } => "harness renew",
+            Self::DaemonProxy(_) => "daemon proxy",
             Self::DaemonInstall(_) => "daemon install",
             Self::DaemonStart => "daemon start",
             Self::DaemonRestart { .. } => "daemon restart",
@@ -703,12 +705,22 @@ where
     let mut iter = iter.peekable();
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `daemon` subcommand (expected: install, start, stop, uninstall, status)"
+            "missing `daemon` subcommand (expected: install, start, restart, stop, uninstall, status, proxy)"
                 .to_string(),
         );
     };
 
     match sub.as_str() {
+        "proxy" => {
+            use vapor_providers::proxy::Action;
+            let action = match (iter.next().as_deref(), iter.next()) {
+                (None, None) => Action::Show,
+                (Some("--save"), None) => Action::Save,
+                (Some("--clear"), None) => Action::Clear,
+                _ => return Err("Use vapor daemon proxy [--save | --clear]. Supply addresses through the environment.".into()),
+            };
+            Ok(Command::DaemonProxy(action))
+        }
         "install" => {
             let mut opts = InstallOptions {
                 listen: DEFAULT_LISTEN_ADDR.to_string(),
@@ -1958,6 +1970,12 @@ https://vapor.town/docs/grid#host
                     "Removed `{account_id}` from the pool (its configuration folder is untouched)."
                 );
             }
+            Ok(0)
+        }
+        Command::DaemonProxy(action) => {
+            let home = crate::client::local_history_home("Proxy settings")?;
+            let status = vapor_providers::proxy::configure(&home, action)?;
+            println!("{status}");
             Ok(0)
         }
         Command::DaemonInstall(opts) => {

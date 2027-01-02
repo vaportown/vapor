@@ -388,7 +388,8 @@ impl Native<'_> {
         }
         let mut cmd = Command::new(self.program);
         set_profile(&mut cmd, self.profile);
-        cmd.args(args)
+        cmd.envs(crate::proxy::client()?)
+            .args(args)
             .current_dir(if self.profile.is_dir() {
                 self.profile
             } else {

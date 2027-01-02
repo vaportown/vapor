@@ -1097,7 +1097,8 @@ impl AppServerClient {
         config_dir: Option<&Path>,
         deadline: Instant,
     ) -> Result<Self, String> {
-        cmd.args(["app-server", "--listen", "stdio://"])
+        cmd.envs(crate::proxy::client()?)
+            .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

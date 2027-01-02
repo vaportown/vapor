@@ -358,6 +358,15 @@ fn summary_note(issue: &str) -> String {
         "meter" => "Vapor needs a current usage reading.",
         "model" => "No login offers this model and effort.",
         "capacity" => "No idle login has enough usage left.",
+        "agy-plan" => {
+            "Antigravity summaries need a usage report showing Google AI Pro or Google AI Ultra."
+        }
+        "agy-profile" => {
+            "Vapor could not confirm the default Antigravity login folder for summaries."
+        }
+        "agy-extensions" => {
+            "Vapor could not rule out Antigravity plugins or hooks. Choose another summary client or check the login's settings."
+        }
         "credits" => {
             "Vapor skips a Codex login that could spend paid credits, and no other login can write."
         }
@@ -1237,6 +1246,9 @@ mod tests {
     fn summary_cost_delays_name_the_limit_and_the_retry_time() {
         for (issue, reason, retry) in [
             ("estimate", "missing", "every minute"),
+            ("agy-plan", "Google AI Pro", "every minute"),
+            ("agy-profile", "login folder", "every minute"),
+            ("agy-extensions", "plugins or hooks", "every minute"),
             ("turn-limit", "exceeds", "every minute"),
             ("budget", "daily", "00:00 UTC"),
             ("overrun", "cost more", "00:00 UTC"),

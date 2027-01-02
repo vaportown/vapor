@@ -411,6 +411,7 @@ pub(crate) async fn qualified_helper(
         return Err("login");
     }
     let mut candidates = Vec::new();
+    let mut unconfirmed_plan = false;
     for account in mission_routing::local_catalogs(
         &accounts,
         Some(state.host_id()),
@@ -421,18 +422,24 @@ pub(crate) async fn qualified_helper(
         }
         // Resolve the owner of a shared login before filtering the pool.
         // Do not even ask for a fallback catalog on a busy or unverified seat.
-        if fallback
-            && (account.active_sessions != 0
-                || !state
-                    .helper_capacity_binding(&account.id, None)
-                    .await
-                    .is_some_and(|meter| fallback::can_meter(account, &meter)))
-        {
-            continue;
+        if fallback {
+            if account.active_sessions != 0 {
+                continue;
+            }
+            let Some(meter) = state.helper_capacity_binding(&account.id, None).await else {
+                continue;
+            };
+            if let Err(why) = fallback::check_meter(account, &meter, DaemonState::now_secs()) {
+                unconfirmed_plan |= why == "agy-plan";
+                continue;
+            }
         }
         candidates.push(account.clone());
     }
     if fallback && candidates.is_empty() {
+        if unconfirmed_plan {
+            return Err("agy-plan");
+        }
         // A missing, signed-out, or paused backup must not replace the
         // reason Claude couldn't write with a wait for capacity.
         let busy = accounts.iter().any(|account| {
@@ -553,8 +560,8 @@ async fn headroom(
         if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
             return Err("meter");
         }
-    } else if !fallback::can_meter(account, &meter) {
-        return Err("meter");
+    } else {
+        fallback::check_meter(account, &meter, DaemonState::now_secs())?;
     }
     let limit = SummaryLimit {
         usage: account.usage.as_ref().ok_or("meter")?,
@@ -1440,6 +1447,9 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
         "credits" => Some(SummaryResult::Credits),
+        "agy-plan" => Some(SummaryResult::AgyPlan),
+        "agy-profile" => Some(SummaryResult::AgyProfile),
+        "agy-extensions" => Some(SummaryResult::AgyExtensions),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),

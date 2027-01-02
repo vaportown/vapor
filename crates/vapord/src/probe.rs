@@ -1145,7 +1145,8 @@ async fn probe_antigravity_usage(
     mut cmd: Command,
     now_secs: u64,
 ) -> Result<(UsageSnapshot, Option<Identity>), String> {
-    cmd.args(["usage", "--json"])
+    cmd.envs(vapor_providers::proxy::client()?)
+        .args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2144,21 +2145,67 @@ esac
         fs::remove_dir_all(home).unwrap();
     }
 
+    // Start the real probe code twice with a clean service environment.
+    // A shell variable left in the test runner cannot help the second run.
+    #[cfg(unix)]
+    fn managed_probes(name: &str) -> Option<&'static str> {
+        const CHILD: &str = "VAPOR_TEST_USAGE_ROUTE";
+        match std::env::var(CHILD).as_deref() {
+            Ok("direct") => return Some(r#"test -z "$HTTPS_PROXY$no_proxy" || exit 41"#),
+            Ok("restart") => {
+                return Some(
+                    r#"test "$HTTPS_PROXY" = http://proxy.invalid:8123 && test "$no_proxy" = localhost,internal.invalid || exit 42"#,
+                );
+            }
+            _ => {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for mode in ["direct", "restart"] {
+            if mode == "restart" {
+                let dir = home.join(".config/vapor");
+                fs::create_dir_all(&dir).unwrap();
+                use vapor_os::private_file::{Create, open};
+                let file = open(&dir.join("managed-proxy.json"), Create::New).unwrap();
+                serde_json::to_writer(file, &serde_json::json!({
+                    "HTTPS_PROXY":"http://proxy.invalid:8123","no_proxy":"localhost,internal.invalid"
+                })).unwrap();
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home)
+                .env("TMPDIR", home)
+                .env("PATH", "/usr/bin:/bin")
+                .env(CHILD, mode)
+                .args(["--ignored", "--exact", &format!("probe::tests::{name}")])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{mode} {out:?}"
+            );
+        }
+        None
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "after the timed run: starts a mock agy script (scripts/long-tests.sh)"]
     async fn probes_antigravity_via_agy_usage_json() {
+        let Some(route) = managed_probes("probes_antigravity_via_agy_usage_json") else {
+            return;
+        };
         let home = unique_temp_dir("agy-probe");
         let script = home.join("fake-agy");
         vapor_test_support::write_ready_script(
             &script,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]; then
   printf '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":1700005000},{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":1700500000}]}'
   exit 0
 fi
 exit 1
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 
@@ -2215,7 +2262,7 @@ exit 1
         let failed = home.join("failed-agy");
         vapor_test_support::write_ready_script(
             &failed,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
 "#,
             0o755,
@@ -3277,6 +3324,10 @@ done
     #[tokio::test]
     #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]
     async fn probes_native_claude_and_codex_with_json_fallback() {
+        let Some(route) = managed_probes("probes_native_claude_and_codex_with_json_fallback")
+        else {
+            return;
+        };
         let home = unique_temp_dir("native-probe");
         let vapor_cfg = home.join(".config/vapor");
         fs::create_dir_all(&vapor_cfg).unwrap();
@@ -3303,17 +3354,17 @@ done
         let fake_claude = home.join("fake-claude");
         vapor_test_support::write_ready_script(
             &fake_claude,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 
         let fake_codex = home.join("fake-codex");
         vapor_test_support::write_ready_script(
             &fake_codex,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 [ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
 while IFS= read -r line; do
   case "$line" in
@@ -3331,7 +3382,7 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 

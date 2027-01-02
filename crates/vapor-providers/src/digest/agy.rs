@@ -14,7 +14,7 @@ pub(crate) use reply::initialize;
 #[cfg(test)]
 mod tests;
 
-use super::{Attempt, Input};
+use super::{Attempt, Input, Skip};
 use crate::mission_routing::ModelRoute;
 use std::{ffi::OsStr, fs, io, path::Path, process::Command};
 use vapor_proto::AccountRecord;
@@ -25,8 +25,12 @@ pub(crate) fn eligible(
     account: &AccountRecord,
     route: &ModelRoute,
     reserved_microfuel: u64,
-) -> bool {
-    check(account, route, reserved_microfuel, None, || false).is_ok()
+) -> Result<(), Skip> {
+    let home = std::env::var_os("HOME").ok_or(Skip::AgyProfile)?;
+    exchange::Helper::prepare(account, route, reserved_microfuel, home.as_ref())?
+        .execute(None, || false)
+        .map(|_| ())
+        .ok_or(Skip::Other)
 }
 
 pub(crate) fn run(
@@ -36,22 +40,12 @@ pub(crate) fn run(
     input: &Input<'_>,
     authorize: impl crate::digest::Authorization,
 ) -> Result<Attempt, &'static str> {
-    check(account, route, reserved_microfuel, Some(input), authorize)?.ok_or(UNAVAILABLE)
-}
-
-fn check(
-    account: &AccountRecord,
-    route: &ModelRoute,
-    reserved_microfuel: u64,
-    input: Option<&Input<'_>>,
-    authorize: impl crate::digest::Authorization,
-) -> Result<Option<Attempt>, &'static str> {
     let home = std::env::var_os("HOME").ok_or(UNAVAILABLE)?;
-    let helper = exchange::Helper::prepare(account, route, reserved_microfuel, home.as_ref())
-        .ok_or(UNAVAILABLE)?;
-    helper
-        .execute(input, authorize)
-        .ok_or("The digest harness did not return a verified result")
+    exchange::Helper::prepare(account, route, reserved_microfuel, home.as_ref())
+        .map_err(|_| UNAVAILABLE)?
+        .execute(Some(input), authorize)
+        .ok_or("The digest harness did not return a verified result")?
+        .ok_or(UNAVAILABLE)
 }
 
 /// Without an agent of its own it would search the web and start other agents, which no rule

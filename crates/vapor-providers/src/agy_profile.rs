@@ -204,7 +204,9 @@ pub fn prepare(
         ));
     }
     let mut command = command(bin, &validate(home, config)?);
-    command.args(["--no-server", "login", "--no-browser"]);
+    command
+        .envs(crate::proxy::client().map_err(Error::other)?)
+        .args(["--no-server", "login", "--no-browser"]);
     Ok(SignIn::Prompt(command))
 }
 
@@ -240,7 +242,9 @@ pub fn retry_after_confirmation(
     if !signed_in.email.eq_ignore_ascii_case(confirmed) || stamp()? != before {
         return Err(Error::other(CHANGED));
     }
-    logout.args(["--no-server", "logout"]);
+    logout
+        .envs(crate::proxy::client().map_err(Error::other)?)
+        .args(["--no-server", "logout"]);
     if !crate::native_output::read(logout, timeout, 4096)
         .map_err(|e| check_error(e, "sign-out from the private folder"))?
         .0

@@ -423,6 +423,7 @@ pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
     // The helper owns and reaps its isolated PTY process, including on its internal deadline.
     let output = Command::new("python3")
         .args(["-I", "-c", script, binary])
+        .envs(vapor_providers::proxy::client().ok()?)
         .env("HOME", home)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

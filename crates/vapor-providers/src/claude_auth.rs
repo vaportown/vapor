@@ -152,7 +152,8 @@ fn ask(
         return None;
     }
     let mut cmd = Command::new(bin);
-    cmd.args(["auth", "status", "--json"])
+    cmd.envs(crate::proxy::client().ok()?)
+        .args(["auth", "status", "--json"])
         .current_dir(std::env::temp_dir());
     match name {
         Some(name) => cmd.env(FOLDER, name),

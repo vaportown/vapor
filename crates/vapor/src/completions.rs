@@ -459,8 +459,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "daemon",
         description: "Manage the local Vapor daemon service",
-        subcommands: &["install", "start", "restart", "stop", "uninstall", "status"],
-        flags: &["--listen", "--state", "--force", "-h", "--help"],
+        subcommands: &[
+            "install",
+            "start",
+            "restart",
+            "stop",
+            "uninstall",
+            "status",
+            "proxy",
+        ],
+        flags: &[
+            "--listen", "--state", "--force", "--save", "--clear", "-h", "--help",
+        ],
     },
     CommandSpec {
         name: "update",

@@ -488,6 +488,7 @@ fn open_command(client: ProviderKind, id: &str) -> Vec<String> {
 /// process receives them. A new client must never inherit a parent link.
 #[derive(Default)]
 struct ClientIdentity<'a> {
+    mission: bool,
     session: &'a str,
     token: Option<vapor_os::secrets::Zeroizing<String>>,
     link: Option<vapor_os::secrets::Zeroizing<String>>,
@@ -1050,6 +1051,13 @@ impl LivePty {
         // that only the registry sets still reaches the client.
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
+        }
+        // A mission may arrive through a separate Rex server with no shell settings.
+        // Resolve the optional route here, outside the serialized launch request.
+        if identity.mission {
+            for (key, value) in vapor_providers::proxy::client()? {
+                cmd.env(key, value);
+            }
         }
         let index_metadata = vapor_providers::trail::executable_path().is_ok();
         let collect = index_metadata && crate::trail::local_subscription(spec, provider);
@@ -10440,6 +10448,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .unzip();
         let identity = ClientIdentity {
+            mission: self.config.mission,
             session: &self.config.session_id.0,
             token: token.map(vapor_os::secrets::Zeroizing::new),
             link,
@@ -14257,6 +14266,8 @@ mod tests {
     mod look;
     mod matrix;
     mod open_agent;
+    #[cfg(unix)]
+    mod proxy;
     mod question_native;
     mod renderer;
     mod reopen;
@@ -20998,6 +21009,7 @@ mod tests {
         }
         ClientIdentity {
             session: "inner",
+            mission: false,
             token: Some(Zeroizing::new("inner-token".into())),
             link: Some(Zeroizing::new("inner-link".into())),
         }

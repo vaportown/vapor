@@ -78,6 +78,34 @@ Look for one [notification](notifications.md) of type `needs_you` with need `aut
 
 **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
 
+## When the service needs a proxy
+
+If a native client works in your shell but usage checks or mission workers fail,
+compare the two launches with the same login. A systemd user service, a LaunchAgent,
+or a pane server can start without your shell's proxy settings.
+
+In your own terminal, see which names Vapor has saved. The command hides the values.
+
+```sh
+vapor daemon proxy
+```
+
+On macOS and Linux, run `vapor daemon proxy --save` in the shell that works.
+Vapor saves HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, and their lowercase
+forms in a private file at `~/.config/vapor/managed-proxy.json`. Use HTTP,
+HTTPS, SOCKS5, or SOCKS5H addresses without credentials, paths, or query strings.
+Choose a protocol your client supports. Keep any local bypasses in NO_PROXY.
+If any setting fails validation, the previous copy stays in place.
+
+The next native usage check, mission launch, or summary helper can use the saved
+route without a restart. A client that already inherits a proxy keeps its own
+settings. Inherited exclusions take precedence when only NO_PROXY is set.
+Interactive sessions keep their shell settings. Existing clients and service
+files stay unchanged. Run `vapor daemon proxy --clear` to remove the saved copy.
+
+**Ask your agent** to compare a direct check with a managed launch using a test
+proxy and synthetic client. Keep real addresses and credentials out of the test.
+
 ## Settings
 
 To handle every renewal yourself, turn off [Renew sign-ins](settings.md) with `vapor settings renew-sign-ins off`. You’ll still see expiry warnings. The following variables apply to the service.

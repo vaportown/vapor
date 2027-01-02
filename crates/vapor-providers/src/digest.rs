@@ -311,6 +311,8 @@ pub fn run_authorized(
 pub enum Skip {
     /// It could spend paid credits. Its usage report is complete and shows no reached limit.
     Credits,
+    AgyProfile,
+    AgyExtensions,
     Other,
 }
 
@@ -322,8 +324,8 @@ pub fn eligible(
 ) -> Result<(), Skip> {
     match route.provider {
         ProviderKind::Codex => codex::eligible(account, route, reserved_microfuel),
-        ProviderKind::Antigravity if agy::eligible(account, route, reserved_microfuel) => Ok(()),
-        ProviderKind::Antigravity | ProviderKind::Claude | ProviderKind::Grok => Err(Skip::Other),
+        ProviderKind::Antigravity => agy::eligible(account, route, reserved_microfuel),
+        ProviderKind::Claude | ProviderKind::Grok => Err(Skip::Other),
     }
 }
 

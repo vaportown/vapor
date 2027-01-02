@@ -87,6 +87,8 @@ def observe(binary):
         env = {key: os.environ[key] for key in (
             "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR",
             "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         ) if key in os.environ}
         env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
         master, slave = pty.openpty()

@@ -849,6 +849,7 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
     command.current_dir(&place);
     Ok(match job.login.provider {
         ProviderKind::Claude => {
+            command.envs(crate::proxy::client()?);
             crate::claude_auth::use_folder(&mut command, &job.program, folder);
             claude(&claude_catalog(&mut command, deadline)?)
         }
@@ -871,6 +872,7 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
         }
         ProviderKind::Antigravity => {
             command
+                .envs(crate::proxy::client()?)
                 .arg("models")
                 .env("HOME", home)
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
@@ -1337,6 +1339,98 @@ mod tests {
             let login = id(&format!("claude:{login}"));
             offer(&self.0, &login, Family::Opus).map(|o| o.release)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_proxy_reaches_native_model_catalogs() {
+        use vapor_os::private_file::{Create, create_dir, open};
+        const CHILD: &str = "VAPOR_TEST_PROXY_MODELS";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(".config/vapor");
+            create_dir(&dir, true).unwrap();
+            let file = open(&dir.join("managed-proxy.json"), Create::New).unwrap();
+            serde_json::to_writer(file, &json!({
+                "HTTPS_PROXY":"http://proxy.invalid:8123", "no_proxy":"localhost,internal.invalid"
+            })).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .env("PATH", "/usr/bin:/bin")
+                .args([
+                    "--exact",
+                    "model_cache::tests::saved_proxy_reaches_native_model_catalogs",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        let place = Place::new();
+        let require_route = r#"set -eu
+test "$HTTPS_PROXY" = http://proxy.invalid:8123
+test "$no_proxy" = localhost,internal.invalid"#;
+        let grok = place.0.join("grok");
+        let check_profile = format!(
+            r#"#!/bin/sh
+{require_route}
+case "$*" in
+    --version) echo 'grok 2.0 [unified]' ;;
+    'whoami --format json') echo '{{"status":"unauthenticated","isAuthenticated":false}}' ;;
+    *) exit 1 ;;
+esac
+"#
+        );
+        write_executable(&grok, check_profile, 0o700);
+        assert!(
+            crate::grok::whoami(&grok, &place.0, Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+        place.install(require_route);
+        let one = place.login("one");
+        place.offers("one", &[("opus", "claude-opus-5-6")]);
+        assert!(place.refresh(std::slice::from_ref(&one), 1000));
+        assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-6"));
+
+        let mut agy = one;
+        agy.provider = ProviderKind::Antigravity;
+        agy.id = id("agy:one");
+        let program = place.0.join("agy");
+        let script = format!(
+            "#!/bin/sh\n{require_route}\ntest \"$1\" = models\nprintf 'claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n"
+        );
+        write_executable(&program, script, 0o700);
+        let job = Job {
+            login: &agy,
+            folder: agy.config_dir.clone().unwrap(),
+            program,
+            mark: String::new(),
+        };
+        fs::create_dir_all(file(&place.0).parent().unwrap()).unwrap();
+        let models = ask(&job, &place.0).unwrap();
+        assert!(models.iter().any(|(model, _)| model == "claude-opus-5-5"));
+        let usage=antigravity::parse_agy_usage_json(r#"{"command":{"data":{"groups":[
+            {"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[
+              {"id":"gemini-5h","remaining_fraction":0.95},{"id":"gemini-weekly","remaining_fraction":0}]},
+            {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[
+              {"id":"3p-5h","remaining_fraction":0.4},{"id":"3p-weekly","remaining_fraction":0.3}]}
+        ]}}}"#, 1200).unwrap();
+        let allowance = antigravity::OpusAllowance::read(&usage, 1201).unwrap();
+        let release = allowance.advertised_model(
+            &agy,
+            job.program.to_str().unwrap(),
+            place.0.to_str().unwrap(),
+            None,
+        );
+        assert_eq!(release.as_deref(), Some("claude-opus-5-5-high"));
     }
 
     #[test]

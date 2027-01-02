@@ -104,6 +104,7 @@ impl<'a> OpusAllowance<'a> {
             .ok()?
         } else {
             let mut command = Command::new(program);
+            command.envs(crate::proxy::client().ok()?);
             if let Some(home) = home {
                 command.env("HOME", home);
             }

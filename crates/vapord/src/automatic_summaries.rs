@@ -738,9 +738,8 @@ fn after_failure(reason: &str) -> Option<(Progress, SummaryObservation)> {
         "price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED => {
             (Progress::Capacity, SummaryObservation::Unavailable)
         }
-        "login" | "capacity" | "credits" | "meter" => {
-            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
-        }
+        "login" | "capacity" | "credits" | "meter" | "agy-plan" | "agy-profile"
+        | "agy-extensions" => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
         "model" => (Progress::Capacity, SummaryObservation::WaitingForModel),
         "source" | "predecessor" => return None,
         _ => (Progress::Done, SummaryObservation::Unavailable),
@@ -919,7 +918,15 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
 
 #[test]
 fn a_turn_keeps_its_place_while_no_login_can_write() {
-    for reason in ["login", "capacity", "credits", "meter"] {
+    for reason in [
+        "login",
+        "capacity",
+        "credits",
+        "meter",
+        "agy-plan",
+        "agy-profile",
+        "agy-extensions",
+    ] {
         assert!(
             matches!(
                 after_failure(reason),

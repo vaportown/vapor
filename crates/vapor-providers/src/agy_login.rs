@@ -574,7 +574,7 @@ def stop_group(pid, sig):
     except (PermissionError, ProcessLookupError):
         pass
 with tempfile.TemporaryDirectory(prefix="vapor-agy-logout-") as d:
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY","http_proxy","https_proxy","all_proxy","no_proxy") if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
@@ -641,7 +641,7 @@ except Exception:
 with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
     cb = shlex.join([sys.executable, "-I", "-c", CALLBACK, done_file])
     settings = json.dumps({"statusLine": {"enabled": True, "type": "command", "command": cb}})
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY","http_proxy","https_proxy","all_proxy","no_proxy") if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
@@ -704,6 +704,7 @@ pub struct CliAgyLogin {
 impl CliAgyLogin {
     /// Starts an isolated `agy` PTY session with `$BROWSER` redirected to a private capture helper.
     pub fn start(bin: &str, home_dir: &Path) -> Result<Self, String> {
+        let proxy = crate::proxy::client()?;
         // The browser helper below is a POSIX shell script. Refuse before creating
         // a folder where no shell can run it.
         let shell = vapor_os::process::posix_shell()
@@ -735,6 +736,7 @@ impl CliAgyLogin {
             .arg(&login.done_file)
             .arg(&login.pid_file)
             .env("HOME", home_dir)
+            .envs(proxy)
             .env("BROWSER", &helper)
             .current_dir(&login.dir)
             .stdin(Stdio::null())
@@ -814,6 +816,7 @@ impl SlotAuthDriver for AgySlotAuthDriver {
     fn sign_out(&self, home_dir: &Path) -> Result<(), String> {
         let status = Command::new("python3")
             .args(["-I", "-c", LOGOUT_PY, &self.binary])
+            .envs(crate::proxy::client()?)
             .env("HOME", home_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1163,6 +1166,67 @@ mod tests {
             }
             assert_eq!(steps, usize::from(interactive));
             assert_eq!(browser.clicks.borrow().len(), 1);
+        }
+    }
+
+    // Launch both real PTY helpers with a disposable client. A successful
+    // usage probe alone says nothing about the inner terminal's route.
+    #[cfg(unix)]
+    #[test]
+    fn the_sign_in_and_sign_out_terminals_keep_only_the_expected_proxy_settings() {
+        const CLIENT: &str = r#"#!/usr/bin/env python3
+from pathlib import Path
+import json, os, shlex, subprocess, sys
+assert sys.stdin.isatty() and sys.stdout.isatty()
+for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"):
+    value = "127.0.0.1,localhost" if k == "NO_PROXY" else "http://proxy.invalid:3128"
+    assert os.environ.get(k) == value and os.environ.get(k.lower()) == value
+assert "UNRELATED" not in os.environ
+assert not any("proxy.invalid" in word for word in sys.argv)
+home = Path(os.environ["HOME"])
+if sys.argv[1:]:
+    assert sys.argv[1] == "--settings"
+    status = json.loads(sys.argv[2])["statusLine"]
+    frame = json.dumps({"quota":{"sample":1},"email":"reader@example.org"})
+    subprocess.run(shlex.split(status["command"]), text=True, input=frame, check=True)
+    (home/"entered").touch()
+else:
+    print(">", flush=True)
+    assert input().strip() == "/logout"
+    (home/"left").touch()
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let binary = home.join("agy");
+        vapor_test_support::write_executable(&binary, CLIENT, 0o700);
+        for (script, marker) in [(LOGIN_PY, "entered"), (LOGOUT_PY, "left")] {
+            let mut cmd = Command::new("python3");
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home)
+                .env("TMPDIR", home)
+                .env("UNRELATED", "test")
+                .args(["-I", "-c", script])
+                .arg(&binary);
+            if marker == "entered" {
+                cmd.arg(home.join("url"))
+                    .arg(home.join("result"))
+                    .arg(home.join("pid"));
+            }
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+                let value = if key == "NO_PROXY" {
+                    "127.0.0.1,localhost"
+                } else {
+                    "http://proxy.invalid:3128"
+                };
+                cmd.env(key, value).env(key.to_ascii_lowercase(), value);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success() && home.join(marker).is_file(),
+                "{marker} {out:?}"
+            );
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
         }
     }
 

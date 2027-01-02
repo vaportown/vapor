@@ -191,6 +191,9 @@ USAGE:
       See the sign-in checks and requirements at
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
+  vapor daemon proxy [--save | --clear]
+      Show the names saved for clients that start without a proxy. On macOS and Linux,
+      --save copies proxy settings without credentials from your shell. --clear removes them.
   vapor daemon start | restart [--force] | stop | uninstall | status
       The daemon runs as a LaunchAgent on macOS or a systemd user service on Linux.
       Sessions keep running through a restart. If the daemon has jobs in progress

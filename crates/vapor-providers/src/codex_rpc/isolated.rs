@@ -56,6 +56,7 @@ fn client(
     )?;
     cmd.current_dir(work)
         .env_clear()
+        .envs(crate::proxy::client()?)
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
         .env("DO_NOT_TRACK", "1");

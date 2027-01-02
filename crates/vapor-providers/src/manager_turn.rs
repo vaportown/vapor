@@ -68,14 +68,6 @@ const KEPT: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
 ];
 
 const CLAUDE: &[&str] = &[
@@ -189,9 +181,11 @@ impl Job<'_> {
 
     fn call_with(&self, program: &Path, env: Vec<(String, String)>) -> Result<Call, String> {
         let provider = self.login.provider;
+        let proxy = crate::proxy::client()?;
         let new = |env| {
             let mut command = Command::new(program);
             clean(command.current_dir(self.dir), env);
+            command.envs(proxy.iter().map(|(key, value)| (*key, value)));
             command
         };
         let mut command = new(env.clone());
