@@ -182,7 +182,7 @@ An agent in a subscription session can check the choice offline. Give it this re
 Run vapor connections here --json in the project. Check clients.codex.route and tell me what a new Codex session would use. For a connection, include the model and payer label. If I need to choose, show my options from vapor connections list --json. Leave the start to me. Don’t read credentials or change settings.
 ```
 
-A null top-level `connection` means there’s no folder rule. Check `clients.codex`, `clients.claude`, or `clients.agy` for each client’s decision. For a login, check `subscription.preferred_model`, `subscription.available_model`, and `subscription.reason`. An agent can see a saved preference with `unverified` when it has no access to the person’s list of available models. These results describe new starts. They can’t tell you who pays for a running session.
+A null top-level `connection` means there’s no folder rule. Check `clients.codex`, `clients.claude`, `clients.agy`, or `clients.grok` for each client’s decision. Grok Build uses a subscription. A folder rule that requires a connection can block it. For a login, check `subscription.preferred_model`, `subscription.available_model`, and `subscription.reason`. An agent can see a saved preference with `unverified` when it has no access to the person’s list of available models. These results describe new starts. They can’t tell you who pays for a running session.
 
 An agent running inside a connection can read `vapor guide` but has no Vapor session access. Run the inspection commands in your own terminal. Only you can set up a connection, change a preference, or start a connection session.
 
