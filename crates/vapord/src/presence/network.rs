@@ -74,7 +74,9 @@ impl Network {
 
     pub(super) async fn codex(&self) -> State {
         if vapor_os::secrets::TEST_BUILD {
-            return State::Unknown;
+            // Keep the supplied path, including an offline reading. Tests
+            // never inherit a host proxy or contact the subscription service.
+            return self.check_via(None, std::future::ready(false)).await;
         }
         let Ok(route) = https::route(https::CODEX) else {
             return State::Unknown;

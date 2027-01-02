@@ -242,6 +242,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_refresh_follows_only_ready_unmetered_logins_and_clears_on_recovery() {
+        let mut other = sample_harness("codex:unavailable");
+        other.provider = ProviderKind::Codex;
+        let mut signed_out = sample_harness("claude:signed-out");
+        signed_out.readiness = AccountReadiness::SignedOut;
+        let mut metered = sample_harness("claude:metered");
+        metered.usage = Some(Default::default());
+        let mut pool = PoolSnapshot {
+            generated_at_secs: 20,
+            accounts: vec![sample_harness("claude:new"), signed_out, metered, other],
+            leases: vec![],
+            metadata: [("keep".into(), "value".into())].into(),
+        };
+        let original = pool.clone();
+        mark_failed_usage(&mut pool, |row| row.id.0 != "claude:new");
+        for provider in ProviderKind::ALL {
+            assert_eq!(
+                usage_failed(&pool, provider),
+                provider == ProviderKind::Codex
+            );
+        }
+        assert_eq!(pool.metadata.len(), 2);
+        assert_eq!(pool.metadata["usage_refresh_failed.codex"], "1");
+
+        // Even a lingering failure marker cannot override a fresh reading.
+        pool.accounts[3].usage = Some(Default::default());
+        mark_failed_usage(&mut pool, |row| row.id.0 != "claude:new");
+        assert_eq!(pool.metadata, original.metadata);
+        pool.accounts[3].usage = None;
+        mark_failed_usage(&mut pool, |_| true);
+        assert!(usage_failed(&pool, ProviderKind::Claude));
+        assert!(usage_failed(&pool, ProviderKind::Codex));
+        mark_failed_usage(&mut pool, |_| false);
+        assert_eq!(pool, original);
+    }
+
+    #[test]
     fn a_failed_sign_in_and_an_error_mark_only_their_own_harness_degraded() {
         let a = sample_harness("claude:a");
         let b = sample_harness("claude:b");

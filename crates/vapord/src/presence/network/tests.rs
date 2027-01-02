@@ -82,6 +82,16 @@ async fn a_timeout_or_a_route_change_during_tls_cannot_resume_a_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_isolated_probe_preserves_an_offline_route_and_never_claims_a_handshake() {
+    let network = Network::default();
+    for (path, expected) in [(Offline, Offline), (Unknown, Unknown), (Online, Unknown)] {
+        network.set_route(path);
+        assert_eq!(network.codex().await, expected);
+        assert_eq!(network.reading().state, path);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_local_proxy_can_reach_codex_without_a_default_route() {
     for path in [Offline, Unknown] {
         let network = Network::default();
