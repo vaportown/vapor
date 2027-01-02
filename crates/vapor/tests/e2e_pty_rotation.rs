@@ -2559,6 +2559,18 @@ esac
         );
     }
 
+    // [limit.switch] [limit.safe] Both copies of the upgrade offer and the mode hint wrap.
+    fn real_pty_antigravity_rotates_at_the_wrapped_pro_upgrade_menu() {
+        let menu = samples::ANTIGRAVITY_PRO_UPGRADE_MENU
+            .replace("limit. Resets", "limit.\r\nResets")
+            .replace("plan to receive", "plan to\r\nreceive")
+            .replace("=argon", "=\r\nargon")
+            .replace(&"─".repeat(80), &"─".repeat(54))
+            .replace(" (shift+tab", "\r\n  (shift+tab")
+            .replace(&" ".repeat(52), "  ");
+        agy_notice_to_codex(AgyTurn::Interrupted, b"go\r", &menu);
+    }
+
     fn real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original() {
         agy_notice_to_codex(
             AgyTurn::InputAtNotice,
@@ -20881,6 +20893,7 @@ exec perl -e '
         real_pty_antigravity_pro_quota_continues_once_on_codex,
         real_pty_antigravity_continues_after_a_dated_pro_quota_notice,
         real_pty_antigravity_rotates_without_answering_the_pro_quota_picker,
+        real_pty_antigravity_rotates_at_the_wrapped_pro_upgrade_menu,
         real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
