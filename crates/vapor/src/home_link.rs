@@ -615,6 +615,11 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         | HomeRequest::StartOpenRouter { .. }
         | HomeRequest::StartInProject { .. }
         | HomeRequest::Run { .. } => Feature::HomeLaunch,
+        HomeRequest::Answer {
+            seen,
+            given: wire::Given::One(id),
+            ..
+        } if wire::question_control(seen, id) => return None,
         HomeRequest::Answer { .. } => Feature::HomeAnswer,
         HomeRequest::Mission { .. } => Feature::HomeMission,
         HomeRequest::AddLogin { .. } => Feature::HomeLogin,

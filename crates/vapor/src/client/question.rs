@@ -170,9 +170,14 @@ fn older_form(status: u16, report: &mut Report) -> bool {
     let Some(form) = &mut report.form else {
         return false;
     };
+    if !form.valid() {
+        return false;
+    }
     form.input = match &mut form.input {
         Input::Native { many: true, .. } => Input::Preview,
-        Input::Native { labels, .. } => Input::Choices(std::mem::take(labels)),
+        Input::Native { labels, .. } | Input::Menu { labels, .. } => {
+            Input::Choices(std::mem::take(labels))
+        }
         _ => return false,
     };
     true
@@ -269,6 +274,46 @@ fn a_question_only_returns_the_requested_draft_once() {
     link.return_draft(form, draft);
     link.publish(Some(next.clone()), None);
     assert!(link.take_draft(Some(&next)).is_none());
+}
+
+#[test]
+fn a_rejected_menu_can_offer_the_same_buttons_once_to_an_older_daemon() {
+    let labels = vec!["Choose option 1".into(), "Next option".into()];
+    let mut report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 2,
+            original: "Which color?".into(),
+            input: Input::Menu {
+                labels: labels.clone(),
+                answers: 1,
+            },
+        }),
+        draft: None,
+        took: None,
+    };
+    for status in [200, 403, 404, 409, 500] {
+        assert!(!older_form(status, &mut report));
+    }
+    report.took = Some(Took {
+        id: 1,
+        pressed: true,
+    });
+    assert!(!older_form(400, &mut report));
+    report.took = None;
+    report.draft = Some(Draft {
+        issued_ms: 1,
+        text: "Unsent".into(),
+        picks: vec![],
+    });
+    assert!(!older_form(400, &mut report));
+    report.draft = None;
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
+    let form = report.form.unwrap();
+    assert_eq!(form.id, 2);
+    assert!(form.input == Input::Choices(labels));
 }
 
 pub(super) fn watch(

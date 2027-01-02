@@ -737,6 +737,7 @@ pub enum ScrollBy {
 pub struct DesktopInbox<'a> {
     pub items: Vec<&'a vapor_proto::home::Need>,
     pub selected: usize,
+    pub question: Option<crate::queue::QuestionStatus>,
     pub can_select: bool,
 }
 
@@ -869,7 +870,7 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
-    fn desktop_inbox<'a>(&self, _home: &'a Home, _cx: &Cx) -> DesktopInbox<'a> {
+    fn desktop_inbox<'a>(&'a self, _home: &'a Home, _cx: &Cx) -> DesktopInbox<'a> {
         DesktopInbox::default()
     }
 
@@ -930,6 +931,16 @@ pub trait Part {
         _choice: vapor_core::presentation::AnswerState,
         _shown: &vapor_proto::home::Given,
     ) -> Option<Did> {
+        None
+    }
+
+    /// [queue.first] Open the selected client's question without choosing an answer.
+    fn reveal_question(
+        &mut self,
+        _version: &(String, String),
+        _home: &Home,
+        _cx: &Cx,
+    ) -> Option<HomeRequest> {
         None
     }
 

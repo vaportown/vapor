@@ -59,6 +59,7 @@ struct DesktopPacket: Decodable {
         let balances: [Balance]?
         let layout: Layout?
         let requests: [RequestChoice]?
+        let reveal: Int?
         let workers: [WorkerChoice]?
         let worker: Worker?
         let mission: String?
@@ -103,6 +104,7 @@ struct DesktopPacket: Decodable {
         var currentRequest: Int? { requests?.firstIndex(where: \.selected) }
 
         var validRequests: Bool {
+            if let reveal, reveal != currentRequest || review != nil { return false }
             guard let requests, !requests.isEmpty else { return true }
             return controls?.page == 3 && requests.filter(\.selected).count == 1 &&
                 requests.allSatisfy { !$0.label.isEmpty }
@@ -682,9 +684,10 @@ final class DesktopModel {
         request(["op": "confirm", "key": panel.key, "frame": packet.frame])
     }
 
-    func presented(frame: UInt64, rows: [String], reader: String?) {
+    func presented(frame: UInt64, rows: [String], reader: String?, request: Int? = nil) {
         var receipt: Intent = ["op": "presented", "frame": frame, "rows": rows]
         if let reader { receipt["reader"] = reader }
+        if let request { receipt["request"] = request }
         write(receipt, id: 0)
     }
 

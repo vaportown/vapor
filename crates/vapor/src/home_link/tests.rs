@@ -1061,6 +1061,32 @@ fn disk_watch_changes_are_settings_but_status_is_silent() {
 }
 
 #[test]
+fn opening_a_queued_question_does_not_count_as_an_answer() {
+    let observe = |seen: &str, id: &str| {
+        home_observation(
+            &HomeRequest::Answer {
+                need: "request".into(),
+                seen: seen.into(),
+                given: wire::Given::One(id.into()),
+            },
+            &HomeReply::Done,
+        )
+    };
+    let menu = wire::menu_version(1, 2, 1);
+    assert_eq!(observe("question-1-1", "reveal"), None);
+    assert_eq!(observe(&menu, "pick-2"), None);
+    assert_eq!(observe(&menu, "pick-1"), observe("question-1-1", "pick-1"));
+    assert_eq!(
+        observe(&menu, "pick-1"),
+        Some(Event::FeatureUsed(
+            Feature::HomeAnswer,
+            ResultCode::Ok,
+            None
+        ))
+    );
+}
+
+#[test]
 fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
     let request = HomeRequest::Open {
         session: "private".into(),
