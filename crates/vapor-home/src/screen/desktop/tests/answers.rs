@@ -162,6 +162,23 @@ fn multiple_choices_toggle_and_are_submitted_in_display_order() {
         let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
         assert!(panel.multiple && !panel.ready && panel.picked.is_none());
         assert_eq!(panel.selected, expected);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.links.is_empty());
+        assert_eq!(panel.choices.len(), 3);
+        for (i, action) in panel.choices.iter().enumerate() {
+            let verb = if expected.contains(&i) {
+                "Remove"
+            } else {
+                "Select"
+            };
+            assert_eq!(action.choice, i);
+            assert_eq!(action.label, format!("{verb} {}", i + 1));
+            assert!(
+                view.reader[action.paragraph]
+                    .text
+                    .ends_with(&panel.options[i])
+            );
+        }
         read_all(&mut screen, &mut state, &key);
         no_writes(&mut screen);
     }
@@ -185,8 +202,33 @@ fn other_opens_the_editor_and_the_review_names_every_chosen_option() {
         });
         state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
-        state.choose(&mut screen, state.frame, &key, 3).unwrap();
+        let choices = &state
+            .view
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .choices;
+        assert_eq!(choices.iter().any(|c| c.choice == 1), multiple);
+        let other = choices.last().unwrap();
+        assert_eq!(other.label, "Write…");
+        state
+            .choose(&mut screen, state.frame, &key, other.choice)
+            .unwrap();
         state.update(&mut screen);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .choices
+                .is_empty()
+        );
+        no_writes(&mut screen);
         assert!(
             state
                 .view
@@ -217,6 +259,49 @@ fn other_opens_the_editor_and_the_review_names_every_chosen_option() {
         read_all(&mut screen, &mut state, &key);
         submitted(&mut screen, &mut state, &key, Given::Text(expected));
     }
+}
+
+// [queue.answer-once] The preview shows the label and custom text.
+// The client needs the index and text separately for the same answer.
+#[test]
+fn a_checked_native_answer_keeps_its_index_through_review() {
+    let (mut screen, mut state) = open();
+    replace(&mut screen, &mut state, 0, 0, PROMPT);
+    let mut item = screen.home.needs[1].clone();
+    item.reply = Reply::Several {
+        answers: options(true),
+    };
+    item.seen = vapor_proto::below::terminal_version(1, 2, true);
+    screen.home.needs = vec![item];
+    screen.effects();
+    state.update(&mut screen);
+    let key = begin(&mut screen, &mut state);
+    for index in [1, 3] {
+        state.choose(&mut screen, state.frame, &key, index).unwrap();
+        state.update(&mut screen);
+    }
+    replace(&mut screen, &mut state, 0, 0, "Write one");
+    state.preview_answer(&screen, state.frame, &key).unwrap();
+    state.update(&mut screen);
+    assert!(
+        state
+            .view
+            .as_ref()
+            .unwrap()
+            .reader
+            .iter()
+            .any(|p| p.text == "Second\nWrite one")
+    );
+    read_all(&mut screen, &mut state, &key);
+    submitted(
+        &mut screen,
+        &mut state,
+        &key,
+        Given::WithText {
+            picks: vec![1],
+            text: "Write one".into(),
+        },
+    );
 }
 
 // [queue.changed] [screen.guard]

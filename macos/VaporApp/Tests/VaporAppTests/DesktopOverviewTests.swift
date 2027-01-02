@@ -301,6 +301,52 @@ final class DesktopOverviewTests: XCTestCase {
     }
 
     // [screen.select] [queue.changed] [queue.answer-once]
+    func testReaderChoicesAreBoundToTheRenderedQuestionAndNeverSend() throws {
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        var intents = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { intents.append(intent) }
+        }
+        func question(_ frame: Int, _ paragraph: Int = 0, _ option: Int = 1) throws {
+            let action: [String: Any] = ["paragraph": paragraph, "choice": option, "label": "Choose 2"]
+            let panel: [String: Any] = ["key": "q\(frame)", "options": ["One", "Two"],
+                                        "choices": [action], "confirm": "Send answer",
+                                        "ready": false, "complete": false, "through": 0]
+            model.receive(try packet("Keep this", frame: frame, review: panel))
+        }
+        try question(1)
+        let reader = view.reader
+        let link = (reader.string as NSString).range(of: "Choose 2")
+        guard link.location != NSNotFound else { return XCTFail("No answer on the question") }
+        func token() throws -> Any {
+            try XCTUnwrap(reader.attributedString().attribute(.link, at: link.location, effectiveRange: nil))
+        }
+        let stale = try token()
+        try question(2)
+        try question(3, 1)
+        try question(4, 0, 2)
+        XCTAssertEqual(model.packet?.frame, 2)
+        XCTAssertNil(reader.block(containing: link))
+        XCTAssertEqual(model.packet?.overview?.draft.text, "Keep this")
+        intents.removeAll()
+        model.chooseInline(epoch: "old", frame: 2, index: 0)
+        model.chooseInline(epoch: "host", frame: 1, index: 0)
+        model.chooseInline(epoch: "host", frame: 2, index: 1)
+        reader.clicked(onLink: stale, at: link.location)
+        XCTAssertTrue(intents.isEmpty)
+        reader.clicked(onLink: try token(), at: link.location)
+        reader.clicked(onLink: try token(), at: link.location)
+        XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["choose"])
+        XCTAssertEqual(intents.first?["key"] as? String, "q2")
+        XCTAssertEqual(intents.first?["index"] as? Int, 1)
+        XCTAssertEqual(intents.first?["frame"] as? Int, 2)
+    }
+
+    // [screen.select] [queue.changed] [queue.answer-once]
     func testAnAnswerFieldRequiresItsOwnQuestionAndOnlyPreviewsAcknowledgedText() throws {
         let model = DesktopModel()
         var sent = [[String: Any]]()

@@ -1,0 +1,20 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// One read-only copy of the displayed text. The live status follows the
+/// original session, independently of search, scrolling and selection.
+/// The host keeps the text in memory. It never becomes a second editor.
+namespace vaporpolicy
+
+/// Inputs: connected, reference still listed, current ordinary session,
+/// review, unanswered request, reply draft, changing destination.
+/// Outputs: retain the existing copy, offer to copy the current reader.
+@budget(max_heap_allocs: 0)
+@export("vapor_reference_v1")
+pub fn reference(flags: u8) -> u8 {
+    if flags >= 128 || (flags & 1u8) == 0 { return 0 }
+    let result = 0u8
+    if (flags & 2u8) != 0 { result = 1 }
+    if (flags & 4u8) != 0 && (flags & 120u8) == 0 { result |= 2u8 }
+    result
+}

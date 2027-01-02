@@ -16,6 +16,10 @@ Vapor puts the question below the client in the pane that asked it. This works w
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
+To continue in Vapor’s terminal, open **Needs you** and choose **Edit draft…**. For example, if you start typing “After lunch” below a question about timing, the list shows the choices and **Edit draft…**. Choose it to bring “After lunch” and any checked options into the editor. Press Enter to send or Esc to return to the choices.
+
+You can also resume a custom answer in a question that Claude Code, Codex, Antigravity, Grok Build, or OpenCode displays itself. Vapor offers **Edit draft…** when it can verify the question and read the answer. If the client hides part of the form, choose **Open** to finish in that session.
+
 You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
 Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. If you see **Show all**, that also opens the full request. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**.
@@ -30,7 +34,7 @@ Under **Needs you**, use Left or Right to choose an action while a long request 
 
 **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
 
-In Grok Build, you can answer a single question under **Needs you** when Vapor can read the whole list of numbered choices. Select an answer to send its number. For groups, checkboxes, a typed answer, or a clipped question, choose **Open** to answer in Grok Build. Approve or reject tools there too.
+In Grok Build, select a numbered choice under **Needs you** to send the answer. When a question is cut off, choose **Open** to see it in Grok Build. Approve or reject tools in Grok Build.
 
 These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A named connection keeps its prompts in the client. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
 

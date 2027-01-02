@@ -37,6 +37,13 @@ final class DesktopReader: NSTextView {
         onNavigate?(source.epoch, source.frame, index)
     }
 
+    /// A reference may copy text blocks, never the actions for a live frame.
+    func copyText(to reader: DesktopReader) {
+        let copy = NSMutableAttributedString(attributedString: attributedString())
+        copy.removeAttribute(.link, range: NSRange(location: 0, length: copy.length))
+        reader.display(copy, blocks: ranges)
+    }
+
     func display(_ body: NSAttributedString, blocks: [NSRange]) {
         version &+= 1
         ranges = blocks

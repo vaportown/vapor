@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_reference_v1(flags: u8) -> u8;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
     fn vapor_path_tail_v1(
         here: *const u8,
@@ -197,6 +198,22 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+/// A reference can keep a live status and can be replaced from the
+/// current page. A missing policy closes the read-only view.
+pub fn reference(facts: [bool; 7]) -> (bool, bool) {
+    let flags = facts
+        .into_iter()
+        .enumerate()
+        .fold(0u8, |acc, (i, set)| acc | (u8::from(set) << i));
+    // SAFETY: A single scalar crosses this synchronous call.
+    let (bits, trap) = unsafe { (vapor_reference_v1(flags), vaporpolicy_rt_last_trap_code()) };
+    if trap == 0 && bits < 4 {
+        (bits & 1 != 0, bits & 2 != 0)
+    } else {
+        (false, false)
+    }
 }
 
 /// Shared sidebar presentation. An unavailable rule can only remove

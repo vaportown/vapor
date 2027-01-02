@@ -6,8 +6,6 @@
 
 use crate::{GrokState, rows::text_width};
 
-pub(crate) mod question;
-
 pub(crate) struct Editor {
     pub(crate) draft: Vec<String>,
     pub(crate) width: usize,
@@ -135,13 +133,22 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
         .trim_end()
         .strip_suffix('╯')?;
     let label = rim.trim_matches('─').trim();
-    let (model, mode) = label.split_once(" · ").unwrap_or((label, ""));
+    // A restored question can return to an editor with the model ID
+    // in place of its display name. Both have the same closed rim.
+    let (model, mode) = label
+        .split_once(" · ")
+        .map_or((label, None), |(model, mode)| (model, Some(mode)));
     // The CLI adds the chosen effort to the name. Narrow windows can
     // clip the permission suffix without clipping the name or effort.
     let model = model.strip_suffix('…').unwrap_or(model);
     let (name, effort) = match model.split_once(" (") {
         Some((name, rest)) => (name, Some(rest.strip_suffix(')')?)),
         None => (model, None),
+    };
+    let name = match name {
+        "grok-4.7" => "Grok 4.7",
+        "grok-5-beta" => "Grok 5 Beta",
+        name => name,
     };
     match (name, effort) {
         ("Grok 4.7" | "Grok 5 Beta", None | Some("low" | "medium" | "high"))
@@ -188,8 +195,8 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
     let working = keys.contains("Ctrl+c:cancel") || status.ends_with("[stop]");
     Some(Editor {
         mode: match mode {
-            "plan" => Some("plan"),
-            "auto-review" => Some("auto"),
+            Some("plan") => Some("plan"),
+            Some("auto-review") => Some("auto"),
             // Default and acceptEdits can both leave the mode out.
             _ => None,
         },
@@ -199,6 +206,254 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
         working,
         limited: !working && limit(above),
     })
+}
+
+/// [queue.first] Grok Build's AskQuestion has its own waiting line,
+/// numbered answers, write-in, navigation legend, and key bar. The
+/// approval menu shares the frame but none of those controls.
+pub(crate) fn question_panel(
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<crate::question::Question> {
+    use crate::question::{
+        Editor, Kind, MAX_BYTES, MAX_ROWS, Native, Question, editing, safe, unwrapped,
+    };
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let keys = lines[end].trim().strip_suffix("[unified]")?.trim_end();
+    let typing = keys == "Enter:submit  │  Esc:back";
+    if !typing
+        && !matches!(
+            keys,
+            "Tab:next answer"
+                | "Tab:next answer  │  Esc:scrollback"
+                | "Tab:next answer  │  Esc:unselect"
+                | "Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss"
+                | "Tab:next answer  │  Esc:unselect  │  Shift+x:dismiss"
+        )
+    {
+        return None;
+    }
+    let last = end.checked_sub(2)?;
+    if !lines[last + 1].trim().is_empty() {
+        return None;
+    }
+    let start = (end.saturating_sub(MAX_ROWS)..=last).rfind(|&i| !lines[i].starts_with("  ┃"))? + 1;
+    if start > last {
+        return None;
+    }
+    let status = lines[..start]
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())?
+        .trim();
+    if !(status.starts_with("◆ Waiting for an") || status.starts_with("◆ Waiting …"))
+        || !status.ends_with("[stop]")
+    {
+        return None;
+    }
+    let lines = &lines[start..=last];
+    if lines.iter().map(String::len).sum::<usize>() > MAX_BYTES || !lines.iter().all(|s| safe(s)) {
+        return None;
+    }
+    let frame = lines
+        .iter()
+        .map(|s| {
+            let row = s.strip_prefix("  ┃")?.trim_end();
+            if row.is_empty() {
+                Some("")
+            } else {
+                row.strip_prefix("  ")
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ["", rows @ .., "", controls, ""] = &frame[..] else {
+        return None;
+    };
+    let (nav, key) = controls.rsplit_once("  Enter:")?;
+    // [queue.unsure] At 30 columns the page counter can replace the
+    // arrows. A clipped form can open the pane, never take a key.
+    if (status.starts_with("◆ Waiting …") || nav.ends_with('…'))
+        && (nav.starts_with("↑/↓") || nav.starts_with('['))
+        && rows
+            .iter()
+            .any(|r| r.starts_with("z (") || r.starts_with("z ["))
+    {
+        return Some(Question::preview(
+            Kind::Grok,
+            "Answer in Grok Build.".into(),
+            String::new(),
+        ));
+    }
+    let (page, nav) = if nav.starts_with('[') {
+        let (page, menu) = nav.split_once("] ")?;
+        let (n, total) = page.strip_prefix('[')?.split_once('/')?;
+        if crate::question::position(n.as_bytes())? > crate::question::position(total.as_bytes())? {
+            return None;
+        }
+        (page, menu)
+    } else {
+        ("", nav)
+    };
+    if !nav.starts_with("↑/↓ navi")
+        || !matches!(key, "edit" | "submit" | "next" | "select")
+        || (typing && key != "edit")
+    {
+        return None;
+    }
+    let gap = rows.windows(2).position(|pair| pair == ["", ""])?;
+    let prompt = rows[..gap].join(" ");
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let choices = &rows[gap + 2..];
+    let z = choices.iter().position(|s| s.starts_with("z "))?;
+    let mut labels = Vec::<String>::new();
+    let mut checks = Vec::new();
+    let mut many = None;
+    let mut first = None;
+    let mut highlighted = Vec::new();
+    for (offset, row) in choices[..z].iter().enumerate() {
+        if let Some(more) = row.strip_prefix("      ") {
+            let label = labels.last_mut()?;
+            label.push(' ');
+            label.push_str(more);
+            continue;
+        }
+        let (shortcut, rest) = row.split_once(' ')?;
+        if shortcut.len() != 1 || !matches!(shortcut.as_bytes()[0],b'1'..=b'9'|b'a'..=b'x') {
+            return None;
+        }
+        let num = shortcut.chars().next()?.to_digit(36)? as usize;
+        if *first.get_or_insert(num) + labels.len() != num {
+            return None;
+        }
+        let (boxes, label) = if let Some(s) = rest.strip_prefix("[x] ") {
+            checks.push(labels.len());
+            (true, s)
+        } else if let Some(s) = rest.strip_prefix("[ ] ") {
+            (true, s)
+        } else {
+            (
+                false,
+                rest.strip_prefix("(○) ")
+                    .or_else(|| rest.strip_prefix("(●) "))?,
+            )
+        };
+        if many.replace(boxes).is_some_and(|m| m != boxes) {
+            return None;
+        }
+        if screen.is_some_and(|s| s.grok_highlight(start + 1 + gap + 2 + offset)) {
+            highlighted.push(labels.len() + 1);
+        }
+        labels.push(label.into());
+    }
+    let many = many?;
+    let last = choices[z];
+    let placeholder = if many {
+        "z [ ] Type your answer here"
+    } else {
+        "z (○) Type your answer here"
+    };
+    let (lead, inactive) = if many {
+        ("z [x] ❯", "z [ ] ❯")
+    } else {
+        ("z (●) ❯", "z (○) ❯")
+    };
+    let mut parts = Vec::new();
+    if last == placeholder {
+        if typing || choices.len() != z + 1 {
+            return None;
+        }
+    } else {
+        // Space on a name or Esc in the menu can uncheck the
+        // write-in while keeping its text. Typing always checks it.
+        let rest = last.strip_prefix(lead).or_else(|| {
+            last.strip_prefix(inactive)
+                .filter(|s| !typing && !s.is_empty())
+        })?;
+        parts.push(if rest.is_empty() {
+            ""
+        } else {
+            rest.strip_prefix(' ')?
+        });
+        for row in &choices[z + 1..] {
+            parts.push(row.strip_prefix("        ")?);
+        }
+    }
+    let options = labels.join("\n");
+    let identity = if page.is_empty() { "Grok" } else { page };
+    let preview = || {
+        Question::preview(
+            Kind::Grok,
+            format!("{prompt}\n\n{options}"),
+            format!("{identity}\n{prompt}\n{options}"),
+        )
+    };
+    // [queue.changed] During a redraw the waiting line can belong to
+    // the next request while the choices belong to the previous one.
+    let changed = page.is_empty()
+        && status
+            .strip_prefix("◆ Waiting for answers: ")
+            .and_then(|s| s.split_once('…'))
+            .is_some_and(|(title, _)| !prompt.starts_with(title));
+    if changed || labels.iter().any(|l| l.ends_with(['…', '⋯'])) {
+        return Some(preview());
+    }
+    let Some(screen) = screen.filter(|s| {
+        s.bold_lead(end)
+            && s.frame_complete()
+            && s.drawn_since_resize()
+            && s.uneven_rows(s.rows()) == 0
+    }) else {
+        return Some(preview());
+    };
+    let (editor, text) = if typing {
+        let mut text = unwrapped(&parts, screen.cols().saturating_sub(15))?;
+        let editor = editing(
+            screen,
+            start + 1 + gap + 2 + z,
+            13,
+            &parts,
+            &mut text,
+            screen.cursor_shown,
+        )?;
+        (editor, text)
+    } else if let [part] = parts[..] {
+        (
+            if last.starts_with(inactive) {
+                Editor::Unchecked {
+                    clipped: part.ends_with('…'),
+                }
+            } else if part.ends_with('…') {
+                Editor::Summary
+            } else {
+                Editor::Saved
+            },
+            part.to_owned(),
+        )
+    } else if parts.is_empty() {
+        (Editor::Menu, String::new())
+    } else {
+        return Some(preview());
+    };
+    let selected = if key == "edit" {
+        labels.len() + 1
+    } else if labels.len() > Native::GROK_SHORTCUTS {
+        let [pointer] = highlighted[..] else {
+            return Some(preview());
+        };
+        pointer
+    } else {
+        0
+    };
+    Native {
+        labels,
+        selected,
+        checks: many.then_some(checks),
+        editor,
+        first: first?,
+    }
+    .panel(Kind::Grok, &prompt, &options, identity, text)
 }
 
 #[cfg(test)]
@@ -271,11 +526,18 @@ mod tests {
             (GROK_USAGE_LIMIT, GrokState::UsageLimitRefusal),
         ] {
             let older = frame.replace(" Grok 5 Beta ", "─── Grok 4.7 ");
-            for n in [1, 7, 29] {
-                assert_eq!(
-                    classify(Grok, &read(&older, n)),
-                    ScreenClassification::Grok(expected)
-                );
+            // Returning from a question can show the native ID.
+            for display in [
+                frame.replace("Grok 5 Beta", "grok-5-beta"),
+                older.replace("Grok 4.7", "grok-4.7"),
+                older.clone(),
+            ] {
+                for n in [1, 7, 29] {
+                    assert_eq!(
+                        classify(Grok, &read(&display, n)),
+                        ScreenClassification::Grok(expected)
+                    );
+                }
             }
             for variant in ["Grok 4.6", "Grok 4.x", "Grok 5  "] {
                 assert_eq!(
@@ -357,7 +619,7 @@ mod tests {
         }
     }
 
-    const ASK: &str = "   ◆ Waiting for answers: Which path?…    0.5s [stop]\r\n\r\n  ┃\r\n  ┃  Which path?\r\n  ┃\r\n  ┃\r\n  ┃  1 (○) First\r\n  ┃  2 (○) Second\r\n  ┃  z (○) Type your answer here\r\n  ┃\r\n  ┃  ↑/↓ navigate · y copy      Enter:submit\r\n  ┃\r\n\r\n  Tab:next answer  │  Esc:scrollback   [unified]";
+    const ASK: &str = "   ◆ Waiting for answers: Which path?…    0.5s [stop]\r\n\r\n  ┃\r\n  ┃  Which path?\r\n  ┃\r\n  ┃\r\n  ┃  1 (○) First\r\n  ┃  2 (○) Second\r\n  ┃  z (○) Type your answer here\r\n  ┃\r\n  ┃  ↑/↓ navigate · y copy      Enter:submit\r\n  ┃\r\n\r\n  \x1b[1mTab\x1b[m:next answer  │  Esc:scrollback   [unified]";
 
     // [queue.first] The CLI shows this question in place of its editor.
     #[test]
@@ -379,7 +641,7 @@ mod tests {
             .replace("Esc:scrollback", "Esc:unselect");
         let screen = read(&edited, 1);
         let panel = read_live_question(Grok, &screen, &screen.visible_lines()).unwrap();
-        assert!(matches!(panel.control, Control::Preview));
+        assert!(matches!(panel.control, Control::Native(_)));
         assert!(!panel.original.contains("private") && !panel.body.contains("private"));
     }
 
@@ -393,7 +655,7 @@ mod tests {
             ASK.replace("1 (○)", "1 [x]"),
             ASK.replace("1 (○)", "1 [ ]"),
             ASK.replace("First", "Firs…"),
-            ASK.replace("↑/↓", "[2/2] ↑/↓"),
+            ASK.replace("↑/↓", "[3/2] ↑/↓"),
             ASK.replace("◆ Waiting", "◆ Replying"),
             ASK.replacen("Which path?", "Who owns it?", 1),
             ASK.replace("↑/↓ navigate", "↑/↓ …"),
@@ -411,12 +673,11 @@ mod tests {
         // [queue.unsure] A private answer can look like another option.
         #[test]
         fn grok_write_in_never_becomes_a_choice_or_a_public_label(text in "[^\\p{C}]{0,36}", width in 1..31usize) {
-            use crate::question::{Control, read_live_question};
+            use crate::question::read_live_question;
             let edited = ASK.replace("z (○) Type your answer here", &format!("z (●) ❯ draft:{text}"));
             let screen = read(&edited, width);
             if let Some(q) = read_live_question(Grok, &screen, &screen.visible_lines()) {
-                prop_assert!(matches!(q.control, Control::Preview));
-                prop_assert!(q.body.is_empty() && !q.original.contains("draft:"));
+                prop_assert!(!q.body.contains("draft:") && !q.original.contains("draft:"));
             }
         }
     }

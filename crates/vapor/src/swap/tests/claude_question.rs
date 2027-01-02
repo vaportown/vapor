@@ -134,7 +134,7 @@ fn answered_by(
 #[test]
 fn grok_answers_once_and_only_when_the_choices_still_match() {
     let ask = frame(
-        "   ◆ Waiting for answers: Where?…  0.3s [stop]\n\n  ┃\n  ┃  Where?\n  ┃\n  ┃\n  ┃  1 (○) Here\n  ┃  2 (○) There\n  ┃  z (○) Type your answer here\n  ┃\n  ┃  ↑/↓ navigate    Enter:submit\n  ┃\n\n  Tab:next answer  │  Esc:scrollback    [unified]",
+        "   ◆ Waiting for answers: Where?…  0.3s [stop]\n\n  ┃\n  ┃  Where?\n  ┃\n  ┃\n  ┃  1 (○) Here\n  ┃  2 (○) There\n  ┃  z (○) Type your answer here\n  ┃\n  ┃  ↑/↓ navigate    Enter:submit\n  ┃\n\n  \x1b[1mTab\x1b[m:next answer  │  Esc:scrollback    [unified]",
     );
     let run = |sent, next: &str| {
         answered_by(ProviderKind::Grok, &ask, sent, |pty| {
@@ -161,14 +161,14 @@ fn whatever_follows_an_answer_to_claude_confirms_it() {
     let tabs = other
         .replace("Ask · Parser", "Ask  Tests   Inputs   Submit")
         .replace("navigate", "navigate · ←/→ to switch");
+    assert_eq!(answered(&frame(&tabs)), (Some(true), true));
     let boxes = other
         .replace(". Old", ". [ ] Old")
         .replace(". New", ". [ ] New")
         .replace("Type", "[ ] Type")
         .replace("enter to select", "space to toggle");
     for (name, next) in [
-        ("several questions", &*frame(&tabs)),
-        ("boxes", &frame(&boxes)),
+        ("boxes", frame(&boxes).as_str()),
         ("a dialog without a reader", &frame(UNNAMED)),
         ("a panel", &frame(PANEL)),
         ("a request for permission", samples::CLAUDE_COMMAND_APPROVAL),

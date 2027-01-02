@@ -43,7 +43,13 @@ fn main() {
             println!("unclear request: {why}");
         }
     } else if let Some(question) = read_live_question(ClaudeCode, &screen, &lines) {
-        if let Control::Choices { labels, .. } = question.control {
+        if let Control::Choices { labels, .. }
+        | Control::Native(vapor_vt::question::Native {
+            labels,
+            checks: None,
+            ..
+        }) = question.control
+        {
             println!("question {}", labels.join(" | "));
         }
     } else if claude_side_question_open(&lines) {
