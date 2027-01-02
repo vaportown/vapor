@@ -66,7 +66,7 @@ fn codex_waits_for_a_replacement_while_the_empty_row_is_unchanged() {
     };
     let old = page("Hello", 13);
     let empty = page("\x1b[2mOther\x1b[22m", 8);
-    for changed in [false, true] {
+    for (changed, extra) in [(false, false), (true, false), (false, true)] {
         let mut s = Session::new(ProviderKind::Codex);
         s.keys.forward(b"Hello");
         s.written.0.lock().unwrap().clear();
@@ -81,6 +81,12 @@ fn codex_waits_for_a_replacement_while_the_empty_row_is_unchanged() {
         assert!(s.see("").is_empty());
         if changed {
             assert!(s.see(&empty.replace("Small", "Tall")).is_empty());
+            assert!(s.see(&page("World", 13)).is_empty());
+            assert_eq!(s.link.shown().1.map(|r| r.pressed), Some(false));
+        } else if extra {
+            // The trimmed row matches. The live insertion cursor
+            // proves that the echo contains one more space.
+            assert!(s.see(&(page("World ", 14) + "\x1b[?25h")).is_empty());
             assert!(s.see(&page("World", 13)).is_empty());
             assert_eq!(s.link.shown().1.map(|r| r.pressed), Some(false));
         } else {
@@ -502,6 +508,61 @@ fn editable_saved_notes_restore_the_last_space() {
                 (next == "My note ").then_some(next),
                 "{provider:?}"
             );
+        }
+    }
+}
+
+// [queue.person-answers] Highlighting the write-in is not a vote.
+// Reopening it with Enter or z would replace a different choice.
+#[test]
+fn reading_an_unchecked_grok_answer_never_checks_it() {
+    for multi in [false, true] {
+        for focused in [false, true] {
+            for text in ["One more", "A very long answer…"] {
+                let mut saved = grok_away(&draw(ProviderKind::Grok, text))
+                    .replace("2 (○)", "2 (●)")
+                    .replace("z (●)", "z (○)");
+                if multi {
+                    saved = saved.replace("(○)", "[ ]").replace("(●)", "[x]");
+                }
+                if !focused {
+                    saved = saved.replace("Enter:edit", "Enter:submit");
+                }
+                let mut s = Session::new(ProviderKind::Grok);
+                assert!(s.see(&saved).is_empty());
+                let form = s.link.shown().0.unwrap();
+                let named = if multi {
+                    Value::Several {
+                        picks: vec![1],
+                        text: None,
+                    }
+                } else {
+                    Value::Choice(2)
+                };
+                assert!(form.accepts(&named));
+                if text.ends_with('…') {
+                    assert!(!form.accepts(&Value::ReadDraft));
+                } else {
+                    s.answer(Value::ReadDraft);
+                    assert!(s.see(&saved).is_empty());
+                    let copy = s.link.take_draft(Some(&form)).unwrap();
+                    assert_eq!(copy.text, text);
+                    assert_eq!(copy.picks, if multi { vec![1] } else { vec![] });
+                }
+                assert!(s.see(&saved).is_empty());
+                s.answer(named);
+                let key = s.see(&saved);
+                assert_eq!(
+                    key,
+                    if focused {
+                        &b"\x1b[A"[..]
+                    } else if multi {
+                        b"\r"
+                    } else {
+                        b"2"
+                    }
+                );
+            }
         }
     }
 }

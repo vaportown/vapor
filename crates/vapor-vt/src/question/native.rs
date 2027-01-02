@@ -14,6 +14,9 @@ pub enum Editor {
     Menu,
     /// The row holds a draft. Return to the field before replacing it.
     Saved,
+    /// Grok kept a write-in but the person unchecked it. Opening the
+    /// editor would check it again and could remove a named answer.
+    Unchecked { clipped: bool },
     /// The row is a shortened preview. Only opening it can give a full draft.
     Summary,
     /// The editor can scroll text out of view above or below the cursor.

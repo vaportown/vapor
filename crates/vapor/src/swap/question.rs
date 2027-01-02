@@ -1244,6 +1244,14 @@ impl Offered {
             // Compare the entire form with only the input row restored.
             let mut rows = lines.to_owned();
             if let Control::Choices { labels, .. } = &self.panel.control {
+                // [queue.changed] The live cursor can expose trailing
+                // spaces that the trimmed rows below cannot show.
+                if current
+                    .and_then(Question::write_in)
+                    .is_some_and(|echo| echo != text)
+                {
+                    return Step::Stop;
+                }
                 // In the async editor bracketed paste focuses the final
                 // write-in row. An identically named choice is separate.
                 let Some(placeholder) = labels.last() else {

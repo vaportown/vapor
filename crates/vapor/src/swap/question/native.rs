@@ -19,6 +19,7 @@ pub(super) fn input(panel: &Question, field: &Native) -> Input {
             WriteIn::None
         }
         Some(_) => WriteIn::Draft,
+        None if field.editor == (Editor::Unchecked { clipped: true }) => WriteIn::None,
         None if checks || matches!(field.editor, Editor::Summary | Editor::Viewport) => {
             WriteIn::Draft
         }
@@ -111,7 +112,11 @@ impl Expect {
         }
         let old_text = previous.write_in();
         let new_text = now.write_in();
-        let same = old_text == new_text;
+        // A clipped, unchecked answer cannot supply a draft. Its
+        // visible row must match while navigating named answers.
+        let same = old_text == new_text
+            && (!matches!(old.editor, Editor::Unchecked { clipped: true })
+                || old.editor == new.editor && previous.same_write_in(now));
         if let Self::Toggle(i) = self {
             let (Some(was), Some(is)) = (&old.checks, &new.checks) else {
                 return false;
@@ -318,7 +323,11 @@ pub(super) fn step<'a>(
         // sends that note along with a named choice. Check the focused
         // field before choosing, even when its label looks empty.
         return focus(kind, field);
-    } else if kind == Kind::Grok && many && target.is_none() && field.editor != Editor::Menu {
+    } else if kind == Kind::Grok
+        && many
+        && target.is_none()
+        && !matches!(field.editor, Editor::Menu | Editor::Unchecked { .. })
+    {
         return focus(kind, field);
     }
     if let Some(index) = changed {

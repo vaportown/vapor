@@ -369,7 +369,11 @@ pub(crate) fn question_panel(
         (editor, text)
     } else if let [part] = parts[..] {
         (
-            if part.ends_with('…') {
+            if last.starts_with(inactive) {
+                Editor::Unchecked {
+                    clipped: part.ends_with('…'),
+                }
+            } else if part.ends_with('…') {
                 Editor::Summary
             } else {
                 Editor::Saved

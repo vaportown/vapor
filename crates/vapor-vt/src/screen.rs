@@ -551,6 +551,12 @@ impl VtScreen {
         (self.cursor_row, self.cursor_col)
     }
 
+    /// Visibility can change without moving the cursor or redrawing a cell.
+    #[must_use]
+    pub const fn cursor_shown(&self) -> bool {
+        self.cursor_shown
+    }
+
     /// Returns the monotonic screen epoch counter.
     #[must_use]
     pub const fn screen_epoch(&self) -> u64 {

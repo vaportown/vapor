@@ -16,7 +16,7 @@ use vapor_vt::VtScreen;
 pub(super) struct Reader {
     pages: Option<Pages>,
     need: Option<Arc<Need>>,
-    frame: Option<(u64, (usize, usize))>,
+    frame: Option<(u64, (usize, usize), bool)>,
     // [queue.changed] A redraw above the form must not reassign a
     // previous draft. Remember a local comparison value, not the words.
     key: RandomState,
@@ -211,8 +211,13 @@ impl Rows {
         if source.need.is_none() && source.pages.is_none() && source.claimed.is_none() {
             return;
         }
-        let frame = (screen.frame_complete() && screen.drawn_since_resize())
-            .then(|| (screen.screen_epoch(), screen.cursor()));
+        let frame = (screen.frame_complete() && screen.drawn_since_resize()).then(|| {
+            (
+                screen.screen_epoch(),
+                screen.cursor(),
+                screen.cursor_shown(),
+            )
+        });
         if frame == source.frame && !(source.answer.is_some() && source.check.is_closed()) {
             return;
         }
@@ -685,6 +690,31 @@ mod tests {
                     .unwrap();
                 assert_eq!(copy.text.0, text);
             }
+        }
+    }
+
+    // [queue.changed] The terminal can show the caret in a separate
+    // packet without changing any cell or moving the insertion point.
+    #[test]
+    fn opencode_rechecks_a_word_break_when_only_the_caret_changes() {
+        for many in [false, true] {
+            let (rows, _checks) = asking(vec![field(many)]);
+            let mut screen = VtScreen::new(32, 82, 0);
+            see(&rows, &mut screen, &panel(many, "North "));
+            assert!(rows.told().borrow().writing.is_empty());
+            see(&rows, &mut screen, "\x1b[?25h");
+            let shown = rows.told().borrow().writing.clone();
+            assert_eq!(shown.len(), 1);
+            let get = || {
+                rows.draft(Fetch {
+                    writing: shown[0].clone(),
+                    request: 9,
+                })
+            };
+            assert_eq!(get().unwrap().text.0, "North ");
+            see(&rows, &mut screen, "\x1b[?25l");
+            assert!(rows.told().borrow().writing.is_empty());
+            assert!(get().is_none());
         }
     }
 

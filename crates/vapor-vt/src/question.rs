@@ -219,7 +219,13 @@ impl Question {
     pub fn write_in(&self) -> Option<&str> {
         if let Control::Native(field) = &self.control {
             return self.private.first().map(String::as_str).filter(|s| {
-                !s.is_empty() && matches!(field.editor, Editor::Writing { .. } | Editor::Saved)
+                !s.is_empty()
+                    && matches!(
+                        field.editor,
+                        Editor::Writing { .. }
+                            | Editor::Saved
+                            | Editor::Unchecked { clipped: false }
+                    )
             });
         }
         let Control::Draft {
