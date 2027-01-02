@@ -782,13 +782,17 @@ fn editor(lines: &[String]) -> Option<Editor> {
 }
 
 fn editor_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
+    let input = prompt_at_width(lines, columns)?;
+    menu_option(&lines[input.row]).is_none().then_some(input)
+}
+
+/// Read the layout without deciding whether the first row is a menu.
+/// Only the question reader can use this boundary without that decision.
+fn prompt_at_width(lines: &[String], columns: Option<usize>) -> Option<Editor> {
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let row = (last.saturating_sub(EDITOR_REACH)..=last)
         .rev()
         .find(|row| lines[*row].starts_with(PROMPTS))?;
-    if menu_option(&lines[row]).is_some() {
-        return None;
-    }
     let (mut drafted, mut footer, mut model) = (false, false, false);
     let mut last_draft = row;
     let below = &lines[row + 1..=last];
@@ -1265,14 +1269,14 @@ pub fn codex_holds_messages(lines: &[String]) -> bool {
 }
 
 struct Queue {
-    editor: usize,
+    editor: Editor,
     heading: usize,
     count: u32,
 }
 
 /// Require all three adjacent rows in their live position. A status update or
 /// later turn below the shortcut puts the old queue back in history.
-fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
+fn question_above(lines: &[String], editor: usize) -> Option<(usize, u32)> {
     let end = history_bottom(lines, editor)?;
     if end < 2 || lines[end - 2].trim_end() != "• Queued follow-up inputs" {
         return None;
@@ -1312,11 +1316,7 @@ fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
     if noun != expected {
         return None;
     }
-    Some(Queue {
-        editor,
-        heading: end - 2,
-        count,
-    })
+    Some((end - 2, count))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1327,9 +1327,9 @@ pub(crate) enum QueuedQuestion {
 
 /// [queue.unsure] Up can recall a whole draft without a single typed
 /// letter. Even a copy of the hint comes back in ordinary ink.
-pub(crate) fn queue_editor_empty(lines: &[String], screen: &crate::VtScreen) -> bool {
-    let Some(input) = editor(lines) else {
-        return false;
+fn queue_editor_empty(lines: &[String], input: &Editor, screen: Option<&crate::VtScreen>) -> bool {
+    let Some(screen) = screen else {
+        return input.empty;
     };
     if !input.empty || input.row >= screen.rows() {
         return false;
@@ -1340,20 +1340,27 @@ pub(crate) fn queue_editor_empty(lines: &[String], screen: &crate::VtScreen) -> 
     screen.dim_from(input.row, 2)
 }
 
-/// The count and the rows just before the queue, outside the editor.
-pub(crate) fn queued_input(lines: &[String]) -> Option<(u32, &[String])> {
-    let Queue { count, heading, .. } = queue(lines)?;
+/// The count, the rows just before the queue, and whether the shortcut is free.
+pub(crate) fn queued_input<'a>(
+    lines: &'a [String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<(u32, &'a [String], bool)> {
+    let Queue {
+        count,
+        heading,
+        editor,
+    } = queue(lines)?;
     let above = &lines[..heading];
     let rows = match above.iter().rposition(|row| !is_blank(row)) {
         Some(i) if working_marker(&above[i]) => &above[..i],
         _ => above,
     };
-    Some((count, rows))
+    Some((count, rows, queue_editor_empty(lines, &editor, screen)))
 }
 
 pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
     let queue = queue(lines)?;
-    Some(if working_above(lines, queue.editor) {
+    Some(if working_above(lines, queue.editor.row) {
         QueuedQuestion::Working
     } else {
         QueuedQuestion::Idle
@@ -1369,7 +1376,24 @@ fn queue(lines: &[String]) -> Option<Queue> {
     {
         return None;
     }
-    question_above(lines, editor(lines)?.row)
+    let editor = prompt_at_width(lines, None)?;
+    let (heading, count) = question_above(lines, editor.row)?;
+    // [queue.unsure] A recalled reply ("Yes, …") or a numbered list
+    // looks like a menu. Require the model below it and no dialog keys
+    // in the following rows. The draft still owns the keyboard.
+    if menu_option(&lines[editor.row]).is_some()
+        && (!editor.model_footer
+            || lines[editor.row + 1..=editor.last_draft]
+                .iter()
+                .any(|row| is_dialog_hint(row)))
+    {
+        return None;
+    }
+    Some(Queue {
+        editor,
+        heading,
+        count,
+    })
 }
 
 /// `    ▸ Ran …` or `    ▸ N tool calls · Ran …`: Codex appends a collapsed command summary
@@ -1761,17 +1785,23 @@ pub(crate) fn behind_recap(mut lines: Vec<String>, width: usize) -> Option<Vec<S
 /// An approval can keep an unchanged editor visible underneath it. It can also
 /// sit in the other pane, where the combined lines no longer match the form.
 pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
-    pane_has_dialog_at_width(lines, None)
+    // A numbered draft under a verified queue is outside the dialog.
+    let boundary = editor(lines)
+        .map(|input| input.row)
+        .or_else(|| queue(lines).map(|q| q.editor.row));
+    pane_has_dialog_before(lines, None, boundary.unwrap_or(lines.len()))
 }
 
 fn pane_has_dialog_at_width(lines: &[String], columns: Option<usize>) -> bool {
+    let boundary = editor_at_width(lines, columns).map_or(lines.len(), |e| e.row);
+    pane_has_dialog_before(lines, columns, boundary)
+}
+
+fn pane_has_dialog_before(lines: &[String], columns: Option<usize>, boundary: usize) -> bool {
     codex_model_change_lines(lines)
         || codex_recap_card_lines(lines)
         || folder_question(lines).is_some()
-        || dialog_above(
-            lines,
-            editor_at_width(lines, columns).map_or(lines.len(), |e| e.row),
-        )
+        || dialog_above(lines, boundary)
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,

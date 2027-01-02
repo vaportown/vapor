@@ -3472,6 +3472,9 @@ fn a_draft_keeps_the_queued_title_without_offering_the_blocked_shortcut() {
     for (keys, draft) in [
         ("private", "private"),
         ("\x1b[A", "recalled"),
+        ("\x1b[A", "Yes, keep both"),
+        ("\x1b[A", "1. compare"),
+        ("", "[2] compare\n  both versions"),
         ("\x1b[A", "Ask Codex to do anything"),
         ("\x1b[A\x01", "Ask Codex to do anything"),
         ("", "already here"),

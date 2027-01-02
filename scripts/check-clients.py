@@ -139,6 +139,11 @@ CLIENTS = {
              ("request_user_input_async", {"questions": [{"title": PARSER["question"]}]}),
              "queued Which parser should stay?", "vapor-vt/src/codex_screen.rs",
              ("\x1b[A", "preview Which parser should stay?")),
+         # A recalled list starts like a selected menu item.
+         "a queue above a numbered draft": Dialog("1. compare",
+             ("request_user_input_async", {"questions": [{"title": PARSER["question"]}]}),
+             "queued Which parser should stay?", "vapor-vt/src/codex_screen.rs",
+             ("\x1b[A", "preview Which parser should stay?")),
          # The question can follow a message that wrapped to the next line.
          "a queued write-in": Dialog(
              "Before you start on the next release, ask me to name the parser we should keep. "

@@ -1479,10 +1479,7 @@ pub fn read_live_question(
     screen: &crate::VtScreen,
     lines: &[String],
 ) -> Option<Question> {
-    let mut panel = read_inner(provider, lines, Some(screen))?;
-    if panel.control == Control::Reveal && !codex_screen::queue_editor_empty(lines, screen) {
-        panel.control = Control::QueuedDraft;
-    }
+    let panel = read_inner(provider, lines, Some(screen))?;
     if panel.kind == Kind::Async && panel.body.lines().any(|row| row == "Type your answer") {
         let row = lines
             .iter()
@@ -1694,8 +1691,12 @@ fn read_inner(
 ) -> Option<Question> {
     if provider == ProviderKind::Codex {
         let queued = |rows: &[String]| {
-            let (count, above) = codex_screen::queued_input(rows)?;
-            Some(queued_panel(above, count))
+            let (count, above, empty) = codex_screen::queued_input(rows, screen)?;
+            let mut panel = queued_panel(above, count);
+            if !empty {
+                panel.control = Control::QueuedDraft;
+            }
+            Some(panel)
         };
         if let Some((left, right, _)) = codex_screen::split_side_panes(lines) {
             let read = |rows: &[String]| queued(rows).or_else(|| panel(provider, rows));

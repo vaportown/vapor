@@ -197,7 +197,7 @@ fn collapsed_queue_preserves_count_but_has_no_answers() {
 fn collapsed(announcement: &str, count: &str) -> String {
     format!(
         "› Check the build\n\n{announcement}\n\n• Working (11s • esc to interrupt)\n\n\
-         • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n› unsent draft\n\n  GPT-6.3 Astra persistent · ~/demo"
+         • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo"
     )
 }
 
@@ -207,13 +207,9 @@ fn collapsed(announcement: &str, count: &str) -> String {
 fn the_queue_shortcut_needs_an_empty_live_prompt() {
     let frame = collapsed("? Which build?", "1 question").replace('\n', "\r\n");
     let mut screen = VtScreen::new(30, 80, 0);
-    let row = frame
-        .lines()
-        .position(|s| s.starts_with("› unsent"))
-        .unwrap()
-        + 1;
+    let row = frame.lines().position(|s| s.starts_with("› Ask")).unwrap() + 1;
     let mut read = |draft: &str, col| {
-        let text = frame.replace("unsent draft", draft);
+        let text = frame.replace("Ask Codex to do anything", draft);
         let draw = format!("\x1b[2J\x1b[H{text}\x1b[{row};{col}H");
         screen.feed(draw.as_bytes());
         let panel = vapor_vt::question::read_live_question(
@@ -242,6 +238,57 @@ fn the_queue_shortcut_needs_an_empty_live_prompt() {
     }
     assert!(read("", 3) == Control::Reveal);
     assert!(read(" ", 4) == Control::QueuedDraft);
+}
+
+// [queue.unsure] A recalled message can start like any menu choice.
+// Only the verified queue may use that boundary, never prompt delivery.
+#[test]
+fn a_list_or_reply_cannot_hide_the_queue_or_offer_its_shortcut() {
+    let frame = collapsed("? Which build?", "1 question");
+    let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+    for draft in [
+        "Yes, keep both",
+        "No",
+        "Allow this",
+        "Deny",
+        "Approve",
+        "Reject",
+        "1. compare",
+        "[2] compare\n  both versions",
+        "Stop and wait",
+        "Switch to usage",
+        "Buy extra",
+        "Upgrade plan",
+    ] {
+        let text = frame.replace("Ask Codex to do anything", draft);
+        let rows = lines(&text);
+        assert!(vapor_vt::codex_editor(&rows).is_none(), "{draft}");
+        let prompts = vapor_vt::client_prompts(ProviderKind::Codex, &rows);
+        assert!(prompts.working_question, "{draft}");
+        assert_eq!(prompts.dialog, None);
+        let idle = text.replace("• Working (11s • esc to interrupt)", "");
+        assert_eq!(
+            client_dialog_lines(ProviderKind::Codex, &lines(&idle)),
+            Some(ClientDialog::Question)
+        );
+        for pane in [&text, &idle] {
+            let panel = read(pane).expect("queue above the draft");
+            assert_eq!(panel.original, "Which build?");
+            assert_eq!(panel.body, "Which build?");
+            assert!(panel.control == Control::QueuedDraft);
+        }
+        assert!(read(&text.replace("⇧← to answer", "⇧← to answer\n• Finished.")).is_none());
+        assert!(read(text.split("\n  GPT-").next().unwrap()).is_none());
+    }
+    let menu = frame.replace(
+        "Ask Codex to do anything",
+        "1. Yes, proceed\n  2. No, cancel\n  Press enter to confirm or esc to cancel",
+    );
+    assert!(read(&menu).is_none());
+    assert_eq!(
+        client_dialog_lines(ProviderKind::Codex, &lines(&menu)),
+        Some(ClientDialog::Other)
+    );
 }
 
 // [queue.first] [queue.unsure] A collapsed queue can name the question
@@ -677,7 +724,7 @@ proptest::proptest! {
             text.push_str(&format!("\n\n  • Version {n}\n    continued"));
         }
         let bytes = collapsed(&text, &format!("1 question · {seconds}s"))
-            .replace("unsent draft", &format!("draft {draft}"))
+            .replace("Ask Codex to do anything", &format!("draft {draft}"))
             .replace('\n', "\r\n");
         let mut screen = VtScreen::new(40, 80, 0);
         for part in bytes.as_bytes().chunks(chunk) {
