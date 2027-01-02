@@ -2262,7 +2262,7 @@ exit 1
         let failed = home.join("failed-agy");
         vapor_test_support::write_ready_script(
             &failed,
-            &r#"#!/bin/sh
+            r#"#!/bin/sh
 echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
 "#,
             0o755,

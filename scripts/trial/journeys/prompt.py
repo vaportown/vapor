@@ -56,8 +56,13 @@ def grok(home):
     home.wait_for_logins(2)
     me = home.screen()
     me.sees("· Astra")
-    home.check(any("grok" in line.lower() and "(Pro)" in line for line in home.vapor("harness", "ls").splitlines()),
-               "Grok Build's plan was missing from the login list")
+    # Usage reaches the ledger first. The verified login follows at the end
+    # of the probe pass. Require the plan in the person's CLI before typing.
+    def shows_plan():
+        return any("grok" in line.lower() and "(Pro)" in line
+                   for line in home.vapor("harness", "ls").splitlines())
+
+    until(shows_plan, "Grok Build's plan was missing from the login list", 5)
     prompt = "Check the build"
     home.plan(**{prompt: [["ask", "Which target?", ["Mac", "Linux"]], ["say", "Build finished."]]})
     me.type(prompt)

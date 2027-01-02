@@ -4100,13 +4100,15 @@ impl DaemonState {
         if rotation.is_none() {
             self.maybe_auto_switch_exclusive_slot(now, owner_read).await;
         }
-        crate::home::touch(self);
-
         crate::signins::replace(
             &mut *self.inner.runtime.local_logins.write().await,
             local_logins,
             rotation,
         );
+        // A usage reading can reach the ledger before the verified plan.
+        // Wake Home after the matching login is visible, including on
+        // rotations that return without another refresh.
+        crate::home::touch(self);
         if !needs_seat_comparison {
             let ledger = self.inner.ledger.read().await;
             needs_seat_comparison = ledger.accounts().any(|row| {
