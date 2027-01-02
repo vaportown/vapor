@@ -6,7 +6,7 @@
 
 use crate::{queue, targets};
 use std::collections::{HashMap, HashSet};
-use vapor_proto::home::{Need, NeedKind, Reply, Secs};
+use vapor_proto::home::{Need, NeedKind, Reply};
 use vapor_vt::{ProgramStatus, StatusReport, encode_status_report};
 
 /// Clearing the root would also erase statuses from other programs in this pane.
@@ -109,8 +109,12 @@ impl Waits {
 /// One anchor per session. A second question never extends the window.
 struct Burst {
     first: Version,
-    since: Secs,
+    changed: u64,
     at: u64,
+}
+
+fn within(first: u64, next: u64, window: u64) -> bool {
+    next.checked_sub(first).is_some_and(|age| age < window)
 }
 
 #[derive(Default)]
@@ -123,11 +127,13 @@ pub(crate) struct RexNeeds {
     pub waits: Waits,
 }
 
-fn ordinary(n: &Need) -> Option<&str> {
+fn ordinary(n: &Need) -> Option<(&str, u64)> {
+    // [queue.first] Only mailbox versions are millisecond timestamps.
+    // Client forms have their own versions. A later revision can have a
+    // timestamp from a different second than the one the row opened in.
+    let changed = n.seen.parse::<u64>().ok()?;
     if n.kind != NeedKind::Question
-        // Only mailbox versions are timestamps. A client form that becomes
-        // answerable can also be a Question without an explicit deadline.
-        || n.seen.parse::<u64>().is_err()
+        || changed / 1_000 != n.since
         || n.reply == Reply::Pane
         || n.decision.is_some()
         || n.mission.is_some()
@@ -139,7 +145,8 @@ fn ordinary(n: &Need) -> Option<&str> {
     {
         return None;
     }
-    n.session.as_deref().filter(|id| !id.is_empty())
+    let session = n.session.as_deref().filter(|id| !id.is_empty())?;
+    Some((session, changed))
 }
 
 impl RexNeeds {
@@ -180,10 +187,8 @@ impl RexNeeds {
         if !previous.active.is_subset(&self.live.active) {
             self.bursts.clear();
         }
-        self.bursts.retain(|_, b| {
-            self.live.active.contains(&b.first)
-                && ms.checked_sub(b.at).is_some_and(|elapsed| elapsed < window)
-        });
+        self.bursts
+            .retain(|_, b| self.live.active.contains(&b.first) && within(b.at, ms, window));
         if self.live.active.is_empty() {
             return (!previous.active.is_empty())
                 .then(|| format!("\x1b]7501;state=clear:id={ID}\x1b\\"));
@@ -192,8 +197,9 @@ impl RexNeeds {
             return None;
         }
         if !self.live.only_results {
-            // Wait neither for the rest of a batch nor for a timer. Only a second
-            // ordinary question created in the same second can share a signal.
+            // Measure both intervals independently. A delayed feed can
+            // deliver unrelated questions close together. Neither clock
+            // has to agree with the other about the time of day.
             let new = needs.iter().filter(|n| {
                 !queue::completed(n)
                     && !n.waiting_for_info()
@@ -201,19 +207,21 @@ impl RexNeeds {
             });
             let grouped = !previous.only_results
                 && new.clone().all(|n| {
-                    ordinary(n)
-                        .and_then(|session| self.bursts.get(session))
-                        .is_some_and(|b| b.since == n.since)
+                    ordinary(n).is_some_and(|(session, changed)| {
+                        self.bursts
+                            .get(session)
+                            .is_some_and(|b| within(b.changed, changed, window))
+                    })
                 });
             for n in new {
-                if let Some(session) = ordinary(n) {
+                if let Some((session, changed)) = ordinary(n) {
                     self.waits.pending.insert(queue::version(n), (ms, grouped));
                     if !grouped {
                         self.bursts.insert(
                             session.into(),
                             Burst {
                                 first: queue::version(n),
-                                since: n.since,
+                                changed,
                                 at: ms,
                             },
                         );

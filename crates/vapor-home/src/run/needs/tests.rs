@@ -36,7 +36,7 @@ fn question(id: &str) -> Need {
         reply: Reply::Text,
         since: 100,
         until: None,
-        seen: "1".into(),
+        seen: "100000".into(),
     }
 }
 
@@ -92,15 +92,44 @@ impl<'a> Trial<'a> {
     }
 }
 
+fn posted(id: &str, ms: u64) -> Need {
+    Need {
+        since: ms / 1_000,
+        seen: ms.to_string(),
+        ..question(id)
+    }
+}
+
+// [queue.first] A second boundary can split two parts of a burst. A slow
+// feed can also deliver two independent questions a moment apart.
+#[test]
+fn grouping_obeys_the_interval_at_both_the_mailbox_and_the_terminal() {
+    let alerts = |first, next, elapsed: u64| {
+        let mut rex = RexNeeds::default();
+        let mut items = vec![posted("first", first)];
+        assert!(rex.update(&items, 700).is_some());
+        items.push(posted("next", next));
+        rex.update(&items, 700 + elapsed).is_some()
+    };
+    assert!(!alerts(100_945, 101_101, 156), "one burst across a second");
+    for start in (100_000..101_000).step_by(25) {
+        assert!(!alerts(start, start + 150, 150), "burst at {start}");
+        assert!(!alerts(start, start + 399, 399));
+        assert!(alerts(start, start + 400, 100), "delayed at {start}");
+        assert!(alerts(start, start + 100, 400));
+        assert!(alerts(start, start - 1, 100));
+    }
+}
+
 fn selection(window: u64) -> Score {
     let mut score = Score::default();
     // One form arriving piece by piece while the first row cannot yet take
     // an answer. A new task arriving after that guard needs its own signal.
     for delay in [80, 175, 380] {
         let mut trial = Trial::new(window, &mut score);
-        trial.push(0, question("name"), true);
-        trial.push(delay, question("location"), false);
-        trial.push(480, question("release"), true);
+        trial.push(0, posted("name", 100_000), true);
+        trial.push(delay, posted("location", 100_000 + delay), false);
+        trial.push(480, posted("release", 100_480), true);
     }
     score
 }
@@ -184,8 +213,10 @@ fn held_out(window: u64) -> Score {
             let mut first = question(&format!("{i}/title"));
             first.session = Some(format!("s{i}"));
             first.since += i / 4;
+            first.seen = (100_000 + i * 250).to_string();
             let second = Need {
                 id: format!("{i}/description"),
+                seen: (100_135 + i * 250).to_string(),
                 ..first.clone()
             };
             t.push(i * 250, first, true);

@@ -603,6 +603,7 @@ fn opening_a_link_stops_at_preview_and_returning_does_not_mark_again() {
 fn the_help_page_counts_rex_alerts_without_storing_them_in_the_prompt() {
     let mut home = sample::busy();
     home.needs.retain(|n| n.reply == Reply::Text);
+    home.needs[0].seen = (home.needs[0].since * 1_000).to_string();
     let mut s = opened(home, true, 120, 82);
     s.block = Some("sample".into());
     s.input(Input::Focus(false), 50);

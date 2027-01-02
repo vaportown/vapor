@@ -1408,6 +1408,7 @@ mod tests {
             let mut next = question.clone();
             next.id = format!("item-{i}");
             next.since += i / 4;
+            next.seen = (question.since * 1_000 + ms).to_string();
             needs.push(next);
             assert!(reader.admit(), "stopped on observed request {i}");
             assert!(feed.accept(1));

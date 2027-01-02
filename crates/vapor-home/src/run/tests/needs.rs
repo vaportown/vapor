@@ -44,9 +44,11 @@ fn clear() -> StatusFrame {
 fn rex_groups_only_ordinary_questions_while_the_first_still_waits() {
     let mut q = a_question().needs.remove(0);
     q.until = None;
+    q.seen = (q.since * 1_000 + 100).to_string();
     let second = Need {
         id: "second".into(),
         text: "Which file?".into(),
+        seen: (q.since * 1_000 + 200).to_string(),
         ..q.clone()
     };
     let other = Need {
