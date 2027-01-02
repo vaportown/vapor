@@ -59,7 +59,7 @@ impl Saved {
         reader: &Session,
         totals: Totals,
     ) -> Option<Self> {
-        if totals.partial || reader.future || reader.files.len() > 64 {
+        if totals.partial || reader.reread_on_open || reader.files.len() > 64 {
             return None;
         }
         let bytes = reader

@@ -412,10 +412,16 @@ fn session_charts_include_helpers_but_only_once() {
     let files = &bed.books.files[&bed.mission.id];
     let mut reader = history::Session::default();
     let mut budget = 1;
-    assert!(reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
+    assert_eq!(
+        reader.read(files, &chat, NOON..=bed.now, &mut budget, || false),
+        history::Progress::Rebuilding
+    );
     for _ in 0..2 {
         budget = MOST;
-        assert!(!reader.read(files, &chat, NOON..=bed.now, &mut budget, || false));
+        assert_eq!(
+            reader.read(files, &chat, NOON..=bed.now, &mut budget, || false),
+            history::Progress::Finished
+        );
         let chart = reader.totals(NOON, bed.now).unwrap().chart("chat", |row| {
             let key = listed(&row.client, &row.model).unwrap();
             bed.books.prices[&(key.0, key.1.to_owned())].clone()
@@ -549,7 +555,10 @@ fn a_reopened_conversation_counts_only_the_new_answers_in_the_new_session() {
     let mut reader = history::Session::default();
     let mut budget = MOST;
     let files = &bed.books.files[&bed.mission.id];
-    assert!(!reader.read(files, &reopened, NOON..=bed.now, &mut budget, || false));
+    assert_eq!(
+        reader.read(files, &reopened, NOON..=bed.now, &mut budget, || false),
+        history::Progress::Finished
+    );
     let chart = reader
         .totals(began, bed.now)
         .unwrap()
@@ -915,6 +924,19 @@ fn reopening_a_large_chart_reuses_only_unchanged_counts() {
     assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 64_000_000);
     books.prices.remove(&key);
     books.chart_prices.clear();
+    // A helper can disappear while a reopened chart is visible. Withdraw
+    // the old total immediately, even if its replacement needs two reads.
+    let helper = bed.path(&rollout(4));
+    let aside = bed.path("aside");
+    std::fs::rename(&helper, &aside).unwrap();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty());
+    assert!(!read(&mut books, true));
+    assert!(chart()[0].partial);
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 16_000_000);
+    std::fs::rename(aside, helper).unwrap();
+    assert!(!read(&mut books, true));
+    assert_eq!(chart(), first);
     drop(pane);
     assert!(!read(&mut books, false));
 
@@ -956,6 +978,8 @@ fn reopening_a_large_chart_reuses_only_unchanged_counts() {
         .set_modified(before.modified().unwrap())
         .unwrap();
     std::fs::rename(replacement, path).unwrap();
+    assert!(read(&mut books, false));
+    assert!(chart().is_empty(), "the live reader also lost an input");
     assert!(!read(&mut books, true));
     assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 48_000_000);
     // A rewrite can keep the inode and grow. Do not carry the previous
@@ -998,6 +1022,71 @@ fn reopening_a_large_chart_reuses_only_unchanged_counts() {
     };
     assert!(!books.charts(&state, &db, &expired, Current, || false, &mut quotes));
     assert!(books.recent.is_none());
+}
+
+// [sessions.live] Matching the end of the old bytes lets a live reader
+// follow an append. It cannot prove that the entire prefix is unchanged.
+#[test]
+fn a_chart_built_by_following_growth_needs_a_full_read_on_return() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let task = bed.personal_codex(&db);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let root = rollout(2);
+    bed.large_record(&root);
+    let mut books = Books::default();
+    while books
+        .count_sessions(&db, &at, std::slice::from_ref(&task))
+        .unwrap()
+    {}
+    let mut read = |more: bool| books.charts(&state, &db, &at, Current, || more, &mut quotes);
+    let chart = || state.used().charts(&[], &[shown("w1")]);
+    let pane = state.used().pane_reader("w1");
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 32_000_000);
+
+    // Overwrite a count in the first record without moving the tail.
+    let mut changed = OTHER;
+    changed[4] = 2_000;
+    let answer = codex(&id(2), "d", NOON + 60, "gpt-6.3-astra", changed);
+    let mut file = std::fs::File::options()
+        .write(true)
+        .open(bed.path(&root))
+        .unwrap();
+    writeln!(file, "{}\n{answer}", codex_head(&id(2), None)).unwrap();
+    bed.write(
+        &root,
+        &[codex(&id(2), "next", NOON + 120, "gpt-6.3-astra", OTHER)],
+    );
+    assert!(!read(false), "the open reader can follow the append");
+    drop(pane);
+    assert!(!read(false));
+    let _pane = state.used().pane_reader("w1");
+    assert!(read(false), "the old prefix needs verification");
+    assert!(chart().is_empty());
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 52_000_000);
+    // Once the full chart is visible, a long ordinary append leaves
+    // it in place until the reader finishes the new answer.
+    let previous = chart();
+    bed.large_record(&root);
+    bed.write(
+        &root,
+        &[codex(&id(2), "later", NOON + 180, "gpt-6.3-astra", OTHER)],
+    );
+    assert!(read(false));
+    assert_eq!(chart(), previous);
+    assert!(!read(true));
+    assert_eq!(chart()[0].microfuel.iter().sum::<u64>(), 68_000_000);
 }
 
 // [missions.fuel] A chart can encounter a new model before its price is

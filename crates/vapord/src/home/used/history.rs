@@ -56,7 +56,9 @@ pub(super) struct Session {
     answers: HashMap<u64, UsedAnswer>,
     partial: bool,
     truncated: bool,
-    future: bool,
+    /// Future timestamps or changes to a file during the read require
+    /// a fresh scan on the next visit.
+    reread_on_open: bool,
     since: Secs,
 }
 
@@ -158,6 +160,13 @@ fn inputs<'a>(
     (found, incomplete || !missing.is_empty())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Progress {
+    Finished,
+    Appending,
+    Rebuilding,
+}
+
 impl Session {
     /// Check for interruption between batches. A second copy can finish
     /// an answer, but never moves it to a later time.
@@ -168,7 +177,7 @@ impl Session {
         window: std::ops::RangeInclusive<Secs>,
         budget: &mut u64,
         mut again: impl FnMut() -> bool,
-    ) -> bool {
+    ) -> Progress {
         let since = task.created_at_secs.max(*window.start());
         let now = *window.end();
         let older = self.past.iter().flat_map(|p| &p.files);
@@ -194,8 +203,9 @@ impl Session {
             self.files.clear();
             self.answers.clear();
             self.truncated = false;
-            self.future = false;
+            self.reread_on_open = false;
         }
+        let continuing = !self.files.is_empty() && self.files.len() == found.len();
         self.since = since;
         self.answers.retain(|_, a| a.at >= since);
         self.partial = self.truncated || incomplete;
@@ -212,14 +222,22 @@ impl Session {
             if cursor.complete && cursor.stamp == stamp {
                 continue;
             }
+            // The cursor checks the tail of the previous read to follow
+            // growth. Only a full read can vouch for the earlier bytes.
+            self.reread_on_open |= cursor.stamp != stamp;
             cursor.stamp = stamp;
             cursor.complete = false;
             let reader = &mut cursor.reader;
             loop {
                 if *budget == 0 {
                     if !again() {
+                        let keep = continuing && !self.partial;
                         self.partial = true;
-                        return true;
+                        return if keep {
+                            Progress::Appending
+                        } else {
+                            Progress::Rebuilding
+                        };
                     }
                     *budget = MOST;
                 }
@@ -236,7 +254,7 @@ impl Session {
                 *budget = budget.saturating_sub(bytes);
                 // A client can append while we read. Keep it for the next
                 // chart if its timestamp has just passed the scan time.
-                self.future |= answers.iter().any(|a| a.at > now);
+                self.reread_on_open |= answers.iter().any(|a| a.at > now);
                 for mut answer in answers
                     .into_iter()
                     .filter(|a| (since..=now.saturating_add(60)).contains(&a.at))
@@ -278,7 +296,7 @@ impl Session {
                 }
             }
         }
-        false
+        Progress::Finished
     }
 
     pub(super) fn totals(&self, began: Secs, now: Secs) -> Option<Totals> {
@@ -563,16 +581,21 @@ impl Books {
                 );
                 totals.chart(&id, |row| Price::lookup(&self.chart_prices, row))
             };
-            let older = reader.past.iter().flat_map(|past| &past.files);
+            let saved = self
+                .recent
+                .as_ref()
+                .filter(|_| reader.files.is_empty())
+                .and_then(|saved| {
+                    let older = reader.past.iter().flat_map(|past| &past.files);
+                    saved.get(
+                        &task,
+                        through,
+                        idle.then_some(last),
+                        files.iter().chain(older),
+                    )
+                });
             if meter == Meter::Current
-                && reader.files.is_empty()
-                && let Some(saved) = &self.recent
-                && let Some(totals) = saved.get(
-                    &task,
-                    through,
-                    idle.then_some(last),
-                    files.iter().chain(older),
-                )
+                && let Some(totals) = saved
             {
                 charts.sessions.insert(id.clone(), render(totals));
                 self.readers.insert(id, reader);
@@ -582,13 +605,16 @@ impl Books {
             // Recheck demand between batches and give accounting the same
             // chance to run as it gets during a meter backlog.
             let again = || time_left() && open_readers(state).contains(&id);
-            let more = reader.read(files, &task, since..=through, &mut budget, again);
+            let progress = reader.read(files, &task, since..=through, &mut budget, again);
             if !open_readers(state).contains(&id) {
                 continue;
             }
-            if more {
+            if progress != Progress::Finished {
                 self.readers.insert(id.clone(), reader);
-                pending.push(id);
+                // A changed or missing input invalidates even the last
+                // finished chart. An unchanged saved chart can stay visible
+                // while the meter checks its own discovery.
+                pending.push((id, progress == Progress::Appending || saved.is_some()));
                 continue;
             }
             let end = if idle {
@@ -627,8 +653,8 @@ impl Books {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // Leave a finished chart in place while a long append catches up.
-        for id in &pending {
-            if let Some(previous) = old.sessions.get(id) {
+        for (id, keep) in &pending {
+            if *keep && let Some(previous) = old.sessions.get(id) {
                 charts.sessions.insert(id.clone(), previous.clone());
             }
         }
@@ -802,7 +828,10 @@ mod tests {
         };
         let mut budget = MOST;
         let mut reader = Session::default();
-        assert!(!reader.read(&[file], &task, 0..=DAY, &mut budget, || false));
+        assert_eq!(
+            reader.read(&[file], &task, 0..=DAY, &mut budget, || false),
+            Progress::Finished
+        );
         assert!(reader.partial);
         assert!(reader.files.is_empty());
         assert_eq!(budget, MOST);
