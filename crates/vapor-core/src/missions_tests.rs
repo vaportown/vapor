@@ -11,6 +11,9 @@ mod with_a_limit;
 #[path = "missions/scaling_tests.rs"]
 mod with_spare_usage;
 
+#[path = "missions/repair_tests.rs"]
+mod with_repairs;
+
 const T0: Secs = 1_800_000_000;
 const CHAT: &str = "m-1-chat";
 const W1: &str = "m-1-w1";

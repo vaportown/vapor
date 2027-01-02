@@ -660,6 +660,7 @@ fn the_pane_reader_leads_with_updated_findings() {
         m.summary = Default::default();
         m.status = "One repair pending.".into();
         m.findings = vec![FindingLine {
+            repair_status: None,
             text: "Current findings · 1 verified".into(),
             mission: None,
         }];

@@ -2237,7 +2237,9 @@ impl VaporStore {
                 let opening = object
                     .get("turns")
                     .is_some_and(|t| t.get("scaling").is_some());
-                let turns = if opening {
+                let turns = if object.contains_key("follow_up") {
+                    vapor_proto::missions::TurnCount::FollowUp { follow_up: count }
+                } else if opening {
                     vapor_proto::missions::TurnCount::Scaling { scaling: count }
                 } else if object.contains_key("findings") {
                     vapor_proto::missions::TurnCount::Findings { findings: count }

@@ -15,6 +15,9 @@ For a reminder in this open conversation, use vapor monitor.
       --all adds archived missions. --summary shows the last manager review,
       new reports, tracked objectives, and a next step when available.
       Its JSON omits briefs, worker assignments, and the full findings.
+  vapor mission repairs [--all] [--summary] [--json]
+      List open and unassigned P0 and P1 findings across missions. Count each accepted
+      handoff once. --summary gives totals by priority. --all adds archived missions.
   vapor mission show [MISSION] [--log N] [--json | --follow]
 
   vapor mission watch|wait KEY [--mission ID] [--any A,B] [--all C,D] [--after 30m]
@@ -25,6 +28,9 @@ For a reminder in this open conversation, use vapor monitor.
   vapor mission track KEY --state STATE --evidence TEXT [--next TEXT] [--mission ID] [--json]
   vapor mission finding KEY --state STATE --detail TEXT [--priority P1 --title TEXT]
                             [--mission ID] [--json]
+  vapor mission route --from REPORT_ID --to REPAIR_ID (--prefix TEXT | --all)
+                      [--preview | --accept | --remove] [--json]
+  vapor mission repair KEY --stage STAGE --detail TEXT [--pr URL] [--mission ID] [--json]
   vapor mission take KEY [KEY ...] --from REPORT_ID [--mission ID]
                      [--replace-owner STOPPED_ID] [--json]
 
@@ -74,7 +80,18 @@ done, and dropped. Give --next for unfinished work. See docs/missions.md for exa
 Use finding to keep a report and its repair together. Supply a title and a priority from
 P0 to P3 on the first entry. A mission keeps up to 128 findings. Give the next step for
 reported (unassigned) or open (owned here), the evidence for verified, or the reason for
-deferred. An open finding prevents completion. A report can finish with unassigned findings.
+deferred. An open finding prevents completion. A report can finish with unassigned findings
+outside its repair routes.
+
+Preview a route between two active missions. Only you can change routes from your
+terminal. Use --accept to send current and future P0 and P1 findings with that key
+prefix, even across folders. A changed brief requires fresh acceptance. Use --remove
+to stop sending new work. Existing owners keep their findings. Vapor reviews P0 within
+an hour and P1 within a day when limits allow. The worker schedule stays in place.
+
+Use repair on an open finding. Choose investigating, reproduced, fixing, review, merged, or
+verifying. Give evidence and the next step. Link a pull request with its full HTTPS URL.
+After a merge, test the original case before recording the finding as verified.
 
 Run take in the receiving chat or name the receiving mission from your terminal. Use the
 report's ID and one or more keys. A chat can accept findings from a stopped report in the
