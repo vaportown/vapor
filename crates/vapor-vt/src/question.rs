@@ -1207,8 +1207,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                     && let Some(text) = draft[0].strip_prefix(&prefix)
                     && text.trim() == text
                     && let Some(screen) = screen
-                    && (!text.contains(['[', ']', '…'])
-                        || focused && screen.cursor_shown && !folded_answer(text))
+                    // A saved label only requests a move back to the
+                    // editor. Punctuation there needs the live caret
+                    // before we can return a single word to Home.
+                    && !folded_answer(text)
+                    && (!focused || screen.cursor_shown
+                        || !(text.contains(['[', ']', '…']) || text.ends_with("...")))
                 {
                     let row = bottom - visible.len() + start + i;
                     let start = text_width(&prefix);
@@ -1220,11 +1224,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                         } else if !focused && text.len() < 512 {
                             use unicode_segmentation::UnicodeSegmentation;
                             editor = match text.strip_suffix("...") {
-                                None => Editor::Saved,
                                 Some(prefix) if prefix.graphemes(true).count() == 125 => {
                                     Editor::Summary
                                 }
-                                _ => Editor::Menu,
+                                _ => Editor::Saved,
                             };
                         }
                     }

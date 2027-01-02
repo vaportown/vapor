@@ -820,7 +820,6 @@ fn only_an_active_unclipped_editor_can_supply_a_write_in() {
     }
 }
 
-// [queue.unsure] The first row alone can be identical for two labels.
 // [queue.first] [queue.unsure] The client's insertion cursor can
 // disambiguate ordinary punctuation from an abbreviated label. A
 // collapsed paste and an image are never the contents of an editor.
@@ -849,10 +848,16 @@ fn codex_draft_punctuation_keeps_the_choices_and_only_real_editor_text() {
         assert!(!q.original.contains(value) && !q.body.contains(value));
         q.write_in().map(str::to_owned)
     };
-    for value in ["A moment…", "Choose targets[1]", "One… or two?", "Other"] {
+    for value in [
+        "A moment…",
+        "Choose targets[1]",
+        "One… or two?",
+        "Other",
+        "Wait...",
+    ] {
         assert_eq!(inspect(value, "\x1b[?25h").as_deref(), Some(value));
     }
-    for value in ["A moment…", "Choose targets[1]"] {
+    for value in ["A moment…", "Choose targets[1]", "Wait..."] {
         assert_eq!(inspect(value, "\x1b[?25h\x1b[?25l"), None);
     }
     for value in [
@@ -864,6 +869,42 @@ fn codex_draft_punctuation_keeps_the_choices_and_only_real_editor_text() {
     }
 }
 
+// [queue.first] [queue.changed] Moving onto a named option
+// hides the caret. Reopen the write-in to verify punctuation. A
+// saved label alone never supplies the answer.
+#[test]
+fn codex_saved_punctuation_can_reopen_without_copying_a_preview() {
+    let saved = |value: &str| {
+        let raw = format!(
+            "  Which size?\r\n\r\n  \x1b[1m›\x1b[m 1. Small\r\n    2. Large\r\n    3. {value}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt\x1b[?25l"
+        );
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(raw.as_bytes());
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert!(q.write_in().is_none() && !q.original.contains(value) && !q.body.contains(value));
+        assert!(
+            matches!(&q.control, Control::Draft { labels, .. } if labels == &["Small", "Large"])
+        );
+        q.can_resume(|_| true)
+    };
+    for value in ["Use targets[1]", "One…", "Wait...", "See [the file]"] {
+        assert!(saved(value), "{value}");
+    }
+    for marker in [
+        "[Pasted Content 2000 chars]",
+        "File [Image #1]",
+        "[Attachment]",
+    ] {
+        assert!(!saved(marker), "{marker}");
+    }
+}
+
+// [queue.unsure] The first row alone can be identical for two labels.
 #[test]
 fn wrapped_actions_can_be_told_apart() {
     let text = "Image?\n\n  › 1. Keep the\n       first image\n    2. Keep the\n       last image\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt";

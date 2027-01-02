@@ -1635,12 +1635,19 @@ mod tests {
         assert!(native::Expect::Pointer(3).saw(&saved, &open, &Value::ReadDraft));
         let changed = codex_columns(3, &full.replacen("answer", "change", 1), full.len(), 2048);
         assert!(!native::Expect::Pointer(3).saw(&saved, &changed, &Value::ReadDraft));
+        // A person can type three dots. Offer to check the actual
+        // editor, but never copy a guessed expansion or a hidden caret.
         let short = codex_columns(2, "My answer...", 0, 2048);
+        assert_eq!(short.write_in(), None);
         assert!(
-            !Questions::form(3, (80, 2048), &short)
+            Questions::form(3, (80, 2048), &short)
                 .unwrap()
                 .accepts(&Value::ReadDraft)
         );
+        for unverified in ["My answer is here", "My answer..."] {
+            let next = codex_columns(3, unverified, unverified.len(), 2048);
+            assert!(!native::Expect::Pointer(3).saw(&short, &next, &Value::ReadDraft));
+        }
     }
 
     // [queue.changed] Codex can scroll the beginning or end of a
