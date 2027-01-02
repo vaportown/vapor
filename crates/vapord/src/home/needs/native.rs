@@ -57,6 +57,18 @@ impl Pending {
             {
                 Some(vec![s])
             }
+            Given::WithText { picks, text }
+                if self.need.kind == NeedKind::Question
+                    && self.field.many
+                    && vapor_notify::question::valid_picks(&picks, names.len()) =>
+            {
+                let mut values = picks
+                    .into_iter()
+                    .map(|i| names[i].clone())
+                    .collect::<Vec<_>>();
+                values.push(text);
+                self.field.accepts(&values).then_some(values)
+            }
             Given::One(id) if !self.field.many => names
                 .get(id.parse::<usize>().ok()?)
                 .map(|s| vec![s.clone()]),
@@ -341,19 +353,24 @@ async fn present(
             .enumerate()
             .map(|(i, s)| say(&i.to_string(), s))
             .collect();
+        if !permission {
+            answers.push(say(OTHER, "Write an answer…"));
+        }
         if field.many {
             wire::Reply::Several { answers }
         } else {
-            if !permission {
-                answers.push(say(OTHER, "Write an answer…"));
-            }
             wire::Reply::One { answers }
         }
     };
     let since = DaemonState::now_secs();
     let need = Need {
         id: id.clone(),
-        seen: format!("question-{nonce:032x}"),
+        // An OpenCode field awaiting a later review has no receipt of its own.
+        seen: if wrapper.is_some() && !permission {
+            vapor_proto::below::opencode_version(nonce, !confirm)
+        } else {
+            vapor_proto::below::native_version(nonce, false)
+        },
         kind: if permission {
             NeedKind::Permission
         } else {

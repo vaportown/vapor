@@ -119,9 +119,87 @@ pub fn part_of_form(nth: usize, count: usize) -> String {
     format!("Question {nth} of {count}")
 }
 
+// The OpenCode broker tells us when the next field or review follows.
+// Keep that fact with the version on every surface, including older
+// screens that recognize only the question prefix.
+const STAGED: &str = "question-staged-";
+const OPENCODE: &str = "question-opencode-";
+const PANE: &str = "question-pane-";
+const STAGED_PANE: &str = "question-pane-staged-";
+
+/// [queue.changed] Bind Edit draft to this field while preserving
+/// whether the broker will ask for a review after the answer.
+#[must_use]
+pub fn pane_version(nonce: u128, need: &Need) -> String {
+    let prefix = if need.seen.starts_with(STAGED) {
+        STAGED_PANE
+    } else {
+        PANE
+    };
+    format!("{prefix}{nonce:032x}")
+}
+
+#[must_use]
+pub fn pane_draft(seen: &str) -> bool {
+    seen.starts_with(PANE)
+}
+
+/// The client supplies the text. Only the broker can mark a staged field.
+#[must_use]
+pub fn native_version(nonce: u128, staged: bool) -> String {
+    let prefix = if staged { STAGED } else { "question-" };
+    format!("{prefix}{nonce:032x}")
+}
+
+/// [queue.person-answers] A session can supply a native question, too.
+/// Only fields registered by the verified OpenCode wrapper can match
+/// a terminal draft. Staged fields keep their review marker.
+#[must_use]
+pub fn opencode_version(nonce: u128, staged: bool) -> String {
+    if staged {
+        native_version(nonce, true)
+    } else {
+        format!("{OPENCODE}{nonce:032x}")
+    }
+}
+
+#[must_use]
+pub fn opencode_field(need: &Need) -> bool {
+    need.client == Some(Client::OpenCode)
+        && need.kind == crate::home::NeedKind::Question
+        && need.id.strip_prefix("native-").is_some_and(|id| {
+            id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && need
+                    .seen
+                    .strip_prefix(STAGED)
+                    .or_else(|| need.seen.strip_prefix(OPENCODE))
+                    == Some(id)
+        })
+}
+
+// Terminal forms keep the choice indices separate from the custom answer.
+const ANSWERS: &str = "question-answers-";
+
+#[must_use]
+pub fn terminal_version(nonce: u128, form: u64, answers: bool) -> String {
+    let prefix = if answers { ANSWERS } else { "question-" };
+    format!("{prefix}{nonce:032x}-{form}")
+}
+
+/// The hook, broker and terminal receive option indices separately
+/// from a write-in. A mailbox receives the complete written answer.
+#[must_use]
+pub fn structured_choices(need: &Need) -> bool {
+    need.id.starts_with("native-") || need.seen.starts_with(ANSWERS)
+}
+
 /// Whether another question follows the answer to this one at once.
 #[must_use]
 pub fn is_part_of_form(need: &Need) -> bool {
+    if need.client == Some(Client::OpenCode) {
+        return need.seen.starts_with(STAGED) || need.seen.starts_with(STAGED_PANE);
+    }
     let first = need.text.lines().next().unwrap_or_default();
     let numbers = first
         .strip_prefix("Question ")
@@ -145,11 +223,17 @@ pub struct Read {
     /// to its own screen for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shows: Vec<String>,
+    /// Unsent answers, identified without the words or selections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writing: Vec<Writing>,
+    /// Only in the first request after a person chose Edit draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Asks {
-    /// Of `needs` alone. The same needs have the same version, also after a restart.
+    /// Of the fields on this link, stable across daemon restarts.
     pub version: u64,
     /// In the order of the queue.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,6 +242,35 @@ pub struct Asks {
     /// The daemon says so once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened: Option<String>,
+    /// A one-time request from the local screen. This cannot send an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<Fetch>,
+    /// A live OpenCode field to match against its terminal editor when
+    /// questions below the session are off. Never display it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<Box<Need>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writing {
+    pub need: String,
+    pub seen: String,
+    /// Changes when the person edits a draft that Home has read.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fetch {
+    pub writing: Writing,
+    pub request: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub request: u64,
+    pub text: crate::home::AnswerDraft,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

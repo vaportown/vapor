@@ -162,9 +162,25 @@ struct RowState {
     /// elsewhere can be dim, too: only the last such part of a row is known. With two bytes for
     /// each, this whole state has 32. The verifier takes minutes for a size like 48.
     dim: (u16, u16),
-    /// Codex draws its selection and the first submit key in
-    /// column three. A pasted arrow lacks the client's styling.
-    bold_lead: bool,
+    /// The third cell can be a styled key or pointer. In a Grok
+    /// menu it is the rail instead. Only the highlighted label uses
+    /// bold at column twelve, independently of the checkbox.
+    bold: Option<BoldMark>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoldMark {
+    Lead,
+    GrokLabel,
+}
+
+impl BoldMark {
+    fn column(self) -> usize {
+        match self {
+            Self::Lead => 2,
+            Self::GrokLabel => 11,
+        }
+    }
 }
 
 impl RowState {
@@ -182,6 +198,7 @@ impl RowState {
 
     /// Cuts the row at a new width.
     fn cut(&mut self, cols: usize) {
+        self.bold.take_if(|mark| mark.column() >= cols);
         self.marks.retain(|(col, _)| *col < cols);
         let Range { start, end } = self.dim();
         self.set_dim(start..end.min(cols));
@@ -233,6 +250,8 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
+    /// A client has explicitly shown its insertion cursor (DEC mode 25).
+    pub(crate) cursor_shown: bool,
     /// Controls that move the cursor or the rows and that this model doesn't know.
     unread_moves: u64,
     /// The last one of them.
@@ -298,6 +317,7 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
+            cursor_shown: false,
             unread_moves: 0,
             unread_control: None,
             wrap_pending: false,
@@ -460,7 +480,15 @@ impl VtScreen {
     }
 
     pub(crate) fn bold_lead(&self, row: usize) -> bool {
-        self.cols > 2 && self.states.get(row).is_some_and(|state| state.bold_lead)
+        self.states
+            .get(row)
+            .is_some_and(|state| state.bold == Some(BoldMark::Lead))
+    }
+
+    pub(crate) fn grok_highlight(&self, row: usize) -> bool {
+        self.states
+            .get(row)
+            .is_some_and(|state| state.bold == Some(BoldMark::GrokLabel))
     }
 
     pub(crate) fn bold_pointer(&self, row: usize) -> bool {
@@ -607,7 +635,7 @@ impl VtScreen {
             && self.drift == 0
             && !self.lost
             && !self.dim
-            && (self.cursor_col > 2 || !(self.bold || self.states[self.cursor_row].bold_lead))
+            && (self.cursor_col > 11 || !(self.bold || self.states[self.cursor_row].bold.is_some()))
             && self.states[self.cursor_row].dim == (0, 0)
             && (0x20..=0x7e).contains(&first)
         {
@@ -806,6 +834,7 @@ impl VtScreen {
                 self.soft_reset();
                 self.restore_cursor();
                 self.synchronized_since = None;
+                self.cursor_shown = false;
                 self.resize_epoch = None;
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
@@ -964,6 +993,7 @@ impl VtScreen {
     fn set_private_mode(&mut self, mode: u16, on: bool) {
         match mode {
             7 => self.wraps = on,
+            25 => self.cursor_shown = on,
             47 => self.show_alternate(on),
             1047 => {
                 if !on && self.alternate {
@@ -1262,7 +1292,7 @@ impl VtScreen {
         // What stood at the cursor and after it can be somewhere else now.
         let Range { start, end } = self.states[row].dim();
         self.states[row].set_dim(start..end.min(col));
-        self.states[row].bold_lead &= col > 2;
+        self.states[row].bold.take_if(|mark| col <= mark.column());
         let n = n.min(self.cols - col);
         if final_byte == b'@' {
             self.states[row].uneven |= self.split(row, col);
@@ -1303,7 +1333,9 @@ impl VtScreen {
         // Terminals differ in what they leave of a wide character when half of it goes.
         let cut = self.split(row, cells.start) | self.split(row, cells.end);
         self.states[row].uneven |= cut;
-        self.states[row].bold_lead &= !cells.contains(&2);
+        self.states[row].bold.take_if(|mark| {
+            cells.contains(&mark.column()) || *mark == BoldMark::GrokLabel && cells.contains(&2)
+        });
         let mut changed = cut | self.drop_marks(row, &cells);
         for cell in &mut self.grid[row][cells] {
             changed |= *cell != ' ';
@@ -1458,10 +1490,15 @@ impl VtScreen {
         let (line, state) = (&mut self.grid[row], &mut self.states[row]);
         state.mixed |= text.len() > 1;
         for (at, &ch) in (cells.start..).zip(text) {
-            if at == 2 {
-                let bold = self.bold && matches!(ch, '›' | 'e' | 'f');
-                changes += u64::from(state.bold_lead != bold);
-                state.bold_lead = bold;
+            if at == 2 || at == 11 && line[2] == '┃' {
+                let bold = if at == 11 {
+                    (self.bold && ch != ' ').then_some(BoldMark::GrokLabel)
+                } else {
+                    (self.bold && matches!(ch, '›' | 'e' | 'f' | 'A' | 'E' | 'T' | '↑'))
+                        .then_some(BoldMark::Lead)
+                };
+                changes += u64::from(state.bold != bold);
+                state.bold = bold;
             }
             let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);

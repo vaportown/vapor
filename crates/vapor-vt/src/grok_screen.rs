@@ -128,7 +128,12 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
         .trim_end()
         .strip_suffix('╯')?;
     let label = rim.trim_matches('─').trim();
-    if !(label == "Grok 5 Beta" || label.starts_with("Grok 5 Beta · ")) {
+    // A restored question can return to an editor with the model ID
+    // in place of its display name. Both have the same closed rim.
+    let (model, mode) = label
+        .split_once(" · ")
+        .map_or((label, None), |(model, mode)| (model, Some(mode)));
+    if !matches!(model, "Grok 5 Beta" | "grok-5-beta") {
         return None;
     }
     let width = text_width(rim);
@@ -169,9 +174,9 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
     }
     let working = keys.contains("Ctrl+c:cancel") || status.ends_with("[stop]");
     Some(Editor {
-        mode: match label {
-            "Grok 5 Beta · plan" => Some("plan"),
-            "Grok 5 Beta · auto-review" => Some("auto"),
+        mode: match mode {
+            Some("plan") => Some("plan"),
+            Some("auto-review") => Some("auto"),
             // Default and acceptEdits can both leave the mode out.
             _ => None,
         },
@@ -181,6 +186,211 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
         working,
         limited: !working && limit(above),
     })
+}
+
+/// [queue.first] Grok Build's AskQuestion has its own waiting line,
+/// numbered answers, write-in, navigation legend, and key bar. The
+/// approval menu shares the frame but none of those controls.
+pub(crate) fn question_panel(
+    lines: &[String],
+    screen: Option<&crate::VtScreen>,
+) -> Option<crate::question::Question> {
+    use crate::question::{
+        Editor, Kind, MAX_BYTES, MAX_ROWS, Native, Question, editing, safe, unwrapped,
+    };
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let keys = lines[end].trim().strip_suffix("[unified]")?.trim_end();
+    let typing = keys == "Enter:submit  │  Esc:back";
+    if !typing
+        && !matches!(
+            keys,
+            "Tab:next answer"
+                | "Tab:next answer  │  Esc:scrollback"
+                | "Tab:next answer  │  Esc:unselect"
+                | "Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss"
+                | "Tab:next answer  │  Esc:unselect  │  Shift+x:dismiss"
+        )
+    {
+        return None;
+    }
+    let last = end.checked_sub(2)?;
+    if !lines[last + 1].trim().is_empty() {
+        return None;
+    }
+    let start = (end.saturating_sub(MAX_ROWS)..=last).rfind(|&i| !lines[i].starts_with("  ┃"))? + 1;
+    if start > last {
+        return None;
+    }
+    let status = lines[..start]
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())?
+        .trim();
+    if !status.starts_with("◆ Waiting for an") || !status.ends_with("[stop]") {
+        return None;
+    }
+    let lines = &lines[start..=last];
+    if lines.iter().map(String::len).sum::<usize>() > MAX_BYTES || !lines.iter().all(|s| safe(s)) {
+        return None;
+    }
+    let frame = lines
+        .iter()
+        .map(|s| {
+            let row = s.strip_prefix("  ┃")?.trim_end();
+            if row.is_empty() {
+                Some("")
+            } else {
+                row.strip_prefix("  ")
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ["", rows @ .., "", controls, ""] = &frame[..] else {
+        return None;
+    };
+    let (nav, key) = controls.rsplit_once("  Enter:")?;
+    let (page, nav) = if nav.starts_with('[') {
+        let (page, menu) = nav.split_once("] ")?;
+        let (n, total) = page.strip_prefix('[')?.split_once('/')?;
+        if crate::question::position(n.as_bytes())? > crate::question::position(total.as_bytes())? {
+            return None;
+        }
+        (page, menu)
+    } else {
+        ("", nav)
+    };
+    if !nav.starts_with("↑/↓ navi")
+        || !matches!(key, "edit" | "submit" | "next" | "select")
+        || (typing && key != "edit")
+    {
+        return None;
+    }
+    let gap = rows.windows(2).position(|pair| pair == ["", ""])?;
+    let prompt = rows[..gap].join(" ");
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let choices = &rows[gap + 2..];
+    let z = choices.iter().position(|s| s.starts_with("z "))?;
+    let mut labels = Vec::<String>::new();
+    let mut checks = Vec::new();
+    let mut many = None;
+    let mut first = None;
+    let mut highlighted = Vec::new();
+    for (offset, row) in choices[..z].iter().enumerate() {
+        if let Some(more) = row.strip_prefix("      ") {
+            let label = labels.last_mut()?;
+            label.push(' ');
+            label.push_str(more);
+            continue;
+        }
+        let (shortcut, rest) = row.split_once(' ')?;
+        if shortcut.len() != 1 || !matches!(shortcut.as_bytes()[0],b'1'..=b'9'|b'a'..=b'x') {
+            return None;
+        }
+        let num = shortcut.chars().next()?.to_digit(36)? as usize;
+        if *first.get_or_insert(num) + labels.len() != num {
+            return None;
+        }
+        let (boxes, label) = if let Some(s) = rest.strip_prefix("[x] ") {
+            checks.push(labels.len());
+            (true, s)
+        } else if let Some(s) = rest.strip_prefix("[ ] ") {
+            (true, s)
+        } else {
+            (
+                false,
+                rest.strip_prefix("(○) ")
+                    .or_else(|| rest.strip_prefix("(●) "))?,
+            )
+        };
+        if many.replace(boxes).is_some_and(|m| m != boxes) {
+            return None;
+        }
+        if screen.is_some_and(|s| s.grok_highlight(start + 1 + gap + 2 + offset)) {
+            highlighted.push(labels.len() + 1);
+        }
+        labels.push(label.into());
+    }
+    let many = many?;
+    let last = choices[z];
+    let placeholder = if many {
+        "z [ ] Type your answer here"
+    } else {
+        "z (○) Type your answer here"
+    };
+    let (lead, inactive) = if many {
+        ("z [x] ❯", "z [ ] ❯")
+    } else {
+        ("z (●) ❯", "z (○) ❯")
+    };
+    let mut parts = Vec::new();
+    if last == placeholder {
+        if typing || choices.len() != z + 1 {
+            return None;
+        }
+    } else {
+        // Space on a name or Esc in the menu can uncheck the
+        // write-in while keeping its text. Typing always checks it.
+        let rest = last.strip_prefix(lead).or_else(|| {
+            last.strip_prefix(inactive)
+                .filter(|s| !typing && !s.is_empty())
+        })?;
+        parts.push(if rest.is_empty() {
+            ""
+        } else {
+            rest.strip_prefix(' ')?
+        });
+        for row in &choices[z + 1..] {
+            parts.push(row.strip_prefix("        ")?);
+        }
+    }
+    let options = labels.join("\n");
+    let identity = if page.is_empty() { "Grok" } else { page };
+    let preview = || {
+        Question::preview(
+            Kind::Grok,
+            format!("{prompt}\n\n{options}"),
+            format!("{identity}\n{prompt}\n{options}"),
+        )
+    };
+    let Some(screen) = screen.filter(|s| s.bold_lead(end)) else {
+        return Some(preview());
+    };
+    let (editor, text) = if typing {
+        let editor = editing(screen, start + 1 + gap + 2 + z, 13, &parts)?;
+        (editor, unwrapped(&parts, screen.cols().saturating_sub(15))?)
+    } else if let [part] = parts[..] {
+        (
+            if part.ends_with('…') {
+                Editor::Summary
+            } else {
+                Editor::Saved
+            },
+            part.to_owned(),
+        )
+    } else if parts.is_empty() {
+        (Editor::Menu, String::new())
+    } else {
+        return Some(preview());
+    };
+    let selected = if key == "edit" {
+        labels.len() + 1
+    } else if labels.len() > Native::GROK_SHORTCUTS {
+        let [pointer] = highlighted[..] else {
+            return Some(preview());
+        };
+        pointer
+    } else {
+        0
+    };
+    Native {
+        labels,
+        selected,
+        checks: many.then_some(checks),
+        editor,
+        first: first?,
+    }
+    .panel(Kind::Grok, &prompt, &options, identity, text)
 }
 
 #[cfg(test)]

@@ -103,13 +103,7 @@ async fn ask(client: &VaporClient, field: &Field) -> Option<Vec<String>> {
         return None;
     }
     let values: Vec<String> = serde_json::from_slice(&bytes).ok()?;
-    if values.is_empty()
-        || (!field.many && values.len() != 1)
-        || (field.many && values.iter().any(|s| !field.labels.contains(s)))
-    {
-        return None;
-    }
-    Some(values)
+    field.accepts(&values).then_some(values)
 }
 
 fn result(

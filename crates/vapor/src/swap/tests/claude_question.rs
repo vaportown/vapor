@@ -136,14 +136,14 @@ fn whatever_follows_an_answer_to_claude_confirms_it() {
     let tabs = other
         .replace("Ask · Parser", "Ask  Tests   Inputs   Submit")
         .replace("navigate", "navigate · ←/→ to switch");
+    assert_eq!(answered(&frame(&tabs)), (Some(true), true));
     let boxes = other
         .replace(". Old", ". [ ] Old")
         .replace(". New", ". [ ] New")
         .replace("Type", "[ ] Type")
         .replace("enter to select", "space to toggle");
     for (name, next) in [
-        ("several questions", &*frame(&tabs)),
-        ("boxes", &frame(&boxes)),
+        ("boxes", frame(&boxes).as_str()),
         ("a dialog without a reader", &frame(UNNAMED)),
         ("a panel", &frame(PANEL)),
         ("a request for permission", samples::CLAUDE_COMMAND_APPROVAL),

@@ -4940,7 +4940,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             let by_hand = match &given {
                 Given::One(answer) => meant(&format!("{id}v{seen}a{answer}")),
                 Given::Several(_) => meant("Send"),
-                Given::Text(_) => sends,
+                Given::Text(_) | Given::WithText { .. } => sends,
             };
             if !by_hand && !(own && !spoken.is_empty()) {
                 return Err(format!(
@@ -4967,6 +4967,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             let labels = match given {
                 Given::One(answer) => vec![answer],
                 Given::Several(answers) => answers,
+                Given::WithText { .. } => {
+                    return Err("a mailbox must receive one written answer".into());
+                }
                 Given::Text(text) if text.trim().is_empty() => return Err("no answer".into()),
                 Given::Text(_) => Vec::new(),
             };
@@ -6657,6 +6660,45 @@ fn typing_while_a_draft_opens_never_starts_a_session() {
     }
 }
 
+// [queue.changed] A resize holds back Enter while the highlighted
+// action moves. Editing the loaded answer in that interval must never
+// put those keystrokes into a new session.
+#[test]
+fn replacing_the_highlighted_draft_after_a_resize_stays_in_needs_you() {
+    for (start, end) in [(72, 40), (60, 120), (120, 60)] {
+        let question = unfinished();
+        let mut screen = at_the_queue((start, 26), feed([question.clone()]));
+        let number = tap_edit_draft(&mut screen, 3_000);
+        screen.daemon(FromDaemon::Reply(number, answer_draft("North")), 3_100);
+        screen.input(pressed(Code::Esc), 4_000);
+        screen.resize(end, 26);
+        screen.settle(4_050);
+        assert!(in_queue(screen.frame(), "North").is_some());
+        screen.input(pressed(Code::Enter), 4_060);
+        screen.input(
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('u'))
+            }),
+            4_075,
+        );
+        for (index, letter) in "South".chars().enumerate() {
+            screen.input(pressed(Code::Char(letter)), 4_100 + index as u64);
+        }
+        assert!(
+            in_queue(screen.frame(), "South").is_some(),
+            "{start} to {end}"
+        );
+        assert!(in_queue(screen.frame(), "North").is_none());
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Start { .. } | HomeRequest::Answer { .. } | HomeRequest::ReadAnswer { .. }
+        )));
+        screen.input(pressed(Code::Enter), 5_000);
+        assert_eq!(asked(&mut screen), vec![said(&question, "South")]);
+    }
+}
+
 // [queue.changed] A bad edit must never move typing to the new-session
 // prompt. Keep the cursor in the same answer until it can be sent.
 #[test]
@@ -7000,4 +7042,127 @@ fn an_unsent_client_choice_has_no_saved_position_or_ticks() {
     let mut restored = entered(&home);
     restored.restore(saved);
     assert!(restored.ticked.is_empty());
+}
+
+// [queue.first] [queue.person-answers] The same editor is used for a tool
+// question and for vapor ask, including a custom answer beside several picks.
+#[test]
+fn a_pane_draft_keeps_the_choices_and_the_multiline_answer() {
+    for client in vapor_proto::home::Client::ALL {
+        for multi in [false, true] {
+            let mut q = unfinished();
+            q.client = Some(client);
+            q.seen = "question-pane-1".into();
+            let answers = answers(&[
+                ("0", "Small"),
+                ("1", "Large"),
+                ("edit-draft", "Edit draft…"),
+            ]);
+            q.reply = if multi {
+                Reply::Several { answers }
+            } else {
+                Reply::One { answers }
+            };
+            let home = home([q.clone()]);
+            for width in [30, 36, 40, 60, 72, 80, 120, 160] {
+                let mut queue = entered(&home);
+                let cx = cx(width);
+                let before = draw(&queue, &home, width);
+                assert!(
+                    before.contains("Small")
+                        && before.contains("Large")
+                        && before.contains("[Edit draft…]"),
+                    "{before}"
+                );
+                let request = HomeRequest::ReadAnswer {
+                    need: q.id.clone(),
+                    seen: q.seen.clone(),
+                };
+                assert_eq!(
+                    press_in(&mut queue, &home, &[Code::Enter], &cx),
+                    ask(request.clone())
+                );
+                let reply = HomeReply::PaneDraft {
+                    text: vapor_proto::home::AnswerDraft("North\nSecond 🧭".into()),
+                    picks: if multi { vec![1] } else { vec![] },
+                };
+                queue.reply_to(&request, reply, &home, &cx);
+                assert!(queue.writing && queue.sent.is_empty());
+                assert!(!queue.save().to_string().contains("North"));
+                press_in(&mut queue, &home, &[Code::Char('2'), Code::Esc], &cx);
+                assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &cx), Did::Done);
+                let expected = if multi {
+                    "Large\nNorth\nSecond 🧭2"
+                } else {
+                    "North\nSecond 🧭2"
+                };
+                assert_eq!(
+                    press_in(&mut queue, &home, &[Code::Enter], &cx),
+                    ask(said(&q, expected))
+                );
+            }
+        }
+    }
+}
+
+// [queue.answer-once] A write-in and checked options are one
+// submission. Only its receipt may settle this version of the field.
+#[test]
+fn a_native_write_in_tracks_the_text_across_a_multiple_choice_submission() {
+    for terminal in [true, false] {
+        let mut q = unfinished();
+        if terminal {
+            q.seen = vapor_proto::below::terminal_version(1, 2, true);
+        } else {
+            q.id = "native-broker".into();
+            q.seen = "question-pane-staged-123".into();
+        }
+        q.reply = Reply::Several {
+            answers: answers(&[
+                ("0", "Small"),
+                ("1", "Large"),
+                ("edit-draft", "Edit draft…"),
+            ]),
+        };
+        let home = home([q.clone()]);
+        let mut queue = entered(&home);
+        let cx = cx(PHONE);
+        let request = HomeRequest::ReadAnswer {
+            need: q.id.clone(),
+            seen: q.seen.clone(),
+        };
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx),
+            ask(request.clone())
+        );
+        queue.reply_to(
+            &request,
+            HomeReply::PaneDraft {
+                text: vapor_proto::home::AnswerDraft("Custom".into()),
+                picks: vec![0],
+            },
+            &home,
+            &cx,
+        );
+        let given = Given::WithText {
+            picks: vec![0],
+            text: "Custom".into(),
+        };
+        let expected = HomeRequest::Answer {
+            need: q.id.clone(),
+            seen: q.seen.clone(),
+            given,
+        };
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx),
+            ask(expected)
+        );
+        assert!(
+            queue
+                .sent
+                .iter()
+                .any(|sent| sent.gave(&version(&q), "Custom"))
+        );
+        assert!(!queue.save().to_string().contains("Custom"));
+    }
 }

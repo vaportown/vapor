@@ -335,6 +335,19 @@ impl Below {
         self.home.needs.iter().filter(move |_| stand)
     }
 
+    /// [queue.changed] Only live, writable questions have a draft. A
+    /// withdrawn answer can stay in the pane for copying, never for sending.
+    pub fn drafts(&self) -> impl Iterator<Item = (&Need, &str, &[usize])> {
+        self.home.needs.iter().filter_map(|need| {
+            let of = version(need);
+            let field = self.queue.written.get(&of)?;
+            (need.kind == vapor_proto::home::NeedKind::Question
+                && !self.queue.sent.iter().any(|s| s.version == of)
+                && vapor_core::question::shareable(field.text()))
+            .then(|| (need, field.text(), self.queue.ticks(need)))
+        })
+    }
+
     pub const fn has_question(&self) -> bool {
         self.height > 0
     }

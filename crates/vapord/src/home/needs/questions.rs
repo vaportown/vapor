@@ -17,7 +17,7 @@ use tokio::{
     sync::oneshot,
     time::{Instant, timeout},
 };
-use vapor_notify::question::{self as q, Form, Input, Report, Value};
+use vapor_notify::question::{self as q, Form, Input, Report, Value, WriteIn};
 use vapor_proto::session_approval::valid_instance;
 use vapor_store::locks::Mutex;
 
@@ -48,7 +48,8 @@ struct Live {
 }
 impl Live {
     fn seen(&self) -> String {
-        format!("question-{:032x}-{}", self.revision, self.form.id)
+        let structured = matches!(self.form.controls(), Input::Native { .. });
+        vapor_proto::below::terminal_version(self.revision, self.form.id, structured)
     }
 
     fn dispatch(
@@ -83,6 +84,18 @@ impl Live {
                     "Choose Open to type this answer in Codex.",
                 ));
             }
+        }
+        if matches!(self.form.input, Input::Native { .. })
+            && let Value::Text(text)
+            | Value::Several {
+                text: Some(text), ..
+            } = &value
+            && (!q::valid_text(text) || vapor_core::typed_input::check(text).is_err())
+        {
+            return Err(No::new(
+                Refusal::Failed,
+                "Write one line, or choose Open to finish in the client.",
+            ));
         }
         if !self.form.accepts(&value) {
             return Err(changed());
@@ -165,19 +178,41 @@ impl Questions {
             return;
         }
         need.text = live.form.original.clone();
-        need.reply = match &live.form.input {
-            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. } => {
-                wire::Reply::One {
-                    answers: labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                        .chain(match live.form.input {
-                            Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
-                            Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
-                            _ => None,
-                        })
-                        .collect(),
+        let controls = live.form.controls();
+        need.reply = match controls {
+            Input::Choices(labels)
+            | Input::WithOther(labels)
+            | Input::Native { labels, .. }
+            | Input::WithDraft { labels, .. } => {
+                let many = matches!(controls, Input::Native { many: true, .. });
+                let answers = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        if many {
+                            say(&i.to_string(), label)
+                        } else {
+                            say(&format!("pick-{}", i + 1), label)
+                        }
+                    })
+                    .chain(match controls {
+                        Input::WithOther(_)
+                        | Input::Native {
+                            write: WriteIn::Other,
+                            ..
+                        } => Some(say(OTHER, "Write an answer…")),
+                        Input::WithDraft { .. }
+                        | Input::Native {
+                            write: WriteIn::Draft,
+                            ..
+                        } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
+                        _ => None,
+                    })
+                    .collect();
+                if many {
+                    wire::Reply::Several { answers }
+                } else {
+                    wire::Reply::One { answers }
                 }
             }
             Input::Reveal => wire::Reply::One {
@@ -288,15 +323,24 @@ impl Questions {
             && let Some((issued, reply)) = live.reading.take()
             && let Some(draft) = draft
             && draft.issued_ms == issued
-            && let Input::WithDraft { room, .. } = live.form.input
-            && q::valid_text(&draft.text)
-            && vapor_core::typed_input::check(&draft.text).is_ok()
-            && vapor_core::secrets::redact_secrets(&draft.text) == draft.text
+            && live.form.accepts(&Value::ReadDraft)
+            && (draft.text.is_empty() && !draft.picks.is_empty()
+                || q::valid_text(&draft.text) && vapor_core::question::shareable(&draft.text))
         {
-            let _ = reply.send(HomeReply::AnswerDraft {
-                text: wire::AnswerDraft(draft.text),
-                room,
-            });
+            let text = wire::AnswerDraft(draft.text);
+            let picks = draft.picks;
+            let result = match &live.form.input {
+                Input::WithDraft { room, .. } if picks.is_empty() => {
+                    HomeReply::AnswerDraft { text, room: *room }
+                }
+                Input::Native { many, labels, .. }
+                    if picks.is_empty() || *many && q::valid_picks(&picks, labels.len()) =>
+                {
+                    HomeReply::PaneDraft { text, picks }
+                }
+                _ => return,
+            };
+            let _ = reply.send(result);
         }
     }
 
@@ -318,7 +362,18 @@ impl Questions {
                     .ok_or_else(changed)?,
             ),
             Given::Text(s) => Value::Text(s),
-            _ => return Err(changed()),
+            Given::WithText { picks, text } => Value::Several {
+                picks,
+                text: Some(text),
+            },
+            Given::Several(ids) => Value::Several {
+                picks: ids
+                    .iter()
+                    .map(|id| id.parse().ok())
+                    .collect::<Option<_>>()
+                    .ok_or_else(changed)?,
+                text: None,
+            },
         };
         live.dispatch(pid, request, seen, value)?;
         let (sent, rx) = oneshot::channel();
@@ -343,6 +398,14 @@ impl Questions {
 }
 
 pub(crate) async fn read_answer(state: &DaemonState, need: String, seen: String) -> Reply {
+    if vapor_proto::below::pane_draft(&seen) {
+        return state
+            .notifications()
+            .menus
+            .below
+            .read_draft(state, &need, &seen)
+            .await;
+    }
     let row = find(state, need).await?;
     let session = question(&row).ok_or_else(changed)?;
     let task = state.get_task(session).ok_or_else(changed)?;
@@ -666,4 +729,78 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     next.open();
     assert!(send().is_ok());
     drop((first, second));
+}
+// [queue.changed] [queue.person-answers] A native checkbox form
+// can have a private write-in in addition to the selected labels.
+#[test]
+fn a_native_write_in_returns_its_checks_only_to_the_reader() {
+    let questions = Questions::default();
+    let mut need: Need = serde_json::from_value(json!({
+        "id":"n", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report = json!({
+        "session_id":"s","instance":"0123456789abcdef0123456789abcdef",
+        "form":{"id":9,"original":"Which sizes?","input":{"native":{"labels":["Small","Large"],"many":true,"write":"draft"}}}
+    });
+    let offer = || {
+        let ready = PollReady::default();
+        let rx = questions
+            .offer(
+                "s",
+                1,
+                serde_json::from_value(report.clone()).unwrap(),
+                ready.clone(),
+            )
+            .unwrap()
+            .1
+            .unwrap();
+        (rx, ready)
+    };
+    let (mut first, ready) = offer();
+    ready.open();
+    questions.show("s", Some(1), &mut need);
+    let wire::Reply::Several { answers } = &need.reply else {
+        panic!("missing checkboxes")
+    };
+    assert_eq!(
+        answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        ["0", "1", wire::EDIT_DRAFT]
+    );
+    let mut copy = questions.read("s", Some(1), "n", &need.seen).unwrap();
+    let request = first.try_recv().unwrap();
+    let (mut second, ready) = offer();
+    let draft = serde_json::from_value(
+        json!({"issued_ms":request.issued_ms, "text":"Extra small","picks":[1]}),
+    )
+    .unwrap();
+    questions.opened("s", &ready, Some(draft));
+    assert_eq!(
+        copy.try_recv().unwrap(),
+        HomeReply::PaneDraft {
+            text: wire::AnswerDraft("Extra small".into()),
+            picks: vec![1]
+        }
+    );
+    questions.show("s", Some(1), &mut need);
+    assert!(
+        !serde_json::to_string(&need)
+            .unwrap()
+            .contains("Extra small")
+    );
+    let send = |answer| questions.send("s", Some(1), "n", &need.seen, answer);
+    for invalid in [
+        Given::One("pick-1".into()),
+        Given::Several(vec!["2".into()]),
+        Given::Several(vec!["0".into(), "0".into()]),
+    ] {
+        assert!(send(invalid).is_err());
+    }
+    let edit = serde_json::from_value(json!({"with_text":{"picks":[0],"text":"Medium"}})).unwrap();
+    let _confirm = send(edit).unwrap();
+    assert_eq!(
+        serde_json::to_value(second.try_recv().unwrap().value).unwrap(),
+        json!({"several":{"picks":[0],"text":"Medium"}})
+    );
 }

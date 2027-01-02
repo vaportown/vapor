@@ -736,7 +736,7 @@ fn a_named_answer_can_leave_a_path_that_wraps_inside_one_word() {
         let old = read(true, &format!("{start}\r\n       {end}"));
         let new = read(false, &format!("{start}\r\n       {label}"));
         assert!(
-            matches!(&new.control, Control::Draft { labels, selected: 1, editable: false } if labels == &["Default"])
+            matches!(&new.control, Control::Draft { labels, selected: 1, editor: vapor_vt::question::Editor::Menu } if labels == &["Default"])
         );
         assert!(new.body == old.body && new.same_write_in(&old));
         assert!(new.write_in().is_none() && !new.original.contains(&start));
@@ -821,6 +821,49 @@ fn only_an_active_unclipped_editor_can_supply_a_write_in() {
 }
 
 // [queue.unsure] The first row alone can be identical for two labels.
+// [queue.first] [queue.unsure] The client's insertion cursor can
+// disambiguate ordinary punctuation from an abbreviated label. A
+// collapsed paste and an image are never the contents of an editor.
+#[test]
+fn codex_draft_punctuation_keeps_the_choices_and_only_real_editor_text() {
+    let inspect = |value: &str, caret: &str| {
+        let col = 8 + value.chars().count();
+        let raw = format!(
+            "  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[m{value}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt\x1b[5;{col}H{caret}"
+        );
+        let mut screen = VtScreen::new(24, 80, 0);
+        for chunk in raw.as_bytes().chunks(2) {
+            screen.feed(chunk);
+        }
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&q.control, Control::Draft { labels, .. }
+            if labels == &["Small", "Large"]),
+            "{value:?}"
+        );
+        assert!(!q.original.contains(value) && !q.body.contains(value));
+        q.write_in().map(str::to_owned)
+    };
+    for value in ["A moment…", "Choose targets[1]", "One… or two?", "Other"] {
+        assert_eq!(inspect(value, "\x1b[?25h").as_deref(), Some(value));
+    }
+    for value in ["A moment…", "Choose targets[1]"] {
+        assert_eq!(inspect(value, "\x1b[?25h\x1b[?25l"), None);
+    }
+    for value in [
+        "[Pasted Content 2000 chars]",
+        "See [Image #1]",
+        "[Pasted text #1] and more",
+    ] {
+        assert_eq!(inspect(value, "\x1b[?25h"), None);
+    }
+}
+
 #[test]
 fn wrapped_actions_can_be_told_apart() {
     let text = "Image?\n\n  › 1. Keep the\n       first image\n    2. Keep the\n       last image\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
