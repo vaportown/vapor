@@ -871,6 +871,9 @@ impl Manager {
     pub fn busy(&self, status: Status) -> bool {
         status != Status::Archived
             || !self.archived
+            // [missions.reserve] A settled archive can still owe a debit
+            // to another mission on the same subscription.
+            || self.scaling.has_receipts()
             || self.chat.closing
             || self.workers.iter().any(Worker::holds_place)
     }

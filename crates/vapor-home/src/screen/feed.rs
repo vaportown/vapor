@@ -257,8 +257,7 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
         Some(m) if m.kind == MomentKind::Asked => ("You asked", m.text.as_str()),
         Some(m) if m.kind == MomentKind::Update => ("Update", m.text.as_str()),
         Some(m) => ("Answer", m.text.as_str()),
-        None if watches_only => ("", ""),
-        None => ("Summary", session.summary.as_str()),
+        None => ("Summary", tiles::card_context(session, home)),
     };
     let tag = (!body.is_empty()).then(|| Token::new(Tone::Dim, label));
     card.push(Line {

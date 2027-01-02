@@ -5,7 +5,6 @@
 //! prompt. Browsing cannot open the terminal, acknowledge a request,
 //! or change a setting.
 use super::{Route, Screen, Which};
-use crate::missions;
 use serde::Serialize;
 use vapor_core::presentation;
 use vapor_proto::home::{
@@ -79,9 +78,9 @@ pub(super) struct WorkerChoice {
     pub worker: Worker,
 }
 
-pub(super) fn workers(home: &Home) -> Vec<WorkerChoice> {
+pub(super) fn workers(home: &Home, missions: Vec<&Mission>) -> Vec<WorkerChoice> {
     let mut result = Vec::new();
-    for mission in missions::in_order(home, false) {
+    for mission in missions {
         for id in &mission.workers {
             if let Some(session) = member(home, mission, id) {
                 let status = session_status(session);

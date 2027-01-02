@@ -21,12 +21,17 @@ final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, 
         let epoch: String
         let frame: UInt64
         let question: String?
+        var checked: [Int]?
+        var written: Bool?
 
         func matches(_ packet: DesktopPacket?) -> Bool {
             guard let packet, packet.epoch == epoch, let view = packet.overview else { return false }
             // Covering a review retires its viewport, changing the frame.
             // The answer list belongs to the offer, whose key must still match.
-            if let question { return view.review?.key == question }
+            if let question {
+                guard let panel = view.review, panel.key == question, !panel.editing else { return false }
+                return (checked == nil || checked == panel.checked) && written == panel.written
+            }
             return view.review == nil && packet.frame == frame
         }
     }

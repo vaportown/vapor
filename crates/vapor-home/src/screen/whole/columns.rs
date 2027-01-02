@@ -2,6 +2,209 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use vapor_proto::home::{MissionState, TurnEnd};
+
+fn short_lists() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.live.clear();
+    home.recent.clear();
+    home.recently_closed = 0;
+    home.sessions.truncate(4);
+    home.missions.truncate(4);
+    for (i, s) in home.sessions.iter_mut().enumerate() {
+        s.title = format!("Build {i}");
+        s.state = SessionState::Working;
+        s.started = i as u64;
+        s.repository = Some("repo".into());
+        s.summary = "Compiling.".into();
+    }
+    for (i, m) in home.missions.iter_mut().enumerate() {
+        m.title = format!("Watch {i}");
+        m.state = MissionState::Resting;
+        m.next_check = Some(sample::NOW + 60 * (1 + i as u64));
+        m.status = "Waiting.".into();
+        m.summary = Default::default();
+    }
+    home
+}
+
+fn positions(screen: &mut Screen, which: Which) -> Vec<(String, u16, u16)> {
+    screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| r.which == which && r.region == Region::Tiles && r.nth == Some(0))
+        .map(|r| (r.key.clone(), r.margins.left, r.y))
+        .collect()
+}
+
+// [sessions.live] [missions.list] The brief or summary can be the same
+// words that supplied the title. Keep the first distinct line of the brief.
+#[test]
+fn a_list_card_does_not_repeat_its_title_as_an_update() {
+    let mut home = short_lists();
+    home.sessions[0].summary = "Build 0".into();
+    home.sessions[1].summary = "**Build 1**\nAll builds passed.".into();
+    home.missions[0].status = "Watch 0".into();
+    home.missions[0].brief = "Watch 0\nRead the test log.".into();
+    home.missions[1].status = "Watch 1\nAll builds passed.".into();
+    let mut screen = opened(home, true, 80, 48);
+    for (key, title) in [("m1", "Watch 1"), ("s1", "Build 1")] {
+        let report = super::updates::card_text(&mut screen, Region::Tiles, key);
+        assert!(report.contains("All builds passed."), "{report}");
+        assert_eq!(report.matches(title).count(), 1, "{report}");
+    }
+    for (key, title) in [("m0", "Watch 0"), ("s0", "Build 0")] {
+        let text = super::updates::card_text(&mut screen, Region::Tiles, key);
+        assert_eq!(text.matches(title).count(), 1, "{text}");
+        if key == "m0" {
+            assert!(text.contains("Read the test log."), "{text}");
+        }
+    }
+}
+
+// [sessions.count] [missions.list] Neither a state transition nor a
+// replacement snapshot should move the card under the pointer.
+#[test]
+fn a_live_list_keeps_its_order_through_work_checks_and_reconnection() {
+    for width in [40, 60, 80, 158, 240] {
+        for which in [Which::Sessions, Which::Missions] {
+            let mut home = short_lists();
+            let mut screen = opened(home.clone(), true, width, 52);
+            if width == 40 && which == Which::Missions {
+                tap(&mut screen, "missions", 1000);
+            }
+            let before = positions(&mut screen, which);
+            assert_eq!(before.len(), 4, "{width} {which:?}");
+            let s = &mut home.sessions[3];
+            s.state = SessionState::Done;
+            s.turn_end = Some(TurnEnd::Landing);
+            home.missions[3].state = MissionState::Working;
+            home.missions[1].next_check = Some(sample::NOW + 3600);
+            let delta = screen.home.change_to(&home).unwrap();
+            screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(delta))), 2000);
+            assert_eq!(positions(&mut screen, which), before, "{width} {which:?}");
+            screen.missed_feed();
+            home.sessions.reverse();
+            home.missions.reverse();
+            home.sessions[0].turn_end = Some(TurnEnd::Input);
+            home.sessions[0].repository = Some("another".into());
+            home.missions[0].state = MissionState::Resting;
+            home.missions[0].next_check = Some(sample::NOW);
+            home.version += 2;
+            screen.daemon(all(home), 3000);
+            assert_eq!(positions(&mut screen, which), before, "{width} {which:?}");
+        }
+    }
+}
+
+// [sessions.count] [missions.list] An arrival would sort first in a fresh
+// window. In this one it joins at the end, even after a temporary request.
+#[test]
+fn new_work_joins_the_end_and_questions_take_priority() {
+    let mut home = short_lists();
+    let mut first = home.clone();
+    first.sessions.remove(0);
+    first.missions.remove(0);
+    // The person can see the saved rows before the first live snapshot.
+    let saved = Saved::new(Some(first), Default::default(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(80, 48);
+    let check = |screen: &mut Screen, ids: &[u8]| {
+        for (which, prefix) in [(Which::Sessions, 's'), (Which::Missions, 'm')] {
+            let shown = positions(screen, which).into_iter().map(|(id, _, _)| id);
+            assert_eq!(
+                shown.collect::<Vec<_>>(),
+                ids.iter()
+                    .map(|i| format!("{prefix}{i}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    };
+    check(&mut screen, &[1, 2, 3]);
+    home.version += 1;
+    screen.daemon(all(home.clone()), 1000);
+    check(&mut screen, &[1, 2, 3, 0]);
+    home.sessions[0].state = SessionState::NeedsYou;
+    home.missions[0].state = MissionState::NeedsYou;
+    home.version += 1;
+    screen.daemon(all(home.clone()), 2000);
+    check(&mut screen, &[0, 1, 2, 3]);
+    home.sessions[0].state = SessionState::Done;
+    home.missions[0].state = MissionState::Working;
+    home.version += 1;
+    screen.daemon(all(home.clone()), 3000);
+    check(&mut screen, &[1, 2, 3, 0]);
+    check(&mut opened(home.clone(), true, 80, 48), &[0, 1, 2, 3]);
+
+    // Replace two at once, keeping the count, and send the newer one first.
+    for (index, number) in [(1, 4), (3, 5)] {
+        home.sessions[index].id = format!("s{number}");
+        home.missions[index].id = format!("m{number}");
+    }
+    home.sessions.reverse();
+    home.missions.reverse();
+    home.version += 1;
+    screen.daemon(all(home), 4000);
+    check(&mut screen, &[2, 0, 4, 5]);
+}
+
+// [screen.rows] [screen.widths] [screen.tap] A longer message must fit
+// the card without moving a different session or the Missions heading.
+#[test]
+fn a_live_list_updates_short_and_long_text_in_place() {
+    for (width, height) in [(40, 48), (60, 48), (80, 48), (158, 42), (240, 80)] {
+        for which in [Which::Sessions, Which::Missions] {
+            let mut home = short_lists();
+            // Check growth from one line and shrinkage from a wrapped report.
+            if width == 80 {
+                let report = "Building dependencies. ".repeat(10);
+                home.sessions[0].summary.clone_from(&report);
+                home.missions[0].status = report;
+            }
+            let mut screen = opened(home.clone(), true, width, height);
+            if width == 40 && which == Which::Missions {
+                tap(&mut screen, "missions", 1000);
+            }
+            let before = positions(&mut screen, which);
+            assert_eq!(before.len(), 4, "{width} {which:?}");
+            let mid = screen.missions.area.start;
+            for (i, update) in ["More work. ".repeat(12), "Ready.".into()]
+                .into_iter()
+                .enumerate()
+            {
+                home.sessions[0].summary.clone_from(&update);
+                home.missions[0].status.clone_from(&update);
+                home.version += 1;
+                screen.daemon(all(home.clone()), 2000 + i as u64 * 1000);
+                let words = super::updates::card_text(&mut screen, Region::Tiles, &before[0].0);
+                assert!(
+                    words.contains(update.split_whitespace().next().unwrap()),
+                    "{width} {which:?} {words}"
+                );
+                assert_eq!(positions(&mut screen, which), before, "{width} {which:?}");
+                assert_eq!(screen.missions.area.start, mid);
+            }
+            let (key, left, row) = &before[2];
+            screen.input(
+                Input::Tap {
+                    col: left + 3,
+                    row: *row,
+                },
+                3001,
+            );
+            screen.frame();
+            let opened = if which == Which::Sessions {
+                screen.reading_session()
+            } else {
+                screen.parts[which as usize].inspected()
+            };
+            assert_eq!(opened, Some(key.as_str()), "{width} {which:?}");
+        }
+    }
+}
 
 fn crowded() -> Home {
     let mut home = sample::many(35);
@@ -26,30 +229,75 @@ fn visible(screen: &mut Screen, which: Which, prefix: &str) -> usize {
         .len()
 }
 
-// [screen.rows] [sessions.live] The last card has a title and a one-line update.
+// [screen.rows] [screen.widths] The terminal can report its icon support
+// after the first frame. A client abbreviation takes more room than an icon.
 #[test]
-fn the_tall_sessions_grid_gives_unused_rows_back_to_missions() {
-    let mut screen = opened(sample::busy(), true, 300, 95);
-    screen.frame();
-    let id = screen
-        .home
-        .sessions
-        .iter()
-        .find(|s| s.title == "Check the backup job")
-        .unwrap()
-        .id
-        .clone();
-    let outside = screen.tiles.wall.find(&id).unwrap();
-    assert_eq!(outside.rows, 2);
-    assert!(outside.is_tall());
+fn measuring_with_icons_uses_the_space_they_save() {
+    for (width, height) in [(84, 40), (104, 39)] {
+        let draw = |late| {
+            let mut screen = opened(sample::busy(), true, width, height);
+            if late {
+                screen.frame();
+            }
+            screen.show_pictures(true);
+            positions(&mut screen, Which::Sessions)
+        };
+        assert_eq!(draw(true), draw(false));
+    }
+}
+
+// [screen.rows] [sessions.live] An unchanged redraw must keep the same
+// activity, including on a tall card with space below the transcript.
+#[test]
+fn a_tall_card_keeps_the_same_activity_after_measurement() {
+    let home = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [1, 0, 0, 0],
+    }
+    .home(1);
+    let mut screen = opened(home, false, 180, 60);
+    let before = super::updates::card_text(&mut screen, Region::Tiles, "s0");
+    assert!(before.contains("tests/upload.rs"), "{before}");
+    screen.stale = true;
     assert_eq!(
-        screen.missions.area.start as usize,
-        screen.tiles.body.start as usize + screen.tiles.wall.rows
+        super::updates::card_text(&mut screen, Region::Tiles, "s0"),
+        before
     );
-    let before = screen.missions.area.start;
-    super::updates::say(&mut screen, &id, "Found a missing archive.", 2_000);
-    assert!(text(&mut screen).contains("Found a missing archive."));
-    assert!(screen.missions.area.start > before);
+}
+
+// [screen.rows] [sessions.live] Keep space for the requested transcript,
+// then give the unused rows back to missions.
+#[test]
+fn the_first_transcript_does_not_push_missions_down() {
+    for (cols, rows, home) in [
+        (156, 82, sample::busy()),
+        (300, 95, sample::busy()),
+        (360, 93, sample::many(40)),
+    ] {
+        let mut screen = opened(home, true, cols, rows);
+        screen.frame();
+        let id = screen
+            .home
+            .sessions
+            .iter()
+            .find(|s| s.title == "Check the backup job")
+            .unwrap()
+            .id
+            .clone();
+        let outside = screen.tiles.wall.find(&id).expect("room for Outside Rex");
+        assert_eq!(outside.rows, crate::tiles::LOWEST);
+        assert!(outside.is_tall());
+        assert_eq!(
+            screen.missions.area.start as usize,
+            screen.tiles.body.start as usize + screen.tiles.wall.rows
+        );
+        let before = screen.missions.area.start;
+        super::updates::say(&mut screen, &id, "Found a missing archive.", 2_000);
+        let shown = super::updates::card_text(&mut screen, Region::Tiles, &id);
+        assert!(shown.contains("Found a missing archive."), "{cols} {shown}");
+        assert_eq!(screen.missions.area.start, before);
+    }
 }
 
 // [screen.rows] [screen.tap] [screen.widths] The shorter neighbor used to end

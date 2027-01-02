@@ -1551,8 +1551,26 @@ impl AntigravityLogin {
     }
 }
 
+/// The forecast's first reset for this login. Only the daemon uses it
+/// for admission. A display response cannot authorize a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expiring {
+    pub reset: Secs,
+    pub weekly_bps: u16,
+    /// Hundredths of one short-window point per weekly point.
+    pub short_ratio: Option<u16>,
+    /// Basis points already needed by ordinary work before the short reset.
+    pub short_spend: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Login {
+    #[serde(skip)]
+    pub expiring: Option<Expiring>,
+    /// [missions.reserve] Other IDs for the same provider-confirmed
+    /// subscription. Keep them with the forecast that chose this meter.
+    #[serde(skip)]
+    pub same_login_as: Vec<String>,
     /// The harness ID, as `vapor harness` names it.
     pub id: String,
     pub client: Client,
@@ -1615,6 +1633,14 @@ pub struct Login {
 }
 
 impl Login {
+    /// [missions.reserve] A newly recognized enrollment can have its own
+    /// reservations. Reprice the subscription on a later scheduler pass.
+    pub fn covered_by(&self, charged_peers: &[String]) -> bool {
+        self.same_login_as
+            .iter()
+            .all(|id| charged_peers.contains(id))
+    }
+
     /// Older daemons reported only the number of open sessions.
     pub fn agents(&self) -> u32 {
         self.agents.unwrap_or(self.sessions)

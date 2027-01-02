@@ -58,14 +58,20 @@ Run `vapor mission list --summary` to find scalable missions. Open a mission to 
 | What you see | What Vapor can do |
 | --- | --- |
 | The manager can propose work | Open findings or repeated assignments suggest another task could help. This label alone starts nothing. |
-| The manager proposed work | One independent task can run before the next review. The offer expires within a day. |
-| A worker has spare weekly usage | The worker can finish its task even if demand rises. Vapor checks the forecast again before another start. |
+| The manager offered tasks | The manager can offer several independent tasks at each review. The next review replaces unused offers. Each offer expires within a day. |
+| Workers have spare weekly usage | The mission shows how many extra workers have started and how many offers remain. A worker can finish its task if demand rises. |
 
-For example, a manager can propose testing one more saved example against a baseline. If the mission allows one worker, it can make an earlier pass once the current worker finishes. A mission with separate checkouts and a higher worker limit can also run another worker in parallel. The manager must keep external reads on schedule and use material already available for the extra task.
+For example, a manager can offer to test different saved cases against the same baseline. Give each worker a separate case and a clear stopping point. Keep external reads on schedule. A mission with one worker can make an earlier pass when the worker finishes. With separate checkouts and room under the mission’s worker limit, Vapor can run tasks in parallel.
 
-Vapor considers extra work in the last two days before the login’s weekly reset. Both the pool and the client must expect unused quota. Vapor checks the weekly balance and any five-hour limit. A weekly limit alone suffices only when the provider confirms that plan. Vapor projects spending at the faster of the recent and usual rates. A shrinking surplus reduces the number of workers and increases the time between starts. Extra starts stop when regular work could use the balance or the readings go stale.
+Vapor has no fixed total for extra workers across missions. Several workers can share a subscription. Each mission still sets its own limit for ordinary and extra workers together. The default is four workers. Check `max_workers` with `vapor mission show ID --json`. To allow up to eight workers on one mission, run `vapor mission edit ID --workers 8` in your terminal. The range is 1 to 16. Raising the limit alone starts nothing.
 
-The login must cover the chosen model with its subscription. Paid or separate logins cannot substitute. Pauses, worker limits, and fuel limits still apply.
+Vapor checks for spare usage throughout the week. Regular sessions and scheduled work go first. Each start needs all of the following.
+
+- The overall forecast and the client forecast both predict unused quota. The selected login must also have quota left at its own reset. Vapor uses the faster of its recent and usual spending rates.
+- The login has room under its weekly limit and any five-hour or model limits. A weekly limit alone suffices only when the provider confirms that plan. The subscription must include the chosen model. Vapor cannot substitute a paid or separate login.
+- The machine has spare processor time and memory. The mission has a free slot, a suitable checkout and fuel. Pauses and requests for your input take priority.
+
+Vapor estimates what each extra worker will use. It counts reservations across missions, including workers that are starting. If the cost estimate rises, Vapor checks that all the workers still fit before starting another. Completed work counts until a newer usage reading arrives. A larger surplus supports more workers and shorter waits between starts. If regular work could use the balance or the readings go stale, extra starts stop.
 
 Run `vapor settings mission-scaling` to check the switch. It defaults to on after you confirm Settings. In your own terminal, run `vapor settings mission-scaling off` to stop extra starts or `vapor settings mission-scaling on` to allow them again. Your regular schedule stays in place.
 
@@ -229,7 +235,7 @@ A successful check reserves no space. The optional disk watch starts off. Outsid
 
 ## Look over your missions
 
-The Vapor screen lists your missions. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
+When Home opens, missions that need you come first, followed by missions at work, missions in order of their next check, and paused missions.
 
 ```text
 ❖ MISSIONS · 3 active                        8 archived
@@ -241,7 +247,7 @@ The Vapor screen lists your missions. First comes what needs you, then what work
     Eleven updates merged.
 ```
 
-Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
+Scroll **Missions** without moving **Sessions**. New missions join the end of the list. A mission that needs you moves up until you answer. Other missions keep their places when reports arrive or the next check changes. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
 
 The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, `Grk` for Grok Build, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 

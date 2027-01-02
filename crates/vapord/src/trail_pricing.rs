@@ -76,20 +76,74 @@ impl Counts {
         })
     }
 
+    fn report(self, provider: &str, model: &str) -> Value {
+        json!({
+            "provider":provider,"model":model,"input":self.input,"output":self.output,
+            "cache_read":self.cache_read,"cache_write":self.cache_write,"cache_write_1h":self.hour,
+        })
+    }
+
     pub(crate) async fn quote(self, path: &Path, provider: &str, model: &str) -> Option<Receipt> {
         if !vapor_providers::trail::accepts_usage(provider) {
             return Some(Receipt::Unpriced);
         }
-        let body = serde_json::to_vec(&json!({
-            "provider":provider,"model":model,"input":self.input,"output":self.output,
-            "cache_read":self.cache_read,"cache_write":self.cache_write,"cache_write_1h":self.hour,
-        }))
-        .ok()?;
+        let body = serde_json::to_vec(&self.report(provider, model)).ok()?;
         let mut cmd = Command::new(path);
         cmd.arg("helper-receipt");
         let bytes = pipe(cmd, Some(&body), 65_536).await?;
         Receipt::decode(serde_json::from_slice(&bytes).ok()?)
     }
+}
+
+pub(crate) struct Probe<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) tokens: vapor_store::used::Tokens,
+}
+
+/// Trail accepts up to 192 reports per process. A model can need
+/// five rates and one check of its largest context.
+pub(crate) const MODELS: usize = 192 / 6;
+
+/// [missions.fuel] [sessions.live] Every probe has nonzero usage.
+/// Validate the whole reply before the caller remembers any price.
+pub(crate) async fn rates(path: &Path, probes: &[Probe<'_>]) -> Option<Vec<Option<u64>>> {
+    let mut reports = Vec::new();
+    for probe in probes {
+        if vapor_providers::trail::accepts_usage(probe.provider) {
+            reports.push(Counts::split(probe.tokens)?.report(probe.provider, probe.model));
+        }
+    }
+    if reports.is_empty() {
+        return Some(vec![None; probes.len()]);
+    }
+    let body = serde_json::to_vec(&reports).ok()?;
+    if body.len() > 65_536 || reports.len() > 192 {
+        return None;
+    }
+    let mut cmd = Command::new(path);
+    cmd.args(["helper-receipt", "--batch"]);
+    let bytes = pipe(cmd, Some(&body), 65_536).await?;
+    decode_rates(&bytes, probes)
+}
+
+fn decode_rates(bytes: &[u8], probes: &[Probe<'_>]) -> Option<Vec<Option<u64>>> {
+    let mut rows = serde_json::from_slice::<Vec<Value>>(bytes)
+        .ok()?
+        .into_iter();
+    let mut rates = Vec::with_capacity(probes.len());
+    for probe in probes {
+        if !vapor_providers::trail::accepts_usage(probe.provider) {
+            rates.push(None);
+            continue;
+        }
+        rates.push(match Receipt::decode(rows.next()?)? {
+            Receipt::Priced { microfuel, .. } => Some(microfuel),
+            Receipt::Unpriced => None,
+            Receipt::NoUsage => return None,
+        });
+    }
+    rows.next().is_none().then_some(rates)
 }
 
 /// Names are candidates only. Ask for a receipt before selecting a price.
@@ -103,6 +157,71 @@ pub(crate) async fn price_references(path: &Path, provider: &str) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [missions.fuel] [sessions.live] A partial response must never
+    // shift a price onto another model or token class.
+    #[tokio::test]
+    async fn rate_probes_use_one_ordered_batch_or_discard_the_whole_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("trail");
+        let probes = [
+            Probe {
+                provider: "openai",
+                model: "first",
+                tokens: [100_000, 0, 0, 0, 0],
+            },
+            Probe {
+                provider: "xai",
+                model: "other",
+                tokens: [100_000, 0, 0, 0, 0],
+            },
+            Probe {
+                provider: "google",
+                model: "second",
+                tokens: [0, 0, 0, 0, 100_000],
+            },
+            Probe {
+                provider: "anthropic",
+                model: "last",
+                tokens: [0, 0, 0, 100_000, 0],
+            },
+        ];
+        let price = json!({"microfuel":12,"basis":"base"});
+        let missing = json!({"microfuel":null,"reason":"unpriced_call"});
+        let last = json!({"microfuel":34,"basis":"local"});
+        let reply = json!([price, missing, last]);
+        vapor_test_support::write_executable(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+test "$*" = "helper-receipt --batch" || exit 1
+cat > "$0.input"
+echo '{reply}'
+"#
+            ),
+            0o700,
+        );
+        assert_eq!(
+            rates(&bin, &probes).await,
+            Some(vec![Some(12), None, None, Some(34)])
+        );
+        let body = std::fs::read(bin.with_extension("input")).unwrap();
+        let sent: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["model"], "first");
+        assert_eq!(sent[1]["model"], "second");
+        assert_eq!(sent[2]["model"], "last");
+        assert_eq!(sent[2]["cache_write"], 100_000);
+        assert_eq!(sent[2]["cache_write_1h"], 100_000);
+        for broken in [
+            json!([price, missing]),
+            json!([price, missing, last, last]),
+            json!([price, {"microfuel":42}, last]),
+            json!([price, {"microfuel":null,"reason":"no_usage"}, last]),
+        ] {
+            assert!(decode_rates(broken.to_string().as_bytes(), &probes).is_none());
+        }
+    }
 
     #[test]
     fn one_hour_writes_are_a_subset_of_the_total() {

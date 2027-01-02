@@ -166,13 +166,42 @@ impl Manager {
         let Some(week) = week.filter(|w| !w.unsure) else {
             return true;
         };
+        week.until(self.allowance(target, limit, now)).is_some()
+    }
+
+    fn allowance(&self, target: u32, limit: Option<u32>, now: Secs) -> u32 {
         let allowance =
             if self.pace.target == target && self.pace.expires.is_some_and(|at| at > now) {
                 self.pace.allowance
             } else {
                 target
             };
-        week.until(allowance.min(limit.unwrap_or(target))).is_some()
+        allowance.min(limit.unwrap_or(target))
+    }
+
+    /// [missions.reserve] Extra work may never borrow the last ordinary
+    /// turn's exception. Reserve the learned cost for every in-flight turn.
+    /// A hard limit without a target still needs one whole fuel per start.
+    pub(super) fn extra_fuel(&self, limit: Option<u32>, week: Option<Week>, now: Secs) -> bool {
+        let (cap, estimate) = if let Some(target) = self.plan.target {
+            let cost = if self.pace.target == target && self.pace.estimate > 0 {
+                self.pace.estimate
+            } else {
+                target.div_ceil(10).max(1)
+            };
+            (self.allowance(target, limit, now), cost)
+        } else if let Some(cap) = limit {
+            (cap, 1)
+        } else {
+            return true;
+        };
+        let Some(week) = week.filter(|w| !w.unsure && !w.at_least) else {
+            return false;
+        };
+        // An opening already holds its place on the two later checks.
+        let running = self.workers.iter().filter(|w| in_flight(w)).count() as u32;
+        let needed = running.saturating_add(u32::from(!self.extra_opening()));
+        needed <= cap.saturating_sub(week.fuel()) / estimate
     }
 }
 

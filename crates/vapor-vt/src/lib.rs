@@ -26,6 +26,7 @@ mod rows;
 pub mod samples;
 pub mod screen;
 mod side_question;
+mod startup;
 mod terminal_input;
 mod undrawn;
 
@@ -71,5 +72,6 @@ pub use panel::{ClaudePanel, claude_panel, claude_reported_panel};
 pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::{UnreadControl, VtScreen};
 pub use side_question::claude_side_question_open;
+pub use startup::{StartupPage, StartupScreen, read_startup};
 pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};
 pub use undrawn::Undrawn;

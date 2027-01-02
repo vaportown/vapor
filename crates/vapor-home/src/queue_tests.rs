@@ -4108,7 +4108,13 @@ fn question_controls_and_answers_keep_their_roles() {
             let ready = enter == "↵ send";
             let offer = queue.desktop_question(&home, &cx);
             assert_eq!(offer.is_some(), ready, "{buttons:?}");
-            let send = queue.desktop_answer(&home, &cx, &home.needs[0], 0);
+            let choice = vapor_core::presentation::AnswerState {
+                selected: 1,
+                ready: true,
+                ..Default::default()
+            };
+            let given = Given::One(buttons[0].0.into());
+            let send = queue.desktop_answer(&home, &cx, &home.needs[0], choice, &given);
             assert_eq!(send.is_some(), ready, "{buttons:?}");
         }
     };
@@ -8132,7 +8138,14 @@ fn an_answer_named_edit_draft_does_not_read_the_draft() {
             #[cfg(feature = "desktop")]
             {
                 assert!(queue.desktop_question(&home, &cx).is_none());
-                assert!(queue.desktop_answer(&home, &cx, &q, 1).is_none());
+                let choice = vapor_core::presentation::AnswerState {
+                    selected: 2,
+                    ready: true,
+                    ..Default::default()
+                };
+                let given = Given::One(vapor_proto::home::EDIT_DRAFT.into());
+                let send = queue.desktop_answer(&home, &cx, &q, choice, &given);
+                assert!(send.is_none());
             }
             let lines = queue.lines(&home, &cx);
             assert_eq!(

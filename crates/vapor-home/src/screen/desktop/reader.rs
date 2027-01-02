@@ -211,7 +211,7 @@ impl Screen {
             self.mission_details(&mut doc, m, show_log);
         } else {
             doc.line(0, "Missions", 12);
-            let missions = missions::in_order(&self.home, false);
+            let missions = self.listed_missions();
             if missions.is_empty() {
                 doc.line(1, "No current missions.", 8);
             }

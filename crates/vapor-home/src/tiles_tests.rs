@@ -209,6 +209,85 @@ fn compact_cards_put_the_request_before_distinct_context() {
     let lines = show(&s, 3);
     assert!(lines[1].contains("No usage left"));
     assert!(lines[2].contains("Tests passed."));
+    s.summary = "No usage left. Tests passed.".into();
+    assert_eq!(show(&s, 3), lines);
+    s.summary = "No usage left.".into();
+    assert_eq!(show(&s, 3).join(" ").matches("No usage left").count(), 1);
+}
+
+// [sessions.live] The wrapper's headline can reach Home as both the
+// turn decision and the fallback summary before a digest arrives.
+#[test]
+fn a_session_card_shows_its_status_once_and_keeps_a_distinct_result() {
+    let home = Home::empty();
+    let mut s = session(SessionState::Done);
+    s.title = "Check retries".into();
+    for end in [TurnEnd::Checking, TurnEnd::Input] {
+        s.turn_end = Some(end);
+        let label = end.label();
+        for width in [20, 34, 40, 60, 80] {
+            for height in [3, 4, 12] {
+                let show = |s: &Session| text(&tile(s, None, &home, &cx(width, height)));
+                s.summary.clear();
+                let once = show(&s);
+                assert!(once.join(" ").contains(label), "{once:?}");
+                for same in [
+                    label.to_owned(),
+                    format!(" **{label}** "),
+                    format!("{label}."),
+                ] {
+                    s.summary = same;
+                    assert_eq!(show(&s), once, "{width}x{height}");
+                }
+                if width >= 40 {
+                    for separator in [". ", ".\n", "\n"] {
+                        s.summary = format!("{label}{separator}Tests passed.");
+                        assert_eq!(show(&s)[1..3], [label, "Tests passed."]);
+                    }
+                    s.summary = format!("{label} tomorrow.");
+                    assert_eq!(show(&s)[2], s.summary);
+                    s.summary = format!("{label}.\r\nTests passed. Ready to ship.");
+                    assert_eq!(show(&s)[2], "Tests passed. Ready to ship.");
+                }
+            }
+        }
+    }
+}
+
+// [sessions.live] A login switch can supply both the live activity and
+// the first summary. The reader and a short card need their own copy.
+#[test]
+fn a_live_step_does_not_repeat_its_own_summary() {
+    let mut home = Home::empty();
+    let mut s = session(SessionState::Working);
+    s.title = "Fix retries".into();
+    for (step, label) in [
+        (
+            Live::Changing(Changing::Switching),
+            vapor_proto::SWITCHING_LOGIN,
+        ),
+        (Live::Doing("Reading tests".into()), "Reading tests"),
+    ] {
+        home.live = vec![Now {
+            id: s.id.clone(),
+            live: vec![step],
+        }];
+        for width in [20, 40, 60, 80] {
+            for height in [2, 3, 6, 12] {
+                let show = |s: &Session| text(&tile(s, None, &home, &cx(width, height)));
+                s.summary.clear();
+                let once = show(&s);
+                assert!(once[1].starts_with(&label[..6]), "{once:?}");
+                s.summary = label.into();
+                assert_eq!(show(&s), once, "{width}x{height}");
+                assert_eq!(Latest::new(&s, &home).summary, label);
+                if width >= 40 && height >= 6 {
+                    s.summary = "Tests passed.".into();
+                    assert_eq!(show(&s)[1..3], [label, "Tests passed."]);
+                }
+            }
+        }
+    }
 }
 
 // [sessions.chapters] Only complete, repeated words can be dropped.
@@ -730,7 +809,9 @@ fn short_working_tiles_keep_the_live_step_and_tall_tiles_add_history() {
         (10, 4),
         (9, 3),
         (7, 3),
-        (6, 1),
+        // At six rows the last line holds the activity instead of a margin.
+        (6, 3),
+        (5, 1),
         (3, 1),
         (2, 1),
         (1, 1),

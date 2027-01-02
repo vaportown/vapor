@@ -1,11 +1,12 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Replay questions through installed agy, Vapor, and a loopback Gemini service.
+"""Replay setup and questions through installed agy, Vapor, and a loopback Gemini service.
 
-Run with Python 3.11+ and a folder containing vapor and vapord. Requires agy
-on PATH. The client has an empty home, an empty workspace, an embedded
-server, and a dummy provider. No login or model subscription is used.
+Run with Python 3.11+, agy on PATH, and a folder containing vapor and vapord.
+Tested with agy 1.6.7. The client has an empty home, an empty workspace, an
+embedded server, and a dummy provider. No login or model subscription is used.
+Run with --cases choice --columns 40 60 80 120 to check interactive startup.
 """
 import argparse
 import contextlib
@@ -113,7 +114,7 @@ class Gemini(http.server.BaseHTTPRequestHandler):
 
 
 def onboarding():
-    """Leave optional sharing unchecked and trust only the empty test folder."""
+    """For check-clients.py with agy alone, skip sharing and trust only the empty fixture."""
     yield "Next", lambda b: b"[Next]" in b, b"\r"
     yield "optional sharing", lambda b: b"[Done]" in b and b"[ ]" in b, b"\x1b[B"
     yield "button row", bool, b"\x1b[C"
@@ -128,6 +129,10 @@ def drive(home, bins, server, fields, columns, version):
     (home / "bin").mkdir()
     (home / "bin/agy").symlink_to(shutil.which("agy"))
     (home / "config").mkdir()
+    # A standby judge would start a second agy in the same temporary home.
+    settings = home / ".config/vapor"
+    settings.mkdir(parents=True)
+    (settings / "approvals.json").write_text('{"judges":[],"elevated_judges":[]}')
     address = str(home / "d.sock")
     env = dict(HOME=str(home), PATH=f"{home}/bin:{bins}:/usr/bin:/bin", TERM="xterm-256color",
                LANG="en_US.UTF-8", DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1",
@@ -135,7 +140,6 @@ def drive(home, bins, server, fields, columns, version):
     command = [bins / "vapord", "--state", home / ".config/vapor/pool.json",
                "--probe-interval-secs", "600", "--socket", address]
     terminal = pid = None
-    shown = bytearray()
 
     def send(method, path, body=None):
         """Only the isolated daemon in this disposable test home."""
@@ -163,8 +167,8 @@ def drive(home, bins, server, fields, columns, version):
             assert reply.status == 200, (route, reply.status)
             return json.loads(reply.readline())
 
-    def until(what, found):
-        end = time.monotonic() + 12
+    def until(what, found, timeout=12):
+        end = time.monotonic() + timeout
         while not (value := found()):
             assert time.monotonic() < end, what
             if terminal is None:
@@ -173,7 +177,6 @@ def drive(home, bins, server, fields, columns, version):
                 with contextlib.suppress(OSError):
                     chunk = os.read(terminal, 65536)
                     assert chunk or what == "print mode exit", what
-                    shown.extend(chunk)
             if server.answers and what == "question":
                 raise AssertionError("Client finished without a Vapor answer")
         return value
@@ -214,7 +217,7 @@ def drive(home, bins, server, fields, columns, version):
         request("/v1/accounts", dict(id="antigravity:work", label="Work", provider="antigravity",
                                     config_dir=str(home / "config"), readiness="ready",
                                     active_sessions=0, active_frontier_sessions=0, supports_images=True))
-        env.update(GEMINI_API_KEY="fixture-only",
+        env.update(GEMINI_API_KEY="fixture-only", AGY_CLI_DISABLE_AUTO_UPDATE="true",
                    GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
                    HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
                    NO_PROXY="localhost,127.0.0.1")
@@ -222,14 +225,14 @@ def drive(home, bins, server, fields, columns, version):
         if pid == 0:
             os.chdir(work)
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 44, columns or 100, 0, 0))
-            os.execve(bins / "vapor", ["vapor", "agy", "--no-primer", "--approvals", "off",
+            mode = "auto" if columns else "off"
+            os.execve(bins / "vapor", ["vapor", "agy", "--no-primer", "--approvals", mode,
                                       "--no-server", "--settings", '{"modelProvider":"gemini"}',
                                       "-i" if columns else "-p", "Ask the example question."], env)
         if columns:
-            for name, ready, keys in onboarding():
-                until("client setup " + name, lambda: ready(shown))
-                shown.clear()
-                os.write(terminal, keys)
+            # [approvals.judge] No input from the test. Vapor has to reach
+            # the first turn from a fresh profile in the empty directory.
+            until("client setup", lambda: server.sent, timeout=30)
         expected = {q["question"]: answer(q["question"], q["options"], choice)
                     for q, choice in fields}
         if len(fields) > 1:

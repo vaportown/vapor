@@ -11,7 +11,7 @@
 //!   key goes out only while the whole menu is on the client's screen.
 
 use super::*;
-use vapor_vt::Undrawn;
+use vapor_vt::{StartupScreen, Undrawn};
 
 /// No client wraps an ordinary line of a command here, and few requests are longer.
 const SIZE: TermSize = TermSize {
@@ -32,6 +32,8 @@ pub(super) struct Looks {
     on: Option<Look>,
     /// At most one private redraw for a launch folder, even if it stays clipped.
     pub(super) tried_folder: bool,
+    /// Setup may be clipped before a separate, clipped folder question.
+    tried_setup: bool,
     /// The menu in the pane that the look is for, until an answer was pressed.
     of: Option<ApprovalRequest>,
     /// The approver waits for a look, so that nobody hears of half a request.
@@ -88,6 +90,10 @@ impl Looks {
 
     pub(super) const fn folder(&self) -> bool {
         matches!(self.on, Some(Look::Folder { .. }))
+    }
+
+    pub(super) const fn tried_launch(&self) -> bool {
+        self.tried_folder || self.tried_setup
     }
 
     /// Whether this is about a request for permission.
@@ -198,9 +204,9 @@ impl LivePty {
         }
     }
 
-    /// A trust choice without a readable path is reason to give the client
-    /// more room once. The normal launch reader must verify the new frame
-    /// before each key. Hidden replacements have no host picture to restore.
+    /// Give clipped setup and folder pages more room once each. The launch
+    /// reader must verify the new frame before each key. Hidden replacements
+    /// have no host picture to restore.
     // [approvals.judge]
     pub(super) fn fit_folder(
         &mut self,
@@ -230,6 +236,7 @@ impl LivePty {
                 && repaints
                 && (!whole
                     || view.folder_question.is_some()
+                    || matches!(view.startup, Some(StartupScreen::Ready(_)))
                     || at.saturating_duration_since(self.last_change) < STANDS)
             {
                 return false;
@@ -243,8 +250,10 @@ impl LivePty {
             self.resize(original);
             return true;
         }
+        let setup = view.startup == Some(StartupScreen::Clipped);
         if !allowed
-            || self.looks.tried_folder
+            || (setup && self.looks.tried_setup)
+            || (!setup && self.looks.tried_folder)
             || self.looks.on()
             || self.redraw_restore.is_some()
             || !repaints
@@ -253,16 +262,17 @@ impl LivePty {
         {
             return false;
         }
-        let clipped = match &view.folder_question {
-            Some(q) => self.clipped_folder(q),
-            None => {
-                view.menu
-                    && vapor_vt::folder_question::has_trust_choice(
-                        to_vt_provider(self.provider),
-                        &self.screen.visible_lines(),
-                    )
-            }
-        };
+        let clipped = setup
+            || match &view.folder_question {
+                Some(q) => self.clipped_folder(q),
+                None => {
+                    view.menu
+                        && vapor_vt::folder_question::has_trust_choice(
+                            to_vt_provider(self.provider),
+                            &self.screen.visible_lines(),
+                        )
+                }
+            };
         if !clipped {
             return false;
         }
@@ -273,9 +283,11 @@ impl LivePty {
         if local.is_some_and(|input| !input.router.input.hold_pointer(input.generation)) {
             return false;
         }
-        self.looks.tried_folder = true;
+        self.looks.tried_setup |= setup;
+        self.looks.tried_folder |= !setup;
         self.looks.on = Some(Look::Folder {
-            until: at + LIMIT,
+            // The sharing page has two separately verified pointer moves.
+            until: at + if setup { LIMIT * 4 } else { LIMIT },
             original: TermSize {
                 rows: rows as u16,
                 cols: cols as u16,

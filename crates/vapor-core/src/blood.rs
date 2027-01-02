@@ -49,6 +49,7 @@ unsafe extern "C" {
     fn vapor_panes_v1(flags: u8) -> u32;
     fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
+    fn vapor_answer_v1(count: u8, caps: u8, stage: u8, selected: u16, action: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_reader_v1(
         flags: u8,
@@ -424,6 +425,93 @@ impl Availability {
             (result, vaporpolicy_rt_last_trap_code())
         };
         result == (2, 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AnswerStage {
+    #[default]
+    Select,
+    Write,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerAction {
+    Show,
+    Select(usize),
+    Write,
+    Preview,
+    Submit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnswerState {
+    pub stage: AnswerStage,
+    pub selected: u16,
+    pub ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnswerForm {
+    pub choices: usize,
+    pub multiple: bool,
+    pub writable: bool,
+}
+
+impl AnswerForm {
+    /// Home supplies the current text and exposure. A stale or invalid selection never sends.
+    pub fn advance(
+        self,
+        state: AnswerState,
+        words: bool,
+        read: bool,
+        action: AnswerAction,
+    ) -> Option<AnswerState> {
+        let count = u8::try_from(self.choices).ok().filter(|n| *n <= 16)?;
+        let caps = u8::from(self.multiple)
+            | (u8::from(self.writable) << 1)
+            | (u8::from(words) << 2)
+            | (u8::from(read) << 3);
+        let op = match action {
+            AnswerAction::Show => 0,
+            AnswerAction::Select(at) if at < self.choices => at as u8 + 1,
+            AnswerAction::Select(_) => return None,
+            AnswerAction::Write => 17,
+            AnswerAction::Preview => 18,
+            AnswerAction::Submit => 19,
+        };
+        // SAFETY: Only scalar observations cross this boundary.
+        let (out, trap) = unsafe {
+            let value = vapor_answer_v1(count, caps, state.stage as u8, state.selected, op);
+            (value, vaporpolicy_rt_last_trap_code())
+        };
+        let stage = match (out >> 16) & 3 {
+            0 => AnswerStage::Select,
+            1 => AnswerStage::Write,
+            2 => AnswerStage::Preview,
+            _ => return None,
+        };
+        let selected = out as u16;
+        let ready = out & 0x40000 != 0;
+        let send = out & 0x80000 != 0;
+        if trap != 0
+            || out >> 20 != 16
+            || u32::from(selected) >= 1 << count
+            || (!self.multiple && selected.count_ones() > 1)
+            || (!self.writable && stage != AnswerStage::Select)
+            || (ready && (!read || stage == AnswerStage::Write))
+            || send != (action == AnswerAction::Submit)
+            || (send && (!ready || selected != state.selected || stage != state.stage))
+        {
+            return None;
+        }
+        Some(AnswerState {
+            stage,
+            selected,
+            ready,
+        })
     }
 }
 

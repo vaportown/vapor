@@ -5,8 +5,9 @@
 
 #[cfg(feature = "blood")]
 pub use crate::blood::{
-    Availability, Control, Layout, Navigation, Panes, Paragraph, Reader, ReaderItem, correspond,
-    layout, navigation, paint, read_to, replace, sections, style,
+    AnswerAction, AnswerForm, AnswerStage, AnswerState, Availability, Control, Layout, Navigation,
+    Panes, Paragraph, Reader, ReaderItem, correspond, layout, navigation, paint, read_to, replace,
+    sections, style,
 };
 
 pub const HOLD_MS: u64 = 400;
