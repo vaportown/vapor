@@ -1,0 +1,40 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] the nearest available reader in each direction" {
+    for flags in 0u16..256u16 {
+        let expected = if flags == 3 { 0x1001u16 } else { 0u16 }
+        assert visits(65535, 32768, flags.to_u8()) == expected
+    }
+    assert visits(0, 0, 3) == 0
+    for a in 0u16..16u16 {
+        for b in 0u16..16u16 {
+            let left = 65535u16 << a
+            let right = 1u16 << b
+            let pair = visits(left, right, 3)
+            assert (pair & 255u16) == a + 1u16
+            assert (pair >> 8) == b + 1u16
+        }
+    }
+}
+
+test "[screen.guard] replay a retired visit before a live one" (seed: u64, mut t: std.Tape) {
+    let count = 1u16 + t.pick(15).to_u16()
+    let surviving = 1u16 << count
+    let before = visits(surviving | 1u16, 0, 3)
+    assert before == 1
+    let after = visits(surviving, 0, 3)
+    let skipped = after == count + 1u16
+    assert skipped == true
+}
+
+test "[screen.guard] replay back during review" (seed: u64, mut t: std.Tape) {
+    let previous = t.pick(65535).to_u16() + 1u16
+    let next = visits(previous, 1, 3)
+    assert next > 256
+    let covered = visits(previous, 1, 7)
+    let blocked = covered == 0
+    assert blocked == true
+}

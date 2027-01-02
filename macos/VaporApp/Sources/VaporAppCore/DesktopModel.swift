@@ -29,7 +29,19 @@ struct DesktopPacket: Decodable {
         let session, title, status: String
     }
 
+    struct Visits: Decodable {
+        let current: UInt64
+        let back, forward: UInt64?
+
+        func target(forward: Bool) -> UInt64? {
+            let key = forward ? self.forward : back
+            guard current > 0, let key, key > 0, key != current else { return nil }
+            return key
+        }
+    }
+
     struct Overview: Decodable {
+        let visits: Visits?
         let reference: Reference?
         let pinnable: Bool?
         let style: [Int]
@@ -216,14 +228,25 @@ struct DesktopPacket: Decodable {
         let options: [String]
         let choices: [ReaderLink]?
         let picked: Int?
-        let multiple, writing, written, permission: Bool?
+        let multiple, writing, written, permission, defaults, saving: Bool?
         let selected: [Int]?
 
         var editing: Bool { writing == true }
         var checked: [Int] { selected ?? picked.map { [$0] } ?? [] }
-        var question: Bool { editing || written == true || !options.isEmpty }
+        var question: Bool { defaults != true && (editing || written == true || !options.isEmpty) }
+        var instruction: String {
+            if saving == true { return "Saving defaults…" }
+            return defaults == true ? "Review before saving" : "Review before sending"
+        }
+        private var validDefaults: Bool {
+            guard defaults == true else { return saving != true }
+            guard permission != true, !editing, written != true, multiple != true,
+                  picked == nil, checked.isEmpty, (choices ?? []).count == options.count else { return false }
+            if saving == true { return !ready && options.isEmpty && confirm == "Saving…" }
+            return confirm == "Save defaults"
+        }
         var valid: Bool {
-            guard !key.isEmpty, !confirm.isEmpty, options.count <= 17,
+            guard validDefaults, !key.isEmpty, !confirm.isEmpty, options.count <= 17,
                   permission != true || ((2...4).contains(options.count) && multiple != true &&
                                          !editing && written != true && confirm == "Send decision"),
                   options.allSatisfy({ !$0.isEmpty }),
@@ -518,6 +541,18 @@ final class DesktopModel {
         return true
     }
 
+    func canTravel(forward: Bool) -> Bool {
+        guard canChooseSession, !unsaved, waiting == nil, queue.isEmpty,
+              let view = packet?.overview, view.connected, view.draft.editable else { return false }
+        return view.visits?.target(forward: forward) != nil
+    }
+
+    func travel(forward: Bool) -> Bool {
+        guard canTravel(forward: forward), let packet else { return false }
+        request(["op": "travel", "frame": packet.frame, "forward": forward])
+        return true
+    }
+
     var canPin: Bool {
         canChooseSession && !unsaved && waiting == nil && queue.isEmpty &&
             packet?.overview?.pinnable == true && packet?.overview?.reading != nil
@@ -675,7 +710,7 @@ final class DesktopModel {
     }
 
     func cancelReview() {
-        guard let panel = packet?.overview?.review else { return }
+        guard let panel = packet?.overview?.review, panel.saving != true else { return }
         request(["op": "cancel", "key": panel.key])
     }
 

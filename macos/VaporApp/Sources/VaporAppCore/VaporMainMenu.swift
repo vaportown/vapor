@@ -48,6 +48,9 @@ struct VaporMainMenu {
     /// Target the window's responder chain, including its editor and search field.
     static func reading() -> NSMenu {
         let view = NSMenu(title: "View")
+        view.addItem(withTitle: "Back", action: #selector(DesktopView.visitPrevious(_:)), keyEquivalent: "[")
+        view.addItem(withTitle: "Forward", action: #selector(DesktopView.visitNext(_:)), keyEquivalent: "]")
+        view.addItem(.separator())
         view.addItem(withTitle: "Find Sessions…", action: #selector(DesktopView.findSessions(_:)), keyEquivalent: "f")
         view.addItem(withTitle: "Find in Reader…", action: #selector(DesktopView.findInReader(_:)), keyEquivalent: "f")
             .keyEquivalentModifierMask = [.command, .shift]

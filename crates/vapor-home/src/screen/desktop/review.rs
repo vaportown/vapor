@@ -5,7 +5,7 @@
 //! Neither a label nor an index supplied by the host is an operation.
 use super::super::detail::Message;
 use super::{Draft, Screen, State, Which};
-use crate::settings::Preference;
+use crate::settings::{Defaults, Preference};
 use crate::usage::{Recovery, RecoveryKey};
 use crate::{
     cursor::Field,
@@ -29,6 +29,8 @@ pub(super) enum Kind {
     Steer,
     // Only a frame-bound link can supply a setting.
     #[serde(skip)]
+    Defaults,
+    #[serde(skip)]
     Preference(Setting),
     #[serde(skip)]
     Recovery(RecoveryKey),
@@ -45,6 +47,7 @@ enum Offer {
     },
     Answer(Box<Need>),
     Message(Box<Message>),
+    Defaults(Box<Defaults>, Option<(&'static str, &'static str)>),
     Preference(Box<Preference>),
     Recovery(Box<Recovery>),
 }
@@ -54,6 +57,7 @@ impl Offer {
         match self {
             Offer::Launch { .. } => Kind::Prompt,
             Offer::Recovery(recovery) => Kind::Recovery(recovery.key),
+            Offer::Defaults(..) => Kind::Defaults,
             Offer::Preference(preference) => Kind::Preference(preference.key),
             Offer::Answer(need) if need.kind == NeedKind::Permission => Kind::Permission,
             Offer::Answer(_) => Kind::Question,
@@ -63,6 +67,9 @@ impl Offer {
     }
 
     fn options(&self) -> Vec<String> {
+        if let Offer::Defaults(list, _) = self {
+            return list.options();
+        }
         if let Offer::Answer(need) = self
             && let Reply::One { answers } | Reply::Several { answers } = &need.reply
         {
@@ -105,6 +112,8 @@ pub(super) struct Panel {
     pub(super) key: String,
     pub(super) options: Vec<String>,
     pub(super) permission: bool,
+    pub(super) defaults: bool,
+    pub(super) saving: bool,
     /// Only selection changes can be activated from the question text.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) choices: Vec<AnswerLink>,
@@ -135,30 +144,58 @@ impl Screen {
         }
     }
 
-    fn check_review(&self, draft: &Draft) -> Option<()> {
-        if !self.connected()
+    /// First run can use the same full-height reader as a question. Only
+    /// an unconfirmed list on the active Setup screen can enter this path.
+    fn initial_defaults(&self) -> Option<Offer> {
+        if self.focus != Which::Setup
+            || self.open.is_some_and(|w| w != Which::Setup)
+            || self.first_run()
+            || !self.connected()
             || self.missed
-            || !self.can_switch()
-            || !draft.editable
-            || self.asked.values().any(|a| {
-                !matches!(
-                    a.request,
-                    vapor_proto::home::HomeRequest::FindClosed { .. }
-                        | vapor_proto::home::HomeRequest::Input {
-                            action: vapor_proto::home::SessionInput::Read { .. }
-                        }
-                )
-            })
+            || !self.ready_for_window()
+            || self.desktop_composer().is_some()
         {
             return None;
         }
-        Some(())
+        let snapshot = self.parts[Which::Setup as usize].desktop_defaults(&self.home)?;
+        if !snapshot.saving && self.writing_to_home() {
+            return None;
+        }
+        let problem = self
+            .desktop_delivery
+            .as_ref()
+            .and_then(|ticket| ticket.defaults_problem());
+        Some(Offer::Defaults(Box::new(snapshot), problem))
+    }
+
+    fn writing_to_home(&self) -> bool {
+        self.asked.values().any(|a| {
+            !matches!(
+                a.request,
+                vapor_proto::home::HomeRequest::FindClosed { .. }
+                    | vapor_proto::home::HomeRequest::Input {
+                        action: vapor_proto::home::SessionInput::Read { .. }
+                    }
+            )
+        })
+    }
+
+    fn check_review(&self, draft: &Draft) -> Option<()> {
+        (self.connected()
+            && !self.missed
+            && self.can_switch()
+            && draft.editable
+            && !self.writing_to_home())
+        .then_some(())
     }
 
     fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
-        self.check_review(draft)?;
+        if kind != Kind::Defaults {
+            self.check_review(draft)?;
+        }
         let home = &self.home;
         match kind {
+            Kind::Defaults => self.initial_defaults(),
             Kind::Reply | Kind::Steer => {
                 let message = self.desktop_message(kind == Kind::Steer)?;
                 Some(Offer::Message(Box::new(message)))
@@ -231,6 +268,14 @@ impl Screen {
 }
 
 impl Review {
+    pub(super) fn defaults(&self) -> bool {
+        matches!(self.offer, Offer::Defaults(..))
+    }
+
+    pub(super) fn saving(&self) -> bool {
+        matches!(&self.offer, Offer::Defaults(d, _) if d.saving)
+    }
+
     pub(super) fn still_current(&self, screen: &Screen) -> bool {
         if screen
             .desktop_offer(self.offer.kind(), &screen.desktop_draft())
@@ -354,6 +399,9 @@ impl Review {
     }
 
     fn ready(&self, ms: u64) -> bool {
+        if self.saving() {
+            return false;
+        }
         let read = self.complete(ms) && self.displayed.is_some_and(|since| held(since, ms));
         let Offer::Answer(need) = &self.offer else {
             return read;
@@ -398,6 +446,38 @@ impl Review {
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let permission = self.offer.kind() == Kind::Permission;
         let confirm = match &self.offer {
+            Offer::Defaults(list, problem) => {
+                line(0, "Vapor defaults".into());
+                if let Some((title, detail)) = *problem {
+                    line(2, title.into());
+                    line(1, detail.into());
+                }
+                line(
+                    1,
+                    if list.saving {
+                        "Waiting for Home to confirm your choices.".into()
+                    } else {
+                        "Choose how Vapor starts sessions and what it may do automatically. Choose Later to return to the prompt without saving.".into()
+                    },
+                );
+                list.describe(|role, text, action| {
+                    let end = line(role, text);
+                    if let Some(choice) = action {
+                        choices.push(AnswerLink {
+                            paragraph: end - 1,
+                            choice,
+                            label: options[choice].clone(),
+                        });
+                    }
+                });
+                line(3, "Preview build caches in a Git checkout".into());
+                line(4, "vapor shepherd reclaim --dry-run".into());
+                if list.saving {
+                    "Saving…"
+                } else {
+                    "Save defaults"
+                }
+            }
             Offer::Recovery(offer) => {
                 line(0, "Review login action".into());
                 line(2, offer.subject.clone());
@@ -587,6 +667,8 @@ impl Review {
         Panel {
             key: self.key.clone(),
             permission,
+            defaults: self.defaults(),
+            saving: self.saving(),
             options,
             choices,
             picked: if multiple {
@@ -607,6 +689,49 @@ impl Review {
 }
 
 impl State {
+    pub(super) fn accepts_defaults(&self, screen: &Screen) -> bool {
+        self.setup && self.receipts && screen.starting() && screen.initial_defaults().is_some()
+    }
+
+    /// Nothing is saved by entering this review. A fresh service notice
+    /// or a local change replaces the key and the entire visibility proof.
+    pub(super) fn sync_defaults(&mut self, screen: &Screen) {
+        if !self.requested
+            || !self.setup
+            || !self.receipts
+            || self.review.as_ref().is_some_and(|r| !r.defaults())
+        {
+            return;
+        }
+        let current = if screen.starting() {
+            screen.initial_defaults()
+        } else {
+            None
+        };
+        let Some(offer) = current else {
+            self.review = None;
+            return;
+        };
+        // A changed result is part of the disclosure. A previous reading
+        // cannot authorize a retry even when all settings stayed the same.
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|review| review.offer == offer)
+        {
+            return;
+        }
+        self.review = Some(Review {
+            offer,
+            key: crate::prompt::new_key(),
+            answer: AnswerState::default(),
+            given: None,
+            displayed: None,
+            area: None,
+            prefix: 0,
+        });
+    }
+
     pub(super) fn review_offer(
         &mut self,
         screen: &Screen,
@@ -651,9 +776,15 @@ impl State {
 
     pub(super) fn expire(&mut self, screen: &Screen) {
         if self.review.as_ref().is_some_and(|review| {
-            let editing_away =
-                !self.visible && self.requested && self.view.is_some() && review.writing();
-            (!editing_away && !self.current(screen)) || !review.still_current(screen)
+            // A setup review can be the first frame. current() requires
+            // an existing view for input, so it cannot decide whether to
+            // create that view. Still recheck the entire settings snapshot.
+            let first = self.requested && self.view.is_none() && review.defaults();
+            let hidden = !self.visible
+                && self.requested
+                && self.view.is_some()
+                && (review.writing() || review.defaults());
+            !(first || hidden || self.current(screen)) || !review.still_current(screen)
         }) {
             self.review = None;
             self.error = Some("changed");
@@ -696,6 +827,14 @@ impl State {
         index: usize,
     ) -> Result<(), &'static str> {
         let review = self.matching_review(screen, frame, key)?;
+        if let Offer::Defaults(list, _) = &review.offer {
+            let part = Which::Setup;
+            let did = screen.parts[part as usize]
+                .desktop_configure(&screen.home, list, Some(index))
+                .ok_or("changed")?;
+            screen.done(part, did);
+            return Ok(());
+        }
         let Offer::Answer(need) = &review.offer else {
             return Err("answer");
         };
@@ -743,6 +882,13 @@ impl State {
         }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
+            Offer::Defaults(list, _) => {
+                let part = Which::Setup;
+                (
+                    part,
+                    screen.parts[part as usize].desktop_configure(&screen.home, &list, None),
+                )
+            }
             Offer::Recovery(offer) => {
                 let part = Which::Usage;
                 (

@@ -122,6 +122,14 @@ class DesktopEntry(unittest.TestCase):
         # The real command installs into this private home. It must refuse a
         # session and leave no icon or menu entry until a person requests it.
         env = dict(HOME=str(self.home), XDG_DATA_HOME=str(self.data), PATH="/usr/bin:/bin", DO_NOT_TRACK="1")
+        # [screen.restart] Launch the actual resource. With no display it
+        # must reach the window's own diagnostic, even above 128 KiB.
+        start = subprocess.run([binary, "desktop"], env=env, capture_output=True, timeout=10)
+        self.assertNotEqual(start.returncode, 0)
+        self.assertIn(b"No graphical display. Run vapor --here", start.stderr)
+        self.assertNotIn(b"Traceback", start.stderr)
+        self.assertFalse(self.link.exists() or self.icon.exists())
+
         args = [binary, "desktop", "--install-launcher"]
         refused = subprocess.run(args, env=dict(env, VAPOR_TASK_ID="sample"), capture_output=True, timeout=10)
         self.assertNotEqual(refused.returncode, 0)

@@ -70,6 +70,8 @@ Select part of a reply, command, or path in the reader and press Option+Command+
 
 A wide window shows shortcuts to **Overview**, **Needs you**, **Missions**, and **Usage**. When reading a session, switch between **Latest answer** and **Activity** in the same spot.
 
+Press Command+[ to go **Back** or Command+] to go **Forward**. You can also use **View** or **Go to**. Return to a session, request, mission or worker without losing your prompt. Vapor remembers the first visible line where possible. If a session no longer matches the filter or a request has changed, Vapor skips that stop. History clears when you leave the overview for the terminal or the connection resets.
+
 Press Command+K to open **Go to** at any window width. Choose a section, including **Settings** and **Keyboard shortcuts**, or type part of a title or folder to open a session from the current results. Clear the session search and status filter to return to the full list.
 
 Type part of a name to narrow a list of sections, workers, models, or answers. Use the arrow keys to move the highlight. Return picks the highlighted row. A checkmark shows your current choice. Esc closes the list. Your session search stays in place.
@@ -104,9 +106,15 @@ If you see **Review sign-in**, check the login, choose **Open sign-in** and fini
 
 Choose **Cancel** to go back without changing anything. If the login or reading changes while you’re reviewing it, open the review again. For account changes such as sharing or removal, use **Terminal**.
 
+## Choose your defaults
+
+When **Vapor defaults** opens, read the descriptions and select a change next to a choice. You can also open **Change a default** to find a choice by name. The review updates after each change. Read through the revised list and choose **Save defaults** once, or choose **Later** to return to the prompt without saving.
+
+Use **Terminal** for other setup steps such as signing in, setting up Rex, or downloading a local model. If the window can’t show the list, Home continues setup in the terminal.
+
 ## Review a setting
 
-Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
+Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** to change the default model later.
 
 ## Select and copy text
 

@@ -324,6 +324,8 @@ pub struct Screen {
     desktop_delivery: Option<desktop::delivery::Ticket>,
     #[cfg(feature = "desktop")]
     desktop_pin: Option<desktop::Pin>,
+    #[cfg(feature = "desktop")]
+    desktop_visits: desktop::visits::Book,
     effects: Vec<Effect>,
 
     tab: Option<Which>,
@@ -446,6 +448,8 @@ impl Screen {
             desktop_delivery: None,
             #[cfg(feature = "desktop")]
             desktop_pin: None,
+            #[cfg(feature = "desktop")]
+            desktop_visits: Default::default(),
             effects: Vec::new(),
             tab: None,
             folds: [false; 6],
@@ -856,6 +860,26 @@ impl Screen {
         self.open.into_iter().chain(ALL).find(opens)
     }
 
+    fn sync_open_part(&mut self) -> Option<Which> {
+        let open = self.open_part();
+        if open != self.open {
+            self.list_at = open.and_then(|which| {
+                let first = self.frame.rows.iter().find(|r| {
+                    let blank = r.spots.is_empty() && r.form == Form::Row;
+                    r.region == Region::Main && r.which == which && !blank
+                });
+                first.map(|r| usize::from(r.y))
+            });
+            self.open = open;
+            self.scroll = Scroll {
+                // Setup has the highlight on the button at the end. People read from the top.
+                free: open == Some(Which::Setup),
+                ..Scroll::default()
+            };
+        }
+        open
+    }
+
     // ---- The frame ----
 
     fn measure(&mut self) {
@@ -1036,22 +1060,7 @@ impl Screen {
             self.foot();
             return self.replaced(last);
         }
-        let open = self.open_part();
-        if open != self.open {
-            self.list_at = open.and_then(|which| {
-                let first = self.frame.rows.iter().find(|r| {
-                    let blank = r.spots.is_empty() && r.form == Form::Row;
-                    r.region == Region::Main && r.which == which && !blank
-                });
-                first.map(|r| usize::from(r.y))
-            });
-            self.open = open;
-            self.scroll = Scroll {
-                // Setup has the highlight on the button at the end. People read from the top.
-                free: open == Some(Which::Setup),
-                ..Scroll::default()
-            };
-        }
+        let open = self.sync_open_part();
         self.parts[Which::Queue as usize].set_spare_rows(0);
         let mut stack = self.stack(None);
         if matches!(open, None | Some(Which::Queue)) && !self.board && !self.home.needs.is_empty() {
@@ -3244,6 +3253,7 @@ impl Screen {
         #[cfg(feature = "desktop")]
         {
             self.desktop_pin = None;
+            self.desktop_visits = Default::default();
             if let Some(ticket) = &mut self.desktop_delivery {
                 ticket.interrupt();
             }
@@ -3287,6 +3297,7 @@ impl Screen {
                 #[cfg(feature = "desktop")]
                 {
                     self.desktop_pin = None;
+                    self.desktop_visits = Default::default();
                 }
                 // The feed has stopped trying. Clear even a notice still waiting
                 // for the person to stop typing.

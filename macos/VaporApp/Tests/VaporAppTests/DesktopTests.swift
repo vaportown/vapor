@@ -470,6 +470,16 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(find.target)
         XCTAssertEqual(find.keyEquivalent, "f")
         XCTAssertEqual(find.action, #selector(DesktopView.findSessions(_:)))
+        let back = try XCTUnwrap(view.item(withTitle: "Back"))
+        XCTAssertNil(back.target)
+        XCTAssertEqual(back.keyEquivalent, "[")
+        XCTAssertEqual(back.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(back.action, #selector(DesktopView.visitPrevious(_:)))
+        let forward = try XCTUnwrap(view.item(withTitle: "Forward"))
+        XCTAssertNil(forward.target)
+        XCTAssertEqual(forward.keyEquivalent, "]")
+        XCTAssertEqual(forward.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(forward.action, #selector(DesktopView.visitNext(_:)))
         let pin = try XCTUnwrap(view.item(withTitle: "Open Reference Copy"))
         XCTAssertNil(pin.target)
         XCTAssertEqual(pin.keyEquivalent, "p")
@@ -730,6 +740,11 @@ final class DesktopTests: XCTestCase {
     }
 
     // [screen.select] [screen.widths]
+    func testNativeSetupCanChangeOneDefaultAndDeferIt() throws {
+        try followScreen(role: "defaults")
+    }
+
+    // [screen.select] [screen.widths]
     func testNativeReaderKeepsTheSourceThroughZoomAndCopy() throws {
         try followScreen(role: "article")
     }
@@ -787,7 +802,10 @@ final class DesktopTests: XCTestCase {
             }
             _ = try XCTUnwrap(condition() ? true : nil, reason)
         }
-        try wait("Home did not open") { model.packet?.overview?.draft.editable == true }
+        try wait("Home did not open") {
+            guard let view = model.packet?.overview else { return false }
+            return role == "defaults" ? view.review?.defaults == true : view.draft.editable
+        }
         XCTAssertFalse(desktop.isHidden)
         XCTAssertTrue(owner.terminalView.isHidden)
         host.showWindow()
@@ -816,6 +834,46 @@ final class DesktopTests: XCTestCase {
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
+        if role == "defaults" {
+            try wait("layout of defaults") { !model.resizing && !model.switching && model.packet?.overview?.review?.defaults == true }
+            let packet = try XCTUnwrap(model.packet)
+            let panel = try XCTUnwrap(packet.overview?.review)
+            XCTAssertEqual(panel.confirm, "Save defaults")
+            XCTAssertFalse(panel.ready)
+            XCTAssertFalse(desktop.editor.isEditable)
+            XCTAssertTrue(desktop.reader.isSelectable)
+            XCTAssertEqual(desktop.reader.accessibilityLabel(), "Review before saving")
+            XCTAssertTrue(desktop.reader.string.contains("Managed"))
+            XCTAssertEqual(panel.options.count, 1)
+            let label = try XCTUnwrap(panel.options.first)
+            XCTAssertTrue(label.hasPrefix("Turn off "))
+            try checkpoint("defaults")
+            let range = (desktop.reader.string as NSString).range(of: label)
+            guard range.location != NSNotFound else { return XCTFail("Missing action for the editable default") }
+            let action = try XCTUnwrap(desktop.reader.attributedString().attribute(.link, at: range.location, effectiveRange: nil))
+            desktop.reader.clicked(onLink: action, at: range.location)
+            try wait("changed default") {
+                guard let updated = model.packet?.overview?.review else { return false }
+                return updated.key != panel.key && updated.options.first?.hasPrefix("Turn on ") == true && !model.switching
+            }
+            model.chooseInline(epoch: packet.epoch, frame: packet.frame, index: 0)
+            XCTAssertFalse(model.switching)
+            window.setContentSize(NSSize(width: 510, height: 402))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try wait("narrow setup") { model.packet?.overview?.style[6] == 0 && !model.resizing && !model.switching }
+            try checkpoint("defaults-narrow")
+            let buttons = desktop.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+            let later = try XCTUnwrap(buttons.first { $0.title == "Later" })
+            let save = try XCTUnwrap(buttons.first { $0.title == "Save defaults" })
+            XCTAssertFalse(save.isEnabled)
+            XCTAssertFalse(save.frame.intersects(later.frame))
+            XCTAssertTrue(buttons.contains { $0.title == "Change a default…" })
+            later.performClick(nil)
+            try wait("deferred setup") { model.packet?.overview?.review == nil && desktop.editor.isEditable }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("saved.effects").path))
+            XCTAssertEqual(owner.pty?.pid, pid)
+            return
+        }
         if role == "article" {
             let original = "🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."
             let list = try XCTUnwrap(model.packet)
@@ -1249,11 +1307,26 @@ final class DesktopTests: XCTestCase {
         try wait("settings") { model.packet?.overview?.controls?.page == 6 }
         XCTAssertTrue(model.packet?.overview?.links?.isEmpty == true)
         try checkpoint("settings")
+        let settingsStop = try XCTUnwrap(model.packet?.overview?.visits?.current)
+        try wait("go back available") { model.canTravel(forward: false) }
+        XCTAssertTrue(desktop.performKeyEquivalent(with: try key("[", code: 0x21, in: desktop)))
+        try wait("return to the first request") {
+            model.packet?.overview?.controls?.page == 3 &&
+                model.packet?.overview?.currentRequest == 0 && model.canTravel(forward: true)
+        }
+        XCTAssertEqual(desktop.editor.string, phrase)
+        XCTAssertTrue(desktop.performKeyEquivalent(with: try key("]", code: 0x1E, in: desktop)))
+        try wait("return to the same settings page") {
+            model.packet?.overview?.controls?.page == 6 &&
+                model.packet?.overview?.visits?.current == settingsStop && model.canTravel(forward: false)
+        }
+        XCTAssertFalse(model.travel(forward: true))
         try follow("Review turning off…", after: "Continue incomplete turns")
         try wait("review one change") { model.packet?.overview?.review?.confirm == "Turn off" }
         XCTAssertTrue(desktop.reader.string.contains("Continue incomplete turns"))
         XCTAssertTrue(desktop.reader.string.contains("After saving · Off"))
         try checkpoint("setting-review")
+        XCTAssertFalse(model.travel(forward: false))
         model.cancelReview()
         try wait("cancel the change") { model.packet?.overview?.review == nil }
         XCTAssertEqual(model.packet?.overview?.controls?.page, 6)

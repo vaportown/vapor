@@ -30,8 +30,10 @@ unsafe extern "C" {
     fn vapor_recent_v1(flags: u8) -> u8;
     fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
     -> u8;
+    fn vapor_setup_v1(facts: u16, choices: u8) -> u8;
     fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
+    fn vapor_visits_v1(back: u16, ahead: u16, flags: u8) -> u16;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
     fn vapor_path_tail_v1(
         here: *const u8,
@@ -362,6 +364,17 @@ pub fn login_menu(
     )
 }
 
+pub(crate) fn setup(facts: u16, choices: u8) -> Option<u8> {
+    // SAFETY: Both values are scalars. No host storage is shared.
+    let (step, trap) = unsafe {
+        (
+            vapor_setup_v1(facts, choices),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && (1..=10).contains(&step)).then_some(step)
+}
+
 pub(crate) fn switch(flags: u8, pick: u8) -> Option<u8> {
     // SAFETY: Only two bounded scalars cross this synchronous call.
     let (bits, trap) = unsafe {
@@ -386,6 +399,28 @@ pub fn reference(facts: [bool; 7]) -> (bool, bool) {
         (bits & 1 != 0, bits & 2 != 0)
     } else {
         (false, false)
+    }
+}
+
+/// Distances skip withdrawn or filtered destinations. Each direction
+/// can hold at most sixteen visits. A failed call disables both.
+pub fn visits(back: u16, ahead: u16, facts: [bool; 5]) -> [u8; 2] {
+    let flags = facts
+        .into_iter()
+        .enumerate()
+        .fold(0u8, |acc, (i, set)| acc | (u8::from(set) << i));
+    // SAFETY: Three scalars passed by value, no references or allocation.
+    let (steps, trap) = unsafe {
+        (
+            vapor_visits_v1(back, ahead, flags),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    let pair = steps.to_le_bytes();
+    if trap == 0 && pair[0] <= 16 && pair[1] <= 16 {
+        pair
+    } else {
+        [0, 0]
     }
 }
 

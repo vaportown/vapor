@@ -1,0 +1,28 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Back and Forward move between reading destinations. Bit zero is
+/// the nearest visit. A clear bit means it no longer resolves or it
+/// would reopen the page that is already on screen. Skip it, never
+/// substitute a different row at the same position.
+namespace vaporpolicy
+
+priv fn distance(entries: u16) -> u16 {
+    if entries == 0 { return 0 }
+    let mask = entries
+    let steps = 1u16
+    while (mask & 1u16) == 0 {
+        mask >>= 1
+        steps += 1
+    }
+    steps
+}
+
+/// Flags: connected, editable prompt, reviewing, replying, loading
+/// search results. Each byte is zero or a distance between 1 and 16.
+@budget(max_heap_allocs: 0)
+@export("vapor_visits_v1")
+pub fn visits(back: u16, ahead: u16, flags: u8) -> u16 {
+    if flags != 3 { return 0 }
+    distance(back) | (distance(ahead) << 8)
+}

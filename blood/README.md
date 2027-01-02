@@ -30,6 +30,8 @@ The iOS libraries target 17.4. The companion also supports 17.0 and currently us
 
 ## Who owns each decision
 
+[Setup](policy/setup.blood) chooses Home’s next step from facts about the computer and the choices made in this run. The terminal and window share the same list, disclosures and unsaved changes. Home keeps the names, opens external tools and submits settings. Only a window that can show the review and report the result can take over the first list. A changed list needs a new review.
+
 Home records when a target actually appeared. Blood decides whether it has remained in place for 400 ms. A missing timestamp or a failed call leaves the control unavailable.
 
 The daemon measures free space, identifies the watch, drops a streak on a gap, and persists an incident. Blood determines whether to open the warning, recover, or keep the current state. If that call fails, Rust evaluates the same samples. The host measures and writes once.
@@ -37,6 +39,8 @@ The daemon measures free space, identifies the watch, drops a streak on a gap, a
 [Terminal menus, consent and rollout](policy/limits.blood) take small sets of categories. For a paid usage menu, Rust decodes the terminal rows. Blood joins wrapped choices only when a marker or hint identifies a menu. The host validates the returned ranges. A list of prices in an ordinary reply cannot authorize a key press.
 
 The reporting check uses five facts about the local preference, notice and overrides. The update check uses version comparisons, block flags, the rollout percentage and a bucket. No install ID crosses this boundary. Rust still reads local settings, checks release metadata and performs downloads. If a call fails, reporting and downloads stay off. A critical update still respects a block.
+
+[Back and Forward](policy/visits.blood) choose the nearest available stop in each direction using two 16-bit masks. Home resolves each stop against the visible session list, request version or current mission roster. AppKit and GTK receive opaque visit numbers so they can restore the visible line after a resize. The stacks live in memory for the current Home connection and contain no drafts, reviews or executable actions.
 
 The terminal and both desktop windows share one Home. A status filter keeps the existing search order and counts all matches before it hides any rows. If the highlighted row disappears, the terminal prefers the first session after typing and keeps the old position after a background update. The window clears a hidden selection so it cannot receive a reply. Blood chooses the available pages and actions, sets type sizes, prepares the reader, and applies text replacements at grapheme boundaries. Each frame includes three layouts for browsing sessions, reading, and hiding the sidebar. Hosts switch between them locally. Hiding the list keeps balances with the reader. A review takes over the reader and hides the editor. Home owns draft revisions, undo, and delivery. The window supplies native text input, selection, focus, and visible bounds. A control becomes available only for the view that displayed it. Scrolling past a gap leaves the skipped part unread.
 
