@@ -86,8 +86,14 @@ impl Screen {
                 .find(|n| n.id == *need && n.seen == *seen)
                 .and_then(|n| n.session.as_ref())
         {
-            // A late refusal cannot cancel the person's manual retry.
-            self.asked.retain(|_, a| a.request != *request);
+            // Only the latest editor action on this version can end
+            // the wait. A retry can use a different navigation button.
+            self.asked.retain(|_, a| {
+                !matches!(&a.request, HomeRequest::Answer {
+                    need: prior, seen: version, given: Given::One(button),
+                } if prior == need && version == seen
+                    && vapor_proto::home::question_control(version, button))
+            });
             if id != REVEAL_QUESTION {
                 return;
             }

@@ -548,16 +548,16 @@ fn a_refused_shortcut_keeps_the_same_request_and_a_manual_fallback() {
 // belongs only to the preview that offered the shortcut.
 #[test]
 fn a_late_editor_and_a_session_fallback_retire_the_refusal() {
-    for fallback in [false, true] {
+    let suspended = Need {
+        kind: NeedKind::CheckSession,
+        reply: Reply::Pane,
+        text: "Open the session to read the question.".into(),
+        ..queued()
+    };
+    for fallback in [None, Some(suspended), Some(withdrawn())] {
         let mut screen = refused_preview();
         let other = sample::busy().needs.remove(1);
-        if fallback {
-            let pane = Need {
-                kind: NeedKind::CheckSession,
-                reply: Reply::Pane,
-                text: "Open the session to read the question.".into(),
-                ..queued()
-            };
+        if let Some(pane) = fallback {
             screen.daemon(all(requests([pane, other.clone()])), 1_500);
             let shown = text(&mut screen);
             assert!(
@@ -589,6 +589,12 @@ fn the_timer_cannot_move_a_late_question_to_the_back() {
     screen.clock(sample::NOW + 12, 0);
     screen.daemon(all(requests([queued(), other.clone()])), 12_000);
     assert!(text(&mut screen).contains("Show question"));
+    screen.daemon(all(requests([withdrawn(), other.clone()])), 12_500);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Open the session") && !shown.contains("Opening question"),
+        "{shown}"
+    );
     screen.daemon(all(requests([other, editor()])), 13_000);
     let shown = text(&mut screen);
     assert!(
@@ -605,7 +611,9 @@ fn a_late_editor_cannot_pull_the_highlight_back() {
     for refused in [false, true] {
         let other = sample::busy().needs.remove(1);
         let mut screen = if refused {
-            refused_preview()
+            let mut screen = refused_preview();
+            screen.daemon(all(requests([withdrawn(), other.clone()])), 1_500);
+            screen
         } else {
             let (mut screen, _) = opened_preview();
             screen.daemon(all(requests([other.clone()])), 1_000);
@@ -624,6 +632,64 @@ fn a_late_editor_cannot_pull_the_highlight_back() {
         );
         assert!(actions(&mut screen).is_empty());
     }
+}
+
+// [queue.changed] Navigation receipts can cross after a timeout.
+// A refusal for Previous must not cancel a newer Next on this menu.
+#[test]
+fn only_the_latest_control_can_finish_opening_the_same_menu() {
+    let mut menu = editor();
+    menu.seen = vapor_proto::home::menu_version(1, 3, 1);
+    let Reply::One { answers } = &mut menu.reply else {
+        unreachable!()
+    };
+    for label in ["Previous option", "Next option"] {
+        answers.push(Answer {
+            id: format!("pick-{}", answers.len() + 1),
+            label: label.into(),
+            covers: None,
+            opens: false,
+        });
+    }
+    let mut screen = on_a_day(requests([menu]), 80, 32);
+    let mut tap = |label: &str, id: &str, ms| {
+        screen.clock(sample::NOW + ms / 1_000, 0);
+        let button = tap_words(screen.frame(), label).unwrap();
+        screen.input(button, ms);
+        screen
+            .effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Ask(
+                    number,
+                    HomeRequest::Answer {
+                        given: Given::One(control),
+                        ..
+                    },
+                ) if control == id => Some(number),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let first = tap("Previous option", "pick-2", 1_000);
+    let second = tap("Next option", "pick-3", 13_000);
+    let refused = || HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "No confirmation".into(),
+    };
+    screen.daemon(FromDaemon::Reply(first, refused()), 14_000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Opening question") && !shown.contains("Next option"),
+        "{shown}"
+    );
+    screen.daemon(FromDaemon::Reply(second, refused()), 15_000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("didn’t update") && shown.contains("Next option"),
+        "{shown}"
+    );
+    assert!(actions(&mut screen).is_empty());
 }
 
 // [queue.next] The missing item still has a place between its neighbors.

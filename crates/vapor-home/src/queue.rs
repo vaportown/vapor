@@ -1927,6 +1927,12 @@ impl Part for Queue {
                 return false;
             };
             self.stand(at, home, cx);
+        } else if reveal_button(selected, cx.now).is_some() && !self.opening_question(selected, cx)
+        {
+            // Selecting this request in the reader supersedes the
+            // button highlighted in the terminal. Presentation is
+            // still required before the shortcut can run.
+            self.on = None;
         }
         true
     }

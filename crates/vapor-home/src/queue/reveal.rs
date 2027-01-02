@@ -222,22 +222,31 @@ impl Queue {
         let Some(r) = &self.revealing else {
             return false;
         };
-        if let Some(index) = items.iter().position(|n| r.matches(n)) {
-            self.index = index;
-            return true;
-        }
+        let preview = items.iter().position(|n| r.matches(n));
         // A clipped prompt can come back as a pane-only preview.
         // Its Open button is the way to finish in that session.
         let mut editors = items
             .iter()
             .enumerate()
             .filter(|(_, n)| n.session == r.preview.session && codex_question(n));
-        if let Some((index, _)) = editors.next()
+        if preview.is_none()
+            && let Some((index, _)) = editors.next()
             && editors.next().is_none()
         {
             self.stand(index, home, cx);
             self.neutral = self.at.clone();
             self.writing = false;
+        } else if let Some(index) = preview.or_else(|| items.iter().position(|n| r.replaces(n))) {
+            // After a timeout the original notification can offer Open
+            // under its own version. Keep following it until the person
+            // moves or the editor replaces it. Retire any old button.
+            if self.is_at(items[index]) {
+                self.index = index;
+            } else {
+                let attempt = self.revealing.take();
+                self.replace_selection(index, home, cx);
+                self.revealing = attempt;
+            }
         } else if self.revealing(cx).is_none() {
             // Without a live preview or its replacement the position
             // is free again. Never wait indefinitely across a gap.

@@ -196,6 +196,29 @@ fn a_refusal_in_the_reader_waits_for_an_explicit_retry() {
     no_writes(&mut screen);
 }
 
+// [queue.first] A deliberate desktop selection can replace a highlight
+// the person left on a button in the terminal.
+#[test]
+fn an_old_terminal_highlight_cannot_block_an_explicit_desktop_selection() {
+    let (mut screen, mut state) = destination(true);
+    screen.move_to(Which::Queue);
+    screen.frame();
+    screen.input(Input::Key(Key::plain(Code::Right)), 1_200);
+    screen.frame();
+    no_writes(&mut screen);
+    state.update(&mut screen);
+    let frame = state.frame;
+    state
+        .handle(&mut screen, Intent::Request { frame, index: 0 })
+        .unwrap();
+    state.update(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().reveal, Some(0));
+    state.handle(&mut screen, presented(&state)).unwrap();
+    assert!(screen.effects().into_iter().any(|e| matches!(e,
+        Effect::Ask(_, HomeRequest::Answer { given: Given::One(id), .. }) if id == "reveal"
+    )));
+}
+
 // [queue.changed] A stale, covered, or hidden page can't act on the
 // request that took a visible item's place.
 #[test]
