@@ -260,6 +260,13 @@ impl Desk {
         let mut offers = scaling::Offers::default();
         for managed in db.managed_with_problems(&mut problems)? {
             if disabled_shepherds.contains(&managed.mission.id) {
+                // Disabling a job cannot return its outstanding quota.
+                match Manager::decode(&managed.manager) {
+                    Ok(manager) => offers.account(&manager, clock.now),
+                    Err(why) => {
+                        problems.insert(managed.mission.id, why.into());
+                    }
+                }
                 continue;
             }
             let mut known = match self.try_know(managed, clock) {
@@ -352,9 +359,8 @@ impl Desk {
         drop(turns);
         // [missions.reserve] Ordinary sessions, workers, and manager turns
         // have first choice. The next look picks up any new opening.
-        if thinkers == 0 && problems.is_empty() && tasks.is_empty() && most > 0 {
-            self.admit_extra(offers, clock);
-        }
+        let quiet = thinkers == 0 && problems.is_empty() && tasks.is_empty() && most > 0;
+        self.admit_extra(offers, clock, quiet);
         let mut tidied = lock(&self.tidied);
         if tidied.is_none_or(|at| clock.awake >= at + TIDY) {
             *tidied = Some(clock.awake);

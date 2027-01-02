@@ -284,6 +284,7 @@ fn mission_detail_opens_with_the_current_report_and_its_request() {
     m.brief = "Run all checks and collect the results.".into();
     m.state = MissionState::NeedsYou;
     m.summary.scalable = Some(Scaling::Offered {
+        count: 1,
         by: ScaleBy::Earlier,
         until: NOW + 300,
     });
@@ -397,6 +398,7 @@ fn a_mission_explains_why_its_offer_might_wait() {
     home.settings.rows.clear();
     home.settings.confirmed = true;
     m.summary.scalable = Some(Scaling::Offered {
+        count: 1,
         by: ScaleBy::Earlier,
         until: NOW + 600,
     });
@@ -473,6 +475,7 @@ fn identify_extra_work_without_displacing_the_state_or_promising_a_start() {
         ),
         (
             Scaling::Offered {
+                count: 1,
                 by: ScaleBy::Parallel,
                 until: NOW + 59,
             },
@@ -480,6 +483,7 @@ fn identify_extra_work_without_displacing_the_state_or_promising_a_start() {
         ),
         (
             Scaling::Offered {
+                count: 1,
                 by: ScaleBy::Earlier,
                 until: NOW + 7200,
             },
@@ -487,6 +491,9 @@ fn identify_extra_work_without_displacing_the_state_or_promising_a_start() {
         ),
         (
             Scaling::Working {
+                running: 1,
+                offered: 0,
+                until: None,
                 by: ScaleBy::Earlier,
                 worker: 31,
             },
@@ -511,6 +518,7 @@ fn identify_extra_work_without_displacing_the_state_or_promising_a_start() {
         }
     }
     row.summary.scalable = Some(Scaling::Offered {
+        count: 1,
         by: ScaleBy::Earlier,
         until: NOW,
     });
@@ -3070,4 +3078,75 @@ fn a_saved_timer_is_not_a_promised_check_after_a_pause() {
         item.state = state;
         assert!(check(&item, &cx(60)).is_some());
     }
+}
+
+// [missions.reserve] Live workers remain visible when unused offers expire.
+#[test]
+fn a_running_batch_and_its_remaining_assignments_have_separate_counts() {
+    let mut m = mission("study", "Study", MissionState::Working);
+    m.summary.scalable = Some(Scaling::Working {
+        by: ScaleBy::Parallel,
+        worker: 11,
+        running: 6,
+        offered: 2,
+        until: Some(NOW + 60),
+    });
+    for (time, pending) in [(NOW, true), (NOW + 60, false)] {
+        let text = progress_lines(&m.summary, time).join(" ");
+        assert!(text.contains("6 workers"));
+        assert_eq!(text.contains("2 more tasks"), pending);
+    }
+    m.summary.scalable = Some(Scaling::Offered {
+        by: ScaleBy::Parallel,
+        until: NOW + 600,
+        count: 4,
+    });
+    let text = progress_lines(&m.summary, NOW).join(" ");
+    assert!(text.contains("4 independent tasks") && text.contains("10m"));
+}
+
+// [missions.reserve] A reason accompanies a current offer only. A client
+// that doesn't recognize a reason can still show a valid set of counts.
+#[test]
+fn offer_explanations_expire_and_old_replies_still_read() {
+    use vapor_proto::missions::{MissionSummary, ScaleWait};
+    let read = |v| serde_json::from_value::<MissionSummary>(v).unwrap();
+    let mut old = serde_json::json!({"scalable":{"state":"offered","until":NOW+60,"by":"earlier"}});
+    let old_offer = read(old.clone());
+    assert!(matches!(
+        old_offer.scalable,
+        Some(Scaling::Offered { count: 1, .. })
+    ));
+    for (why, phrase) in [
+        (ScaleWait::Machine, "CPU"),
+        (ScaleWait::Slot, "slots"),
+        (ScaleWait::Reserved, "earlier starts"),
+        (ScaleWait::Login, "eligible login"),
+        (ScaleWait::Forecast, "forecast"),
+        (ScaleWait::Mission, "checkout"),
+        (ScaleWait::OtherMission, "next turn"),
+        (ScaleWait::Regular, "priority"),
+        (ScaleWait::Settings, "Settings"),
+    ] {
+        old["scale_wait"] = serde_json::json!(why);
+        let shown = read(old.clone());
+        assert_eq!(shown.scale_wait, Some(why));
+        assert!(progress_lines(&shown, NOW).join(" ").contains(phrase));
+        assert!(!progress_lines(&shown, NOW + 60).join(" ").contains(phrase));
+    }
+    old["scale_wait"] = serde_json::json!("unknown");
+    assert_eq!(read(old.clone()), old_offer);
+    old["scalable"]["count"] = serde_json::json!(0);
+    assert!(read(old).is_empty());
+    let prior =
+        read(serde_json::json!({"scalable":{"state":"working","by":"parallel","worker":1}}));
+    assert!(matches!(
+        prior.scalable,
+        Some(Scaling::Working {
+            running: 1,
+            offered: 0,
+            until: None,
+            ..
+        })
+    ));
 }

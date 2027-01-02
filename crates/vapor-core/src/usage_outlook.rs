@@ -92,6 +92,7 @@ pub struct Meter {
 /// What to say about all logins and about those of each client, and the curve of all of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Forecast {
+    pub expiring: BTreeMap<String, vapor_proto::home::Expiring>,
     pub all: Outlook,
     pub clients: BTreeMap<Client, Outlook>,
     pub curve: Option<Curve>,
@@ -125,6 +126,7 @@ pub fn forecast(meters: &[Meter], now: u64, reserve: bool, crosses: bool) -> For
             (Outlook::TooSoon { .. }, None) => None,
             (_, walk) => curves::all(&meters, now, walk),
         },
+        expiring: walk.map(|w| w.expiring).unwrap_or_default(),
     }
 }
 
@@ -1017,6 +1019,7 @@ struct Walk {
     end: BTreeMap<Option<Client>, u64>,
     /// What expires unused at each login's next reset, and when.
     lost: Vec<(Client, f64, u64)>,
+    expiring: BTreeMap<String, vapor_proto::home::Expiring>,
     /// Points left at each step, including the reserve. Both ends of a
     /// refill have the same time, even when the new balance lasts one step.
     path: Vec<(u64, f64)>,
@@ -1035,10 +1038,24 @@ impl Walk {
             dry: BTreeMap::new(),
             end: ends.collect(),
             lost: Vec::new(),
+            expiring: BTreeMap::new(),
             path: Vec::new(),
         };
         let end = walk.end.values().copied().max().unwrap_or(now);
         let mut lost = vec![None; pool.len()];
+        // [missions.reserve] Include ordinary work routed here from other
+        // logins. A weekly surplus can coincide with a tight first five hours.
+        let mut short: Vec<_> = pool
+            .iter()
+            .map(|tank| {
+                let end = tank
+                    .five
+                    .as_ref()
+                    .and_then(|f| f.reset)
+                    .unwrap_or_else(|| now.saturating_add(FIVE_HOURS));
+                (end, 0.0)
+            })
+            .collect();
         let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
         // A login with room, or one that Vapor claims a reset for.
         let find = |pool: &[Tank], t, of: &dyn Fn(&Tank) -> bool| match next(pool, t, reserve, of) {
@@ -1071,6 +1088,11 @@ impl Walk {
                     match found {
                         Some((i, Some(room))) => {
                             let taken = need.min(room);
+                            if t < short[i].0
+                                && let Some(five) = &pool[i].five
+                            {
+                                short[i].1 += taken * five.per_week / pool[i].size;
+                            }
                             pool[i].take(taken, t);
                             need -= taken;
                         }
@@ -1113,8 +1135,27 @@ impl Walk {
             t = at.max(t + 1);
         }
         walk.refill(&mut pool, &mut lost, end);
-        let lost = pool.iter().zip(lost);
-        let lost = lost.filter_map(|(tank, lost)| lost.map(|(left, at)| (tank.client, left, at)));
+        let lost = pool.iter().zip(lost).zip(short);
+        // [missions.reserve] Offer only the balance that this login loses at
+        // its own first reset. Two logins of one client can reset days apart.
+        let lost = lost.filter_map(|((tank, lost), (_, spend))| {
+            let (left, at) = lost?;
+            if left > NOTHING && tank.size.is_finite() && tank.size > 0.0 {
+                walk.expiring.insert(
+                    tank.id.to_owned(),
+                    vapor_proto::home::Expiring {
+                        reset: at,
+                        weekly_bps: (left * 100.0 / tank.size).floor() as u16,
+                        short_spend: (spend * 100.0).ceil() as u16,
+                        short_ratio: tank
+                            .five
+                            .as_ref()
+                            .map(|f| (f.per_week * 100.0).ceil() as u16),
+                    },
+                );
+            }
+            Some((tank.client, left, at))
+        });
         walk.lost = lost.collect();
         walk
     }

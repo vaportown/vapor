@@ -588,14 +588,15 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
         };
         if let Some(worker) = self.included().first() {
             let when = if self.parallel() {
-                "Choose `parallel` for independent work in another slot, or `earlier` for one useful pass before your next review."
+                "Use `parallel` for tasks that can run together in separate checkouts. Use `earlier` for a pass that needs an idle mission."
             } else {
                 "Use `earlier` for one useful pass in a free slot before your next review."
             };
             start.push_str(&format!(
                 r#"
 {{"do": "scale", "by": "earlier", "client": "{}", "model": "{}", "effort": null, "brief": "…"}} offers one optional assignment for spare weekly usage. {when} Keep the normal plan and next check. The offer can expire without running. Never rely on it for required work.
-For an ongoing improvement, research, or evaluation, look for one distinct test, comparison, or review that the brief already allows. State the scope, baseline, check, and stopping point. Use only materials already available. Never repeat a scheduled read, publish, spend money, launch more agents, or disturb a wait. Omit the offer when work overlaps or a constraint is uncertain. Give the worker these same limits."#,
+At each review, do required work first. For ongoing improvement, research, or evaluation, offer a separate `scale` action for each useful independent task that fits the remaining action budget. A new review replaces unused offers. Recheck the results and replenish the list when useful work remains. Order tasks by value. An unavailable model can cause a task to run out of order.
+Give each worker a distinct input, baseline, test, and stopping point. For example, compare different saved cases to the same baseline. Avoid duplicate trials and shared outputs. Use only materials already available. Never repeat a scheduled read, publish, spend money, launch more agents, or disturb a wait. Omit tasks when work overlaps or a constraint is uncertain. Give workers these same limits."#,
                 word(&worker.client()), word(worker),
             ));
         }
