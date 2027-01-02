@@ -114,6 +114,7 @@ fn layout<'a>(
 /// Read the active custom reply, including the boxes checked on that
 /// page. Empty text means the field shows its original hint.
 /// A missing or incomplete editor cannot prove that a draft was cleared.
+/// Supply the last verified edit only for this same live field.
 #[must_use]
 pub fn opencode_write_in(
     screen: &VtScreen,
@@ -121,6 +122,7 @@ pub fn opencode_write_in(
     prompt: &str,
     labels: &[&str],
     many: bool,
+    previous: Option<&str>,
 ) -> Option<(String, Vec<usize>)> {
     if !(1..=32).contains(&labels.len()) || !screen.frame_complete() || !screen.drawn_since_resize()
     {
@@ -225,16 +227,24 @@ pub fn opencode_write_in(
     }
     let column = indent + margin;
     let row = end.checked_sub(rest.len() + 1 + footer)?;
-    if active {
-        editing(screen, row, column, &parts)?;
-    }
     let width = screen
         .cols()
         .saturating_sub(column + margin + usize::from(marked));
     if parts.iter().any(|s| super::text_width(s) > width) {
         return None;
     }
-    let text = unwrapped(&parts, width)?;
+    let mut text = unwrapped(&parts, width)?;
+    if active {
+        editing(screen, row, column, &parts, &mut text, screen.cursor_shown)?;
+    } else if !marked
+        && selected
+        && let Some(last) = previous
+        && last.trim_end_matches(' ') == text
+    {
+        // The checkbox row has no mark after the last word. Only
+        // restore blanks seen under the caret on this exact answer.
+        text.push_str(&last[text.len()..]);
+    }
     // A paste can skip the draw with the cursor on the empty field.
     // An unmarked row proves it was empty only for an exact hint.
     if !active && !selected && !marked {

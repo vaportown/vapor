@@ -357,8 +357,16 @@ pub(crate) fn question_panel(
         return Some(preview());
     };
     let (editor, text) = if typing {
-        let editor = editing(screen, start + 1 + gap + 2 + z, 13, &parts)?;
-        (editor, unwrapped(&parts, screen.cols().saturating_sub(15))?)
+        let mut text = unwrapped(&parts, screen.cols().saturating_sub(15))?;
+        let editor = editing(
+            screen,
+            start + 1 + gap + 2 + z,
+            13,
+            &parts,
+            &mut text,
+            screen.cursor_shown,
+        )?;
+        (editor, text)
     } else if let [part] = parts[..] {
         (
             if part.ends_with('…') {

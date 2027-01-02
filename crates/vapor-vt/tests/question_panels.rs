@@ -820,6 +820,31 @@ fn only_an_active_unclipped_editor_can_supply_a_write_in() {
     }
 }
 
+// [queue.changed] The last blank is visible only through the position
+// of the insertion cursor. A hidden cursor or the edge cannot prove it.
+#[test]
+fn a_live_caret_can_finish_the_last_word_with_spaces() {
+    let raw = "  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[mNorth\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt";
+    for (pos, expected) in [
+        ("\x1b[5;14H\x1b[?25h", Some("North ")),
+        ("\x1b[5;16H\x1b[?25h", Some("North   ")),
+        ("\x1b[5;14H\x1b[?25l", None),
+        ("\x1b[5;80H\x1b[?25h", None),
+        ("\x1b[6;14H\x1b[?25h", None),
+    ] {
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(format!("{raw}{pos}").as_bytes());
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert_eq!(q.write_in(), expected);
+        assert!(!q.original.contains("North") && !q.body.contains("North"));
+    }
+}
+
 // [queue.first] [queue.unsure] The client's insertion cursor can
 // disambiguate ordinary punctuation from an abbreviated label. A
 // collapsed paste and an image are never the contents of an editor.

@@ -5,14 +5,14 @@
 //! key has one expected effect. Do not queue keys behind that effect.
 
 use super::{Control, FolderStep, Input, Kind, Phase, Question, Step, Value};
-use vapor_notify::question::{WriteIn, valid_text};
+use vapor_notify::question::{WriteIn, valid_draft, valid_text};
 use vapor_vt::question::{Editor, Native};
 
 pub(super) fn input(panel: &Question, field: &Native) -> Input {
     let checks = field.checks.as_ref().is_some_and(|picks| !picks.is_empty());
     let write = match panel.write_in() {
         Some(s)
-            if !valid_text(s)
+            if !valid_draft(s)
                 || vapor_vt::question::folded_answer(s)
                 || !vapor_core::question::shareable(s) =>
         {
@@ -132,11 +132,19 @@ impl Expect {
             return false;
         }
         let at_end = new.editor == Editor::Writing { end: true };
+        // A saved row hides the space after the last word. Only
+        // entering or leaving the editor can explain this difference.
+        // Toggling a box and confirming a paste need exact text.
+        let same_row = same
+            || old.writing() != new.writing()
+                && old_text.zip(new_text).is_some_and(|(was, now)| {
+                    was.trim_end_matches(' ') == now.trim_end_matches(' ')
+                });
         match self {
             Self::Focus => {
                 new.writing()
                     && new.selected == new.labels.len() + 1
-                    && (same || previous.expands_summary(now))
+                    && (same_row || previous.expands_summary(now))
             }
             Self::End => at_end && same,
             // Claude Code clears one visual line at a time.
@@ -153,13 +161,13 @@ impl Expect {
             Self::Leave => {
                 !new.writing()
                     && new.selected == new.labels.len() + 1
-                    && (same
+                    && (same_row
                         || (previous.kind == Kind::Antigravity && new_text.is_none())
                         || now.expands_summary(previous))
             }
             Self::Pointer(index) => {
                 new.selected == index
-                    && same
+                    && same_row
                     && (new.writing()
                         == (now.kind == Kind::Claude && index == new.labels.len() + 1))
             }
@@ -198,7 +206,10 @@ fn confirm(expected: Expect) -> Step<'static> {
 // where the saved answer should be. Only an arrow to that row and
 // a matching edit footer can distinguish the two.
 pub(super) fn reopen(kind: Kind, field: &Native) -> bool {
-    field.editor == Editor::Summary || kind == Kind::Claude && field.editor == Editor::Saved
+    field.editor == Editor::Summary
+        || field.editor == Editor::Saved
+            && (kind == Kind::Claude
+                || kind == Kind::Grok && field.selected == field.labels.len() + 1)
 }
 
 fn focus(kind: Kind, field: &Native) -> Step<'static> {

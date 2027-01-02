@@ -1,0 +1,42 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.select] replay a heading after Unicode and line breaks" (seed: u64, mut t: std.Tape) {
+    let which = t.pick(3)
+    let input = if which == 0 { "🍎\n## A\r\n" } else if which == 1 { "猫\r\n## A\r\n" } else { "e\u{301}\n## A\r\n" }
+    let offset = if which == 2 { 4u64 } else { 5u64 }
+    let marks: [u64; 1] = [0]
+    assert typeset(std.bytes.of_str(input), mut marks[..]) == 1
+    let exact = marks[0] == (offset | ((offset + 4) << 24) | (2u64 << 48))
+    assert exact == true
+}
+
+test "[screen.select] code and emphasis use source ranges and ignore markup in fences" {
+    let input = "# Here\n\nTry `a` or **b**.\n\n```sh\n# example\n```"
+    let marks: [u64; 4] = [0; 4]
+    let n = typeset(std.bytes.of_str(input), mut marks[..])
+    assert n == 4
+    assert marks[0] == (0u64 | (6u64 << 24) | (1u64 << 48))
+    assert marks[1] == (12u64 | (15u64 << 24) | (4u64 << 48))
+    assert marks[2] == (19u64 | (24u64 << 24) | (5u64 << 48))
+    assert marks[3] == (27u64 | (input.len << 24) | (3u64 << 48))
+    assert typeset(std.bytes.of_str(input), mut marks[0..3]) == 0
+    let invalid: [u8; 4] = [35, 32, 194, 32]
+    assert typeset(invalid[..], mut marks[..]) == 0
+}
+
+
+test "[screen.select] a table stays aligned and a transcript cannot make links" {
+    let input = "| Scope | Time |\n| --- | --- |\n| 🚀 | **now** |"
+    let marks: [u64; 6] = [0; 6]
+    assert typeset(std.bytes.of_str(input), mut marks[..]) == 1
+    assert marks[0] == ((input.len << 24) | (3u64 << 48))
+    let inert = "[Open](action:0) <https://example.org> \\*\\*plain**\n\n<div>**bold**</div>"
+    assert typeset(std.bytes.of_str(inert), mut marks[..]) == 0
+    let tight = "> - `unchanged` then **emphasis**"
+    assert typeset(std.bytes.of_str(tight), mut marks[..]) == 2
+    assert (marks[0] >> 48) == 4
+    assert (marks[1] >> 48) == 5
+}

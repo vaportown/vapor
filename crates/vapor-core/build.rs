@@ -51,8 +51,10 @@ fn build_policy() {
     assert!(status.success(), "Blood policy build failed");
     let declarations = fs::read_to_string(header).unwrap();
     for required in [
+        "extern uint8_t vapor_delivery_v1(uint8_t launch, uint8_t phase, uint8_t event);",
         "extern uint32_t vapor_answer_v1(uint8_t count, uint8_t caps, uint8_t stage, uint16_t selected, uint8_t action);",
         "extern uint8_t vapor_admit_v1(uint32_t action, uint64_t picked, uint64_t current, uint8_t caps);",
+        "extern uint64_t vapor_typeset_v1(const uint8_t *source_ptr, size_t source_len, uint64_t *out_ptr, size_t out_len);",
         "extern uint64_t vapor_reader_v1(uint8_t flags, uint32_t asks, uint32_t missions, const uint8_t *code_ptr, size_t code_len, uint64_t *out_ptr, size_t out_len);",
         "extern uint64_t vapor_edit_v1(const uint8_t *source_ptr, size_t source_len, uint64_t anchor, uint64_t caret, const uint8_t *insert_ptr, size_t insert_len, uint8_t *out_ptr, size_t out_len);",
         "extern uint8_t vapor_style_v1(uint32_t width, uint16_t zoom, uint8_t compact, uint16_t *sizes_ptr, size_t sizes_len);",
@@ -60,6 +62,8 @@ fn build_policy() {
         "extern uint64_t vapor_search_v1(const uint64_t *query_ptr, size_t query_len, const uint32_t *lines_ptr, size_t lines_len, uint64_t *hits_ptr, size_t hits_len);",
         "extern uint8_t vapor_correspond_v1(uint8_t flags);",
         "extern uint64_t vapor_read_v1(uint32_t seen, uint32_t top, uint32_t bottom, uint32_t height, uint64_t since, uint64_t now);",
+        "extern uint8_t vapor_row_v1(uint8_t previous, uint8_t current, uint8_t facts);",
+        "extern uint64_t vapor_path_tail_v1(const uint8_t *here_ptr, size_t here_len, const uint8_t *other_ptr, size_t other_len);",
         "extern uint8_t vapor_sections_v1(uint8_t filter, uint8_t *rows_ptr, size_t rows_len, uint32_t *counts_ptr, size_t counts_len);",
         "extern uint64_t vapor_focus_v1(uint8_t by_key, uint64_t here, uint64_t first, uint64_t last, uint64_t count);",
         "extern uint8_t vapor_mission_v1(uint8_t flags, uint64_t now, uint64_t report, uint64_t poll);",

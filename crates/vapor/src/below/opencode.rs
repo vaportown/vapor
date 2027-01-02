@@ -67,11 +67,24 @@ impl Reader {
         Some((self.need.as_deref()?, text, picks))
     }
 
+    // Moving away from the same field can hide trailing spaces.
+    // This must not let another request claim its previous contents.
+    fn fingerprint(key: &RandomState, value: &str) -> u64 {
+        key.hash_one(value.trim_end_matches(' '))
+    }
+
     fn read(&self, screen: &VtScreen) -> Option<(String, Vec<usize>)> {
         let rows = screen.visible_lines();
         let read = |prompt: &str, labels: &[&str], many: bool| {
-            vapor_vt::question::opencode_write_in(screen, &rows, prompt, labels, many)
-                .filter(|(text, _)| text.is_empty() || vapor_core::question::shareable(text))
+            vapor_vt::question::opencode_write_in(
+                screen,
+                &rows,
+                prompt,
+                labels,
+                many,
+                self.answer.as_ref().map(|(text, _)| text.as_str()),
+            )
+            .filter(|(text, _)| text.is_empty() || vapor_core::question::shareable(text))
         };
         // The form API doesn't report the tab being edited. Match the
         // complete page against all fields before choosing one, even if
@@ -120,7 +133,7 @@ impl Reader {
         // unequal broker descriptions can match the same terminal draw.
         if let Some((previous, owner)) = &self.claimed
             && owner.seen != need.seen
-            && *previous == self.key.hash_one(&answer.0)
+            && *previous == Self::fingerprint(&self.key, &answer.0)
             && let Some((labels, many)) = Self::options(owner)
             && read(&owner.text, &labels, many).is_some()
         {
@@ -238,7 +251,10 @@ impl Rows {
                     }
                     Owner::Checking => None,
                     Owner::Current => {
-                        source.claimed = Some((source.key.hash_one(&answer.0), Arc::clone(need)));
+                        source.claimed = Some((
+                            Reader::fingerprint(&source.key, &answer.0),
+                            Arc::clone(need),
+                        ));
                         Some(answer)
                     }
                 }
@@ -635,6 +651,83 @@ mod tests {
             assert_eq!(after.len(), 1, "many={many}, delayed={delayed}");
             assert_ne!(after[0].seen, before[0].seen);
         }
+    }
+
+    // [queue.first] A change in the caret alone can insert spaces.
+    // It must revoke any read of the shorter draft.
+    #[test]
+    fn opencode_word_breaks_survive_the_private_read() {
+        for many in [true, false] {
+            let (rows, _checks) = asking(vec![field(many)]);
+            let mut screen = VtScreen::new(32, 82, 0);
+            let mut prior = None;
+            for text in ["North", "North ", "North   "] {
+                see(
+                    &rows,
+                    &mut screen,
+                    &format!("{}\x1b[?25h", panel(many, text)),
+                );
+                let writing = rows.told().borrow().writing[0].clone();
+                if let Some(before) = prior.replace(writing.clone()) {
+                    assert!(
+                        rows.draft(Fetch {
+                            writing: before,
+                            request: 7
+                        })
+                        .is_none()
+                    );
+                }
+                let copy = rows
+                    .draft(Fetch {
+                        writing,
+                        request: 8,
+                    })
+                    .unwrap();
+                assert_eq!(copy.text.0, text);
+            }
+        }
+    }
+
+    // [queue.changed] A closed checkbox row hides the right margin.
+    // A different word or a new question must not inherit the spaces.
+    #[test]
+    fn opencode_saved_notes_restore_the_last_space() {
+        let (rows, _checks) = asking(vec![field(true)]);
+        let mut screen = VtScreen::new(32, 82, 0);
+        let closed = |text: &str| {
+            panel(true, text).replace(
+                "⇆ tab  enter done  esc close",
+                "⇆ tab  ↑↓ select  enter toggle  esc dismiss",
+            )
+        };
+        let copy = || {
+            let writing = rows.told().borrow().writing[0].clone();
+            rows.draft(Fetch {
+                writing,
+                request: 8,
+            })
+            .unwrap()
+            .text
+            .0
+        };
+        let open = panel(true, "North ") + "\x1b[?25h";
+        see(&rows, &mut screen, &open);
+        assert_eq!(copy(), "North ");
+        see(&rows, &mut screen, &closed("North"));
+        assert_eq!(copy(), "North ");
+        see(&rows, &mut screen, &panel(true, "North"));
+        assert_eq!(copy(), "North");
+        see(&rows, &mut screen, &open);
+        see(&rows, &mut screen, &closed("West"));
+        assert_eq!(copy(), "West");
+        see(&rows, &mut screen, &open);
+        rows.ask(vec![]);
+        let mut next = field(true);
+        next.id = format!("native-{:032x}", 2);
+        next.seen = vapor_proto::below::opencode_version(2, true);
+        rows.ask(vec![next]);
+        see(&rows, &mut screen, &closed("North"));
+        assert!(rows.told().borrow().writing.is_empty());
     }
 
     #[test]

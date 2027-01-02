@@ -208,6 +208,31 @@ const CLIENTS: [ProviderKind; 3] = [
     ProviderKind::Grok,
 ];
 
+// [queue.first] Continuing a draft after a word break must not join
+// the next word to the previous one. Claude draws its own caret.
+#[test]
+fn native_word_breaks_survive_the_private_read() {
+    for provider in CLIENTS {
+        for words in ["North ", "North   ", "East  side"] {
+            let mut s = Session::new(provider);
+            let caret = if provider == ProviderKind::Claude {
+                "\x1b[?25l"
+            } else {
+                "\x1b[?25h"
+            };
+            let frame = format!("{caret}{}", draw(provider, words));
+            assert!(s.see(&frame).is_empty());
+            let form = s.link.shown().0.unwrap();
+            assert!(form.accepts(&Value::ReadDraft), "{provider:?} {words:?}");
+            assert!(!serde_json::to_string(&form).unwrap().contains(words.trim()));
+            s.answer(Value::ReadDraft);
+            assert!(s.see(&frame).is_empty());
+            let copy = s.link.take_draft(Some(&form)).unwrap();
+            assert_eq!(copy.text, words, "{provider:?}");
+        }
+    }
+}
+
 #[test]
 fn a_native_write_in_has_choices_and_a_private_edit() {
     for provider in CLIENTS {
@@ -445,6 +470,40 @@ fn grok_keeps_an_unselected_write_in_beside_the_chosen_name() {
     let mut invalid = Session::new(ProviderKind::Grok);
     assert!(invalid.see(&named).is_empty());
     assert!(invalid.link.shown().0.is_none());
+}
+
+// [queue.changed] Only entering the editor can reveal the trailing
+// space. A changed word must interrupt the private read.
+#[test]
+fn editable_saved_notes_restore_the_last_space() {
+    for provider in [ProviderKind::Claude, ProviderKind::Grok] {
+        let (saved, key) = if provider == ProviderKind::Claude {
+            (
+                claude_away(&draw(provider, ""))
+                    .replace("Type something else", "My note")
+                    .replace("↑/↓ to navigate · ", ""),
+                &b"\x1b[B"[..],
+            )
+        } else {
+            (grok_away(&draw(provider, "My note")), &b"\r"[..])
+        };
+        for next in ["My note ", "My notebook "] {
+            let mut s = Session::new(provider);
+            assert!(s.see(&saved).is_empty());
+            let form = s.link.shown().0.unwrap();
+            s.answer(Value::ReadDraft);
+            assert_eq!(s.see(&saved), key);
+            assert!(s.link.take_draft(Some(&form)).is_none());
+            let focused = format!("\x1b[?25h{}", draw(provider, next));
+            assert!(s.see(&focused).is_empty());
+            let copy = s.link.take_draft(Some(&form)).map(|draft| draft.text);
+            assert_eq!(
+                copy.as_deref(),
+                (next == "My note ").then_some(next),
+                "{provider:?}"
+            );
+        }
+    }
 }
 
 // [queue.changed] The field holds a summary when it is closed.

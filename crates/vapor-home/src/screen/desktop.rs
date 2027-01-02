@@ -4,6 +4,8 @@
 //! The desktop is another presentation of this Home. Only the running
 //! Screen knows the current draft, ordered sessions, and live connection.
 //! The host can request a route. It cannot supply a key, answer or command.
+mod context;
+pub(super) mod delivery;
 mod pages;
 mod reader;
 mod review;
@@ -49,6 +51,9 @@ enum Intent {
         width: u32,
         zoom: u16,
         compact: bool,
+    },
+    DismissDelivery {
+        frame: u64,
     },
     Visible {
         active: bool,
@@ -256,6 +261,9 @@ struct Row {
     title: String,
     status: &'static str,
     client: &'static str,
+    cues: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<String>,
     folder: String,
     summary: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -320,6 +328,8 @@ fn row(session: &Session, list: &DesktopList<'_>, home: &Home, cx: &crate::view:
         }
     }
     Row {
+        cues: 0,
+        context: None,
         marks,
         excerpt,
         id: session.id.clone(),
@@ -336,6 +346,7 @@ struct Passage {
     label: &'static str,
     text: String,
     code: bool,
+    runs: Vec<[u32; 3]>,
 }
 
 enum Transcript {
@@ -344,7 +355,12 @@ enum Transcript {
     Worker,
 }
 
-fn reading(home: &Home, session: &Session, page: Transcript) -> Vec<Passage> {
+fn reading(
+    home: &Home,
+    session: &Session,
+    page: Transcript,
+    previous: &[presentation::Paragraph],
+) -> Vec<Passage> {
     let Some(recent) = home.recent(&session.id) else {
         return vec![];
     };
@@ -361,17 +377,47 @@ fn reading(home: &Home, session: &Session, page: Transcript) -> Vec<Passage> {
             MomentKind::Used => ("Tool", true),
         };
         let mut text = m.text.clone();
+        // Keep only the already displayed frame. Repaint and typing can
+        // reuse a parse, but a different source always needs fresh ranges.
+        let mut runs = if !code && m.lines.is_empty() {
+            previous
+                .iter()
+                .find(|p| {
+                    p.role == 1
+                        && p.text == text
+                        && !p.runs.is_empty()
+                        && p.runs.iter().all(|run| run[2] <= 5)
+                })
+                .map_or_else(
+                    || presentation::Paragraph::typeset(&text),
+                    |p| p.runs.clone(),
+                )
+        } else {
+            Vec::new()
+        };
         for line in &m.lines {
             text.push('\n');
-            text.push_str(match line.kind {
-                LineKind::Added => "+ ",
-                LineKind::Removed => "- ",
-                LineKind::Failed => "Failed  ",
-                LineKind::Plain => "",
-            });
+            let start = text.len();
+            // Only the typed output of a command or edit can mark a line as
+            // added, removed or failed. Never infer status from message text.
+            let (prefix, style) = match line.kind {
+                LineKind::Added => ("+ ", 6),
+                LineKind::Removed => ("- ", 7),
+                LineKind::Failed => ("Failed  ", 8),
+                LineKind::Plain => ("", 0),
+            };
+            text.push_str(prefix);
             text.push_str(&line.text);
+            if style > 0 && code && runs.len() < 256 && text.len() <= MAX_PACKET {
+                runs.push([start as u32, text.len() as u32, style]);
+            }
         }
-        Passage { label, text, code }
+        Passage {
+            label,
+            text,
+            code,
+            runs,
+        }
     };
     if matches!(page, Transcript::Activity) {
         return recent.moments.iter().map(passage).collect();
@@ -390,6 +436,7 @@ fn reading(home: &Home, session: &Session, page: Transcript) -> Vec<Passage> {
             label: "Activity",
             text: String::new(),
             code: false,
+            runs: Vec::new(),
         });
         rows.extend(
             recent
@@ -429,6 +476,7 @@ struct Overview {
     launch: bool,
     question: bool,
     review: Option<review::Panel>,
+    delivery: Option<delivery::Notice>,
 }
 
 impl Overview {
@@ -457,9 +505,11 @@ struct Packet<'a> {
 #[derive(Default)]
 struct State {
     epoch: String,
+    receipts: bool,
     requested: bool,
     visible: bool,
     acknowledged: bool,
+    compact: bool,
     style: [u16; 10],
     selected: Option<String>,
     filter: u8,
@@ -570,13 +620,14 @@ impl Screen {
             })
             .collect();
         let cx = self.cx(Which::Sessions);
-        let rows: Vec<_> = list
+        let sessions: Vec<_> = list
             .rows
             .iter()
             .zip(shown)
-            .filter(|(_, keep)| *keep != 0)
-            .map(|(s, _)| row(s, &list, home, &cx))
+            .filter_map(|(&s, keep)| (keep != 0).then_some(s))
             .collect();
+        let mut rows: Vec<_> = sessions.iter().map(|s| row(s, &list, home, &cx)).collect();
+        context::decorate(&mut rows, &sessions, !list.query.is_empty(), state.compact);
         let selected = state
             .selected
             .clone()
@@ -628,13 +679,14 @@ impl Screen {
             .as_ref()
             .filter(|_| controls.session())
             .and_then(|id| list.rows.iter().copied().find(|s| s.id == *id));
+        let previous = state.view.as_ref().map_or(&[][..], |v| v.reader.as_slice());
         let mut doc = if let Some(active) = &worker {
             let member = home.session(&active.session)?;
-            self.session_document(member, Some(active), false, connected)?
+            self.session_document(member, Some(active), false, connected, previous)?
         } else if controls.page == 4 {
             self.mission_document(mission, connected, state.show_log)
         } else if let Some(active) = selected_session {
-            self.session_document(active, None, controls.page == 2, connected)?
+            self.session_document(active, None, controls.page == 2, connected, previous)?
         } else if controls.page >= 3 {
             reader::Document {
                 rows: self.desktop_page(controls.page, connected, &mut requests)?,
@@ -696,6 +748,7 @@ impl Screen {
             .paragraphs_with_items(|paragraph, item| {
                 use presentation::ReaderItem;
                 match item {
+                    ReaderItem::Passage(_) => {}
                     ReaderItem::Mission(at) => doc.mission_link(paragraph, mission_lines[at].0),
                     ReaderItem::Request(at) => doc.request_link(paragraph, &home.needs[at]),
                 }
@@ -727,7 +780,13 @@ impl Screen {
             requests.len() > 1,
             !balances.is_empty(),
         ])?;
+        let delivery = self
+            .desktop_delivery
+            .as_ref()
+            .filter(|_| review.is_none() && draft.reply.is_none())
+            .map(|ticket| ticket.notice(&rows));
         Some(Overview {
+            delivery,
             layout,
             requests,
             workers,
@@ -1077,6 +1136,7 @@ impl State {
                 compact,
             } => {
                 self.style = presentation::style(width, zoom, compact).ok_or("size")?;
+                self.compact = compact;
                 if screen.known && !screen.can_switch() {
                     return Err("busy");
                 }
@@ -1105,6 +1165,18 @@ impl State {
                     self.changed = true;
                 }
                 self.style = presentation::style(width, zoom, compact).ok_or("size")?;
+                self.compact = compact;
+            }
+            Intent::DismissDelivery { frame } => {
+                if self.check_frame(screen, frame)?.delivery.is_none()
+                    || !screen
+                        .desktop_delivery
+                        .as_ref()
+                        .is_some_and(delivery::Ticket::dismissible)
+                {
+                    return Err("stale");
+                }
+                screen.desktop_delivery = None;
             }
             Intent::Visible { active } => {
                 if self.visible != active {
@@ -1323,6 +1395,9 @@ impl State {
     }
 
     fn update(&mut self, screen: &mut Screen) -> Option<Vec<u8>> {
+        if self.current(screen) && screen.desktop_composer().is_none() {
+            screen.return_unsent();
+        }
         self.expire(screen);
         if self.requested && screen.known && !screen.can_switch() {
             self.requested = false;
@@ -1412,6 +1487,11 @@ impl Desktop {
         let mut state = State::default();
         if writer.is_some() {
             state.epoch = crate::prompt::new_key();
+            // Bind the optional receipt display to this validated views
+            // pipe. Older hosts hand off to the terminal after sending.
+            state.receipts = std::env::var_os("VAPOR_DESKTOP_VIEWS").is_some_and(|id| {
+                !id.is_empty() && std::env::var_os("VAPOR_DESKTOP_DELIVERY").as_ref() == Some(&id)
+            });
         }
         Self { writer, state }
     }
@@ -1482,6 +1562,7 @@ mod tests {
 
     mod answers;
     mod conversation;
+    mod receipts;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);
@@ -1496,6 +1577,7 @@ mod tests {
         let mut state = State {
             visible: true,
             epoch: "first".into(),
+            receipts: true,
             ..State::default()
         };
         state
@@ -1615,6 +1697,57 @@ mod tests {
         );
     }
 
+    // [screen.select] Only structured tool output can color a failed line.
+    #[test]
+    fn the_reader_keeps_source_offsets_and_refreshes_changed_passages() {
+        let (mut screen, _) = open();
+        let s = screen.home.sessions[0].clone();
+        screen.home.recent = vec![
+            serde_json::from_value(serde_json::json!({
+                "session": s.id, "seq":1, "more":false,
+                "moments":[
+                    {"at":sample::NOW,"kind":"said","text":"🍇\n# Details\n\nFailed  **test**"},
+                    {"at":sample::NOW,"kind":"edited","text":"a.rs","lines":[
+                        {"kind":"removed","text":"α"}, {"kind":"added","text":"β"}
+                    ]},
+                    {"at":sample::NOW,"kind":"ran","text":"# heading","lines":[
+                        {"kind":"plain","text":"+ ignore"}, {"kind":"failed","text":"exit 1"}
+                    ]}
+                ]
+            }))
+            .unwrap(),
+        ];
+        let first = screen.session_document(&s, None, true, true, &[]).unwrap();
+        let shown = |rows: &[presentation::Paragraph]| {
+            rows.iter()
+                .flat_map(|p| {
+                    p.runs.iter().map(move |&[a, b, style]| {
+                        (style, p.text[a as usize..b as usize].to_owned())
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&first.rows),
+            [
+                (1, "# Details".to_owned()),
+                (5, "**test**".to_owned()),
+                (7, "- α".to_owned()),
+                (6, "+ β".to_owned()),
+                (8, "Failed  exit 1".to_owned()),
+            ]
+        );
+        let again = screen
+            .session_document(&s, None, true, true, &first.rows)
+            .unwrap();
+        assert_eq!(first.rows, again.rows);
+        screen.home.recent[0].moments[0].text = "🧩 `cargo`".into();
+        let changed = screen
+            .session_document(&s, None, true, true, &first.rows)
+            .unwrap();
+        assert_eq!(shown(&changed.rows)[0], (4, "`cargo`".to_owned()));
+    }
+
     // [sessions.open] A finished result has exactly one answer. A stale
     // preview or an unreadable record cannot supply its summary.
     #[test]
@@ -1663,7 +1796,7 @@ mod tests {
         screen.home.recent.clear();
         let read = |screen: &Screen| {
             screen
-                .session_document(&s, None, false, true)
+                .session_document(&s, None, false, true, &[])
                 .unwrap()
                 .rows
                 .into_iter()
@@ -1699,7 +1832,7 @@ mod tests {
             answered: true,
         });
         s.summary_at = Some(sample::NOW - 20);
-        let doc = screen.session_document(&s, None, false, true).unwrap();
+        let doc = screen.session_document(&s, None, false, true, &[]).unwrap();
         assert!(!doc.rows.iter().any(|p| p.text.contains(&s.summary)));
         assert!(doc.rows.iter().any(|p| p.text == "The build failed."));
     }
@@ -1855,7 +1988,13 @@ mod tests {
                 .unwrap();
             assert!(choice.label.ends_with("Waiting for usage"));
             let reader = screen
-                .session_document(&screen.home.sessions[0], Some(&choice.worker), false, true)
+                .session_document(
+                    &screen.home.sessions[0],
+                    Some(&choice.worker),
+                    false,
+                    true,
+                    &[],
+                )
                 .unwrap()
                 .rows;
             assert!(reader[1].text.ends_with("Waiting for usage"));
@@ -2594,6 +2733,75 @@ mod tests {
 
     // [sessions.search] [sessions.open]
     #[test]
+    fn duplicate_titles_gain_context_without_reordering_search_results() {
+        let (screen, _) = open();
+        let mut sessions = screen.home.sessions[..5].to_vec();
+        for (s, (id, folder)) in sessions.iter_mut().zip([
+            ("beta", "/work/β/api"),
+            ("main", "/work/α/api"),
+            ("alpha", "/work/α/api"),
+            ("other", "/work/α/web"),
+            ("solo", "/work/β/api"),
+        ]) {
+            s.title = "Review".into();
+            s.id = id.into();
+            s.folder = folder.into();
+            s.branch = None;
+            s.state = SessionState::Working;
+        }
+        sessions[0].state = SessionState::Closed;
+        sessions[4].title = "Different".into();
+        let list = screen.parts[Which::Sessions as usize]
+            .desktop_sessions(&screen.home)
+            .unwrap();
+        let sessions: Vec<_> = sessions.iter().collect();
+        let mut rows: Vec<_> = sessions
+            .iter()
+            .map(|s| row(s, &list, &screen.home, &screen.cx(Which::Sessions)))
+            .collect();
+        context::decorate(&mut rows, &sessions, false, true);
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["beta", "main", "alpha", "other", "solo"]
+        );
+        assert_eq!(rows[0].context.as_deref(), Some("β/api"));
+        assert!(rows[1].context.as_ref().unwrap().contains("α/api"));
+        assert_ne!(rows[1].context, rows[2].context);
+        assert_eq!(rows[3].context.as_deref(), Some("web"));
+        assert!(rows[4].context.is_none());
+        assert_eq!(rows[0].cues & 1, 0);
+        assert_eq!(rows[1].cues & 1, 1);
+        assert_eq!(rows[2].cues & 1, 0);
+        context::decorate(&mut rows, &sessions, true, true);
+        assert!(rows.iter().all(|r| r.cues & 1 == 0));
+        assert!(rows[..4].iter().all(|r| r.cues & 4 != 0));
+    }
+
+    // [sessions.search] [sessions.open]
+    #[test]
+    fn recovered_mission_chats_keep_distinct_names_in_both_orders() {
+        let (screen, _) = open();
+        let mut first = screen.home.sessions[0].clone();
+        first.id = "m-01234567-chat".into();
+        let mut next = first.clone();
+        next.id.push_str("-2");
+        let list = screen.parts[Which::Sessions as usize]
+            .desktop_sessions(&screen.home)
+            .unwrap();
+        for sessions in [[&first, &next], [&next, &first]] {
+            let mut rows =
+                sessions.map(|s| row(s, &list, &screen.home, &screen.cx(Which::Sessions)));
+            context::decorate(&mut rows, &sessions, false, true);
+            for (row, s) in rows.iter().zip(sessions) {
+                assert!(row.context.as_ref().unwrap().ends_with(&s.id));
+                assert_eq!(row.id, s.id);
+            }
+            assert_ne!(rows[0].context, rows[1].context);
+        }
+    }
+
+    // [sessions.search] [sessions.open]
+    #[test]
     fn the_section_menu_filters_existing_matches_without_moving_the_draft() {
         let (mut screen, mut state) = open();
         replace(&mut screen, &mut state, 0, 0, "Keep me");
@@ -3053,10 +3261,10 @@ mod tests {
         })
         .collect();
         let session = home.session(&id).unwrap();
-        let answer = reading(&home, session, Transcript::Latest);
+        let answer = reading(&home, session, Transcript::Latest, &[]);
         assert_eq!(answer.len(), 1);
         assert_eq!(answer[0].text, "progress");
-        let activity = reading(&home, session, Transcript::Activity);
+        let activity = reading(&home, session, Transcript::Activity, &[]);
         assert_eq!(activity.len(), 4);
         assert!(activity[1].code);
         assert!(!activity[2].code);
@@ -3476,7 +3684,16 @@ mod tests {
         let frame = state.frame;
         state.confirm(&mut screen, frame, &key).unwrap();
         state.update(&mut screen);
-        assert!(state.view.is_none());
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .delivery
+                .as_ref()
+                .unwrap()
+                .waiting
+        );
         assert!(state.confirm(&mut screen, frame, &key).is_err());
         let effects = screen.effects();
         assert!(matches!(&effects[..], [

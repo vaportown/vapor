@@ -494,7 +494,15 @@ fn answer_field(
                 }
             })
             .collect::<Option<_>>()?;
-        let editor = crate::question::editing(screen, keys - rows.len(), 2, &parts)?;
+        let mut text = parts.last()?.to_string();
+        let editor = crate::question::editing(
+            screen,
+            keys - rows.len(),
+            2,
+            &parts,
+            &mut text,
+            screen.cursor_shown,
+        )?;
         // [queue.unsure] A full third row may have scrolled earlier
         // text away. A soft wrap can also hide spaces. Only a wider
         // draw can establish the exact words in either case.
@@ -502,10 +510,15 @@ fn answer_field(
             if parts.len() > 3 || !parts.iter().all(|part| safe(part)) {
                 return None;
             }
-            viewport = Some(parts.into_iter().map(str::to_owned).collect());
+            let mut visible = parts[..parts.len() - 1]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+            visible.push(text);
+            viewport = Some(visible);
             (Editor::Viewport, String::new())
         } else {
-            (editor, parts[0].to_owned())
+            (editor, text)
         }
     } else {
         (Editor::Menu, String::new())

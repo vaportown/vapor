@@ -91,6 +91,16 @@ impl Question {
         if self.private == before.private {
             return true;
         }
+        // Codex shows trailing blanks only with the insertion cursor
+        // past them. An arrow or End can reveal or hide that margin.
+        // This comparison is for navigation. Sending requires the
+        // exact private row, including every visible trailing space.
+        if let (Some(now), Some(was)) = (self.codex_candidate(), before.codex_candidate())
+            && now.trim_end_matches(' ') == was.trim_end_matches(' ')
+            && self.write_in().is_some() != before.write_in().is_some()
+        {
+            return true;
+        }
         let editing = |q: &Self| {
             matches!(&q.control, Control::Draft { labels, selected, .. }
             if *selected == labels.len() + 1)
@@ -444,10 +454,12 @@ pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
         Some("Use one line of text.")
     } else if matches!(text, "Other" | "Other (write an answer)") {
         Some("This matches the Codex hint.")
-    } else if text.contains("  ") {
-        Some("Use single spaces between words.")
     } else if !echo_fits_in(text, room) {
-        Some("Shorten your answer to fit the Codex editor.")
+        if text.contains("  ") {
+            Some("Use single spaces between words.")
+        } else {
+            Some("Shorten your answer to fit the Codex editor.")
+        }
     } else {
         None
     }
@@ -456,8 +468,13 @@ pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
 // A long word can wrap without a space.
 fn echo_fits_in(text: &str, (rows, cols): (usize, usize)) -> bool {
     use unicode_width::UnicodeWidthStr;
-    if cols < 8 || text.chars().count() > 999 || text.contains("  ") {
+    if cols < 8 || rows == 0 || text.chars().count() > 999 {
         return false;
+    }
+    // The echo must reproduce every space. A soft wrap can swallow
+    // blanks at a margin. Only allow repeated spaces on one row.
+    if text.contains("  ") {
+        return text.width() <= cols;
     }
     let mut used = 1;
     let mut left = cols;
@@ -1205,7 +1222,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 if draft.len() == 2
                     && draft[1].is_empty()
                     && let Some(text) = draft[0].strip_prefix(&prefix)
-                    && text.trim() == text
+                    && !text.trim().is_empty()
                     && let Some(screen) = screen
                     // A saved label only requests a move back to the
                     // editor. Punctuation there needs the live caret
@@ -1217,11 +1234,18 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                     let row = bottom - visible.len() + start + i;
                     let start = text_width(&prefix);
                     let end = text_width(&draft[0]);
-                    let (at, col) = screen.cursor();
                     if end < screen.cols().saturating_sub(1) && !screen.dim_from(row, start) {
-                        if focused && row == at && (start..=end).contains(&col) {
-                            editor = Editor::Writing { end: col == end };
-                        } else if !focused && text.len() < 512 {
+                        if focused {
+                            editor = editing(
+                                screen,
+                                row,
+                                start,
+                                &[text],
+                                &mut private_rows[0],
+                                screen.cursor_shown,
+                            )
+                            .unwrap_or(Editor::Menu);
+                        } else if text.len() < 512 {
                             use unicode_segmentation::UnicodeSegmentation;
                             editor = match text.strip_suffix("...") {
                                 Some(prefix) if prefix.graphemes(true).count() == 125 => {
@@ -1247,7 +1271,15 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                         .chain(draft[1..8].iter().map(|s| s.strip_prefix(&pad)))
                         .collect::<Option<Vec<_>>>()
                         && lines.iter().all(|s| !s.trim().is_empty())
-                        && editing(screen, row, column, &lines).is_some()
+                        && editing(
+                            screen,
+                            row,
+                            column,
+                            &lines,
+                            &mut private_rows[7],
+                            screen.cursor_shown,
+                        )
+                        .is_some()
                     {
                         editor = Editor::Viewport;
                     }

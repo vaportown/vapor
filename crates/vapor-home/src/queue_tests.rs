@@ -6766,6 +6766,22 @@ fn replacing_the_highlighted_draft_after_a_resize_stays_in_needs_you() {
     }
 }
 
+// [queue.first] Continue typing at the break between words. Keep
+// internal spaces when the client can show the entire answer on one row.
+#[test]
+fn keep_the_last_space_when_continuing_a_draft() {
+    for cols in [40, 80, 120] {
+        let question = unfinished();
+        let mut screen = at_the_queue((cols, 32), feed([question.clone()]));
+        let number = tap_edit_draft(&mut screen, 3_000);
+        screen.daemon(FromDaemon::Reply(number, answer_draft("North  ")), 3_100);
+        screen.input(Input::Paste("wind".into()), 3_200);
+        assert!(in_queue(screen.frame(), "North  wind").is_some());
+        screen.input(pressed(Code::Enter), 4_000);
+        assert_eq!(asked(&mut screen), vec![said(&question, "North  wind")]);
+    }
+}
+
 // [queue.changed] A bad edit must never move typing to the new-session
 // prompt. Keep the cursor in the same answer until it can be sent.
 #[test]
@@ -6774,7 +6790,10 @@ fn correct_an_unverifiable_edit_in_the_same_field() {
         let question = unfinished();
         let mut screen = at_the_queue((cols, 32), feed([question.clone()]));
         let number = tap_edit_draft(&mut screen, 3_000);
-        let reply = answer_draft("North");
+        let reply = HomeReply::AnswerDraft {
+            text: vapor_proto::home::AnswerDraft("North".into()),
+            room: (6, 10),
+        };
         screen.daemon(FromDaemon::Reply(number, reply), 3_100);
         screen.input(Input::Paste("  wind".into()), 3_200);
         assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);

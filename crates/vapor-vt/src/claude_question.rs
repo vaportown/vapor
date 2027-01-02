@@ -255,7 +255,16 @@ pub(crate) fn read(lines: &[String], screen: Option<&crate::VtScreen>) -> Option
                 // cursor on the empty continuation below the prefix.
                 Editor::Writing { end: true }
             } else if let Some(cursor) =
-                crate::question::editing(screen, last_option, column, &write_in)
+                // Claude paints the caret itself and parks the hidden
+                // terminal cursor on the same cell.
+                crate::question::editing(
+                    screen,
+                    last_option,
+                    column,
+                    &write_in,
+                    &mut text,
+                    true,
+                )
             {
                 cursor
             } else {

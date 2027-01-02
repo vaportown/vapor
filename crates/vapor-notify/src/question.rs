@@ -128,8 +128,14 @@ pub fn valid_picks(picks: &[usize], labels: usize) -> bool {
     picks.last().is_none_or(|last| *last < labels) && picks.windows(2).all(|pair| pair[0] < pair[1])
 }
 
+/// [queue.first] An unfinished line can end at a word break. Preserve
+/// that space for the next keystroke. Submitted text has its own check.
+pub fn valid_draft(text: &str) -> bool {
+    text.len() <= 4000 && valid(text, false)
+}
+
 pub fn valid_text(text: &str) -> bool {
-    text.len() <= 4000 && text.trim() == text && valid(text, false)
+    text.trim() == text && valid_draft(text)
 }
 
 impl Form {
@@ -300,6 +306,11 @@ mod tests {
         assert!(draft.accepts(&Value::Choice(1)));
         assert!(!draft.accepts(&Value::Choice(2)));
         assert!(!draft.accepts(&Value::Text("x\ny".into())));
+        assert!(valid_draft("North  "));
+        assert!(!draft.accepts(&Value::Text("North  ".into())));
+        for invalid in ["   ", "North\nwind", "North\t", &"a".repeat(4001)] {
+            assert!(!valid_draft(invalid));
+        }
     }
 
     #[test]

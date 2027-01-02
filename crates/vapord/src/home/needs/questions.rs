@@ -322,7 +322,7 @@ impl Questions {
             && draft.issued_ms == issued
             && live.form.accepts(&Value::ReadDraft)
             && (draft.text.is_empty() && !draft.picks.is_empty()
-                || q::valid_text(&draft.text) && vapor_core::question::shareable(&draft.text))
+                || q::valid_draft(&draft.text) && vapor_core::question::shareable(&draft.text))
         {
             let text = wire::AnswerDraft(draft.text);
             let picks = draft.picks;
@@ -614,7 +614,7 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
     let request = first.try_recv().unwrap();
     assert!(request.value == Value::ReadDraft);
     assert!(read(1, &seen).is_err());
-    report["draft"] = json!({"issued_ms":request.issued_ms,"text":"My size"});
+    report["draft"] = json!({"issued_ms":request.issued_ms,"text":"My  size "});
     let (mut next, ready, draft) = offer(&report);
     assert!(matches!(
         result.try_recv(),
@@ -624,15 +624,15 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
     assert_eq!(
         result.try_recv().unwrap(),
         HomeReply::AnswerDraft {
-            text: wire::AnswerDraft("My size".into()),
+            text: wire::AnswerDraft("My  size ".into()),
             room: (6, 70),
         }
     );
     questions.show("s", Some(1), &mut need);
     assert_eq!(need.seen, seen);
-    assert!(!serde_json::to_string(&need).unwrap().contains("My size"));
+    assert!(!serde_json::to_string(&need).unwrap().contains("My  size"));
     for invalid in [
-        "Two  spaces",
+        &("Two  ".to_owned() + &"a".repeat(66)),
         "Other",
         &"x".repeat(71),
         &("abc ".repeat(249) + "abcd"),
@@ -667,7 +667,13 @@ fn reading_a_draft_does_not_publish_it_or_consume_the_answer() {
         result.try_recv(),
         Err(oneshot::error::TryRecvError::Closed)
     ));
-    for text in ["password: synthetic", "A\u{2028}B", "first\nsecond"] {
+    for text in [
+        "password: synthetic",
+        "A\u{2028}B",
+        "first\nsecond",
+        "    ",
+        "  password: synthetic ",
+    ] {
         questions.forget("s");
         let (mut waiting, ready, _) = offer(&report);
         ready.open();

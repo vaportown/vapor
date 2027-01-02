@@ -189,10 +189,10 @@ impl Questions {
                 Control::Draft { labels, .. }
                     if !can_widen_draft(panel, size)
                         && panel.can_resume(|text| {
-                            vapor_notify::question::valid_text(text)
-                                && vapor_core::typed_input::check(text).is_ok()
-                                && vapor_core::secrets::redact_secrets(text) == text
-                                && echo_fits(text, panel, size)
+                            // Reading a verified line does not need room
+                            // to paste it back. Check the replacement at send.
+                            vapor_notify::question::valid_draft(text)
+                                && vapor_core::question::shareable(text)
                         }) =>
                 {
                     Input::WithDraft {
@@ -1490,10 +1490,65 @@ mod tests {
             }
             assert!(matches!(live.step(Some(after), Codex, &[]), Step::Stop));
         }
-        for text in ["password: hunter2", "[Pasted Content 2000 chars]", "a  b"] {
+        for text in ["password: hunter2", "[Pasted Content 2000 chars]"] {
             let form = Questions::form(1, (24, 80), &codex_menu(2, text)).unwrap();
             assert!(!form.accepts(&Value::ReadDraft));
         }
+    }
+
+    // [queue.first] Pausing between words is a common way to leave
+    // an editor. An unfinished answer need not be ready to send.
+    #[test]
+    fn codex_keeps_the_spaces_in_an_unfinished_edit() {
+        for text in ["North  wind", " North", "North ", "North    "] {
+            let before = codex_menu(2, text);
+            let mut open = codex_menu(3, text);
+            if text.ends_with(' ') {
+                // The terminal trims the right margin. Only a visible
+                // caret gives the width of the last run of spaces.
+                open = codex_position(3, &format!("{text}\x1b[?25h"), text.len());
+            }
+            let form = Questions::form(1, (24, 80), &open).unwrap();
+            assert!(form.accepts(&Value::ReadDraft), "{text:?}");
+            assert!(form.accepts(&Value::Choice(1)) && form.accepts(&Value::Choice(2)));
+            assert!(!serde_json::to_string(&form).unwrap().contains("North"));
+            assert_eq!(open.write_in(), Some(text));
+            assert!(Questions::form(1, (24, 80), &before).unwrap() == form);
+            assert!(native::Expect::Pointer(3).saw(&before, &open, &Value::ReadDraft));
+            assert!(before.same_write_in(&open));
+        }
+        let middle = codex_position(3, "North  wind", 6);
+        for (other, same) in [("North  wind", true), ("North wind", false)] {
+            let next = codex_menu(3, other);
+            assert_eq!(
+                native::Expect::End.saw(&middle, &next, &Value::ReadDraft),
+                same
+            );
+        }
+        let path = "p".repeat(71);
+        let shown = codex_menu(3, &path);
+        assert!(!echo_fits(&path, &shown, (24, 80)));
+        assert!(
+            Questions::form(1, (24, 80), &shown)
+                .unwrap()
+                .accepts(&Value::ReadDraft)
+        );
+        assert!(echo_fits("North  wind", &shown, (24, 80)));
+        assert!(!echo_fits("North  wind", &shown, (24, 18)));
+        let mut rows = vec!["  › 3. North wind".to_owned()];
+        assert!(!restore_echo(
+            &mut rows,
+            "› 3. ",
+            "North  wind",
+            "› 3. Other"
+        ));
+        rows[0] = "  › 3. North  wind".to_owned();
+        assert!(restore_echo(
+            &mut rows,
+            "› 3. ",
+            "North  wind",
+            "› 3. Other"
+        ));
     }
 
     // [queue.changed] A replacement needs the editor that was read,
@@ -1525,7 +1580,6 @@ mod tests {
         for text in [
             "password: hunter2",
             "[Pasted Content 2000 chars]",
-            "a  b",
             "a\r\n       b",
         ] {
             let form = Questions::form(1, (24, 80), &codex_menu(3, text)).unwrap();

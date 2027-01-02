@@ -188,15 +188,33 @@ pub(crate) fn editing(
     start: usize,
     column: usize,
     lines: &[&str],
+    text: &mut String,
+    caret: bool,
 ) -> Option<Editor> {
     let (row, col) = screen.cursor();
     let line = row.checked_sub(start)?;
-    let end = column + text_width(lines.get(line)?);
-    if col < column || col > end + usize::from(end > column) || end >= screen.cols() {
+    let part = *lines.get(line)?;
+    let end = column + text_width(part);
+    if col < column || end >= screen.cols() {
         return None;
     }
+    let last = line + 1 == lines.len();
+    if col > end {
+        // [queue.changed] visible_lines trims the right margin. A
+        // caret past the last word proves the spaces before it only
+        // if the text width is unambiguous and the row fits.
+        if !last
+            || !caret
+            || part.is_empty()
+            || col >= screen.cols().saturating_sub(1)
+            || crate::rows::reach(part) != end - column
+        {
+            return None;
+        }
+        text.extend(std::iter::repeat_n(' ', col - end));
+    }
     Some(Editor::Writing {
-        end: line + 1 == lines.len() && col >= end,
+        end: last && col >= end,
     })
 }
 
