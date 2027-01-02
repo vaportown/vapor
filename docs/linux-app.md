@@ -2,6 +2,8 @@
 
 Run `vapor desktop` in a graphical session. The window uses GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`.
 
+Vapor uses your desktop fonts. If you see boxes in place of Chinese, Japanese, or Korean text or emoji, install fonts for those characters and reopen Vapor. On Ubuntu the packages are `fonts-noto-cjk` and `fonts-noto-color-emoji`.
+
 ## Ask your agent
 
 > Check whether this Linux machine has Vapor’s native overview, GTK 4, and VTE for GTK 4. Tell me what’s missing and how to add Vapor to Applications.

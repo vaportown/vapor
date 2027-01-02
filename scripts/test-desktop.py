@@ -507,6 +507,20 @@ def check_menu_focus():
         home.waiting = None
 
 
+def check_inline_alignment(reader, anchors):
+    """The sample choices fit on one line. Their buttons must read on that line."""
+    buffer = reader.get_buffer()
+    assert anchors
+    for _, anchor in anchors:
+        pos = buffer.get_iter_at_child_anchor(anchor)
+        action = reader.get_iter_location(pos)
+        assert pos.backward_char()
+        words = reader.get_iter_location(pos)
+        center = words.y + words.height / 2
+        other = action.y + action.height / 2
+        assert action.height > 0 and words.height > 0 and abs(center - other) <= 4, (center, other)
+
+
 def native_checkpoint(app, name):
     """Render the synthetic test window alone. Nothing reads a display or the clipboard."""
     folder = os.environ.get("VAPOR_GTK_TEST_SNAPSHOTS")
@@ -822,8 +836,10 @@ def native(binary, role="history"):
         app.window.set_default_size(550, 460)
 
     def widen(app):
-        native_checkpoint(app, "compact-list")
         home = app.home
+        layout = home.editor.create_pango_layout(snippet)
+        assert layout.get_unknown_glyphs_count() == 0, "Check CJK and emoji font coverage in the draft"
+        native_checkpoint(app, "compact-list")
         assert app.window.get_width() <= 550
         assert home.filter.get_label() == "Filter"
         assert "Claude" in home.info.get_text(), home.info.get_text()
@@ -1356,8 +1372,10 @@ def native(binary, role="history"):
             assert not home.editor.get_editable()
 
         def check(app):
-            native_checkpoint(app, role + "-review")
             home = app.home
+            if role == "several":
+                check_inline_alignment(home.reader, home.reader_anchors)
+            native_checkpoint(app, role + "-review")
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
             assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1], "permission": [1]}[role]
