@@ -2500,6 +2500,10 @@ for line in sys.stdin:
     /// again in each new process. Its window resets at `before` until a credit is consumed,
     /// then at `resets`. With `dies`, it ends after a consume without answering.
     fn flapping_script(count: &Path, before: u64, resets: u64, dies: bool) -> String {
+        flapping_window(count, before, resets, dies, 10_080)
+    }
+
+    fn flapping_window(count: &Path, before: u64, resets: u64, dies: bool, minutes: u32) -> String {
         format!(
             r#"#!/usr/bin/env python3
 import json, sys
@@ -2522,7 +2526,7 @@ for line in sys.stdin:
         resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
             "ordinaryUsageAllowed": consumed,
             "rateLimitReachedType": None if consumed else "rate_limit_reached",
-            "rateLimitsByLimitId": {{"codex": {{"primary": {{"usedPercent": used, "resetsAt": {resets} if consumed else {before}, "windowDurationMins": 10080}}}}}},
+            "rateLimitsByLimitId": {{"codex": {{"primary": {{"usedPercent": used, "resetsAt": {resets} if consumed else {before}, "windowDurationMins": {minutes}}}}}}},
             "rateLimitResetCredits": {{"availableCount": 2, "credits": [
                 {{"creditId": "cred-a", "status": "available", "resetType": "codexRateLimits", "expiresAt": {expires}}}
             ]}}
@@ -2886,15 +2890,18 @@ for line in sys.stdin:
         }
     }
 
-    // models.md, part 4: a full five-hour limit alone never uses a reset up.
+    // [limit.claim] A full five-hour limit alone never uses a reset up.
     #[cfg(unix)]
     #[test]
     fn a_session_keeps_the_credit_at_five_full_hours_and_a_person_may_use_it() {
         let dir = test_dir();
-        let count = dir.join("consumed");
+        // The timestamp in a temp path can contain the weekly duration.
+        // Changing the duration must leave the mock's counter path intact.
+        let counters = dir.join("10080");
+        fs::create_dir(&counters).unwrap();
+        let count = counters.join("consumed");
         let now = 1_764_870_000u64;
-        let script =
-            flapping_script(&count, now + 14_400, now + 18_000, false).replace("10080", "300");
+        let script = flapping_window(&count, now + 14_400, now + 18_000, false, 300);
         let bin = write_mock_codex(&dir, "mock-codex", &script);
         let claim = |by: ClaimRequester| {
             claim_codex_reset_sync(
