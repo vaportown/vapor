@@ -329,6 +329,7 @@ def renew_sign_in(home):
     home.meter(folder, email_step="codeField")
     for width in (40, 60, 80, 140):
         me.size(width, 36)
+        me.act("reads where to paste the code")
         me.sees("Enter code…", "Enter verification code", "another browser", "Cancel sign-in")
         me.misses("sample-pin")
         me.picture("field")
@@ -342,7 +343,7 @@ def renew_sign_in(home):
     me.picture("link")
     home.check(len(home.calls("window shown")) == 3, "a redirect raised the sign-in window")
     me.size(27, 12)
-    me.sees("Copy code", "Back", "Open browser", "Cancel sign-in")
+    me.sees("Copy code", "Back", "Open browser", "Cancel sign-in", "Next")
     me.picture("small-link")
     me.tap("Open browser")
     until(lambda: len(home.calls("window shown")) >= 4, "the link didn't reopen")
