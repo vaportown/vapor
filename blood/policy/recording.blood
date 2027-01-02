@@ -1,0 +1,72 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Read-only session projections. No text, prices or identifiers cross
+/// this boundary. Reject inconsistent counters before changing any cell.
+namespace vaporpolicy
+
+/// Input, cache hit, written, long write, output. Codex and the final
+/// Antigravity frame include cached tokens in input. Claude includes
+/// long writes in its write total. Never add untrusted counters together.
+@budget(max_heap_allocs: 0)
+@export("vapor_counts_v1")
+pub fn disjoint_counts(layout: u8, mut n: [u64]) -> u8 {
+    if n.len() != 5 { return 0 }
+    if layout == 1 {
+        if n[3] != 0 || n[1] > n[0] || n[2] > n[0] - n[1] { return 0 }
+        n[0] = n[0] - n[1] - n[2]
+    } else if layout == 2 {
+        if n[3] > n[2] { return 0 }
+        n[2] = n[2] - n[3]
+    } else { return 0 }
+    1
+}
+
+/// Low state bits remember whether the conversation has individual
+/// records or inherited a parent's totals, and its current service tier.
+/// A record can produce one answer (4) or an unmeasured gap (8).
+@budget(max_heap_allocs: 0)
+@export("vapor_record_v1")
+pub fn codex_record(state: u8, kind: u8, facts: u8) -> u8 {
+    record_step(state, kind, facts)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn record_step(state: u8, kind: u8, facts: u8) -> u8 {
+    if state > 3 || kind > 3 || facts > 3 { return 255 }
+    let first = (facts & 1u8) != 0
+    if kind == 0 { return state | (facts & 1u8) } // fork
+    if kind == 1 { // tier on this thread
+        if !first { return state }
+        return (state & 1u8) | (facts & 2u8)
+    }
+    if kind == 2 { // own thread and a response ID
+        if facts == 3 { return state | 5u8 }
+        return state
+    }
+    // Totals only signal a gap for an older client without answer records.
+    if first && (state & 1u8) == 0 { return state | 8u8 }
+    state
+}
+
+/// A final reply can be repeated in two formats. New work, even a
+/// cancelled request, retires it. Item projection is independent of
+/// whether the previous reply was still visible.
+@budget(max_heap_allocs: 0)
+@export("vapor_recent_v1")
+pub fn recent_turn(flags: u8) -> u8 {
+    if flags >= 128 { return 255 }
+    let start = (flags & 1u8) != 0
+    let replied = (flags & 2u8) != 0
+    let unavailable = (flags & 4u8) != 0
+    let error = (flags & 8u8) != 0
+    let fresh = (flags & 48u8) == 32
+    let item = (flags & 64u8) != 0
+    let out = 0u8
+    if start || (replied && (unavailable || error || fresh)) { out = 1 }
+    if item {
+        out |= 2u8
+        if unavailable { out |= 4u8 }
+    }
+    out
+}

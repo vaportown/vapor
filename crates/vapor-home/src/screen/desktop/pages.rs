@@ -270,7 +270,20 @@ impl Screen {
                     }
                     entries.push((name.into(), amount));
                 }
-                for login in &home.usage.logins {
+                use crate::usage::RecoveryKey;
+                use vapor_proto::home::{Client, Rex};
+                let menu = if connected {
+                    self.recovery_menu(&self.desktop_draft())
+                } else {
+                    None
+                };
+                for (index, login) in home.usage.logins.iter().enumerate() {
+                    if let Some(offer) = menu
+                        .as_ref()
+                        .and_then(|menu| menu.offer(RecoveryKey::Login(index)))
+                    {
+                        actions.insert(entries.len(), Target::Recovery(Box::new(offer)));
+                    }
                     let late = crate::usage::late(login, self.now);
                     let fresh = connected && late.is_none();
                     let state = match &login.state {
@@ -336,10 +349,25 @@ impl Screen {
                         lines.join("\n"),
                     ));
                 }
-                if entries.is_empty() {
+                if let Some(menu) = menu {
+                    for (client, _) in Client::subscriptions() {
+                        if let Some(offer) = menu.offer(RecoveryKey::Add(client)) {
+                            let subject = offer.subject.clone();
+                            actions.insert(entries.len(), Target::Recovery(Box::new(offer)));
+                            entries.push((subject, "Opens a sign-in pane in Rex.".into()));
+                        }
+                    }
+                }
+                if crate::picker::restricted(home) {
+                    "Open Terminal to check connection requirements for this folder."
+                } else if connected && home.rex != Rex::Connected {
+                    "Connect Rex to open sign-in panes. Terminal has setup details."
+                } else if entries.is_empty() {
                     "No usage readings yet. Open Terminal to connect an account."
-                } else {
+                } else if actions.is_empty() {
                     "Open Terminal to manage connections."
+                } else {
+                    "Review a reading or sign-in before continuing. Terminal has more login actions."
                 }
             }
             6 => {

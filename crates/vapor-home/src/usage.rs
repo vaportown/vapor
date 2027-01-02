@@ -14,6 +14,10 @@
 //!
 //! The last row adds a login and opens the settings, which take the place of the logins.
 
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "desktop")]
+pub use desktop::{Recovery, RecoveryKey, RecoveryMenu};
 mod head;
 mod rows;
 
@@ -760,6 +764,36 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
 
 /// What can be done with a login. What gets it going again comes first.
 fn menu(login: &Login, now: Secs) -> Vec<Act> {
+    #[cfg(feature = "desktop")]
+    if let Some(actions) = projected_menu(login, now) {
+        return actions;
+    }
+    source_menu(login, now)
+}
+
+#[cfg(feature = "desktop")]
+fn projected_menu(login: &Login, now: Secs) -> Option<Vec<Act>> {
+    use vapor_core::presentation::{LoginOption, login_menu};
+    Some(
+        login_menu(login, late(login, now).is_some())?
+            .map(|choice| match choice {
+                LoginOption::Read => Act::Do(LoginAct::ReadAgain),
+                LoginOption::Private => Act::Do(LoginAct::SignInPrivately),
+                LoginOption::SignIn => Act::Do(LoginAct::SignIn),
+                LoginOption::Resume => Act::Do(LoginAct::Resume),
+                LoginOption::Activate => Act::Do(LoginAct::MakeActive),
+                LoginOption::ReviewReset => Act::Show(Step::Claim),
+                LoginOption::Start => Act::Start,
+                LoginOption::SetDefault => Act::Do(LoginAct::SetDefault),
+                LoginOption::ReviewSeparation => Act::Show(Step::Separate),
+                LoginOption::ReviewSharing => Act::Show(Step::Share),
+                LoginOption::ReviewRemoval => Act::Show(Step::Remove(None)),
+            })
+            .collect(),
+    )
+}
+
+fn source_menu(login: &Login, now: Secs) -> Vec<Act> {
     let signed_out = login.state == LoginState::SignedOut;
     let slot = login.antigravity.and_then(|agy| agy.slot);
     let parked = slot == Some(ExclusiveSlotState::Parked)
@@ -1980,6 +2014,24 @@ impl Usage {
 }
 
 impl Part for Usage {
+    #[cfg(feature = "desktop")]
+    fn desktop_recovery_menu<'a>(&self, home: &'a Home, now: Secs) -> Option<RecoveryMenu<'a>> {
+        if picker::restricted(home)
+            || !self.waits.is_empty()
+            || self.new_sessions.is_some()
+            || self.step.is_some()
+        {
+            return None;
+        }
+        Some(RecoveryMenu::new(home, now))
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_recover(&mut self, home: &Home, now: Secs, offer: &Recovery) -> Option<Did> {
+        let fresh = self.desktop_recovery_menu(home, now)?.offer(offer.key)?;
+        (fresh == *offer).then(|| self.ask(fresh.request))
+    }
+
     #[cfg(feature = "desktop")]
     fn desktop_preference(&self, home: &Home, key: Setting) -> Option<settings::Preference> {
         if picker::restricted(home)

@@ -36,7 +36,7 @@ pub fn read_startup(
     screen: &VtScreen,
     lines: &[String],
 ) -> Option<StartupScreen> {
-    if !screen.frame_complete() || !screen.redrawn() {
+    if !screen.frame_complete() || !screen.redrawn() || !screen.active_buffer_known() {
         return None;
     }
     let rows: Vec<_> = lines
@@ -44,10 +44,13 @@ pub fn read_startup(
         .map(|r| r.trim())
         .filter(|r| !r.is_empty())
         .collect();
+    // Antigravity on a VT100 and Codex with --no-alt-screen hide the
+    // cursor while drawing their menus on the primary screen.
+    let menu = screen.alternate() || screen.cursor_hidden();
     match provider {
-        ProviderKind::Antigravity if screen.alternate() => antigravity(&rows),
-        ProviderKind::ClaudeCode => claude(&rows),
-        ProviderKind::Codex if screen.alternate() => codex(&rows),
+        ProviderKind::Antigravity if menu => antigravity(&rows, screen),
+        ProviderKind::ClaudeCode => claude(&rows, screen.cols()),
+        ProviderKind::Codex if menu => codex(&rows, screen),
         _ => None,
     }
 }
@@ -61,21 +64,55 @@ fn skip_logo<'a>(mut rows: &'a [&'a str]) -> &'a [&'a str] {
     rows
 }
 
-/// A regular editor footer can carry a second request next to the model.
-/// At setup only a model and its optional effort level may follow the keys.
+/// A meter such as "▅ 60%(4d)" can follow the effort. An agent's
+/// notification or another request must not disappear with it.
+fn setup_meter(text: &str) -> bool {
+    let Some((bar, value)) = text.split_once(' ') else {
+        return false;
+    };
+    let Some((percent, reset)) = value.strip_suffix(')').and_then(|s| s.split_once("%(")) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(bar, "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇" | "█")
+        && digits(percent)
+        && percent.parse::<u8>().is_ok_and(|p| p <= 100)
+        && reset.strip_suffix(['m', 'h', 'd']).is_some_and(digits)
+}
+
+/// Consume the entire footer. Effort can be part of a model name or
+/// follow it in a separate field, but it cannot occur twice.
 fn setup_model(row: &str) -> bool {
+    let row = match row.split_once(" · ") {
+        Some(("auto" | "plan" | "accept-edits", rest)) => rest,
+        _ => row,
+    };
+    let row = match row.rsplit_once(" · ") {
+        Some((head, tail)) if setup_meter(tail) => head,
+        _ => row,
+    };
     let model = match row.split_once(" · ") {
-        Some((model, "low" | "medium" | "high")) => model,
+        Some((model, "low" | "medium" | "high" | "xhigh")) => model,
         Some(_) => return false,
-        None => row,
+        None => match row.split_once(" (") {
+            Some((model, "Low)" | "Medium)" | "High)" | "XHigh)")) => model,
+            _ => row,
+        },
     };
     matches!(
         model,
-        "Gemini 3.8 Flash" | "Gemini 4 Carbon" | "Gemini 4 Hydrogen" | "Gemini 4 Neon"
+        "Gemini 3.8 Flash"
+            | "Gemini 4 Carbon"
+            | "Gemini 4 Hydrogen"
+            | "Gemini 4 Neon"
+            | "Claude Opus 5.5"
+            | "Claude Opus 5.6"
+            | "Claude Sonnet 5.5"
+            | "GPT-OSS 120B"
     )
 }
 
-fn antigravity(rows: &[&str]) -> Option<StartupScreen> {
+fn antigravity(rows: &[&str], screen: &VtScreen) -> Option<StartupScreen> {
     use StartupPage::*;
     const WELCOME: &str = "Welcome to Antigravity CLI!";
     const TERMS: &str = "Terms of Service & Data Use";
@@ -86,20 +123,27 @@ fn antigravity(rows: &[&str]) -> Option<StartupScreen> {
     {
         rows = rest;
     }
-    // On a short screen the scroll hint can share the Enter row.
-    // A narrow pane can cut off both title and hint. A prefix only
-    // earns a redraw, and only alongside the buttons and the hint.
-    if rows.first().is_some_and(|title| {
-        title.len() >= "Welcome to A".len()
-            && (WELCOME.starts_with(*title) || TERMS.starts_with(*title))
-    }) && rows
+    // A short pane can lose the title. In a narrow one even the buttons
+    // can be cut short. The privacy links are cropped without a scroll
+    // hint. Only a new, complete frame can authorize a key.
+    let title = *rows.first()?;
+    let welcome = title.len() >= 7 && WELCOME.starts_with(title);
+    let terms = title.len() >= 7 && TERMS.starts_with(title);
+    let button = rows.iter().any(|r| {
+        r.contains("[Done]")
+            || r.contains("[Previous]")
+            || r.len() >= 4 && ("[Next]".starts_with(*r) || "[Previous]".starts_with(*r))
+    });
+    let scroll = rows
         .iter()
-        .any(|r| *r == "[Next]" || r.contains("[Done]") || r.contains("[Previous]"))
-        && rows.iter().any(|r| {
-            ends_with_ci(r, SCROLL)
-                || (r.starts_with("shift+↑/↓") && SCROLL.starts_with(*r))
-                || (r.starts_with("(widen the") && !r.ends_with(')'))
-        })
+        .any(|r| ends_with_ci(r, SCROLL) || r.starts_with("shift+") && SCROLL.starts_with(*r));
+    if button
+        && (scroll && (welcome || terms || screen.rows() <= 8)
+            || welcome
+                && rows
+                    .iter()
+                    .any(|r| r.starts_with("(widen") && !r.ends_with(')'))
+            || terms && screen.cols() < "https://policies.google.com/privacy".len())
     {
         return Some(StartupScreen::Clipped);
     }
@@ -220,52 +264,92 @@ const CLAUDE_NOTES: &str = "\
     2. Due to prompt injection risks, only use it with code you trust \
     Learn more: https://code.claude.com/docs/en/security Press Enter to continue";
 
-fn claude(rows: &[&str]) -> Option<StartupScreen> {
-    let (version, body) = match rows {
-        ["Welcome to Claude Code", version, rest @ ..] => (*version, rest),
-        [title, rest @ ..] => (
-            title.strip_prefix("Welcome to Claude Code ").unwrap_or(""),
-            rest,
-        ),
-        [] => return None,
-    };
-    let welcome = version.strip_prefix('v').is_some_and(|v| {
+fn claude_version(word: &str) -> bool {
+    word.strip_prefix('v').is_some_and(|v| {
         v.split('.').count() == 3
             && v.split('.')
                 .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-    });
-    let rows = if welcome { skip_logo(body) } else { rows };
-    if welcome && eq_norm_compact_rows(rows, CLAUDE_NOTES) {
-        return Some(StartupScreen::Ready(StartupPage::SecurityNotes));
+    })
+}
+
+// The welcome line can wrap between any two words, including before the
+// version. Nothing else may follow the version on its row.
+fn claude_welcome<'a>(rows: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut title = "Welcome to Claude Code".split_whitespace();
+    for (i, row) in rows.iter().enumerate() {
+        let mut words = row.split_whitespace();
+        while let Some(word) = words.next() {
+            match title.next() {
+                Some(expected) if word == expected => {}
+                None if claude_version(word) && words.next().is_none() => {
+                    return Some(&rows[i + 1..]);
+                }
+                _ => return None,
+            }
+        }
     }
-    // A short pane loses the top of the page. Check the entire visible
-    // suffix, including the link, before asking for a larger picture.
-    if !welcome
-        && rows.last()?.eq_ignore_ascii_case("Press Enter to continue")
-        && let Some(first) = rows.first()?.split_whitespace().next()
-        && CLAUDE_NOTES.match_indices(first).any(|(start, _)| {
-            let rest = &CLAUDE_NOTES[start..];
-            rest.contains("https://code.claude.com/docs/en/security")
-                && eq_norm_compact_rows(rows, rest)
-        })
-    {
-        return Some(StartupScreen::Clipped);
-    }
-    let rule = |row: &&str| row.starts_with("╌╌╌") && row.chars().all(|c| c == '╌');
-    let end = rows.iter().rposition(rule)?;
-    let keys = &rows[end + 1..];
-    if ![
+    None
+}
+
+fn claude(rows: &[&str], cols: usize) -> Option<StartupScreen> {
+    const HINTS: [&str; 4] = [
         "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
         "↑/↓ to navigate · enter to continue · ctrl+t to enable highlighting",
         "enter to continue · ctrl+t to disable highlighting",
         "enter to continue · ctrl+t to enable highlighting",
-    ]
-    .iter()
-    .any(|hint| eq_norm_hint_rows(keys, hint))
-    {
+    ];
+    let body = claude_welcome(rows);
+    let rows = body.map(skip_logo).unwrap_or(rows);
+    let notes = match rows {
+        [version, rest @ ..] if body.is_none() && claude_version(version) => Some(rest),
+        _ => body.map(|_| rows),
+    };
+    if let Some(notes) = notes {
+        if eq_norm_compact_rows(notes, CLAUDE_NOTES) {
+            return Some(if body.is_some() {
+                StartupScreen::Ready(StartupPage::SecurityNotes)
+            } else {
+                StartupScreen::Clipped
+            });
+        }
+        // The number and text wrap in separate columns. At ten columns
+        // the period after each number lands below the first word.
+        if cols <= 10 && notes.starts_with(&["Security", "notes:"]) {
+            let split = CLAUDE_NOTES
+                .replace("1. Claude", "1 Claude.")
+                .replace("2. Due to", "2 Due to.");
+            if eq_norm_compact_rows(notes, &split) {
+                return Some(StartupScreen::Clipped);
+            }
+        }
+    }
+    // A short pane can lose the title or the rule above the keys. Check
+    // the entire visible suffix. The Enter hint alone occurs at sign-in too.
+    if body.is_none() {
+        let suffix = |full: &str, required: &str| {
+            let Some(first) = rows.first().and_then(|row| row.split_whitespace().next()) else {
+                return false;
+            };
+            full.match_indices(first).any(|(i, _)| {
+                let tail = &full[i..];
+                tail.contains(required) && eq_norm_hint_rows(rows, tail)
+            })
+        };
+        if suffix(CLAUDE_NOTES, "/docs/en/security")
+            || HINTS[..2].iter().any(|hint| suffix(hint, "ctrl+t"))
+        {
+            return Some(StartupScreen::Clipped);
+        }
+    }
+    let rule = |row: &&str| row.starts_with("╌╌╌") && row.chars().all(|c| c == '╌');
+    let end = rows.iter().rposition(rule)?;
+    let keys = &rows[end + 1..];
+    if !HINTS.iter().any(|hint| eq_norm_hint_rows(keys, hint)) {
         return None;
     }
-    if !welcome {
+    // Below 40 columns Claude repeats + and - on continuation lines in
+    // the sample. Even when every label fits, read it again at full width.
+    if body.is_none() || cols < 40 {
         return Some(StartupScreen::Clipped);
     }
     let start = rows.iter().position(rule)?;
@@ -309,7 +393,7 @@ fn claude(rows: &[&str]) -> Option<StartupScreen> {
     .then_some(StartupScreen::Ready(StartupPage::Theme))
 }
 
-fn codex(rows: &[&str]) -> Option<StartupScreen> {
+fn codex(rows: &[&str], screen: &VtScreen) -> Option<StartupScreen> {
     // Only the receipt for a subscription login. The provider picker,
     // the API billing receipt, and model offers also end in an Enter hint.
     const RECEIPT: &str = "\
@@ -319,16 +403,42 @@ fn codex(rows: &[&str]) -> Option<StartupScreen> {
         Codex can make mistakes Review the code it writes and commands it runs \
         Included with your ChatGPT plan Your plan's rate limits and training data preferences apply \
         Press enter to continue";
-    let rows = skip_logo(rows);
+    // Codex 0.180 reserves a 60 by 21 stage for its Braille animation
+    // only when the pane reaches 64 by 41. Ignore only those cells.
+    let mut rows = skip_logo(rows);
+    if screen.cols() >= 64 && screen.rows() >= 41 {
+        for _ in 0..21 {
+            let [first, rest @ ..] = rows else { break };
+            if first.chars().count() > 60
+                || !first
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\u{2801}'..='\u{28ff}'))
+            {
+                break;
+            }
+            rows = rest;
+        }
+    }
     if eq_norm_compact_rows(rows, RECEIPT) {
         return Some(StartupScreen::Ready(StartupPage::SignedIn));
     }
-    // Codex draws from the top down, so a short pane can hide the key.
+    // Codex draws from the top down. In a very short pane even the
+    // sign-in line can be off screen. The title can request a redraw,
+    // never a key, since the sign-in picker shares it.
+    // The account wraps onto another line when "ChatGPT account" does
+    // not fit. In a smaller grid the title itself can end mid-word.
+    let title_only =
+        screen.cursor_hidden() && (screen.rows() <= 8 || screen.cols() < "ChatGPT account".len());
+    let partial_title = screen.rows().saturating_mul(screen.cols()) < "  Welcome to Codex,".len();
+    let signed_in = rows.iter().any(|r| r.starts_with('✓'));
     let last = rows.last()?.split_whitespace().next_back()?;
-    (rows.iter().any(|r| r.starts_with('✓'))
-        && RECEIPT.match_indices(last).any(|(i, _)| {
+    RECEIPT
+        .match_indices(last)
+        .any(|(i, _)| {
             let prefix = &RECEIPT[..i + last.len()];
-            prefix.contains("your ChatGPT account") && eq_norm_compact_rows(rows, prefix)
-        }))
-    .then_some(StartupScreen::Clipped)
+            (title_only && (partial_title || prefix.contains("Welcome to Codex"))
+                || signed_in && prefix.contains("your ChatGPT account"))
+                && eq_norm_compact_rows(rows, prefix)
+        })
+        .then_some(StartupScreen::Clipped)
 }

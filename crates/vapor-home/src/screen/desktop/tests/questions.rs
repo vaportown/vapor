@@ -674,3 +674,69 @@ fn the_desktop_list_keeps_the_opening_request_through_a_gap() {
         no_writes(&mut screen);
     }
 }
+
+// [queue.first] [queue.next] [queue.answer-once] The reader and review
+// must refer to the same live question even as another one moves up.
+#[test]
+fn every_client_keeps_the_selected_question_through_desktop_review() {
+    use crate::screen::whole::questions::clients::field;
+    use vapor_proto::home::Client;
+
+    for client in Client::ALL {
+        let (mut screen, mut state) = open();
+        let question = field(client);
+        let mut home = sample::busy();
+        home.needs = vec![question.clone(), home.needs.remove(1)];
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+            1_500,
+        );
+        state.update(&mut screen);
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page: 3 })
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.requests[0].selected && view.reveal.is_none() && view.question);
+        assert!(view.reader.iter().any(|p| p.text.contains("Which target?")));
+        state.handle(&mut screen, presented(&state)).unwrap();
+        no_writes(&mut screen);
+        home.needs.reverse();
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 2_000);
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(
+            view.requests[1].selected && view.reveal.is_none(),
+            "{client:?}"
+        );
+        state
+            .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        let panel = view.review.as_ref().unwrap();
+        let key = panel.key.clone();
+        assert_eq!(
+            view.reader
+                .iter()
+                .filter(|p| p.text.contains("Phone"))
+                .count(),
+            1,
+            "{client:?}"
+        );
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
+        state.update(&mut screen);
+        read_all(&mut screen, &mut state, &key);
+        no_writes(&mut screen);
+        state.confirm(&mut screen, state.frame, &key).unwrap();
+        let Reply::One { answers } = question.reply else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&screen.effects()[..], [Effect::Ask(_, HomeRequest::Answer {
+            need, seen, given: Given::One(pick)
+        })] if need == &question.id && seen == &question.seen && pick == &answers[1].id)
+        );
+    }
+}

@@ -22,6 +22,11 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_counts_v1(layout: u8, values: *mut u64, len: usize) -> u8;
+    fn vapor_record_v1(state: u8, kind: u8, facts: u8) -> u8;
+    fn vapor_recent_v1(flags: u8) -> u8;
+    fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
+    -> u8;
     fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
@@ -199,6 +204,129 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+pub(crate) fn counts(layout: u8, mut values: [u64; 5]) -> Option<[u64; 5]> {
+    // SAFETY: This stack copy is the sole owner. The export borrows it for this call only.
+    let (ok, trap) = unsafe {
+        (
+            vapor_counts_v1(layout, values.as_mut_ptr(), values.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && ok == 1).then_some(values)
+}
+
+pub(crate) fn record(state: u8, kind: u8, facts: u8) -> Option<u8> {
+    // SAFETY: Only scalar tags cross the synchronous boundary.
+    let (bits, trap) = unsafe {
+        (
+            vapor_record_v1(state, kind, facts),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && matches!(bits, 0..=3 | 5 | 7 | 8 | 10)).then_some(bits)
+}
+
+pub(crate) fn recent(flags: u8) -> Option<u8> {
+    // SAFETY: The export accepts only scalar flags.
+    let (bits, trap) = unsafe { (vapor_recent_v1(flags), vaporpolicy_rt_last_trap_code()) };
+    (trap == 0 && matches!(bits, 0..=3 | 6 | 7)).then_some(bits)
+}
+
+/// [usage.actions] Menu choices are distinct from executable login
+/// requests. Removal, separation, sharing and claiming a reset all need a
+/// second decision. The native review handles only the first three cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginOption {
+    Read,
+    Private,
+    SignIn,
+    Resume,
+    Activate,
+    ReviewReset,
+    Start,
+    SetDefault,
+    ReviewSeparation,
+    ReviewSharing,
+    ReviewRemoval,
+}
+
+pub fn login_menu(
+    login: &vapor_proto::home::Login,
+    late: bool,
+) -> Option<impl Iterator<Item = LoginOption>> {
+    use LoginOption::*;
+    use vapor_proto::ExclusiveSlotState as Slot;
+    use vapor_proto::home::{Files, LoginState};
+    let state = match login.state {
+        LoginState::Ready => 0,
+        LoginState::Empty => 1,
+        LoginState::SignedOut => 2,
+        LoginState::OnHold { .. } => 3,
+        LoginState::Parked => 4,
+        LoginState::Kept => 5,
+        LoginState::Unknown => 6,
+    };
+    let slot = match login.antigravity.map(|a| a.slot) {
+        None => 0,
+        Some(None) => 1,
+        Some(Some(Slot::Active)) => 2,
+        Some(Some(Slot::Parked)) => 3,
+        Some(Some(Slot::Switching)) => 4,
+    };
+    let files = match login.uses.as_ref().map(|u| u.files) {
+        None => 0,
+        Some(Files::Own) => 1,
+        Some(Files::Shared) => 2,
+        Some(Files::Separate) => 3,
+    };
+    let flags = u8::from(login.antigravity.is_some_and(|a| !a.default))
+        | u8::from(login.trouble.is_some()) << 1
+        | u8::from(login.to_claim > 0) << 2
+        | u8::from(login.by_name) << 3
+        | u8::from(late) << 4
+        | u8::from(login.sign_in_expires.is_some()) << 5
+        | u8::from(login.uses.as_ref().is_some_and(|u| u.first.is_some())) << 6;
+    const CHOICES: [LoginOption; 11] = [
+        Read,
+        Private,
+        SignIn,
+        Resume,
+        Activate,
+        ReviewReset,
+        Start,
+        SetDefault,
+        ReviewSeparation,
+        ReviewSharing,
+        ReviewRemoval,
+    ];
+    let mut out = [0_u8; 10];
+    // SAFETY: The call receives only scalar facts and exclusive access
+    // to this fixed buffer. The export doesn't retain the pointer.
+    let (n, trap) = unsafe {
+        (
+            vapor_recovery_v1(state, slot, files, flags, out.as_mut_ptr(), out.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    let n = usize::from(n);
+    let ids = out.get(..n)?;
+    if trap != 0
+        || ids.last() != Some(&11)
+        || !ids.contains(&1)
+        || ids
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| !(1..=11).contains(&id) || ids[..i].contains(&id))
+    {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .take(n)
+            .map(|id| CHOICES[usize::from(id - 1)]),
+    )
 }
 
 pub(crate) fn switch(flags: u8, pick: u8) -> Option<u8> {

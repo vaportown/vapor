@@ -40,6 +40,8 @@ The search adapter supplies normalized Unicode scalars and the original byte pos
 
 While you type, Home can reuse up to 4 MiB of prepared text and row data for one open search. It compares the ordered titles, chapter text, and summaries before each reuse. Edits or changes in visibility can replace the prepared rows. Larger inputs use the page reader. Clearing or closing the search drops the buffers.
 
+[Provider activity](policy/recording.blood) separates cached tokens, new input and output before pricing. Invalid counts leave a gap. A fork cannot inherit its parent’s spend. Blood also determines when a new turn retires the previous final answer. The provider adapters read the files, match thread and response identifiers, and apply prices. Only flags and counts cross this boundary.
+
 Blood advances the Home loop after each operation. Rust reads input, supplies clock samples, performs requests, saves drafts, and writes terminal output. Blood orders those operations, defers restarts during paste, and decides which changed cells need repainting. A terminal draw while the window is switching views earns no exposure.
 
 The notification store asks [the lifecycle](../crates/vapor-notify/src/machine.rs) to apply a new report or a command and choose the next timer. Blood uses state flags and timestamps to decide whether a transition can go ahead. It sees no user text. Rust validates the chosen answer against the actual request. The store commits the record, its events, and any delivery together. A failed call on the write path refuses the command. Only the next-timer query can recompute a result using its two original timestamps.
@@ -47,6 +49,8 @@ The notification store asks [the lifecycle](../crates/vapor-notify/src/machine.r
 [The scheduling rules](policy/schedule.blood) use one clock reading for a mission pass. A report at the poll deadline takes precedence. The host still checks the actual run, revision, and available login before committing work. For an updated usage forecast, Blood decides whether to keep the time already on screen. The new reset and claim information always wins. Builds without Blood and failed calls use the portable calculation.
 
 [Mission watches](policy/mission_watch.blood) use a single clock sample to decide when an observation can wake a manager. A missing input breaks continuous readiness. A pending event can survive a gap or a cooldown. Rust checks the rule revision, reads the sources, retains the cursors, and records the outcome. It uses the same observation for the portable rule if the library refuses a call.
+
+[Login recovery](policy/recovery.blood) orders the actions in the Usage menu. The input describes the state of a login, its folder and its reading. Account names and IDs stay in Home. The terminal can display the whole menu. Native links let you review a reading or open a sign-in pane. Home checks that the account is unambiguous and compares the login, reading and action again on confirmation. If the projection fails, the terminal keeps its portable menu and the native link disappears.
 
 ## What the tests establish
 

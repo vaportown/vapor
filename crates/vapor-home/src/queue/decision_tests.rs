@@ -49,6 +49,71 @@ fn images_at(before: (u32, u32), after: (u32, u32)) -> HomeReply {
     }
 }
 
+// [queue.next] [queue.person-answers] Reading an unanswered question
+// keeps it expanded. Waiting on the agent must leave room for the person.
+#[test]
+fn only_an_actionable_decision_pins_its_place_above_the_prompt() {
+    let wait = |need: &mut Need| {
+        need.decision.as_mut().unwrap().requested = true;
+        need.reply = Reply::Pane;
+    };
+    for (was_waiting, waiting) in [(false, false), (true, true), (false, true)] {
+        let mut home = home([question()]);
+        if was_waiting {
+            wait(&mut home.needs[0]);
+        }
+        let mut queue = Queue::default();
+        let pane = cx(WIDE);
+        queue.changed(&home, &pane);
+        let tap = queue.head(&home, &pane).unwrap().tap.unwrap();
+        assert_eq!(tap.0, format!("rest {}", key(&home.needs[0])));
+        if waiting {
+            wait(&mut home.needs[0]);
+        }
+        home.needs
+            .insert(0, need("next", "Upload", "When?", Reply::Text));
+        queue.changed(&home, &pane);
+        let expected = if waiting { "next" } else { "store" };
+        let (visible, at) = queue.displayed(&home, &pane);
+        assert_eq!(visible[at].id, expected);
+        queue.enter(From::Above, &home, &pane);
+        assert_eq!(queue.at.as_ref().unwrap().0, expected);
+        // A tap from the previous frame can select only the original.
+        assert!(!matches!(
+            queue.tap(&tap, &home, &pane),
+            Did::And(Then::Ask(_))
+        ));
+        assert_eq!(queue.at.as_ref().unwrap().0, "store");
+    }
+}
+
+// [queue.changed] [queue.show-all] The user may be looking at a
+// comparison while a different question arrives at the top of the list.
+#[test]
+fn moving_a_decision_down_the_queue_does_not_redirect_its_comparison() {
+    let mut home = home([question()]);
+    let mut queue = entered(&home);
+    let pane = Cx {
+        pictures: true,
+        ..cx(WIDE)
+    };
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &pane),
+        ask(compare())
+    );
+    home.needs
+        .insert(0, need("next", "Upload", "When?", Reply::Text));
+    queue.changed(&home, &pane);
+    queue.reply_to(&compare(), images(), &home, &pane);
+    assert!(drawn(queue.lines(&home, &pane)).contains("32×16"));
+    assert!(!matches!(
+        press_in(&mut queue, &home, &[Code::Esc], &pane),
+        Did::And(Then::Ask(_))
+    ));
+    assert_eq!(queue.at.as_ref().unwrap().0, "store");
+    assert!(drawn(queue.lines(&home, &pane)).contains("[Compare]"));
+}
+
 // [queue.person-answers] [queue.show-all] Only opening the comparison loads the two PNGs.
 #[test]
 fn inspect_both_sizes_and_return_to_the_exact_question() {

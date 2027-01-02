@@ -20,6 +20,8 @@ use crate::rows::{
 const TAIL_ROWS: usize = 20;
 /// Rows of the screen's tail the composer can occupy when a long draft wraps on a narrow terminal.
 const COMPOSER_TAIL_ROWS: usize = 48;
+/// A confirmed menu must leave the warning within reach of the input guard.
+pub(crate) const LIMIT_ROWS: usize = 32;
 
 pub(super) const ACCEPT: &str = "Yes, I trust this folder";
 const DECLINE: &str = "No, exit";
@@ -501,7 +503,7 @@ fn answer_field(
             2,
             &parts,
             &mut text,
-            screen.cursor_shown,
+            screen.cursor_shown(),
         )?;
         // [queue.unsure] A full third row may have scrolled earlier
         // text away. A soft wrap can also hide spaces. Only a wider
@@ -646,7 +648,7 @@ impl crate::VtScreen {
 /// The CLI writes the refusal at the left margin, then its error ID and one blank
 /// row above the editor. An answer quoting the warning is indented. The service
 /// can leave the transcript at the last successful tool call.
-fn quota_refusal(before: &[String], menu: Option<(&str, &str)>) -> Option<AntigravityLimit> {
+fn quota_refusal(before: &[String], menu: Option<&QuotaMenu<'_>>) -> Option<AntigravityLimit> {
     let [body @ .., gap] = before else {
         return None;
     };
@@ -808,13 +810,35 @@ fn pro_reset_date(month: &str, day: &str) -> bool {
         && day.parse::<u8>().is_ok_and(|d| (1..=last).contains(&d))
 }
 
-/// The client gives a local clock time, sometimes with a date, and can offer another plan
-/// with a wrapped link. A `menu` must repeat the plan and the complete reset.
-fn quota_with_clock(rows: &[String], menu: Option<(&str, &str)>) -> bool {
+const ULTRA_EXPLANATION: &str =
+    "You can upgrade to a Google AI Ultra plan to receive higher rate limits.";
+
+struct QuotaMenu<'a> {
+    plan: &'a str,
+    reset: &'a str,
+    upgrade: &'a str,
+    explained: bool,
+}
+
+/// The menu must agree with the refusal, including the full reset and upgrade offer.
+fn quota_with_clock(rows: &[String], menu: Option<&QuotaMenu<'_>>) -> bool {
     let offer = rows
         .iter()
         .position(|row| row.trim_end().strip_suffix(':').is_some_and(offers_plan));
-    let mut words = rows[..offer.unwrap_or(rows.len())]
+    let notice = &rows[..offer.unwrap_or(rows.len())];
+    let explanation = notice
+        .iter()
+        .position(|row| row.starts_with("You can upgrade "));
+    if let Some(at) = explanation
+        && (offer.is_none_or(|i| rows[i].trim_end() != "Upgrade to AI Ultra:")
+            || !eq_norm_words_iter(
+                notice[at..].iter().flat_map(|row| row.split_whitespace()),
+                ULTRA_EXPLANATION,
+            ))
+    {
+        return false;
+    }
+    let mut words = notice[..explanation.unwrap_or(notice.len())]
         .iter()
         .flat_map(|line| line.split_whitespace());
     let Some(period @ ("AM" | "PM")) = words.next_back().and_then(|w| w.strip_suffix('.')) else {
@@ -826,7 +850,7 @@ fn quota_with_clock(rows: &[String], menu: Option<(&str, &str)>) -> bool {
     let Some((hours, minutes)) = clock.split_once(':') else {
         return false;
     };
-    let menu_reset = menu.map(|(_, reset)| reset);
+    let menu_reset = menu.map(|m| m.reset);
     let matches_menu = if words.clone().next_back() == Some("at") {
         words.next_back();
         let (Some(day), Some(month)) = (words.next_back(), words.next_back()) else {
@@ -859,8 +883,11 @@ fn quota_with_clock(rows: &[String], menu: Option<(&str, &str)>) -> bool {
         return menu.is_none();
     };
     let link: String = rows[offer + 1..].iter().map(|row| row.trim_end()).collect();
-    menu.is_none_or(|(named, _)| named.split_whitespace().eq(plan))
-        && link.starts_with("https://antigravity.google/")
+    menu.is_none_or(|m| {
+        m.plan.split_whitespace().eq(plan)
+            && rows[offer].trim_end().strip_suffix(':') == Some(m.upgrade)
+            && m.explained == explanation.is_some()
+    }) && link.starts_with("https://antigravity.google/")
         && link.ends_with("utm_campaign=argon_cli_limit")
         && !link.contains(char::is_whitespace)
 }
@@ -875,11 +902,13 @@ fn menu_plan(row: &str) -> Option<&str> {
 
 /// The cursor can move below both paid options. Keep the menu off limits
 /// even when its selection or the refusal above it has changed.
-pub(crate) fn limit_menu(rows: &[&str]) -> bool {
-    let [body @ .., keys, "", _] = rows else {
+pub(crate) fn limit_menu<'a>(rows: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    // A wrapped caption can put the heading above the usual paid choices.
+    let mut tail = rows.rev().take(LIMIT_ROWS);
+    let (Some(_), Some(""), Some(keys)) = (tail.next(), tail.next(), tail.next()) else {
         return false;
     };
-    eq_norm_words(keys, MENU_KEYS) && body.iter().any(|row| menu_plan(row).is_some())
+    eq_norm_words(keys, MENU_KEYS) && tail.any(|row| menu_plan(row).is_some())
 }
 
 /// The menu replaces the shortcuts below an empty editor. It can confirm
@@ -888,38 +917,45 @@ fn menu_confirms_limit(lines: &[String]) -> bool {
     let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty()) else {
         return false;
     };
-    const OPTIONS: [&str; 6] = [
-        "Higher rate limits and faster quota refreshes",
+    const OPTIONS: [&str; 5] = [
         "Add AI credits",
         "Purchase top-up credits in your browser",
         "Switch model",
         "Continue with another available model (/model)",
         "Not now",
     ];
-    let [body @ .., wait, gap, keys, space, footer] = &lines[..=end] else {
+    let start = (end + 1).saturating_sub(LIMIT_ROWS);
+    let [body @ .., wait, gap, keys, space, footer] = &lines[start..=end] else {
         return false;
     };
+    if !eq_norm_words(keys, MENU_KEYS) || works(footer.trim()) || !model_footer(footer) {
+        return false;
+    }
     let (body, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
-    let [
-        before @ ..,
-        top,
-        input,
-        bottom,
-        title,
-        heading,
-        blank,
-        choice,
-    ] = body
+    let Some(selected) = body
+        .iter()
+        .rposition(|row| row.trim_start().starts_with("> "))
     else {
         return false;
     };
+    let (body, description) = body.split_at(selected + 1);
+    let [editor @ .., bottom, title, heading, blank, choice] = body else {
+        return false;
+    };
+    let Some(upgrade) = choice.trim().strip_prefix("> ").filter(|s| offers_plan(s)) else {
+        return false;
+    };
+    let words = description.iter().flat_map(|row| row.split_whitespace());
+    let explained = eq_norm_words_iter(words.clone(), ULTRA_EXPLANATION);
+    if !explained && !eq_norm_words_iter(words, "Higher rate limits and faster quota refreshes") {
+        return false;
+    }
     let Some(plan) = menu_plan(heading) else {
         return false;
     };
     if [blank, gap, space].iter().any(|row| !row.trim().is_empty())
         || !eq_norm_words(title, "Antigravity CLI quota limit reached")
-        || !choice.trim().strip_prefix("> ").is_some_and(offers_plan)
-        || !eq_norm_words(keys, MENU_KEYS)
+        || description.iter().any(|row| row.trim().is_empty())
         || !options
             .iter()
             .zip(OPTIONS)
@@ -930,12 +966,21 @@ fn menu_confirms_limit(lines: &[String]) -> bool {
     let Some(reset) = wait.trim().strip_prefix("Wait until quota resets ") else {
         return false;
     };
-    model_footer(footer)
-        && rule(top.trim())
-        && input.trim() == ">"
+    let Some(top) = editor.iter().rposition(|row| rule(row.trim())) else {
+        return false;
+    };
+    let menu = QuotaMenu {
+        plan,
+        reset,
+        upgrade,
+        explained,
+    };
+    let input = &editor[top + 1..];
+    input.iter().all(|row| !row.trim().is_empty())
+        && empty_input(input, true) == Some(true)
         && lower_rule(bottom.trim())
-        && reach(top.trim()) == reach(bottom.trim())
-        && quota_refusal(before, Some((plan, reset))).is_some()
+        && reach(editor[top].trim()) == reach(bottom.trim())
+        && quota_refusal(&editor[..top], Some(&menu)).is_some()
 }
 
 const ID_LABEL: &str = "Error ID:";
@@ -1005,6 +1050,27 @@ fn ends_with_the_rule(rows: &[String]) -> bool {
         if lower_rule(end.trim()) && reach(end.trim_end()) == reach(last.trim_end()))
 }
 
+/// Antigravity can show its mode hint in an empty editor even with the quota menu open.
+fn empty_input(input: &[String], allow_hint: bool) -> Option<bool> {
+    let line = input.first()?.trim().strip_prefix('>')?.trim();
+    if input.len() == 1 && line.is_empty() {
+        return Some(true);
+    }
+    let words = std::iter::once(line)
+        .chain(input.iter().skip(1).map(|row| row.trim()))
+        .flat_map(str::split_whitespace);
+    Some(
+        allow_hint
+            && [
+                "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                "Plan mode: research & plan only (shift+tab to cycle)",
+                "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            ]
+            .iter()
+            .any(|hint| eq_norm_words_iter(words.clone(), hint)),
+    )
+}
+
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
@@ -1036,21 +1102,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
         before: &lines[..top],
         tray: &lines[top.saturating_sub(2)..top],
     };
-    let line = input.first()?.trim().strip_prefix('>')?.trim();
-    // The client's own hint for an empty editor, which can wrap onto further rows.
-    let placeholder = (shortcuts || working) && {
-        let words = std::iter::once(line)
-            .chain(input.iter().skip(1).map(|row| row.trim()))
-            .flat_map(str::split_whitespace);
-        [
-            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
-            "Plan mode: research & plan only (shift+tab to cycle)",
-            "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
-        ]
-        .iter()
-        .any(|hint| eq_norm_words_iter(words.clone(), hint))
-    };
-    let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;
+    let is_empty = empty_input(input, shortcuts || working)?;
     if working {
         return Some(with_rows(if is_empty {
             Composer::WorkingEmpty

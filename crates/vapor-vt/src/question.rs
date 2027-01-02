@@ -1187,7 +1187,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 return false;
             };
             let first = text_width(prefix) + 2;
-            s.cursor_shown
+            s.cursor_shown()
                 && drawn_choice
                 && row == at
                 // The visible row omits trailing spaces. The editor
@@ -1272,7 +1272,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                     // editor. Punctuation there needs the live caret
                     // before we can return a single word to Home.
                     && !folded_answer(text)
-                    && (!focused || screen.cursor_shown
+                    && (!focused || screen.cursor_shown()
                         || !(text.contains(['[', ']', '…']) || text.ends_with("...")))
                 {
                     let row = bottom - visible.len() + start + i;
@@ -1286,7 +1286,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                                 start,
                                 &[text],
                                 &mut private_rows[0],
-                                screen.cursor_shown,
+                                screen.cursor_shown(),
                             )
                             .unwrap_or(Editor::Menu);
                         } else if text.len() < 512 {
@@ -1321,7 +1321,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                             column,
                             &lines,
                             &mut private_rows[7],
-                            screen.cursor_shown,
+                            screen.cursor_shown(),
                         )
                         .is_some()
                     {

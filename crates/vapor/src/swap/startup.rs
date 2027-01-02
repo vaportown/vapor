@@ -16,23 +16,42 @@ pub(super) enum Input<'a> {
 
 pub(super) struct Setup {
     answer: LaunchAnswerer<StartupPage>,
-    policy: Option<SessionPolicy>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Initial,
+    AwaitingNotice(SessionPolicy),
+    Reading(SessionPolicy),
+    Finished,
 }
 
 impl Setup {
     pub(super) fn new(folder: &FolderAnswerer) -> Self {
         Self {
             answer: LaunchAnswerer::at_launch(folder),
-            policy: None,
+            phase: Phase::Initial,
         }
     }
 
     pub(super) fn answering(&self, now: Instant) -> bool {
-        self.answer.answering(now)
+        !matches!(self.phase, Phase::Finished) && self.answer.answering(now)
+    }
+
+    /// A replacement may draw the page before the setup notice, or end
+    /// the notice before erasing the page we confirmed. Give the latter
+    /// only the answer's original grace period, without sending another key.
+    pub(super) fn handling_page(&self, now: Instant) -> bool {
+        match self.phase {
+            Phase::AwaitingNotice(_) => true,
+            Phase::Finished => self.answer.answered() && self.answer.answering(now),
+            _ => self.answer.answering(now),
+        }
     }
 
     pub(super) fn finish(&mut self) {
-        self.answer.key_withheld();
+        self.phase = Phase::Finished;
     }
 
     pub(super) fn observe(
@@ -47,6 +66,11 @@ impl Setup {
         if !self.answer.enabled() || self.answer.left_to_person().is_some() {
             return;
         }
+        let previous = match self.phase {
+            Phase::Initial => None,
+            Phase::Reading(policy) | Phase::AwaitingNotice(policy) => Some(policy),
+            Phase::Finished => return,
+        };
         let (selection, local) = match input {
             Input::Foreground(s) => (s, true),
             Input::Original(s) => (s, false),
@@ -54,10 +78,6 @@ impl Setup {
         if client.declinable.get().is_some()
             || client.enters_written.get() != 0
             || local && (selection.generation != 0 || selection.read != 0)
-            || client
-                .reported
-                .as_ref()
-                .is_some_and(|reports| !reports.allows_setup(client.provider))
             || view.folder_question.is_some()
             || view.account_copy.is_some()
             || view.approval.is_some()
@@ -66,23 +86,44 @@ impl Setup {
             self.finish();
             return;
         }
-        let Some(StartupScreen::Ready(page)) = view.startup else {
-            // A blank redraw can interrupt a move. Forget how long the
-            // page stood, keeping the last key and its deadline.
-            self.answer
-                .observe(now, None, Duration::ZERO, false, &client.modes);
-            return;
+        // Antigravity can report work while restoring a login. Its first
+        // page and "Finish setup" can then arrive in either order. Wait
+        // for both before starting the timer. Later work ends setup.
+        let reports = client.reported.as_ref();
+        let starting = client.provider == ProviderKind::Antigravity
+            && !matches!(self.phase, Phase::Reading(_))
+            && reports.is_some_and(ReportedStatuses::antigravity_starting);
+        let page = if starting {
+            None
+        } else {
+            if reports.is_some_and(|r| !r.allows_setup(client.provider))
+                || matches!(self.phase, Phase::AwaitingNotice(_))
+                    && !reports.is_some_and(ReportedStatuses::finishing_setup)
+            {
+                self.finish();
+                return;
+            }
+            let Some(StartupScreen::Ready(page)) = view.startup else {
+                // A blank redraw can interrupt a move. Forget how long the
+                // page stood, keeping the last key and its deadline.
+                self.answer
+                    .observe(now, None, Duration::ZERO, false, &client.modes);
+                return;
+            };
+            Some(page)
         };
         let policy = gate.current();
         if policy.setting() == Some(false)
-            || self
-                .policy
-                .replace(policy)
-                .is_some_and(|old| old != policy && policy.changed_by_person(old))
+            || previous.is_some_and(|old| old != policy && policy.changed_by_person(old))
         {
             self.finish();
             return;
         }
+        let Some(page) = page else {
+            self.phase = Phase::AwaitingNotice(policy);
+            return;
+        };
+        self.phase = Phase::Reading(policy);
         if !policy.enabled || !client.output_current() || !client.folder_stood(now) {
             return;
         }
