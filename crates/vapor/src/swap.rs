@@ -16871,7 +16871,10 @@ mod tests {
                 &SessionApproval::new(true),
                 FolderAnswerer::new(true, vec![], Instant::now(), instant),
                 |_, view| {
-                    let (frame, expected) = frames.next().expect("admit after the last frame");
+                    let Some((frame, expected)) = frames.next() else {
+                        assert!(view.at_empty_prompt);
+                        return true;
+                    };
                     assert_eq!(written.text(), expected, "{provider:?} {:?}", view.startup);
                     tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
                         .unwrap();
@@ -21026,8 +21029,9 @@ mod tests {
                 if recovers {
                     tx.send(PtyEvent::Output(b"\x1b]7501;state=idle\x07".to_vec()))
                         .unwrap();
+                } else {
+                    tx.send(PtyEvent::Eof).unwrap();
                 }
-                tx.send(PtyEvent::Eof).unwrap();
                 let result = wait_for_replacement_admission(
                     &mut pty,
                     Duration::from_secs(1),

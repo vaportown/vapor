@@ -4535,17 +4535,60 @@ fn the_time_for_a_new_client_runs_from_its_first_words() {
         reader
             .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
             .unwrap();
-        wait_for_replacement_admission(
+        let initial = pty.absorbed_reads;
+        let result = wait_for_replacement_admission(
             &mut pty,
             Duration::ZERO,
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
             |_, _| wanted,
-        )
+        );
+        (result, pty.absorbed_reads - initial)
     };
-    assert!(matches!(start("", true), AdmissionResult::Admitted));
-    assert!(matches!(start("Starting", true), AdmissionResult::TimedOut));
-    assert!(matches!(start("", false), AdmissionResult::Unwanted));
+    // A zero budget cannot admit a transient prompt. A blank terminal
+    // still receives its first text before the budget starts running.
+    assert!(matches!(start("", true), (AdmissionResult::TimedOut, 1)));
+    assert!(matches!(
+        start("Starting", true),
+        (AdmissionResult::TimedOut, 0)
+    ));
+    assert!(matches!(start("", false), (AdmissionResult::Unwanted, 0)));
+}
+
+// [limit.safe] An empty prompt can be just the first read of a busy frame.
+// Deliver the rest from the very next inspection, with no timing assumptions.
+#[test]
+fn a_replacement_waits_for_the_end_of_a_split_status_report() {
+    use vapor_vt::samples::CLAUDE_IDLE;
+    for status in ["working", "blocked:kind=question", "idle"] {
+        let (mut client, reader, written, _) = idle_handoff_client();
+        let (editor, tail) = CLAUDE_IDLE.split_once("  ? for shortcuts").unwrap();
+        reader.send(PtyEvent::Output(editor.into())).unwrap();
+        let mut split = false;
+        let result = wait_for_replacement_admission(
+            &mut client,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |client, view| {
+                if view.at_empty_prompt && !split {
+                    split = true;
+                    let rest = format!("  ? for shortcuts{tail}\x1b]7501;state={status}\x07");
+                    reader.send(PtyEvent::Output(rest.into_bytes())).unwrap();
+                } else if split && client.native_activity() != SessionActivity::Idle {
+                    reader.send(PtyEvent::Eof).unwrap();
+                }
+                true
+            },
+        );
+        assert!(split, "the empty editor was admitted on its own");
+        assert_eq!(
+            matches!(result, AdmissionResult::Admitted),
+            status == "idle",
+            "{status}"
+        );
+        assert!(written.text().is_empty());
+    }
 }
 
 #[test]
@@ -4653,7 +4696,12 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
             _ => panic!("expected {expected:?}"),
         };
         assert_eq!(asked, expected);
-        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+        if expected.is_some() {
+            assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+        } else {
+            // An empty editor stays hidden for at least one more observation.
+            assert!(pty.rx.try_recv().is_err());
+        }
     }
 }
 

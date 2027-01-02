@@ -1,0 +1,17 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+/// A PTY read can stop between an empty editor and a busy report.
+/// Bits: empty prompt, no refusal, complete frame, current output,
+/// live process, welcome animation. Results: restart, observe, admit.
+/// The host measures continuous eligibility. It never sends a key here.
+@budget(max_heap_allocs: 0)
+@export("vapor_replacement_v1")
+pub fn replacement(flags: u8, elapsed_ms: u64) -> u8 {
+    if flags >= 64 { return 0 }
+    if (flags & 31u8) != 31 { return 1 }
+    let minimum = if (flags & 32u8) != 0 { 200u64 } else { 20u64 }
+    if elapsed_ms < minimum { 2 } else { 3 }
+}
