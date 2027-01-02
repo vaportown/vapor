@@ -200,6 +200,11 @@ fn portable(extra: &[String], inherited: impl Fn(&str) -> bool) -> bool {
         "GROK_SUBAGENTS_MAX_DEPTH",
         "GROK_WEB_FETCH",
         "GROK_WEB_FETCH_ALLOW_LOCAL",
+        "GROK_WEB_FETCH_PROXY",
+        "GROK_WRITE_FILE",
+        "GROK_RESPECT_GITIGNORE",
+        "GROK_GOAL",
+        "GROK_LSP_TOOLS",
     ];
     !LOCAL.iter().copied().any(inherited) && options(None, extra).is_ok_and(|o| o.portable)
 }
@@ -266,6 +271,10 @@ mod tests {
             "GROK_SUBAGENTS",
             "GROK_AUTO_PERMISSION_MODE",
             "GROK_WEB_FETCH",
+            "GROK_WRITE_FILE",
+            "GROK_RESPECT_GITIGNORE",
+            "GROK_GOAL",
+            "GROK_WEB_FETCH_PROXY",
         ] {
             assert!(!portable(&args, |name| name == key));
         }

@@ -995,11 +995,7 @@ perl -0777 -e '
         );
     }
 
-    // [sessions.by-hand] [prompt.models]
-    fn real_pty_grok_checks_the_subscription_and_starts_the_named_model() {
-        // Use a short socket path so the offline import gets ENOENT on macOS.
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
+    fn grok_shell(home: &Path) -> (PathBuf, impl Fn(&[&str]) -> std::process::Output + '_) {
         let profile = home.join(".grok");
         fs::create_dir(&profile).unwrap();
         let mock = home.join(".local/bin/grok");
@@ -1012,7 +1008,7 @@ perl -0777 -e '
             ),
         );
         // A fresh shell can have the client's standard install outside PATH.
-        let vapor = || {
+        let vapor = move || {
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
             command
                 .current_dir(home)
@@ -1036,47 +1032,29 @@ perl -0777 -e '
                 && String::from_utf8_lossy(&imported.stdout).contains("dev@example.org"),
             "{imported:?}"
         );
-        let launch = |options: &[&str]| {
+        let launch = move |options: &[&str]| {
             vapor()
                 .args(["grok", "--here", "--approvals", "off"])
                 .args(options)
                 .output()
                 .unwrap()
         };
+        (mock, launch)
+    }
 
-        assert!(!launch(&["--model", "grok-5-beta-extra"]).status.success());
-        assert!(!profile.join("launched").exists());
-        let output = launch(&[
-            "--model",
-            "grok-5-beta",
-            "--effort",
-            "high",
-            "--",
-            "one request",
-        ]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    // [prompt.newest] Several separate invocations exercise the cached catalog
+    // and the signed-in client's response when beta access changes.
+    fn real_pty_grok_follows_the_catalog_across_cli_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, launch) = grok_shell(temp.path());
+        let profile = temp.path().join(".grok");
         let read = || fs::read_to_string(profile.join("launched")).unwrap();
-        let args = read();
-        assert_eq!(args.matches("--model\ngrok-5-beta\n").count(), 1, "{args}");
-        assert!(args.contains("--effort\nhigh\n"), "{args}");
-        assert!(args.contains("--rules\n"), "{args}");
-        assert!(args.ends_with("--\none request\n"), "{args}");
-        assert!(
-            args.lines()
-                .skip_while(|arg| *arg != "--session-id")
-                .nth(1)
-                .is_some_and(vapor_providers::trail::uuid)
-        );
+        let mut before = String::new();
         for (options, tail) in [
             (&["--effort", "high"][..], None),
             (&["Review the changes"], Some("--\nReview the changes\n")),
             (&["-p", "Print this"], Some("--single\nPrint this\n")),
         ] {
-            let before = read();
             let result = launch(options);
             assert!(
                 result.status.success(),
@@ -1091,10 +1069,10 @@ perl -0777 -e '
             } else {
                 assert!(last.contains("--effort\nhigh\n"), "{last}");
             }
+            before = launched;
         }
         // The meter answers both names. Only the signed-in catalog can grant access.
         fs::write(profile.join("four"), "").unwrap();
-        let before = read();
         assert!(!launch(&["--model", "grok-5-beta"]).status.success());
         assert!(!launch(&["--effort", "max"]).status.success());
         assert_eq!(read(), before);
@@ -1122,6 +1100,42 @@ perl -0777 -e '
         assert_eq!(
             fs::read_to_string(profile.join("asked")).unwrap().trim(),
             "grok-5-beta"
+        );
+    }
+
+    // [sessions.by-hand] [prompt.models]
+    fn real_pty_grok_checks_the_subscription_and_starts_the_named_model() {
+        // Use a short socket path so the offline import gets ENOENT on macOS.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mock, launch) = grok_shell(home);
+        let profile = home.join(".grok");
+        assert!(!launch(&["--model", "grok-5-beta-extra"]).status.success());
+        assert!(!profile.join("launched").exists());
+        let output = launch(&[
+            "--model",
+            "grok-5-beta",
+            "--effort",
+            "high",
+            "--",
+            "one request",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read = || fs::read_to_string(profile.join("launched")).unwrap();
+        let args = read();
+        assert_eq!(args.matches("--model\ngrok-5-beta\n").count(), 1, "{args}");
+        assert!(args.contains("--effort\nhigh\n"), "{args}");
+        assert!(args.contains("--rules\n"), "{args}");
+        assert!(args.ends_with("--\none request\n"), "{args}");
+        assert!(
+            args.lines()
+                .skip_while(|arg| *arg != "--session-id")
+                .nth(1)
+                .is_some_and(vapor_providers::trail::uuid)
         );
         let before = read();
         fs::write(profile.join("api-key"), "").unwrap();
@@ -20465,6 +20479,7 @@ exec perl -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_grok_follows_the_catalog_across_cli_invocations,
         real_pty_grok_delivers_a_message_only_after_the_editor_echo,
         real_pty_grok_resumes_on_the_login_with_the_named_workspace,
         real_pty_grok_follows_a_new_tab_after_clear,

@@ -136,11 +136,44 @@ pub fn set_profile(command: &mut Command, profile: &Path) {
 /// settings, never credential fields. Parser errors may quote private input.
 /// https://docs.grok.com/build/settings/reference [usage.login]
 pub fn subscription_profile(profile: &Path) -> Result<(), String> {
+    inspect_settings(profile, false).map(|_| ())
+}
+
+/// A sandbox or deny rule belongs to its profile. Never assume a different
+/// login enforces it. Check at launch and again when choosing a replacement.
+/// Project permissions apply to Grok but would be lost in another client.
+/// [limit.safe] [limit.other-client]
+pub fn can_leave_login(account: &AccountRecord, cwd: &Path) -> bool {
+    let Ok(profile) = folder(account) else {
+        return false;
+    };
+    if !matches!(inspect_settings(profile, false), Ok(true)) {
+        return false;
+    }
+    for dir in cwd.ancestors() {
+        if !matches!(inspect_settings(dir, true), Ok(true)) {
+            return false;
+        }
+        if dir.join(".git").try_exists().unwrap_or(true) {
+            break;
+        }
+    }
+    true
+}
+
+// Return only whether another login could keep these restrictions. A
+// malformed or unreadable file cannot count as an unrestricted profile.
+fn inspect_settings(root: &Path, project: bool) -> Result<bool, String> {
     use std::io::{ErrorKind, Read};
     const MAX: u64 = 1 << 20;
-    let file = match vapor_os::private_file::open_regular_below(profile, Path::new("config.toml")) {
+    let name = if project {
+        ".grok/config.toml"
+    } else {
+        "config.toml"
+    };
+    let file = match vapor_os::private_file::open_regular_below(root, Path::new(name)) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(_) => return Err(SETTINGS.into()),
     };
     let mut text = String::new();
@@ -152,7 +185,11 @@ pub fn subscription_profile(profile: &Path) -> Result<(), String> {
     }
     let config = toml_edit::Document::parse(text.as_str()).map_err(|_| SETTINGS)?;
     let populated = |item: &toml_edit::Item| item.as_table_like().is_none_or(|t| !t.is_empty());
-    if config.get("model").is_some_and(populated)
+    let has = |key: &str| config.get(key).is_some_and(populated);
+    if project {
+        return Ok(!has("permission"));
+    }
+    if has("model")
         || config.get("models").is_some_and(|m| {
             m.as_table_like()
                 .is_none_or(|t| t.get("extra_headers").is_some_and(populated))
@@ -160,7 +197,22 @@ pub fn subscription_profile(profile: &Path) -> Result<(), String> {
     {
         return Err(SETTINGS.into());
     }
-    Ok(())
+    Ok(![
+        "sandbox",
+        "permission",
+        "tools",
+        "toolset",
+        "goal",
+        "hooks",
+        "features",
+        "subagents",
+        "memory",
+        "compat",
+        "plugins",
+        "mcp_servers",
+    ]
+    .into_iter()
+    .any(has))
 }
 
 /// The only eligible process is the enrolled CLI with its profile, the
@@ -611,6 +663,7 @@ pub(crate) fn prepare(
     program: &Path,
     account: &AccountRecord,
     argv: &mut Vec<String>,
+    preferred: Option<Effort>,
 ) -> Result<(), String> {
     let (pin, effort) = launch::requested(argv)?;
     let found = probe_for(
@@ -646,6 +699,12 @@ pub(crate) fn prepare(
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    if effort.is_none()
+        && let Some(want) = preferred
+        && let Some(level) = vapor_core::strength::level(want, found.efforts())
+    {
+        argv.splice(0..0, ["--effort".into(), level.name().into()]);
     }
     if pin.is_none() {
         argv.splice(0..0, ["--model".into(), found.release.id().into()]);

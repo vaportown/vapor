@@ -125,6 +125,16 @@ impl SessionProgram {
         account: &AccountRecord,
         spec: &mut vapor_core::SpawnSpec,
     ) -> Result<Self, String> {
+        Self::prepare_with_effort(account, spec, None)
+    }
+
+    /// A family preference can be fitted to a live offer. A level written
+    /// on the command line always takes precedence. [prompt.newest]
+    pub fn prepare_with_effort(
+        account: &AccountRecord,
+        spec: &mut vapor_core::SpawnSpec,
+        preferred: Option<vapor_proto::home::Effort>,
+    ) -> Result<Self, String> {
         let mut path = PathBuf::from(&spec.program);
         let remove_env: &'static [&'static str] = match account.provider {
             // The parent shell or session can name a different login.
@@ -134,7 +144,7 @@ impl SessionProgram {
             ProviderKind::Antigravity => &[],
             ProviderKind::Grok => {
                 path = crate::grok::verified_program(&spec.program)?;
-                crate::grok::prepare(&path, account, &mut spec.argv)?;
+                crate::grok::prepare(&path, account, &mut spec.argv, preferred)?;
                 crate::grok::REMOVE_ENV
             }
         };

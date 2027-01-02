@@ -490,7 +490,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// person said yes to in this session. Claude Code asks about each one that its login
     /// doesn't trust.
     pub(super) fn launched(&self, kind: ProviderKind, argv: &[String]) -> Vec<AddedAnswerer> {
-        self.chosen.replace(Kept::of(kind, argv));
+        let actual = Kept::of(kind, argv);
+        if kind == ProviderKind::Grok
+            && let Some(kept) = self.kept.borrow_mut().get_mut(&kind)
+        {
+            kept.grok_launched(&actual);
+        }
+        self.chosen.replace(actual);
         self.anew.set(!mode::opens(kind, argv));
         self.unheard.set(true);
         let mut held = self.held.borrow_mut();

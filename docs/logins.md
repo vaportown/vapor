@@ -58,7 +58,11 @@ If your profile defines [custom models or request headers](https://docs.grok.com
 
 To use a second subscription, run `vapor harness login grok` again. Each login has its own `GROK_HOME`. Vapor turns off API-key sign-in for the Grok processes it starts. Reopen a saved conversation with the original login in its project folder. At a limit, a different login starts a new conversation with a handoff.
 
-If you set a Grok sandbox, limit the tools, or supply custom rules, a switch can use another Grok login. Vapor keeps those settings and leaves other clients out of the switch. If you reopen the session from Home without those settings, Grok starts in plan mode with automatic actions off. To keep the same restrictions, pass them again when you resume from the terminal.
+Where you set a restriction matters at a limit.
+
+- With a sandbox, tool limit, or custom rule on the command line, Vapor can start another Grok login with the same options. It leaves other clients out of the switch.
+- With a [sandbox or tool rules in the login’s configuration](https://docs.grok.com/build/settings/reference), Vapor waits for that login. It also waits when a project sets Grok permissions or Vapor can’t read the settings.
+- When Vapor can’t save the restrictions, it skips unattended recovery. Reopening from Home starts Grok in plan mode with automatic actions off. To keep command-line restrictions, pass them again when you resume from the terminal.
 
 After you run `/new` or `/clear`, send a request in the new tab. Vapor waits for Grok to save it before offering that conversation for recovery.
 

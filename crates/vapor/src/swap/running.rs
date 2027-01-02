@@ -62,6 +62,10 @@ pub(crate) struct Kept {
     /// The person wants this very release. Otherwise a newer one takes its place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exact: bool,
+    /// A rule at launch that only this login could enforce. Retain the
+    /// decision across a wrapper upgrade without keeping any rule text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) login_bound: bool,
     effort: Option<String>,
     /// The level from before `ultra` or `persistent`, which Codex writes in the level's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +259,30 @@ impl Kept {
 
     pub(crate) fn effort(&self) -> Option<&str> {
         self.lower.as_deref().or(self.effort.as_deref())
+    }
+
+    /// Leave Grok family options out of the command until the selected
+    /// login has answered. Raw flags and explicit pins stay exact.
+    pub(super) fn follows_catalog(&self, kind: ProviderKind) -> bool {
+        kind == ProviderKind::Grok && !self.exact
+    }
+
+    pub(super) fn preferred_effort(&self) -> Option<Effort> {
+        self.effort
+            .as_deref()
+            .or(self.lower.as_deref())
+            .and_then(level)
+    }
+
+    /// Grok has no later model report. Replace the cached prediction with
+    /// what actually ran, keeping the original effort for the next login.
+    pub(super) fn grok_launched(&mut self, actual: &Self) {
+        self.model.clone_from(&actual.model);
+        self.older = None;
+        self.lower = actual
+            .effort
+            .clone()
+            .filter(|word| self.effort.as_ref() != Some(word));
     }
 
     /// Takes what is newer over what was known. What it doesn't say stays.
