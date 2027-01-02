@@ -50,9 +50,19 @@ Choose **Grok** in Home or run `vapor grok --effort high`. Vapor checks the [mod
 
 Leave out `--effort` to use the client’s default. To require one release, run `vapor grok --model grok-4.7` or `vapor grok --model grok-5-beta`. If that release is missing, Vapor stops before sending the prompt.
 
-Vapor can show a weekly or monthly allowance while the login waits. To start a session, the same login must report `disabled` for `payAsYouGo.mode` in `grok usage --json`. If the field is missing or has any other value, including `unlimited`, Vapor stops before sending a prompt.
+The source build requires room in your weekly or monthly allowance. In [Grok billing](https://grok.com/dashboard/billing), turn off additional usage or set a [monthly limit](https://docs.grok.com/x-subscription/spending-caps) of $1 or less. The 0.8.28 release requires additional usage off.
 
-Check [Grok billing](https://grok.com/dashboard/billing) for [additional usage or on-demand charges](https://docs.grok.com/build/agents-window/help/account-and-billing/overages). Turning off Auto Top-up can [leave prepaid credit available](https://docs.grok.com/x-subscription/prepaid-balance). After you turn off pay-as-you-go, open **Usage** in Vapor, select your Grok login, and choose **Read again**. Run `vapor harness status` to see the latest reading.
+A request can run past the included allowance and [use paid credit](https://docs.grok.com/x-subscription/prepaid-balance). Turning off Auto Top-up leaves any prepaid balance available. The monthly limit caps additional usage. It doesn't cap purchases of credit.
+
+After a billing change, choose **Read again** on the Grok login under **Usage**. With the source build, you or your agent can also run this command.
+
+```sh
+vapor harness refresh grok
+```
+
+A login can show `100% left` and `$0.00 of $1.00 this month`. The first number shows included usage left. The dollar amounts show paid usage and its cap. Vapor checks the total cap, even if a larger one has less than $1 left. A missing or unverifiable cap blocks a start unless Grok reports additional usage off.
+
+Use `vapor harness status` for the saved readings. A refresh can report a blocked login. If it can't read a login, it leaves the old allowance out of the reply.
 
 If your profile defines [custom models or request headers](https://docs.grok.com/build/settings/reference), keep those settings in a separate Grok profile. A custom model can use the same ID as a subscription model. Vapor checks the profile before it starts a session.
 
@@ -66,7 +76,7 @@ Where you set a restriction matters at a limit.
 
 After you run `/new` or `/clear`, send a request in the new tab. Vapor waits for Grok to save it before offering that conversation for recovery.
 
-**Ask your agent** “Check whether Vapor can see Grok Build and whether my Grok login has room. Leave sign-in to me and keep my sessions open.”
+**Ask your agent** “Refresh Grok in Vapor. Tell me which model I can use, how much is left, and what the monthly cap is. Leave billing and sign-in to me.”
 
 ## Keep two Antigravity logins ready
 

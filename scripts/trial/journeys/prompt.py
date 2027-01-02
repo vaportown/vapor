@@ -89,11 +89,23 @@ def grok(home):
     text = home.front("Build finished.", picture="grok-answered")
     answer, = home.calls("program ended")
     home.check("Linux" in answer["text"] and "Ctrl+Q" not in text, "the answer didn't reach the Grok session")
-    home.meter("grok", extra="unlimited")
+    home.meter("grok", extra={"mode": "unlimited"})
     denied = home.run("vapor", "grok", "--here", "--", "Do not send")
     home.check(denied.returncode != 0 and "pay-as-you-go" in denied.stderr, "Grok launched after billing changed")
     home.check(len(home.calls("prompt")) == 1, "a second prompt reached a client")
-    home.meter("grok", extra="disabled")
+    def refresh(extra):
+        home.meter("grok", extra=extra)
+        report = json.loads(home.vapor("harness", "refresh", "grok", "--json"))
+        row, = report["logins"]
+        home.check(report["complete"] and row["fresh"] and row["model"] == "grok-5-beta"
+                   and row["additional_usage"] == extra, "The refresh missed the model or billing change")
+        return row["state"]
+
+    home.check(refresh({"mode": "limited", "usedCents": 100, "limitCents": 101}) == "blocked",
+               "A small balance left on a larger cap let the login start")
+    home.check(refresh({"mode": "limited", "usedCents": 0, "limitCents": 100}) == "ready",
+               "A fresh reading with a low cap left the Grok login blocked")
+    home.check(len(home.calls("prompt")) == 1, "Refreshing usage sent a prompt")
     prompt = "Check the label"
     (profile / "config.toml").write_text('[sandbox]\nprofile = "read-only"\n')
     receipt = home.vapor("dispatch", "--choice", "grok", "--json", "--prompt-stdin", text=prompt)
