@@ -241,11 +241,8 @@ pub(crate) fn question_panel(
     if start > last {
         return None;
     }
-    let status = lines[..start]
-        .iter()
-        .rev()
-        .find(|l| !l.trim().is_empty())?
-        .trim();
+    let waiting = lines[..start].iter().rposition(|l| !l.trim().is_empty())?;
+    let status = lines[waiting].trim();
     if !(status.starts_with("◆ Waiting for an") || status.starts_with("◆ Waiting …"))
         || !status.ends_with("[stop]")
     {
@@ -284,15 +281,16 @@ pub(crate) fn question_panel(
             String::new(),
         ));
     }
-    let (page, nav) = if nav.starts_with('[') {
+    let (page, total, nav) = if nav.starts_with('[') {
         let (page, menu) = nav.split_once("] ")?;
         let (n, total) = page.strip_prefix('[')?.split_once('/')?;
-        if crate::question::position(n.as_bytes())? > crate::question::position(total.as_bytes())? {
+        let total = crate::question::position(total.as_bytes())?;
+        if crate::question::position(n.as_bytes())? > total {
             return None;
         }
-        (page, menu)
+        (page, Some(total), menu)
     } else {
-        ("", nav)
+        ("", None, nav)
     };
     if !nav.starts_with("↑/↓ navi")
         || !matches!(key, "edit" | "submit" | "next" | "select")
@@ -391,18 +389,25 @@ pub(crate) fn question_panel(
     };
     // [queue.changed] During a redraw the waiting line can belong to
     // the next request while the choices belong to the previous one.
-    let changed = page.is_empty()
-        && status
-            .strip_prefix("◆ Waiting for answers: ")
-            .and_then(|s| s.split_once('…'))
-            .is_some_and(|(title, _)| !prompt.starts_with(title));
-    if changed || labels.iter().any(|l| l.ends_with(['…', '⋯'])) {
+    // The CLI shortens the heading from the right, sometimes before the
+    // title. A group names its total here, not the current question.
+    let expected = match total {
+        Some(n) => format!("◆ Waiting for answers: {n} questions"),
+        None => format!("◆ Waiting for answers: {prompt}"),
+    };
+    let matches = status.rsplit_once('…').is_some_and(|(title, rest)| {
+        expected.starts_with(title) && rest.trim_start().starts_with(|c: char| c.is_ascii_digit())
+    });
+    if !matches || prompt.ends_with(['…', '⋯']) || labels.iter().any(|l| l.ends_with(['…', '⋯']))
+    {
         return Some(preview());
     }
     let Some(screen) = screen.filter(|s| {
         s.bold_lead(end)
             && s.frame_complete()
             && s.drawn_since_resize()
+            // A new timer alone leaves options from the old size on screen.
+            && s.stale_rows() <= waiting
             && s.uneven_rows(s.rows()) == 0
     }) else {
         return Some(preview());
@@ -643,6 +648,60 @@ mod tests {
         let panel = read_live_question(Grok, &screen, &screen.visible_lines()).unwrap();
         assert!(matches!(panel.control, Control::Native(_)));
         assert!(!panel.original.contains("private") && !panel.body.contains("private"));
+    }
+
+    // [queue.changed] A redraw can replace the waiting line first. Never send
+    // an answer for the old panel, even if the page and options look unchanged.
+    #[test]
+    fn grok_question_checks_the_heading_before_sending() {
+        use crate::question::{Control, read_live_question};
+        let group = ASK
+            .replacen("Which path?", "2 questions", 1)
+            .replace("↑/↓ navigate · y copy", "[1/2] ↑/↓ navigate · ←/→ question");
+        let native = |frame: &str| {
+            let screen = read(frame, 3);
+            read_live_question(Grok, &screen, &screen.visible_lines())
+                .is_some_and(|p| matches!(p.control, Control::Native(_)))
+        };
+        for (frame, title) in [(group.as_str(), "2 questions…"), (ASK, "Which path?…")] {
+            assert!(native(frame));
+            let heading = format!("Waiting for answers: {title}");
+            assert!(native(&frame.replace(&heading, "Waiting for an…")));
+            for stale in ["Another path?…", "3 questions…", "Other?", "3… wrong…"] {
+                assert!(!native(&frame.replacen(title, stale, 1)), "{stale}");
+            }
+            assert!(!native(&frame.replace("┃  Which path?", "┃  Which path…")));
+        }
+        assert!(native(&group.replace("2 questions…", "2 ques…")));
+        assert!(!native(&group.replace("2 questions…", "Which path?…")));
+        assert!(!native(&group.replace("2 questions…", "2 questions")));
+        assert!(!native(&ASK.replace("Which path?…", "Which… other…")));
+    }
+
+    // [queue.changed] A cursor move or status tick cannot make options from
+    // the old width safe to send. Older history above a new panel can stay.
+    #[test]
+    fn grok_question_requires_redrawing_the_form_after_resize() {
+        use crate::question::{Control, read_live_question};
+        let native = |s: &VtScreen| {
+            read_live_question(Grok, s, &s.visible_lines())
+                .is_some_and(|p| matches!(p.control, Control::Native(_)))
+        };
+        let mut screen = read(&format!("History\r\n{ASK}"), 3);
+        assert!(native(&screen));
+        for (height, width) in [(20, 80), (20, 60), (22, 60)] {
+            screen.resize(height, width);
+            assert!(!native(&screen));
+            screen.feed(b"\x1b[2;43H1"); // Only the elapsed time changed.
+            assert!(screen.drawn_since_resize() && !screen.redrawn());
+            assert!(!native(&screen));
+            screen.feed(b"\x1b[2;1H\x1b[2K");
+            screen.feed(ASK.split_once("\r\n").unwrap().0.as_bytes());
+            assert!(!native(&screen));
+            screen.feed(b"\x1b[2;1H\x1b[J");
+            screen.feed(ASK.as_bytes());
+            assert!(native(&screen));
+        }
     }
 
     // [queue.changed] No live keyboard authority comes from an old menu or a partial redraw.
