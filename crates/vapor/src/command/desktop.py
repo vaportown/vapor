@@ -270,8 +270,9 @@ def reader_match(buffer, query, current=None, previous=False):
 class ReaderFind:
     """Find within the visible reader without changing Home or the user's selection."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, composition_changed=None):
         self.reader = reader
+        self.composition_changed = composition_changed
         self.bar = Gtk.Box(spacing=4, visible=False)
         self.field = Gtk.SearchEntry(hexpand=True)
         self.field.set_property("placeholder-text", "Find in reader")
@@ -303,6 +304,8 @@ class ReaderFind:
 
     def preedit(self, _, marked):
         self.composing = bool(marked)
+        if self.composition_changed:
+            self.composition_changed()
 
     def open(self):
         self.bar.set_visible(True)
@@ -318,7 +321,8 @@ class ReaderFind:
         if focus:
             self.reader.grab_focus()
         self.bar.set_visible(False)
-        self.composing = False
+        if self.composing:
+            self.preedit(None, "")
         self.field.set_text("")
         self.invalidate()
 
@@ -769,7 +773,7 @@ class Overview:
         self.list_filter = 0
         self.unfiltered_position = None
         self.previous = ""
-        self.marked = False
+        self.marked = self.find_marked = False
         self.refreshing = self.refused = False
         self.width = 0
         self.zoom = 100
@@ -783,6 +787,8 @@ class Overview:
         self.root = None
         self.reader_key = self.reader_id = None
         self.reader_version = 0
+        self.visit_bar = self.visit_source = self.reader_visit = None
+        self.reader_offsets = {}
         self.review_key = self.exposure = self.pressed = None
         self.picker = None
         self.popovers = ()
@@ -811,6 +817,53 @@ class Overview:
             old.clear()
             old.window.destroy()
 
+    def visit_key(self):
+        visits = (self.view or {}).get("visits")
+        if not visits or not visits["current"]:
+            return None
+        return (self.packet["epoch"], visits["current"], visits.get("back"), visits.get("forward"))
+
+    def can_travel(self, forward):
+        key = self.visit_key()
+        return (key and key[2 + int(forward)] and key[2 + int(forward)] != key[1]
+                and self.view["connected"] and self.view["draft"]["editable"]
+                and not self.view.get("review") and not self.replying() and not self.unsaved()
+                and not self.waiting and not self.queue and not self.reader_find.composing
+                and not self.find_marked)
+
+    def travel(self, forward):
+        if not self.can_travel(forward):
+            return False
+        self.open_reader({"op": "travel", "frame": self.packet["frame"], "forward": forward})
+        return True
+
+    def visit_clicked(self, _, source, forward):
+        # A held button cannot follow a new route in the same position.
+        if source == self.visit_key() and not self.covered():
+            self.travel(forward)
+
+    def sync_visits(self):
+        if self.visit_bar is None:
+            return
+        source = self.visit_key()
+        self.visit_bar.set_visible(source is not None)
+        if source is None:
+            return
+        if self.visit_source != source:
+            self.visit_source = source
+            while (old := self.visit_bar.get_first_child()) is not None:
+                self.visit_bar.remove(old)
+            for forward, icon, label, key in ((False, "previous", "Back", "Left"),
+                                              (True, "next", "Forward", "Right")):
+                button = Gtk.Button(icon_name=f"go-{icon}-symbolic")
+                button.update_property([Gtk.AccessibleProperty.LABEL], [label])
+                button.set_tooltip_text(f"{label} (Alt+{key})")
+                button.set_focus_on_click(False)
+                button.connect("clicked", self.visit_clicked, source, forward)
+                self.visit_bar.append(button)
+        self.visit_bar.get_first_child().set_sensitive(bool(self.can_travel(False)))
+        self.visit_bar.get_last_child().set_sensitive(bool(self.can_travel(True)))
+
     def can_pin_reader(self):
         return bool(self.view and self.view.get("pinnable") and self.reader.get_mapped())
 
@@ -837,16 +890,19 @@ class Overview:
                 self.enqueue({"op": "unpin", "source": info["source"]})
 
     def reset_reader(self):
-        self.reader_key = self.reader_id = None
+        self.reader_key = self.reader_id = self.reader_visit = self.visit_source = None
+        self.reader_offsets.clear()
+        if self.visit_bar is not None:
+            self.visit_bar.set_visible(False)
         if self.root:
             self.reader_find.close()
 
     def disconnect(self):
         self.close_reference()
-        self.reset_reader()
         interrupted = self.unsaved()
         self.packet = self.view = self.waiting = None
         self.queue.clear()
+        self.reset_reader()
         self.app.overview.set_visible(False)
         if interrupted and self.root:
             self.keep_draft()
@@ -955,6 +1011,7 @@ class Overview:
         if intent["op"] in self.SWITCH and self.root:
             self.editor.set_editable(False)
         self.advance()
+        self.sync_visits()
 
     def advance(self):
         if not self.queue or self.waiting or self.packet is None:
@@ -990,6 +1047,7 @@ class Overview:
 
     def keep_draft(self):
         self.refused = True
+        self.sync_visits()
         self.info.set_text("Unsaved. Copy the draft before restoring.")
         self.find.set_sensitive(False)
         self.filter.set_sensitive(False)
@@ -1089,6 +1147,9 @@ class Overview:
         self.find = Gtk.SearchEntry()
         self.find.set_property("placeholder-text", "Find sessions")
         self.find.set_hexpand(True)
+        delegate = self.find.get_delegate()
+        if isinstance(delegate, Gtk.Text):
+            delegate.connect("preedit-changed", self.search_preedit)
         self.find.connect("changed", self.search)
         self.find.connect("activate", self.first_result)
         self.find.connect("next-match", self.first_result)
@@ -1191,7 +1252,7 @@ class Overview:
         self.balances = Gtk.Box(spacing=12, homogeneous=True, margin_start=10, margin_end=10)
         self.readings = []
         self.reading.append(self.balances)
-        self.reader_find = ReaderFind(self.reader)
+        self.reader_find = ReaderFind(self.reader, self.sync_visits)
         self.reading.append(self.reader_find.bar)
         self.transcript = scroll(self.reader, self.reading)
         self.transcript.set_vexpand(True)
@@ -1271,6 +1332,10 @@ class Overview:
         self.compact = not self.compact
         self.metrics()
 
+    def search_preedit(self, _, marked):
+        self.find_marked = bool(marked)
+        self.sync_choice_buttons()
+
     def search(self, field):
         if self.refreshing or not self.view or self.replying() or self.review_key:
             return
@@ -1283,7 +1348,7 @@ class Overview:
     def current_results(self):
         pending = any(i and i["op"] in ("search", "filter") for i in [self.waiting, *self.queue])
         return (self.view is not None and not self.switching() and not self.refused and not self.marked
-                and not self.replying() and not self.review_key and not pending
+                and not self.replying() and not self.review_key and not pending and not self.find_marked
                 and self.find.get_text() == self.view["query"])
 
     def first_result(self, *_):
@@ -1376,6 +1441,7 @@ class Overview:
         self.compose.set_size_request(-1, max(1, min(cap, max(low, needed))))
 
     def sync_choice_buttons(self):
+        self.sync_visits()
         if self.view:
             self.page_strip.set_sensitive(self.current_results() and self.view["connected"])
             enabled = self.view["draft"]["editable"] and self.view["connected"]
@@ -1394,6 +1460,7 @@ class Overview:
         self.hint.set_visible(False)
         if not self.refreshing and not self.marked and self.commit_source is None:
             self.commit_source = GLib.idle_add(self.commit)
+            self.sync_visits()
 
     def commit(self):
         self.commit_source = None
@@ -1755,10 +1822,12 @@ class Overview:
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
         shift = Gdk.ModifierType.SHIFT_MASK
-        if self.reader_find.composing:
+        if self.reader_find.composing or self.find_marked:
             return False
         if not self.marked and self.reader_find.shortcut(key, mods):
             return True
+        if mods == Gdk.ModifierType.ALT_MASK and key in (Gdk.KEY_Left, Gdk.KEY_Right):
+            return self.travel(key == Gdk.KEY_Right)
         if (not self.marked and mods == ctrl | Gdk.ModifierType.ALT_MASK
                 and key in (Gdk.KEY_f, Gdk.KEY_F)):
             self.find_in_reader()
@@ -1809,7 +1878,7 @@ class Overview:
         return True
 
     def find_text(self):
-        if self.refused or self.marked or self.reader_find.composing or self.switching():
+        if self.refused or self.marked or self.find_marked or self.reader_find.composing or self.switching():
             return
         if self.review_key or self.replying():
             self.find_in_reader()
@@ -1934,6 +2003,9 @@ class Overview:
             add(entry["label"], lambda i=index: self.select_request(epoch, frame, i), "Request", entry["selected"])
         for index, entry in enumerate(self.view.get("workers", [])):
             add(entry["label"], lambda i=index: self.inspect_worker(None, epoch, frame, i), "Worker")
+        for forward, title, key in ((False, "Back", "Left"), (True, "Forward", "Right")):
+            if self.can_travel(forward):
+                add(title, lambda direction=forward: self.travel(direction), "Reading · Alt+" + key)
         add("Find in reader…", self.find_in_reader)
         if self.can_pin_reader():
             title = "Replace reference copy" if self.reference else "Open reference copy"
@@ -2345,6 +2417,8 @@ class Overview:
         elif any("choice" in link for link in links):
             raise ValueError("answer outside a question")
         source = (self.packet["epoch"], self.packet["frame"]) if links else None
+        visit = view.get("visits", {}).get("current", 0)
+        selected = (visit, selected)
         key = (view["style"], selected, view["reader"], links, source)
         if key == self.reader_key:
             return
@@ -2355,10 +2429,21 @@ class Overview:
             self.bind_reader_links(links, source)
             return
         same = self.reader_id == selected
-        self.reader_id = selected
         old = self.reader.get_buffer()
         scroll = self.transcript.get_vadjustment()
         offset = scroll.get_value() if same else 0
+        returning = self.reader_offsets.pop(visit, None) if visit and not same else None
+        if not same and self.reader_visit and scroll.get_value() > 0:
+            # Remember the visible line, not its text. A return after a
+            # resize can place it at the top even if the wrap changed.
+            _, line = self.reader.get_iter_at_location(self.reader.get_left_margin(),
+                                                        self.reader.get_visible_rect().y + 1)
+            inset = scroll.get_value() - self.reader.get_iter_location(line).y
+            if len(self.reader_offsets) >= 32:
+                del self.reader_offsets[min(self.reader_offsets)]
+            self.reader_offsets[self.reader_visit] = (hash(self.reader_id), line.get_offset(), inset)
+        self.reader_id = selected
+        self.reader_visit = visit
         buffer, anchors = reader_document(view, links, reader=self.reader)
         bounds = old.get_selection_bounds()
         if same and bounds:
@@ -2388,6 +2473,23 @@ class Overview:
         scroll.set_value(offset)
         # Re-measure before GTK snapshots the scrollbar for a shorter page.
         self.reader.queue_resize()
+        if returning and returning[0] == hash(selected) and returning[1] < buffer.get_char_count():
+            # GTK lays out long buffers in batches, sometimes over several
+            # frames. Never clamp to the old page or override a manual scroll.
+            deadline = GLib.get_monotonic_time() + 750_000
+
+            def restore(*_):
+                if (self.reader_id != selected or self.reader.get_buffer() != buffer
+                        or self.reader_find.match or scroll.get_value() != 0):
+                    return False
+                line = buffer.get_iter_at_offset(returning[1])
+                top = max(0, self.reader.get_iter_location(line).y + returning[2])
+                if (top + scroll.get_page_size() > scroll.get_upper()
+                        and GLib.get_monotonic_time() < deadline):
+                    return True
+                scroll.set_value(top)
+                return False
+            self.reader.add_tick_callback(restore)
 
     def review_panel(self, panel):
         key = panel["key"] if panel else None
@@ -2536,10 +2638,11 @@ class Overview:
             # The toolbar needs the current filter width and the query
             # that Home restored on return from the terminal.
             self.find.set_sensitive(not self.refused)
-            if (not self.find.get_focus_child() and not self.find.has_focus()
+            if (not self.find_marked and not self.find.get_focus_child() and not self.find.has_focus()
                     and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
                 self.find.set_text(view["query"])
             self.review_panel(panel)
+            self.sync_visits()
             self.flow()
             self.render_reader()
             self.filter.set_sensitive(not self.refused and not self.review_key and not self.replying())
@@ -2715,6 +2818,9 @@ class Desktop(Gtk.Application):
         self.overview = Gtk.Button(label="Overview", visible=False)
         self.overview.connect("clicked", lambda *_: self.home.metrics("overview"))
         bar.pack_start(self.overview)
+        self.home.visit_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, visible=False)
+        self.home.visit_bar.add_css_class("linked")
+        bar.pack_start(self.home.visit_bar)
         bar.pack_end(self.search)
         term = Vte.Terminal()
         self.terminal = term

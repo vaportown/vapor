@@ -8,7 +8,7 @@ pub use crate::blood::{
     AnswerAction, AnswerForm, AnswerStage, AnswerState, Availability, Control, Delivery,
     DeliveryEvent, Layout, LoginOption, Navigation, Panes, Paragraph, Reader, ReaderItem,
     correspond, layout, login_menu, navigation, paint, path_tail, permission_menu, read_to,
-    reference, replace, row_cues, sections, style,
+    reference, replace, row_cues, sections, style, visits,
 };
 
 /// A display value, the value to save, and whether one change can be

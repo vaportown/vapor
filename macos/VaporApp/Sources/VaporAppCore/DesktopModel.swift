@@ -29,7 +29,19 @@ struct DesktopPacket: Decodable {
         let session, title, status: String
     }
 
+    struct Visits: Decodable {
+        let current: UInt64
+        let back, forward: UInt64?
+
+        func target(forward: Bool) -> UInt64? {
+            let key = forward ? self.forward : back
+            guard current > 0, let key, key > 0, key != current else { return nil }
+            return key
+        }
+    }
+
     struct Overview: Decodable {
+        let visits: Visits?
         let reference: Reference?
         let pinnable: Bool?
         let style: [Int]
@@ -526,6 +538,18 @@ final class DesktopModel {
               view.connected, view.draft.editable, view.draft.reply == nil, view.review == nil, canRefreshEditor,
               view.destinations?.indices.contains(index) == true else { return false }
         request(["op": "pick", "frame": frame, "revision": packet.revision, "index": index])
+        return true
+    }
+
+    func canTravel(forward: Bool) -> Bool {
+        guard canChooseSession, !unsaved, waiting == nil, queue.isEmpty,
+              let view = packet?.overview, view.connected, view.draft.editable else { return false }
+        return view.visits?.target(forward: forward) != nil
+    }
+
+    func travel(forward: Bool) -> Bool {
+        guard canTravel(forward: forward), let packet else { return false }
+        request(["op": "travel", "frame": packet.frame, "forward": forward])
         return true
     }
 

@@ -36,10 +36,13 @@ The command adds two files under `$XDG_DATA_HOME`, which defaults to `~/.local/s
 
 ## Work in the overview
 
+Use **Back** and **Forward** to return to a session, request, mission or worker without losing your prompt. Vapor remembers the first visible line where possible. It skips sessions outside the current filter and requests that have changed. History clears when you return to the terminal or the connection resets.
+
 In a wide window, use the buttons at the top to change sections or switch between **Latest answer** and **Activity**. At any width, press Ctrl+K to open **Go to**. Type a section name or part of a title or folder from the current results. Use the arrow keys to choose a row and press Return to open it.
 
 | To | Press |
 | --- | --- |
+| Go Back or Forward | Alt+Left or Alt+Right |
 | Find a session and read the first result | Ctrl+F, type a query, then Return |
 | Filter sessions by status | Ctrl+Shift+F |
 | Find text in the reader | Ctrl+Alt+F |

@@ -9,7 +9,7 @@ import AppKit
 final class DesktopPalette: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     enum Target: Equatable {
         case section(Int), session(String), destination(Int), all, worker(Int), request(Int), filter(Int), answer(Int)
-        case reference
+        case reference, travel(forward: Bool)
     }
 
     struct Choice: Equatable {
