@@ -4,7 +4,7 @@
 use crate::autopilot::Status;
 use std::collections::VecDeque;
 use vapor_proto::home::client_prompt_hint;
-use vapor_proto::{AttentionKind, SessionActivity};
+use vapor_proto::{AttentionKind, ProviderKind, SessionActivity};
 use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
 /// Whether `report` is Claude Code's top-level untyped `blocked` notice for an open modal
@@ -34,6 +34,7 @@ struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
+    finish_setup: bool,
     named_question: bool,
     // Supervision also treats errors and answered questions as idle.
     claude_state: Option<ProgramStatus>,
@@ -74,6 +75,12 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
+        let finish_setup = report.app == "antigravity"
+            && report.state == ProgramStatus::Blocked
+            && report.kind == Some(BlockedKind::Question)
+            && report.id.is_none()
+            && report.title.is_none()
+            && report.message.as_deref() == Some("Finish setup");
         let named_question = report.kind == Some(BlockedKind::Question)
             && matches!(&status.attention, Some((AttentionKind::Question, text)) if text != vapor_proto::CLIENT_QUESTION);
         let known = self.records.iter().position(|r| r.id == report.id);
@@ -94,6 +101,7 @@ impl ReportedStatuses {
             id: report.id,
             status,
             modal_dialog,
+            finish_setup,
             named_question,
             claude_state: (report.app == "claude-code").then_some(report.state),
         });
@@ -126,6 +134,16 @@ impl ReportedStatuses {
         self.records
             .iter()
             .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
+    }
+
+    /// [approvals.judge] The terminal can name a new question before it
+    /// redraws. The visible setup page must agree with every active report.
+    pub(super) fn allows_setup(&self, provider: ProviderKind) -> bool {
+        self.records.iter().all(|record| {
+            record.status.activity == SessionActivity::Idle
+                || provider == ProviderKind::Claude && record.modal_dialog
+                || provider == ProviderKind::Antigravity && record.finish_setup
+        })
     }
 
     /// Whether the client itself waits at a dialog that it doesn't name.

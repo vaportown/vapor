@@ -9,9 +9,9 @@ vapor sessions
 
 Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project.
 
-Run `vapor` in Rex. Sessions that need you come first, followed by **Done**, **Idle**, **Landing**, and **Working**. Within each status, projects appear alphabetically. The earliest session in each project comes first, so new output leaves the order alone.
+Run `vapor` in Rex. When Home opens, sessions that need you come first, followed by **Done**, **Idle**, **Landing**, and **Working**. Within each status, projects appear alphabetically, with the earliest start first in each project.
 
-Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. You can arrange tabs in Rex. When a session asks for input, it moves up in Vapor and keeps its place in Rex.
+Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. New sessions join the end of the list. A session keeps its place when a turn ends or work starts again. A session that asks for input moves up until you answer. Your tabs in Rex keep their order.
 
 Press Ctrl+F to search, or `/` while a session has the highlight. Search puts the best match first. Press Esc to clear the search.
 

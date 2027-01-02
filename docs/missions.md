@@ -235,7 +235,7 @@ A successful check reserves no space. The optional disk watch starts off. Outsid
 
 ## Look over your missions
 
-The Vapor screen lists your missions. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
+When Home opens, missions that need you come first, followed by missions at work, missions in order of their next check, and paused missions.
 
 ```text
 ❖ MISSIONS · 3 active                        8 archived
@@ -247,7 +247,7 @@ The Vapor screen lists your missions. First comes what needs you, then what work
     Eleven updates merged.
 ```
 
-Scroll **Missions** to see more missions without moving **Sessions**. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
+Scroll **Missions** without moving **Sessions**. New missions join the end of the list. A mission that needs you moves up until you answer. Other missions keep their places when reports arrive or the next check changes. Each card shows the title, the latest update, and what the mission does or when Vapor checks it next. The title and update can each wrap to a second line. The native Mac and Linux overview lists missions in the same order, with the current update and the next check when one is scheduled.
 
 The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, `Grk` for Grok Build, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 

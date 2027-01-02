@@ -7,6 +7,13 @@
 use super::*;
 use crate::columns::Anchor;
 
+#[derive(Debug)]
+pub(super) struct CardHeight {
+    width: u16,
+    limit: usize,
+    rows: usize,
+}
+
 impl Grid {
     fn hide(&mut self) {
         // A tab or a reader may hide the grid for several frames. Keep
@@ -253,9 +260,15 @@ impl Screen {
                 // group which has moved to the end of the new one.
                 self.grid(which).first.map(|(i, _)| Anchor::Position(i))
             });
+        let grid = if which == Which::Missions {
+            &mut self.missions
+        } else {
+            &mut self.tiles
+        };
         let place = |groups, part: &dyn Part, anchor: Option<Anchor<'_>>| {
             // Reuse the measured lines for the paint pass.
             let mut cards = HashMap::new();
+            let mut heights = HashMap::new();
             let wall = Wall::measured(groups, across, rows.len(), height, anchor, |key, rows| {
                 let mut lines = part.tile(
                     key,
@@ -271,19 +284,40 @@ impl Screen {
                 {
                     lines.pop();
                 }
-                let count = lines.len();
-                cards.insert(key.to_owned(), lines);
+                let mut count = lines.len();
+                if !section.tiles.low {
+                    // [screen.rows] Keep the measured space for cards in view.
+                    // A tall card also leaves room for the first transcript.
+                    let width = cx.width;
+                    let limit = rows;
+                    if let Some(old) = grid
+                        .heights
+                        .get(key)
+                        .filter(|h| h.width == width && h.limit == limit)
+                    {
+                        count = old.rows;
+                    } else if limit >= crate::tiles::LOWEST {
+                        count = count.max(crate::tiles::LOWEST);
+                    }
+                    heights.insert(
+                        key.to_owned(),
+                        CardHeight {
+                            width,
+                            limit,
+                            rows: count,
+                        },
+                    );
+                }
+                // Reflow only a longer update at the actual shelf height.
+                if lines.len() <= count {
+                    cards.insert(key.to_owned(), lines);
+                }
                 count
             });
-            (wall, cards)
-        };
-        let grid = if which == Which::Missions {
-            &mut self.missions
-        } else {
-            &mut self.tiles
+            (wall, cards, heights)
         };
         let part = self.parts[which as usize].as_mut();
-        let (mut wall, mut cards) = place(section.tiles.groups, part, anchor);
+        let (mut wall, mut cards, mut heights) = place(section.tiles.groups, part, anchor);
         let mut at = section.tiles.at.filter(|key| wall.find(key).is_some());
         if focused && at.is_none() && which == Which::Sessions {
             let (column, top) = grid
@@ -293,13 +327,16 @@ impl Screen {
             if let Some(key) = wall.near(column, top).map(|near| near.key.clone()) {
                 part.go_to(&key, &self.home, &cx);
                 // A folded group with the highlight stands among the others, so the tiles can move.
-                (wall, cards) = place(
+                (wall, cards, heights) = place(
                     part.tiles(&self.home, &cx).groups,
                     part,
                     Some(Anchor::Selected(&key)),
                 );
                 at = Some(key);
             }
+        }
+        if !heights.is_empty() {
+            grid.heights = heights;
         }
         let at = at.filter(|_| focused);
         grid.keep_line(&wall, at.as_deref());
