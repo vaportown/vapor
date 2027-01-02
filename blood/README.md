@@ -1,6 +1,6 @@
 # Check the shared rules
 
-Use [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) to build the same rules as the release packages. Run these commands from the repository root. Fetching the pinned dependencies needs a network connection. The builds and checks that follow can run offline.
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) to build the same rules as the release packages. Run these commands from the repository root. Fetching the pinned dependencies needs a network connection. The builds and checks that follow can run offline.
 
 ```sh
 (cd blood && blood pkg fetch)
@@ -20,6 +20,10 @@ cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api no
 The default Rust build needs no Blood compiler. The `blood` feature links one static library with a private runtime prefix. The build checks the generated C declarations against [the Rust adapter](../crates/vapor-core/src/blood.rs). Release builders check the compiler archive against the digest in [setup-blood.sh](../scripts/setup-blood.sh).
 
 [The headless tests](surfaces/surface_tests.blood) draw two synthetic sessions with Blood UI and TUI. They send pointer events through both renderers, switch hosts, and replay a late click. They check the same controls and filters that Home calls. The test package alone needs the terminal and window libraries. Check the native text controls and clipboard separately with [the desktop tests](../AGENTS.md#replay-the-native-desktop-journey).
+
+On an Apple silicon Mac with Xcode, run `python3 -IB scripts/test-blood-apple.py` after fetching the locked packages. The script links the same C caller with the macOS, iPhone and iOS simulator libraries. It compares each function with the package exports and checks that all three headers declare the same types. It runs the caller on the Mac.
+
+The iOS libraries target 17.4. The companion also supports 17.0 and currently uses Swift layout values generated from the compiled policy. The link check tests the libraries. The iOS app has its own build, device interaction tests and release.
 
 ## Who owns each decision
 

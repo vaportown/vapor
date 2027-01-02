@@ -363,7 +363,7 @@ With a daemon of the same version running, `./target/debug/vapor --here` opens t
 
 ### Open the desktop window
 
-Run `./target/debug/vapor desktop` in a graphical session. To include the native overview in a source build, use Blood 0.0.29 and the checked-in lockfile.
+Run `./target/debug/vapor desktop` in a graphical session. To include the native overview in a source build, use Blood 0.0.30 and the checked-in lockfile.
 
 ```sh
 (cd blood/policy && blood pkg fetch)
