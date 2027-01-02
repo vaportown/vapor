@@ -30,6 +30,8 @@ The iOS libraries target 17.4. The companion also supports 17.0 and currently us
 
 ## Who owns each decision
 
+[Setup](policy/setup.blood) chooses Home’s next step from facts about the computer and the choices made in this run. The terminal and window share the same list, disclosures and unsaved changes. Home keeps the names, opens external tools and submits settings. Only a window that can show the review and report the result can take over the first list. A changed list needs a new review.
+
 Home records when a target actually appeared. Blood decides whether it has remained in place for 400 ms. A missing timestamp or a failed call leaves the control unavailable.
 
 The daemon measures free space, identifies the watch, drops a streak on a gap, and persists an incident. Blood determines whether to open the warning, recover, or keep the current state. If that call fails, Rust evaluates the same samples. The host measures and writes once.

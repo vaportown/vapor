@@ -73,9 +73,15 @@ If you see **Review sign-in**, check the login, choose **Open sign-in** and fini
 
 Choose **Cancel** to go back without changing anything. If the login or reading changes while you’re reviewing it, open the review again. For account changes such as sharing or removal, use **Terminal**.
 
+## Choose your defaults
+
+When **Vapor defaults** opens, read the descriptions and select a change next to a choice. You can also open **Change a default** to find a choice by name. The review updates after each change. Read through the revised list and choose **Save defaults** once, or choose **Later** to return to the prompt without saving.
+
+Use **Terminal** for other setup steps such as signing in, setting up Rex, or downloading a local model. If the window can’t show the list, Home continues setup in the terminal.
+
 ## Review a setting
 
-Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
+Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** to change the default model later.
 
 ## Use the terminal
 

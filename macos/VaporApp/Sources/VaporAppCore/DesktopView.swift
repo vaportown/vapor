@@ -765,7 +765,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     @objc private func terminal() {
         if document != nil { handOff("resume"); return }
         if let panel = model.packet?.overview?.review {
-            handOff(panel.question ? "requests" : "prompt")
+            handOff(panel.defaults == true ? "resume" : (panel.question ? "requests" : "prompt"))
             return
         }
         let route = model.packet?.overview?.controls?.terminal ?? "resume"
@@ -865,7 +865,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             let detail = panel.multiple == true ? (selected ? "Remove" : "Select") : "Option \(index + 1)"
             return Choice(title: label, group: detail, selected: selected, target: .answer(index))
         }
-        offer(panel.multiple == true ? "Change answers" : "Choose an answer", choices, packet)
+        let title = panel.permission == true ? "Choose a decision" : (panel.multiple == true ? "Change answers" : "Choose an answer")
+        offer(panel.defaults == true ? "Change a default" : title, choices, packet)
     }
 
     private func handOff(_ route: String) {
@@ -1262,7 +1263,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         section.isHidden = reviewing
         let canPick = !reviewing && model.packet?.overview?.destinations?.isEmpty == false
         destination.isHidden = !canPick
-        cancel.isHidden = !reviewing
+        cancel.isHidden = !reviewing || panel?.saving == true
+        cancel.title = panel?.defaults == true ? "Later" : "Cancel"
+        cancel.toolTip = panel?.defaults == true ? "Return to the prompt without saving" : "Cancel review"
+        cancel.setAccessibilityLabel(cancel.title)
+        cancel.setAccessibilityHelp(cancel.toolTip)
         unread.isHidden = writing || panel?.complete != false
         let canReply = panes?.reply ?? (!listOnly && !reviewing && model.packet?.overview?.conversation?.enter == true)
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
@@ -1400,7 +1405,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             action.isEnabled = panel.ready && area?.height == panel.through && !model.switching && !model.refused
             if let area {
                 unread.isEnabled = !panel.complete && (area.top > panel.through || area.bottom <= panel.through)
-                status.stringValue = panel.complete ? "Review before sending" :
+                status.stringValue = panel.complete || panel.saving == true ? panel.instruction :
                     "\(100 * min(panel.through, area.height) / area.height)% shown"
             } else {
                 unread.isEnabled = false
@@ -1651,7 +1656,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         status.stringValue = view.connected ? (searching ? progress : summary) : "Offline · Saved view"
         if view.connected {
             if writing { status.stringValue = "Write an answer" }
-            else if view.review != nil { status.stringValue = "Review before sending" }
+            else if let panel = view.review { status.stringValue = panel.instruction }
             else if replying { status.stringValue = draft.model }
         }
         let fullStatus = searching && view.connected && !replying && view.review == nil
@@ -1665,12 +1670,16 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let route = [draft.model, draft.folder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         info.stringValue = view.connected ? route : "Offline · \(route)"
         if let note = buttons?.status, !note.isEmpty { info.stringValue = note }
+        reader.setAccessibilityLabel(view.review?.instruction ?? "Session reader")
         if let panel = view.review {
             action.title = panel.confirm
             // Home already names the exact review, including settings.
             let heading = view.reader.first.flatMap { $0.role == 0 ? $0.text : nil }
             info.stringValue = writing ? draft.model : (heading ?? "Review")
-            if panel.permission == true {
+            if panel.defaults == true {
+                info.stringValue = "Vapor defaults"
+                answers.title = "Change a default…"
+            } else if panel.permission == true {
                 info.stringValue = "Review the full request and your decision"
                 answers.title = panel.picked.map { panel.options[$0] } ?? "Choose a decision…"
             } else if panel.written == true && panel.options.isEmpty {

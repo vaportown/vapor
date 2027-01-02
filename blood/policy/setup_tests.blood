@@ -1,0 +1,46 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[settings.first-run] one step even when observations overlap" {
+    assert setup_step(4096, 0) == 0
+    assert setup_step(1, 32) == 0
+    assert setup_step(0, 0) == 10
+    assert setup_step(4, 0) == 4
+    assert setup_step(6, 0) == 3
+    assert setup_step(4 | 32, 0) == 4
+    assert setup_step(4 | 16 | 32, 0) == 5
+    assert setup_step(8 | 128, 0) == 2
+    assert setup_step(8 | 128, 4) == 10
+    assert setup_step(8 | 256 | 1024, 0) == 6
+    assert setup_step(8 | 256 | 1024, 8) == 8
+    assert setup_step(8 | 512 | 1024, 0) == 8
+    assert setup_step(8 | 512 | 1024, 16) == 7
+    assert setup_step(8 | 2048, 0) == 9
+    for choices in 0u8..32u8 {
+        assert setup_step(4094, choices) == 3
+        assert setup_step(1024, choices) == 10
+        assert setup_step(4 | 32 | 64 | 8, choices) == 10
+        assert setup_step(4 | 32 | 8, choices) == 5
+    }
+}
+
+test "[settings.first-run] replay a sign-in starting the service" (seed: u64, mut t: std.Tape) {
+    let options = t.pick(32).to_u8()
+    let observed = 4u16 | 16u16 | 32u16
+    assert setup_step(observed, options) == 5
+    let working = setup_step(observed | 64u16, options)
+    let waits = working == 10
+    assert waits == true
+}
+
+test "[settings.first-run] replay a review during a reconnect" (seed: u64, mut t: std.Tape) {
+    let background = t.pick(4096).to_u16() | 3u16
+    let choices = t.pick(8).to_u8() << 2
+    let review = setup_step(background, choices | 2u8)
+    let stayed = review == 2
+    assert stayed == true
+    assert setup_step(background, choices | 3u8) == 1
+    assert setup_step(background, choices) == 3
+}

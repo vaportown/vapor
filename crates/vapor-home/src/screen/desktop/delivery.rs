@@ -13,6 +13,7 @@ enum Purpose {
     Start,
     Answer,
     Setting,
+    Defaults,
     Reading,
     SignIn,
 }
@@ -40,6 +41,11 @@ impl Ticket {
             HomeRequest::Start { key, .. } => (Purpose::Start, Some(key.clone())),
             HomeRequest::Answer { .. } => (Purpose::Answer, None),
             HomeRequest::Set { confirm: false, .. } => (Purpose::Setting, None),
+            HomeRequest::Set {
+                confirm: true,
+                local_model: None,
+                ..
+            } => (Purpose::Defaults, None),
             HomeRequest::Login {
                 act: LoginAct::ReadAgain,
                 ..
@@ -110,8 +116,18 @@ impl Ticket {
             == Delivery::Idle
     }
 
+    /// Only show the fixed result copy for this kind of save. Neither
+    /// arbitrary service text nor another operation belongs in setup.
+    pub(super) fn defaults_problem(&self) -> Option<(&'static str, &'static str)> {
+        if self.purpose != Purpose::Defaults {
+            return None;
+        }
+        let result = self.notice(&[]);
+        result.problem.then_some((result.title, result.detail))
+    }
+
     pub(super) fn notice(&self, rows: &[Row]) -> Notice {
-        use Purpose::{Answer, Reading, Setting, SignIn, Start};
+        use Purpose::{Answer, Defaults, Reading, Setting, SignIn, Start};
         let (title, detail) = match (self.purpose, self.phase) {
             (Reading, Delivery::Waiting) => (
                 "Checking usage…",
@@ -136,6 +152,10 @@ impl Ticket {
                 "Starting session…",
                 "Waiting for Home to confirm the start.",
             ),
+            (Defaults, Delivery::Waiting) => (
+                "Saving defaults…",
+                "Waiting for Home to confirm your choices.",
+            ),
             (Setting, Delivery::Waiting) => (
                 "Saving setting…",
                 "Waiting for Home to confirm your change.",
@@ -152,6 +172,9 @@ impl Ticket {
                 "Session started",
                 "You can open the session or keep working here.",
             ),
+            (Defaults, Delivery::Confirmed) => {
+                ("Defaults saved", "You can review them in Settings.")
+            }
             (Setting, Delivery::Confirmed) => (
                 "Setting saved",
                 "The new value will appear when Settings refreshes.",
@@ -163,6 +186,10 @@ impl Ticket {
             (Start, Delivery::Changed) => (
                 "Start options changed",
                 "Check the model and login before reviewing the prompt again.",
+            ),
+            (Defaults, Delivery::Changed | Delivery::Declined) => (
+                "Defaults unchanged",
+                "Check the current list in Settings or open Terminal for details.",
             ),
             (Setting, Delivery::Changed | Delivery::Declined) => (
                 "Setting unchanged",
@@ -191,6 +218,10 @@ impl Ticket {
             (Start, _) => (
                 "Start unconfirmed",
                 "Check Sessions before trying again. Vapor will not resend the prompt automatically.",
+            ),
+            (Defaults, _) => (
+                "Defaults unconfirmed",
+                "Check Settings before trying again. Vapor will not repeat the save.",
             ),
             (Setting, _) => (
                 "Save unconfirmed",
