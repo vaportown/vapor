@@ -147,7 +147,7 @@ PARTS = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
 
 @journey("queue.show-all", "queue.answer-once", limit=150)
 def longer_than_its_pane(home):
-    """A command that is longer than its pane. The person reads all of it on Vapor's screen, and one answer reaches the client."""
+    """Jump to the last page, select Allow once, and send it to the client with one Enter."""
     home.login("claude")
     home.approvals("off")
     home.begin()
@@ -158,17 +158,18 @@ def longer_than_its_pane(home):
     me.act("returns to Needs you")
     me.sees("rm -f build/part-01.o", "Next", "Allow once")
     me.picture("cut")
-    me.tap("Allow once")
-    me.sees("Read these rows first.")
-    home.check(not answers(home), "the client received an answer before review")
-    while "81/81" not in (page := me.text()):
-        me.tap("Next")
-        until(lambda: me.text() != page, "the next page doesn't come")
-    me.sees("rm -f build/part-80.o", "Allow once")
-    me.picture("whole")
-    me.tap("Allow once")
+    me.tap("End")
+    me.sees("rm -f build/part-80.o", "81/81", "Allow once")
+    me.tap("rm -f build/part-80.o")
+    me.sees("↵ read")
+    me.key("right")
+    me.sees("81/81", "Permission · Allow once", "↵ send")
+    me.picture("selected")
+    home.check(not answers(home), "selecting an answer sent it")
+    me.key("enter")
     until(lambda: any(r["step"] == "say" for r in home.calls("step")), "the client doesn't go on", 20)
-    home.check(len(answers(home)) == 1, f"the client got {answers(home)}")
+    got = answers(home)
+    home.check(len(got) == 1 and (got[0][1] == "hook" or got[0][1].startswith("Yes")), f"the client got {got}")
 
 
 @journey("queue.unsure", limit=90)

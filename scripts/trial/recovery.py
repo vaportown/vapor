@@ -33,7 +33,8 @@ def rehearse(candidate):
             subprocess.run([sys.executable, "-B", fixture, candidate, *options], env=env, check=True)
 
         run("Recover with the candidate.")
-        run(f"Replace both programs from {old.STABLE}.", "--from-stable", programs(root, old.STABLE))
+        for previous in dict.fromkeys((old.STABLE, "0.8.14", "0.8.7")):
+            run(f"Replace both programs from {previous}.", "--from-stable", programs(root, previous))
         run("Replace the service from 0.7.35.", programs(root, "0.7.35"))
 
 

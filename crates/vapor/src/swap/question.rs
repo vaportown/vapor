@@ -984,14 +984,32 @@ impl Offered {
         if expanded {
             // A wider view can rewrap the prompt and option descriptions.
             // Both final hints were checked in full by notes_row.
-            self.panel
-                .choice_prompt()
-                .zip(current.choice_prompt())
-                .is_some_and(|(a, b)| a.split_whitespace().eq(b.split_whitespace()))
-                && old
-                    .take(i)
-                    .flat_map(str::split_whitespace)
-                    .eq(new.take(j).flat_map(str::split_whitespace))
+            let Some((before, after)) = self.panel.choice_prompt().zip(current.choice_prompt())
+            else {
+                return false;
+            };
+            if !before.split_whitespace().eq(after.split_whitespace()) {
+                return false;
+            }
+            // A wider menu can start above the previous window.
+            // Match the same ordinal below each prompt, then every
+            // visible word up to the verified write-in option.
+            let mut shown = old
+                .take(i)
+                .skip(before.lines().count())
+                .flat_map(str::split_whitespace)
+                .peekable();
+            let more = new.take(j).skip(after.lines().count());
+            if matches!(self.panel.control, Control::Window { .. }) {
+                let Some(&first) = shown.peek() else {
+                    return true; // Only the verified write-in was visible.
+                };
+                shown.eq(more
+                    .skip_while(|line| line.split_whitespace().next() != Some(first))
+                    .flat_map(str::split_whitespace))
+            } else {
+                shown.eq(more.flat_map(str::split_whitespace))
+            }
         } else {
             i == j && old.take(i + 1).eq(new.take(i + 1))
         }
@@ -1038,15 +1056,13 @@ impl Offered {
         if matches!(current.control, Control::Notes { .. }) {
             return self.opened_notes(current, false);
         }
-        let counter = |p: &Question| {
-            p.body.lines().next().and_then(|s| {
-                s.split(['/', ' '])
-                    .find_map(|part| part.parse::<u32>().ok())
-            })
-        };
-        // An updated shortcut, draft, or option is not proof of progress.
-        old.kind == Kind::Request
-            && counter(old).is_some_and(|n| counter(current).is_some_and(|next| next != n))
+        // Advancing to a long prompt can start with a clipped page.
+        // Only the question number may change, not the form size.
+        self.notes_choice().is_none()
+            && old
+                .request_position()
+                .zip(current.request_position())
+                .is_some_and(|((i, n), (next, total))| n == total && i != next)
     }
     fn step(
         &self,
@@ -1935,6 +1951,53 @@ mod tests {
         for change in ["Desktop", "Which build?", "above"] {
             assert!(!opens(&wide.replace(change, "Changed")));
         }
+    }
+
+    // [queue.changed] Moving to the next question can change both
+    // counters. Paging through this question does not answer it.
+    #[test]
+    fn the_next_question_can_begin_with_a_partial_page() {
+        let question = Q.replace("1/1 (1", "1/2 (2");
+        let live = offer(&question, Value::Choice(1));
+        let next = "  page 1/3 · Q2/2\n  Which parser?\n\n  › 1. Old\n    2. New\n\n  ⌥pgup/⌥pgdn to page\n  tab to add notes\n  enter to submit all\n  ←/→ to navigate questions\n  esc to interrupt";
+        for (header, control) in [
+            ("page 1/3 · Q2/2", "  ⌥pgup/⌥pgdn to page\n"),
+            ("Question 2/2 (1 unanswered) · page 1/3 (⌥pgup/⌥pgdn)", ""),
+        ] {
+            let frame = next
+                .replace("page 1/3 · Q2/2", header)
+                .replace("  ⌥pgup/⌥pgdn to page\n", control);
+            let advances = |s: &str| live.advanced(&read_question(Codex, &rows(s)).unwrap());
+            assert!(advances(&frame));
+            assert!(!advances(
+                &frame.replace("2/2", "1/2").replace("1/3", "2/3")
+            ));
+            assert!(!advances(&frame.replace("2/2", "2/3")));
+        }
+    }
+
+    // [queue.changed] Expanding a scrolled menu reveals options above
+    // the ones we saw. The prompt and every visible option still count.
+    #[test]
+    fn notes_after_expansion_keep_the_whole_visible_menu() {
+        let hint = "None of the above  Optionally, add details in notes (tab)";
+        let heading = "  Question 1/1 (1 unanswered)\n  Which target?\n\n  1. Compare\n  2. Choose";
+        let window = format!(
+            "{heading}\n\n    2. Phone\n  › 3. {hint}\n\n  option 3/3 | tab to add notes\n  enter to submit answer\n  esc to interrupt"
+        );
+        let wide = format!(
+            "{heading}\n\n    1. Desktop\n    2. Phone\n  › 3. {hint}\n  ───────────\n  › Add notes\n  ───────────\n  tab or esc to clear notes | enter to submit answer"
+        );
+        let live = offer(&window, Value::Choice(1));
+        let opened = |s: &str| live.opened_notes(&read_question(Codex, &rows(s)).unwrap(), true);
+        assert!(opened(&wide));
+        for text in ["Compare", "Phone", "above"] {
+            assert!(!opened(&wide.replace(text, "Changed")));
+        }
+        let narrow = window.replace("    2. Phone\n", "");
+        let single = offer(&narrow, Value::Choice(1));
+        assert!(single.opened_notes(&read_question(Codex, &rows(&wide)).unwrap(), true));
+        assert!(!single.opened_notes(&read_question(Codex, &rows(&wide)).unwrap(), false));
     }
 
     #[test]

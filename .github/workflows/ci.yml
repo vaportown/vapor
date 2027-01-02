@@ -226,6 +226,9 @@ jobs:
       - name: Prepare macOS helpers and the Blood compiler
         if: matrix.part == 'rest'
         run: bash scripts/prepare-mac.sh
+      - name: Link the Home policy for Mac, iPhone and the iOS simulator
+        if: matrix.part == 'rest'
+        run: python3 -IB scripts/test-blood-apple.py
       - name: Exercise the private macOS 14.0 address waits
         if: matrix.part == 'rest'
         run: |

@@ -80,6 +80,9 @@ if [[ $app_only == 0 && -z "$runtime" ]]; then
     features=()
     if [[ -n "${VAPOR_MAC_BUILD:-}" || "${VAPOR_BLOOD_DESKTOP:-0}" == 1 ]]; then
       features=(--features "vapor-home/desktop,vapor-notify/blood")
+      if [[ -n "${VAPOR_MAC_BUILD:-}" ]]; then
+        source scripts/remap-registry.sh aarch64-apple-darwin
+      fi
     fi
     VAPOR_VOICE="$stage_dir/vapor-voice" VAPOR_GUIDE="$stage_dir/vapor-guide" \
       cargo build --locked --release --target aarch64-apple-darwin \
@@ -307,7 +310,7 @@ if [[ "$sign_identity" != "-" || -n "${VAPOR_MAC_BUILD:-}" ]]; then
   [[ $app_only == 0 && -n "${VAPOR_MAC_BUILD:-}" ]] || { echo "Distribution needs a build number and runtime." >&2; exit 1; }
   plist="$app_stage/Contents/Info.plist"
   plutil -insert SUFeedURL -string "https://vapor.town/mac/appcast.xml" "$plist"
-  plutil -insert SUPublicEDKey -string 'q3Sn8WkrC5wZWxnaTYiCt/EMw2ioJXjHJ+vm21jgf2Q=' "$plist"
+  plutil -insert SUPublicEDKey -string "$(cat "$repo_root/macos/desktop-public-key.txt")" "$plist"
   for key in SUEnableAutomaticChecks SUAutomaticallyUpdate SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier; do
     plutil -insert "$key" -bool true "$plist"
   done

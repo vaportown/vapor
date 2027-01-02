@@ -1005,8 +1005,8 @@ impl Below {
         line(Head::about(sign, left).right(right).tap(TURN))
     }
 
-    /// Expand even a request that fits inline. Keep the queue's existing
-    /// version, read tracking, choices, and drafts. Expansion never sends.
+    /// Expand even a request that fits inline. Keep the request version,
+    /// choices, and drafts. Expansion never sends.
     fn expand(&mut self, ms: u64) {
         if self.next.is_some() || self.queue.finished().is_some() {
             return;
@@ -1015,13 +1015,12 @@ impl Below {
         if !self.here {
             return;
         }
-        self.note_read(ms);
         if self.queue.page.take().is_none() {
             let mut cx = self.cx();
             let (Some(need), ..) = self.queue.opened(&self.home, &cx) else {
                 return;
             };
-            // Use Show all's focus and read rules, with the space the
+            // Use Show all's focus rules, with the space the
             // expanded request will have after the next terminal resize.
             cx.rows = self.rows.saturating_sub(2);
             let cx = under(&cx);
@@ -1065,7 +1064,6 @@ impl Below {
         if self.next.is_some() || self.writes_on(key, ms) {
             return None;
         }
-        self.note_read(ms);
         self.said = None;
         let cx = self.cx();
         let plain = key == Key::plain(key.code);
@@ -1152,13 +1150,6 @@ impl Below {
         } else {
             (self.gone, self.by_hand) = (ms + HOLD, true);
             self.place(false);
-        }
-    }
-
-    /// The rows of a long request that somebody has had in view. Its answers count after that.
-    fn note_read(&mut self, ms: u64) {
-        for (_, key, nth) in self.targets.in_view(ms) {
-            self.queue.was_in_view(key, nth);
         }
     }
 
@@ -1249,7 +1240,6 @@ impl Below {
     /// The button went down on this `at` that time. What came or changed since then is not what
     /// somebody aimed at.
     fn tap(&mut self, hit: Option<Hit>, at: u64, ms: u64) -> Option<HomeRequest> {
-        self.note_read(at);
         self.pressed = Some(ms);
         let Some(hit) = hit else {
             // A second click on an answer finds its row blank while the next question of the form

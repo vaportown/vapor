@@ -110,7 +110,7 @@ assert "make_latest" not in release
 # gets its signature before the manifest names its digest, and its tests before anybody gets it.
 jobs = workflow_jobs(release)
 assert {name: re.findall(r"(?m)^    needs: (.+)$", body) for name, body in jobs.items()} == {
-    "build": [], "codesign": ["build"], "signed": ["codesign"], "manifest": ["codesign"],
+    "build": [], "codesign": ["build"], "signed": ["codesign"], "manifest": ["signed"],
     "sign": ["manifest"], "publish": ["[sign, signed]"],
 }
 assert [name for name, body in jobs.items() if "secrets.APPLE_" in body] == ["codesign"]
@@ -120,12 +120,20 @@ assert re.findall(r"(?m)^    if:(.*)$", release) == [
     " github.event_name == 'push' && github.repository == 'vaportown/vapor' && github.event.deleted == false"]
 assert "continue-on-error" not in release
 assert "\n      signed: ${{ steps.sign.outputs.signed }}\n" in jobs["codesign"]
+signed = jobs["signed"]
+assert "secrets." not in signed and "import-mac-runtime.py" not in jobs["codesign"]
+assert "if: needs.codesign.outputs.signed == 'false'\n        run: python3 -I scripts/import-mac-runtime.py " in signed
+verified = "needs.codesign.outputs.signed == 'true' || steps.desktop.outputs.imported == 'true'"
 for command in ("-I scripts/sign-mac-archive.py --verify ", "-B scripts/test-release-archive.py --recovery "):
-    assert f"\n        if: needs.codesign.outputs.signed == 'true'\n        run: python3 {command}" in jobs["signed"]
+    assert f"\n        if: {verified}\n        run: python3 {command}" in signed
+assert "if: steps.desktop.outputs.imported == 'true'\n        uses: actions/upload-artifact@" in signed
+assert signed.count("name: release-aarch64-apple-darwin\n") == 2
+assert (signed.index("import-mac-runtime.py") < signed.index("sign-mac-archive.py --verify")
+        < signed.index("overwrite: true") < signed.index("test-release-archive.py --recovery"))
 
 
 def check_certificate():
-    """Without a certificate, a release goes on and warns. With half of one, it stops."""
+    """Without a certificate, try the signed desktop. With half of one, stop immediately."""
     step = jobs["codesign"].split("\n        id: sign\n", 1)[1].split("\n      - name:", 1)[0]
     command = textwrap.dedent(step.split("        run: |\n", 1)[1])
     names = ("APPLE_DEVELOPER_ID_P12_BASE64", "APPLE_DEVELOPER_ID_P12_PASSWORD")
@@ -139,7 +147,7 @@ def check_certificate():
                                     capture_output=True, text=True)
             assert (result.returncode == 0) == (not given), (given, result)
             assert output.read_text() == ("" if given else "signed=false\n"), given
-            assert ("::warning title=No Developer ID signature::" in result.stdout) == (not given), result
+            assert ("No local Developer ID." in result.stdout) == (not given), result
 
 
 def check_field_downloads():
@@ -195,9 +203,16 @@ def check_registry_paths():
         """
         env = dict(PATH=os.environ["PATH"], TARGET=TARGET, CARGO_HOME=root, GITHUB_ENV=output,
                    RUSTFLAGS="-C opt-level=z")
-        subprocess.run(["bash", "-eo", "pipefail", "-c", fetch + command(name)], env=env, check=True)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", fetch + command(name)], env=env, check=True, cwd=ROOT)
         prefix = root / "registry/src/index.crates.io-test"
-        assert output.read_text() == f"CARGO_ENCODED_RUSTFLAGS=-C\x1fopt-level=z\x1f--remap-path-prefix={prefix}=/cargo\n"
+        expected = f"-C\x1fopt-level=z\x1f--remap-path-prefix={prefix}=/cargo"
+        assert output.read_text() == f"CARGO_ENCODED_RUSTFLAGS={expected}\n"
+        desktop = (ROOT / "scripts/build-mac-app.sh").read_text()
+        source = "source scripts/remap-registry.sh aarch64-apple-darwin"
+        assert desktop.index(source) < desktop.index("cargo build --locked --release")
+        env.update(TARGET="aarch64-apple-darwin", CARGO_ENCODED_RUSTFLAGS="-C\x1fopt-level=z")
+        script = fetch + source + '\nprintf %s "$CARGO_ENCODED_RUSTFLAGS"'
+        assert subprocess.check_output(["bash", "-eu", "-c", script], cwd=ROOT, env=env, text=True) == expected
 
 
 check_registry_paths()

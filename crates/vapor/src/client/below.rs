@@ -7,11 +7,11 @@
 use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth};
 use crate::below::{Rows, Told};
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use vapor_proto::below::{ACT, Act, Asks, DETAILS, HOLD_SECS, Pane, PaneRead, READ, Read};
 use vapor_proto::home::{FORMAT, HomeReply, Refusal};
 
-/// Without the daemon for this long, a question goes away. Its answer would reach nobody.
+/// After this long without the daemon, retire questions and stale session details.
 const GONE: Duration = Duration::from_secs(20);
 const AGAIN: Duration = Duration::from_secs(1);
 const LOST: &str = "Vapor didn't reply. Your answer may be lost.";
@@ -19,8 +19,10 @@ const LOST: &str = "Vapor didn't reply. Your answer may be lost.";
 /// Why there is no reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum No {
-    /// The daemon is away, or doesn't know this wrapper yet.
+    /// The daemon is away or asks for a retry.
     Yet,
+    /// The wrapper lacks a credential or the daemon refused it.
+    Unbound,
     /// It is there, but can't read its store.
     Stuck,
     /// It has nothing for this wrapper, or it is another version of Vapor.
@@ -115,7 +117,8 @@ impl Wrapper<'_> {
     async fn details(self, rows: &Rows, daemon: &impl Daemon) {
         let mut told = rows.told();
         let mut have = None;
-        let mut retry = AGAIN;
+        let mut retry: Option<(Instant, Duration)> = None;
+        let mut expires = None;
         loop {
             if told.wait_for(|t| t.details_fit).await.is_err() {
                 return;
@@ -133,16 +136,31 @@ impl Wrapper<'_> {
                 expanded,
                 log_through,
             });
+            let request = async {
+                if let Some((at, _)) = retry {
+                    sleep_until(at).await;
+                }
+                daemon.post(DETAILS, read).await
+            };
             let reply = tokio::select! {
                 biased;
                 change = async {
                     told.wait_for(|t| !t.details_fit || t.expanded != expanded || t.log_through != log_through).await.map(|t| t.details_fit)
                 } => {
-                    if !matches!(change, Ok(true)) { rows.details(None); }
+                    if !matches!(change, Ok(true)) {
+                        rows.details(None);
+                        expires = None;
+                    }
                     have = None;
                     continue;
                 }
-                reply = daemon.post(DETAILS, read) => reply,
+                // Take a ready reply before expiring the old summary.
+                reply = request => reply,
+                _ = sleep_until(expires.unwrap_or_else(Instant::now)), if expires.is_some() => {
+                    rows.details(None);
+                    expires = None;
+                    continue;
+                }
             };
             match reply.and_then(|body| parse::<Pane>(&body)) {
                 Ok(pane) => {
@@ -150,17 +168,27 @@ impl Wrapper<'_> {
                         rows.details(pane.details);
                     }
                     have = Some(pane.version);
-                    retry = AGAIN;
+                    retry = None;
+                    expires = None;
                 }
                 Err(no) => {
-                    rows.details(None);
+                    // A missed refresh says nothing about the height of the
+                    // pane. Ask for a fresh snapshot on the first retry.
                     have = None;
-                    if no == No::Ever {
-                        // A different daemon may replace the old one.
-                        retry = Duration::from_secs(60);
+                    let now = Instant::now();
+                    if matches!(no, No::Unbound | No::Ever) {
+                        rows.details(None);
+                        expires = None;
+                    } else if retry.is_none() {
+                        expires = Some(now + GONE);
                     }
-                    sleep(retry).await;
-                    retry = (retry * 2).min(Duration::from_secs(60));
+                    let limit = Duration::from_secs(60);
+                    let delay = match (no, retry) {
+                        (No::Ever, _) => limit,
+                        (_, Some((_, last))) => (last * 2).min(limit),
+                        (_, None) => AGAIN,
+                    };
+                    retry = Some((now + delay, delay));
                 }
             }
         }
@@ -199,7 +227,7 @@ impl Wrapper<'_> {
             seen = Some(hint);
             let reply = reply.and_then(|body| parse::<Asks>(&body));
             away = match reply {
-                Err(No::Yet) => away.or_else(|| Some(Instant::now())),
+                Err(No::Yet | No::Unbound) => away.or_else(|| Some(Instant::now())),
                 _ => None,
             };
             match reply {
@@ -211,7 +239,7 @@ impl Wrapper<'_> {
                     after_field = asks.needs.iter().any(vapor_proto::below::is_part_of_form);
                     rows.set(asks);
                 }
-                Err(No::Yet | No::Stuck)
+                Err(No::Yet | No::Unbound | No::Stuck)
                     if have.is_some() && away.is_none_or(|since| since.elapsed() < GONE) =>
                 {
                     sleep(AGAIN).await;
@@ -242,7 +270,9 @@ impl Wrapper<'_> {
             let reply = loop {
                 let reply = daemon.post(ACT, json(&act)).await;
                 match reply.and_then(|body| parse(&body)) {
-                    Err(No::Yet | No::Stuck) if since.elapsed() < GONE => sleep(AGAIN).await,
+                    Err(No::Yet | No::Unbound | No::Stuck) if since.elapsed() < GONE => {
+                        sleep(AGAIN).await
+                    }
                     reply => break reply,
                 }
             };
@@ -276,7 +306,7 @@ impl Daemon for Vapord<'_> {
     async fn post(&self, path: &'static str, body: Vec<u8>) -> Reply {
         let reports = &self.client.reports;
         let token = reports.session_approval_token(self.session).await;
-        let token = token.ok_or(No::Yet)?;
+        let token = token.ok_or(No::Unbound)?;
         let response = http_request_async_with_auth(
             self.endpoint,
             "POST",
@@ -291,7 +321,8 @@ impl Daemon for Vapord<'_> {
             200 => Ok(response.body),
             503 => Err(No::Stuck),
             // A daemon that has started again knows no wrapper before that wrapper has called it.
-            401 | 403 | 408 | 429 | 500.. => Err(No::Yet),
+            401 | 403 => Err(No::Unbound),
+            408 | 429 | 500.. => Err(No::Yet),
             _ => Err(No::Ever),
         }
     }
@@ -392,10 +423,7 @@ mod tests {
         task.abort();
     }
 
-    // [sessions.live] Size gates the long poll. A disconnected
-    // wrapper forgets private rows and asks again without a version.
-    #[tokio::test(start_paused = true)]
-    async fn a_small_or_disconnected_terminal_keeps_no_details() {
+    fn details_link() -> (Rows, Requests, tokio::task::JoinHandle<()>) {
         let rows = Rows::default();
         let (test, asked) = mpsc::unbounded_channel();
         let own = rows.clone();
@@ -407,7 +435,103 @@ mod tests {
             .details(&own, &test)
             .await;
         });
-        let mut asks = Requests(asked);
+        (rows, Requests(asked), task)
+    }
+
+    // [sessions.live] A missed update must not resize the client or
+    // close the reader while the person is using its keys.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_interruption_keeps_the_same_session_rows() {
+        for cols in [40, 60, 80, 160] {
+            let (rows, mut asks, task) = details_link();
+            rows.resize(cols, 32);
+            let mut data = crate::below::tests::details();
+            data.session.state = vapor_proto::home::SessionState::Done;
+            data.answered = true;
+            data.session.summary = "Finished testing the build.".into();
+            let mut pane = Pane {
+                version: 42,
+                details: Some(data),
+            };
+            asks.next().await.say(&pane);
+            let mut held = asks.next().await;
+            for expanded in [false, true] {
+                rows.draw();
+                if expanded {
+                    assert!(rows.sort(b"\x1b[17~", false).is_empty());
+                    rows.draw();
+                    held.dropped().await;
+                    held = asks.next().await;
+                }
+                let before = rows.latest();
+                assert!(!before.lines.is_empty());
+                assert_eq!(before.keys, expanded);
+                for error in [No::Stuck, No::Yet] {
+                    held.fail(error);
+                    held = asks.next().await;
+                    assert_eq!(held.body["have"], Value::Null);
+                    assert_eq!(held.body["expanded"], expanded);
+                    assert_eq!(rows.latest(), before, "{cols} columns, {error:?}");
+                }
+                held.say(&pane);
+                held = asks.next().await;
+                assert_eq!(held.body["have"], 42);
+                assert_eq!(rows.latest(), before);
+            }
+            pane.version += 1;
+            pane.details.as_mut().unwrap().session.summary = "More work".into();
+            held.say(&pane);
+            let held = asks.next().await;
+            assert!(rows.latest().lines.join("\n").contains("More work"));
+            held.say(&Pane {
+                version: 44,
+                details: None,
+            });
+            let _held = asks.next().await;
+            assert!(rows.latest().lines.is_empty());
+            task.abort();
+        }
+    }
+
+    // [sessions.live] Further failures and a slow response cannot
+    // extend the lifetime of an old summary.
+    #[tokio::test(start_paused = true)]
+    async fn stale_rows_expire_even_while_a_retry_is_pending() {
+        let (rows, mut asks, task) = details_link();
+        rows.resize(80, 24);
+        let pane = Pane {
+            version: 1,
+            details: Some(crate::below::tests::details()),
+        };
+        asks.next().await.say(&pane);
+        let held = asks.next().await;
+        let before = rows.latest();
+        assert!(!before.lines.is_empty());
+        let start = Instant::now();
+        held.fail(No::Yet);
+        asks.next().await.fail(No::Stuck);
+        let mut slow = asks.next().await;
+        sleep_until(start + GONE - AGAIN).await;
+        assert_eq!(rows.latest(), before);
+        slow.dropped().await;
+        assert_eq!(start.elapsed(), GONE);
+        assert!(rows.latest().lines.is_empty());
+        let fresh = asks.next().await;
+        assert_eq!(fresh.body["have"], Value::Null);
+        fresh.say(&pane);
+        let held = asks.next().await;
+        assert_eq!(rows.latest().lines, before.lines);
+        held.reply.send(Ok(b"{".to_vec())).unwrap();
+        tokio::task::yield_now().await;
+        assert!(rows.latest().lines.is_empty());
+        task.abort();
+    }
+
+    // [sessions.live] Size gates the long poll. A refused wrapper
+    // forgets private rows and asks again without a version.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_or_refused_terminal_keeps_no_details() {
+        let (rows, mut asks, task) = details_link();
         asks.hears_nothing().await;
         rows.resize(60, 24);
         let first = asks.next().await;
@@ -486,7 +610,18 @@ mod tests {
         let fresh = asks.next().await;
         assert_eq!(fresh.body["have"], Value::Null);
         fresh.say(&pane);
+        // A resize during backoff must forget the old pane too.
         asks.next().await.fail(No::Yet);
+        sleep(AGAIN / 2).await;
+        assert!(!rows.latest().lines.is_empty());
+        rows.resize(60, 7);
+        tokio::task::yield_now().await;
+        rows.resize(60, 24);
+        assert!(rows.latest().lines.is_empty());
+        let fresh = asks.next().await;
+        assert_eq!(fresh.body["have"], Value::Null);
+        fresh.say(&pane);
+        asks.next().await.fail(No::Unbound);
         let retry = asks.next().await;
         assert_eq!(retry.body["have"], Value::Null);
         assert!(rows.latest().lines.is_empty());
@@ -749,17 +884,19 @@ mod tests {
             daemon.post(READ, b"{}".to_vec()).await
         };
         // Without a credential of its own it says nothing at all.
-        assert_eq!(ask("tidy").await, Err(No::Yet));
+        assert_eq!(ask("tidy").await, Err(No::Unbound));
         let carry = json!({
             "wrapper": ["wrapper-credential", "tidy"], "session_token": null, "enrollment": null
         });
         let carry: ReportCarry = serde_json::from_value(carry).unwrap();
         client.reports.adopt(carry, None);
-        assert_eq!(ask("another").await, Err(No::Yet));
+        assert_eq!(ask("another").await, Err(No::Unbound));
         for (status, reply) in [
             (200, Ok(b"yes".to_vec())),
-            (401, Err(No::Yet)),
-            (403, Err(No::Yet)),
+            (401, Err(No::Unbound)),
+            (403, Err(No::Unbound)),
+            (408, Err(No::Yet)),
+            (429, Err(No::Yet)),
             (500, Err(No::Yet)),
             (503, Err(No::Stuck)),
             (404, Err(No::Ever)),

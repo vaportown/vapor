@@ -439,17 +439,17 @@ fn wrapped_choices_keep_the_editor_and_its_draft_while_scrolling() {
             assert_eq!(press_in(&mut queue, &home, &[key], &narrow), Did::Done);
             assert!(queue.page.is_none());
         }
+        assert!(draw(&queue, &home, WIDE).contains("My draft"));
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &narrow),
-            say("Read these rows first.")
+            ask(said(&home.needs[0], "My draft"))
         );
-        assert!(draw(&queue, &home, WIDE).contains("My draft"));
     }
 }
 
 // [screen.rows] [queue.show-all]
 #[test]
-fn wrapped_choices_are_available_inline_and_keep_the_reader_guard() {
+fn wrapped_choices_send_the_selected_answer_in_the_reader() {
     let mut request = branches();
     request.text = "Read this line.\n".repeat(45);
     let home = home([request]);
@@ -467,9 +467,8 @@ fn wrapped_choices_are_available_inline_and_keep_the_reader_guard() {
     assert_eq!(queue.on, Some(Choice::Answer(1)));
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say("Read these rows first.")
+        answer("branch", Given::One("keep".into()))
     );
-    assert!(matches!(queue.page, Some(PageFocus::Row(0, _))));
 }
 
 /// A long question from a mission manager, and a short request after it. Beside a preview, its
@@ -642,22 +641,6 @@ fn press_in(queue: &mut Queue, home: &Home, codes: &[Code], cx: &Cx) -> Did {
         did = queue.key(Key::plain(*code), home, cx);
     }
     did
-}
-
-/// The loop says that everything that belongs to the highlight has been in view.
-fn read(queue: &mut Queue, home: &Home, cx: &Cx) {
-    let lines = queue.lines(home, cx);
-    let at = lines.iter().find(|line| line.marked).unwrap();
-    let rows = lines.iter().filter(|line| line.key == at.key);
-    for (nth, line) in rows.enumerate() {
-        if line.asks {
-            if let Some(key) = &line.review {
-                queue.was_in_view(key, 0);
-            } else {
-                queue.was_in_view(&line.key, nth);
-            }
-        }
-    }
 }
 
 /// Taps the first thing on screen that says this.
@@ -1161,7 +1144,7 @@ fn ticks_go_together_with_the_persons_own_words() {
 
 // [queue.show-all]
 #[test]
-fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
+fn enter_opens_the_reader_without_a_choice_and_sends_only_from_the_choices() {
     let mut long = keys();
     let lines: Vec<_> = (0..60).map(|n| format!("+ line {n}")).collect();
     long.detail = Some(lines.join("\n"));
@@ -1181,7 +1164,6 @@ fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
 
     press(&mut queue, &home, &[Code::Enter]);
     assert!(queue.open());
-    read(&mut queue, &home, &cx(WIDE));
     let allow = answer("keys", Given::One("allow_once".into()));
     for at in [0, 18, 36, 54] {
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
@@ -1193,34 +1175,8 @@ fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
         );
         assert!(matches!(queue.page, Some(PageFocus::Row(row, _)) if row == at));
         press(&mut queue, &home, &[Code::Down]);
-        read(&mut queue, &home, &cx(WIDE));
     }
-    assert_eq!(press(&mut queue, &home, &[Code::Enter]), allow);
-
-    // Someone who hurries past a page has to go back to it.
-    let first = say("Read these rows first.");
-    let mut queue = entered(&home);
-    press(&mut queue, &home, &[Code::Enter]);
-    read(&mut queue, &home, &cx(WIDE));
-    press(&mut queue, &home, &[Code::Down, Code::Down]);
-    for _ in 0..2 {
-        read(&mut queue, &home, &cx(WIDE));
-        press(&mut queue, &home, &[Code::Down]);
-    }
-    read(&mut queue, &home, &cx(WIDE));
     assert!(draw(&queue, &home, WIDE).contains("[Allow once]"));
-    assert_eq!(press(&mut queue, &home, &[Code::Enter]), first);
-    assert_eq!(here(&queue, &home, &cx(WIDE)), ">  + line 17");
-    read(&mut queue, &home, &cx(WIDE));
-    press(&mut queue, &home, &[Code::Down; 3]);
-
-    // Other rows than those the person read, so they start again.
-    assert!(draw(&queue, &home, PHONE).contains(">  Run ./scripts"));
-    let phone = cx(PHONE);
-    press_in(&mut queue, &home, &[Code::Down; 5], &phone);
-    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &phone), first);
-    // At the first width, every row was in view.
-    press(&mut queue, &home, &[Code::Down; 4]);
     assert_eq!(press(&mut queue, &home, &[Code::Enter]), allow);
 }
 
@@ -1274,10 +1230,7 @@ fn no_key_but_enter_sends_an_answer() {
     for key in every_key() {
         for (home, before) in &states {
             let mut queue = entered(home);
-            for code in before {
-                press(&mut queue, home, &[*code]);
-                read(&mut queue, home, &cx(WIDE));
-            }
+            press(&mut queue, home, before);
             let did = queue.key(key, home, &cx(WIDE));
             let sends = matches!(did, Did::And(Then::Ask(HomeRequest::Answer { .. })));
             assert_eq!(sends, key == Key::plain(Code::Enter), "{key:?}: {did:?}");
@@ -1843,8 +1796,8 @@ fn a_long_request_stands_beside_its_answers() {
     assert_eq!(queue.looks_at(&key(need), &home), [session]);
     assert!(queue.looks_at("other 1", &home).is_empty());
 
-    // Without room for all of it at once, it is read page by page, and only then answered. The
-    // agent's words have no say in that, because they can arrive after the request.
+    // When the preview is too short, the request scrolls in the list.
+    // The agent's latest message can arrive after the request.
     let last = "\n\n   Latest message\n   I read how the keys are made.";
     let mut home = home;
     home.needs[0].detail = None;
@@ -2121,7 +2074,7 @@ fn a_risky_request_has_no_answer_one_key_away() {
     // A finger has chosen already.
     assert_eq!(tap(&mut queue, &home, "Allow once"), allow);
 
-    // A long one is read first, and that needs no choice.
+    // Opening the reader never chooses an answer.
     let mut long = home;
     long.needs[0].text = "./step\n".repeat(30);
     let mut queue = entered(&long);
@@ -2131,11 +2084,7 @@ fn a_risky_request_has_no_answer_one_key_away() {
         "{shown}"
     );
     press(&mut queue, &long, &[Code::Enter]);
-    for _ in 0..3 {
-        read(&mut queue, &long, &cx(WIDE));
-        press(&mut queue, &long, &[Code::Down]);
-    }
-    read(&mut queue, &long, &cx(WIDE));
+    press(&mut queue, &long, &[Code::Down; 3]);
     assert_eq!(press(&mut queue, &long, &[Code::Enter]), say(CHOOSE));
     assert_eq!(press(&mut queue, &long, &[Code::Right, Code::Enter]), allow);
 }
@@ -2494,20 +2443,26 @@ fn a_sign_in_window_opens_even_if_the_instructions_scroll() {
     }
 }
 
-// [queue.show-all] Only returning to the waiting window is navigation.
+// [queue.show-all] [queue.next]
 #[test]
-fn a_sign_in_requires_reading_to_cancel_or_start_a_new_attempt() {
+fn sign_in_actions_work_when_the_instructions_scroll() {
     let mut offer = sign_in_page();
     let Reply::One { answers } = &mut offer.reply else {
         unreachable!()
     };
     answers[1].id = "dismiss".into();
     answers[1].label = "Dismiss".into();
-    for (item, label) in [(sign_in_page(), "Cancel sign-in"), (offer, "Open browser")] {
+    for (item, label, action) in [
+        (sign_in_page(), "Cancel sign-in", "cancel_sign_in"),
+        (offer, "Open browser", "open"),
+    ] {
         let mut screen = at_the_queue((27, 12), feed([item]));
+        assert!(in_queue(screen.frame(), "Next").is_some());
         let (col, row) = in_queue(screen.frame(), label).unwrap();
-        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
-        assert!(place(screen.frame(), "Read these rows first.").is_some());
+        screen.input(Input::Tap { col, row }, 3_500);
+        assert!(matches!(&asked(&mut screen)[..],
+            [HomeRequest::Answer { need, given: Given::One(id), .. }]
+                if need == "step" && id == action));
     }
 }
 
@@ -3476,6 +3431,72 @@ fn inline_answers_are_available_before_focusing_the_only_request() {
     }
 }
 
+fn long_permission() -> Need {
+    Need {
+        text: (1..=112).map(|n| format!("Step {n:03}\n")).collect(),
+        unchecked: true,
+        ..keys()
+    }
+}
+
+// [queue.show-all] [screen.foot] [queue.answer-once] [queue.person-answers]
+#[test]
+fn enter_sends_the_highlighted_answer_after_jumping_to_the_last_page() {
+    let long = long_permission();
+    for cols in [40, 60, 72, 80, 120] {
+        for (label, id) in [("Allow once", "allow_once"), ("Reject", "reject_once")] {
+            let mut screen = at_the_queue((cols, 36), feed([long.clone(), store()]));
+            assert_eq!(lit(screen.frame()), None);
+            let (col, row) = in_queue(screen.frame(), "End").unwrap();
+            assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+            assert_eq!(answered(&mut screen, pressed(Code::Right), 3_500), NONE);
+            if id == "reject_once" {
+                assert_eq!(answered(&mut screen, pressed(Code::Right), 3_600), NONE);
+            }
+            let frame = screen.frame();
+            assert!(in_queue(frame, "Step 112").is_some(), "{cols}");
+            assert_eq!(lit(frame).as_deref(), Some(label));
+            assert_eq!(enter(frame).as_deref(), Some("send"));
+            screen.input(pressed(Code::Enter), 3_610);
+            assert_eq!(
+                asked(&mut screen),
+                [HomeRequest::Answer {
+                    need: long.id.clone(),
+                    seen: long.seen.clone(),
+                    given: Given::One(id.into()),
+                }],
+                "{cols} {label}"
+            );
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_615), NONE);
+        }
+    }
+}
+
+// [queue.changed] [queue.person-answers] [screen.guard]
+#[test]
+fn a_changed_request_drops_the_highlighted_answer_and_the_page() {
+    let long = long_permission();
+    let mut screen = at_the_queue((60, 24), feed([long.clone()]));
+    let (col, row) = in_queue(screen.frame(), "End").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+    assert_eq!(answered(&mut screen, pressed(Code::Right), 3_500), NONE);
+    assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
+    assert!(in_queue(screen.frame(), "Step 112").is_some());
+
+    let replacement = Need {
+        seen: "2".into(),
+        text: long.text.replace("Step 001", "New plan"),
+        ..long
+    };
+    screen.daemon(feed([replacement]), 4_000);
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_010), NONE);
+    assert!(in_queue(screen.frame(), "New plan").is_some());
+    assert_eq!(lit(screen.frame()), None);
+    assert_eq!(enter(screen.frame()).as_deref(), Some("read"));
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_500), NONE);
+    assert!(screen.frame().pages.is_some());
+}
+
 // [queue.show-all] [queue.first] [screen.tap]
 #[test]
 fn inline_scroll_keeps_the_actions_and_next_request_in_place() {
@@ -3508,14 +3529,18 @@ fn inline_scroll_keeps_the_actions_and_next_request_in_place() {
         assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_000), NONE);
         assert!(in_queue(screen.frame(), "File 79").is_some());
         let (col, row) = allow;
-        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_500), NONE);
-        assert!(place(screen.frame(), "Read these rows first.").is_some());
+        assert_eq!(
+            answered(&mut screen, Input::Tap { col, row }, 4_500),
+            ["keys"]
+        );
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_505), NONE);
     }
 }
 
-// [queue.show-all] [screen.guard] A tap is about the layout before focus moved.
+// [queue.show-all] [screen.guard] An inline action belongs to the request
+// in the list even when the preview shows something else.
 #[test]
-fn inline_answers_cannot_borrow_a_preview_that_showed_the_models() {
+fn inline_answers_work_while_the_preview_shows_the_models() {
     let mut home = sample::busy();
     home.needs.clear();
     let mut screen = Screen::new(screen::parts(), None, None);
@@ -3525,8 +3550,7 @@ fn inline_answers_cannot_borrow_a_preview_that_showed_the_models() {
     screen.daemon(feed(home.clone()), 1_000);
     screen.frame();
     assert_eq!(answered(&mut screen, pressed(Code::Tab), 2_000), NONE);
-    // The request arrives after the preview starts showing models, so
-    // the person has never seen the last lines of the command.
+    // The request arrives after the preview starts showing models.
     home.version += 1;
     home.needs = vec![Need {
         text: (0..12).map(|n| format!("Step {n:02}\n")).collect(),
@@ -3537,9 +3561,12 @@ fn inline_answers_cannot_borrow_a_preview_that_showed_the_models() {
     assert!(in_queue(frame, "Next").is_some(), "{:?}", on_screen(frame));
     assert!(place(frame, "Step 11").is_none());
     let (col, row) = in_queue(frame, "Allow once").unwrap();
-    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 2_550), NONE);
     assert!(in_queue(screen.frame(), "Allow once").is_some());
-    assert!(place(screen.frame(), "Read these rows first.").is_some());
+    assert_eq!(
+        answered(&mut screen, Input::Tap { col, row }, 3_000),
+        ["keys"]
+    );
 }
 
 // [queue.show-all] [screen.tap]
@@ -3934,22 +3961,32 @@ fn a_retry_of_later_stays_last_when_the_old_request_fails() {
 #[test]
 fn a_pending_editor_cannot_race_an_answer_in_the_same_read() {
     for width in [40, 61, 80] {
-        let mut screen = at_the_queue((width, 30), feed([menu_with_notes(), store()]));
-        for code in [Code::Right, Code::Enter, Code::Right, Code::Enter] {
-            screen.input_at(pressed(code), 3_000, 3_000);
+        let mut long = menu_with_notes();
+        long.text.push_str(&"\nCompare both targets.".repeat(40));
+        for (menu, paged) in [(menu_with_notes(), false), (long, true)] {
+            let mut screen = at_the_queue((width, 30), feed([menu, store()]));
+            assert_eq!(in_queue(screen.frame(), "Next").is_some(), paged, "{width}");
+            if paged {
+                // A long request opens without a default. Select Desktop first.
+                assert_eq!(lit(screen.frame()), None);
+                screen.input_at(pressed(Code::Right), 3_000, 3_000);
+            }
+            for code in [Code::Right, Code::Enter, Code::Right, Code::Enter] {
+                screen.input_at(pressed(code), 3_000, 3_000);
+            }
+            let requests = asked(&mut screen);
+            let picks: Vec<_> = requests
+                .iter()
+                .filter_map(|r| match r {
+                    HomeRequest::Answer {
+                        given: Given::One(id),
+                        ..
+                    } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(picks, ["pick-2"], "{width} {requests:?}");
         }
-        let requests = asked(&mut screen);
-        let picks: Vec<_> = requests
-            .iter()
-            .filter_map(|r| match r {
-                HomeRequest::Answer {
-                    given: Given::One(id),
-                    ..
-                } => Some(id.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(picks, ["pick-2"], "{width} {requests:?}");
     }
 }
 
@@ -4223,7 +4260,7 @@ fn a_new_send_button_does_not_delay_enter_for_a_short_question() {
 
 // [queue.changed] [queue.show-all] [screen.tap]
 #[test]
-fn sending_other_early_shows_the_unread_text_and_keeps_the_draft() {
+fn other_keeps_the_draft_and_send_works_from_the_first_page() {
     let mut screen = at_the_queue((60, 24), feed([wrapped_question()]));
     let tap = |screen: &mut Screen, label, ms| {
         let (col, row) = place(screen.frame(), label).unwrap();
@@ -4235,13 +4272,13 @@ fn sending_other_early_shows_the_unread_text_and_keeps_the_draft() {
         NONE
     );
     tap(&mut screen, "Other…", 4_000);
-    tap(&mut screen, "Send", 4_500);
-    assert!(place(screen.frame(), "Read these rows first.").is_some());
-    assert!(in_queue(screen.frame(), "Where should counters live?").is_none());
-    tap(&mut screen, "Next", 5_000);
-    assert!(place(screen.frame(), "Read these rows first.").is_none());
-    assert_eq!(answered(&mut screen, pressed(Code::Char('.')), 5_500), NONE);
+    assert_eq!(answered(&mut screen, pressed(Code::Char('.')), 4_100), NONE);
     assert!(in_queue(screen.frame(), "Try both.").is_some());
+    assert!(in_queue(screen.frame(), "Where should counters live?").is_some());
+    assert!(in_queue(screen.frame(), "Next").is_some());
+    let (col, row) = place(screen.frame(), "Send").unwrap();
+    screen.input(Input::Tap { col, row }, 4_600);
+    assert_eq!(asked(&mut screen), [said(&wrapped_question(), "Try both.")]);
 }
 
 // [screen.widths] [queue.show-all] The draft and long options share a phone pane.
@@ -4310,8 +4347,15 @@ fn inline_scroll_leaves_focus_alone_and_resets_for_new_words_or_width() {
     screen.daemon(feed([replacement]), 2_500);
     assert_eq!(answered(&mut screen, Input::Tap { col, row }, 2_500), NONE);
     assert!(in_queue(screen.frame(), "Part 00").is_some());
-    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
-    assert!(place(screen.frame(), "Read these rows first.").is_some());
+    screen.input(Input::Tap { col, row }, 3_000);
+    assert_eq!(
+        asked(&mut screen),
+        [HomeRequest::Answer {
+            need: "keys".into(),
+            seen: "2".into(),
+            given: Given::One("allow_once".into()),
+        }]
+    );
 }
 
 // [queue.first] [queue.changed] [queue.person-answers]
@@ -4337,14 +4381,13 @@ fn the_remaining_question_keeps_its_place_and_draft_when_the_list_shrinks() {
     assert!(in_queue(frame, "Option 00").is_none());
     assert!(in_queue(frame, "SQLite").is_some());
     assert!(place(frame, "Postgres").is_some());
-    assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_500), NONE);
-    assert!(place(screen.frame(), "Read these rows first.").is_some());
-    assert!(in_queue(screen.frame(), "SQLite").is_some());
+    screen.input(pressed(Code::Enter), 5_500);
+    assert_eq!(asked(&mut screen), [said(&store(), "SQLite")]);
 }
 
 // [screen.guard] [queue.show-all] Matching words on a new page need their own time on screen.
 #[test]
-fn repeated_lines_do_not_let_fast_paging_answer_an_unseen_request() {
+fn repeated_lines_keep_the_guard_on_the_current_page() {
     let long = Need {
         text: "Check the next file.\n".repeat(30),
         ..keys()
@@ -4358,9 +4401,10 @@ fn repeated_lines_do_not_let_fast_paging_answer_an_unseen_request() {
         );
     }
     assert!(in_queue(screen.frame(), "30/30").is_some());
-    assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);
-    assert!(place(screen.frame(), "Read these rows first.").is_some());
-    assert!(in_queue(screen.frame(), "30/30").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_550), NONE);
+    assert!(in_queue(screen.frame(), "30/30").is_some());
+    assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), ["keys"]);
 }
 
 // [screen.rows] [screen.widths] [queue.person-answers]
@@ -5380,10 +5424,9 @@ fn no_key_gets_past_the_wait_for_a_new_item() {
     }
 }
 
-// The loop says which rows were in view, and the queue waits for all of them.
-// [queue.show-all]
+// [queue.show-all] [queue.answer-once]
 #[test]
-fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
+fn paging_quickly_in_the_reader_does_not_steal_an_answer() {
     let step = |n: usize| format!("./step-{n}");
     let steps: Vec<_> = (0..80).map(step).collect();
     let long = Need {
@@ -5396,7 +5439,7 @@ fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
         assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
         let page = on_screen(screen.frame());
         assert!(page.contains(&steps[0]) && !page.contains(&steps[79]));
-        // Down to the answers, so fast that nobody sees what goes by.
+        // Page to the answers without pausing on each page.
         for n in 0..20 {
             let next = if taps {
                 Input::Wheel {
@@ -5415,19 +5458,8 @@ fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
         } else {
             pressed(Code::Enter)
         };
-        assert_eq!(answered(&mut screen, answer, 5_000), NONE);
-        // The first rows that nobody saw come into view.
-        let frame = screen.frame();
-        assert!(place(frame, "Read these rows first.").is_some());
-        let missing = steps.iter().find(|step| !page.contains(*step));
-        assert!(on_screen(frame).contains(missing.unwrap()), "{missing:?}");
-        let mut ms = 5_000;
-        for _ in 0..8 {
-            ms += 500;
-            assert_eq!(answered(&mut screen, pressed(Code::Down), ms), NONE);
-        }
-        ms += 500;
-        assert_eq!(answered(&mut screen, pressed(Code::Enter), ms), ["keys"]);
+        assert_eq!(answered(&mut screen, answer.clone(), 5_000), ["keys"]);
+        assert_eq!(answered(&mut screen, answer, 5_005), NONE);
     }
 }
 
@@ -6069,11 +6101,6 @@ fn unique(id: usize, version: usize) -> Need {
     }
 }
 
-fn words(need: &Need) -> impl Iterator<Item = &str> {
-    let detail = need.detail.iter().flat_map(|d| d.split_whitespace());
-    need.text.split_whitespace().skip(1).chain(detail)
-}
-
 fn spots(frame: &Frame) -> impl Iterator<Item = &Spot> {
     let rows = frame.rows.iter().filter(|row| row.which == Which::Queue);
     rows.flat_map(|row| &row.spots)
@@ -6162,9 +6189,8 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
     let (mut on, mut does) = (None, None::<String>);
     let mut tapped = None::<(u64, String)>;
-    // Every word that was on screen for a moment, and since when those have been there that are
-    // there right now.
-    let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
+    // When the words and controls on screen came into view.
+    let mut there = HashMap::<String, u64>::new();
     let start = Act::Feed(vec![(0, 0), (1, 0)]);
     for act in std::iter::once(&start).chain(acts) {
         let pressed = |code| matches!(act, Act::Key(key) if *key == Key::plain(code));
@@ -6237,8 +6263,6 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             Act::Resize(cols, rows) => screen.resize(*cols, *rows),
             Act::Wait(long) => {
                 ms += long;
-                let seen = there.iter().filter(|(_, since)| ms >= **since + 400);
-                read.extend(seen.map(|(word, _)| word.clone()));
                 screen.settle(ms);
             }
         }
@@ -6274,17 +6298,14 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                 ));
             }
             let here = by_hand.then(|| (ms, there.clone()));
-            let asked = unique(id, seen.parse().unwrap());
-            if let Some(word) = words(&asked).find(|word| !read.contains(*word)) {
-                return Err(format!("nobody can have read {word}"));
-            }
-            // In a low pane, its answers can stand there without the request.
-            let end = words(&asked).last().unwrap();
+            // Any page identifies the request. In a low pane its controls
+            // can be the only visible part of this version.
+            let word = format!("{id}v{seen}w");
             let its = format!(" {need} {seen}");
             let stood = |(ms, there): &(u64, HashMap<String, u64>)| {
                 let mut open = there
                     .iter()
-                    .filter(|(on, _)| *on == end || on.ends_with(&its));
+                    .filter(|(on, _)| on.starts_with(&word) || on.ends_with(&its));
                 open.any(|(_, since)| *ms >= since + 400)
             };
             if !here.iter().chain(&spoken).any(stood) {
@@ -6305,18 +6326,22 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     return Err(format!("{label} was not on screen"));
                 }
             }
-            // The daemon takes the item away, refuses, or gets lost.
+            // The screen can hold an update during input. Only the version
+            // on screen can be sent, and the daemon refuses it if it changed.
             let refused = HomeReply::Refused {
                 why: Refusal::Changed,
                 say: "It changed.".into(),
             };
-            match number % 3 {
-                0 => {
+            let current = queue
+                .iter()
+                .any(|item| item.id == need && item.seen == seen);
+            match (current, number % 3) {
+                (true, 0) => {
                     queue.retain(|item| item.id != need);
                     screen.daemon(FromDaemon::Reply(number, HomeReply::Done), ms);
                     screen.daemon(feed(queue.clone()), ms);
                 }
-                1 => screen.daemon(FromDaemon::Reply(number, refused), ms),
+                (false, _) | (_, 1) => screen.daemon(FromDaemon::Reply(number, refused), ms),
                 _ => {}
             }
         }
@@ -6348,8 +6373,8 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     Ok(answered)
 }
 
-/// Whatever arrives and whatever the person presses, an answer goes out only by Enter or a tap,
-/// for words that were all on screen and stood still, and it is the one that the person meant.
+/// Only Enter or a tap sends an answer, for the version the person saw
+/// and the choice they made.
 // [queue.person-answers] [queue.show-all]
 #[test]
 fn only_what_was_on_screen_is_answered() {
@@ -6447,7 +6472,7 @@ fn a_tap_on_send_counts_while_the_meter_moves() {
 /// Walks that look wrong at first.
 // [queue.show-all] [queue.answer-once]
 #[test]
-fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
+fn a_spoken_answer_stays_with_the_request_visible_at_confirmation() {
     let key = |code| Act::Key(Key::plain(code));
     let once = Ok(vec!["n0".to_owned()]);
     // Another key ends the recording, and Enter comes before the last words.
@@ -6475,7 +6500,7 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         Act::Tap(0),
     ];
     assert_eq!(follow((80, 24), &low), once);
-    // The pane gets lower while somebody speaks, so Enter shows the rest first.
+    // The pane gets lower while somebody speaks. Enter waits for the last words.
     let lower = [
         Act::Feed(vec![(0, 3)]),
         key(Code::Down),
@@ -6487,7 +6512,7 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         key(Code::Enter),
         key(Code::Down),
     ];
-    assert_eq!(follow((160, 50), &lower), Ok(Vec::new()));
+    assert_eq!(follow((160, 50), &lower), once);
     // The last words are on their way. "Esc cancel" gets under a tap in the same moment, so the
     // tap was about what stood there before, and the answer goes out.
     let moved = [
@@ -6665,10 +6690,9 @@ fn a_tap_on_send_waits_for_the_last_words_from_another_answer() {
     assert_eq!(sent, Some(said(&home.needs[0], "Settings and themes.")));
 }
 
-/// A pane can get lower while somebody speaks. As with typed words, the rest comes first.
-// [queue.show-all]
+// [queue.show-all] [queue.answer-once]
 #[test]
-fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
+fn a_spoken_answer_waits_for_the_last_words_when_the_request_scrolls() {
     let reply = Reply::One {
         answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
     };
@@ -6679,18 +6703,13 @@ fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
         rows: 6,
         ..cx(WIDE)
     };
-    assert_eq!(
-        press_in(&mut queue, &home, &[Code::Enter], &low),
-        say("Read these rows first.")
-    );
-    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
-    assert!(!queue.open());
-    for _ in 0..5 {
-        read(&mut queue, &home, &low);
-        press_in(&mut queue, &home, &[Code::PageDown], &low);
-    }
-    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
-    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
+    assert!(drawn(queue.lines(&home, &low)).contains("Next"));
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), Did::Done);
+    assert!(queue.sent.is_empty());
+    assert_eq!(voice.now().state, State::Finishing);
+    let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    assert_eq!(sent, Some(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(queue.sent.len(), 1);
 }
 
 fn mission_choices() -> Reply {
@@ -7287,7 +7306,7 @@ fn reaching_the_choices_does_not_preselect_a_sensitive_answer() {
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), say(CHOOSE));
         assert_eq!(
             press(&mut queue, &home, &[Code::Right, Code::Enter]),
-            say("Read these rows first.")
+            answer("keys", Given::One("allow_once".into()))
         );
     }
 }
@@ -7322,7 +7341,7 @@ fn wrapped_choices_without_a_default_let_down_return_to_the_text() {
         assert!(here(&queue, &home, &pane).contains("[Allow once]"));
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &pane),
-            say("Read these rows first.")
+            answer("keys", Given::One("allow_once".into()))
         );
     }
 }
@@ -7373,7 +7392,7 @@ fn moving_between_an_expanded_question_and_its_field_keeps_the_draft() {
     assert_eq!(queue.field().unwrap().text(), "My draft");
     assert_eq!(
         press(&mut queue, &home, &[Code::Enter]),
-        say("Read these rows first.")
+        ask(said(&home.needs[0], "My draft"))
     );
 }
 
@@ -7416,12 +7435,8 @@ fn up_from_the_first_page_reaches_the_choices_above_it() {
             press(&mut screen, Code::Left, 6_000 + n * 500);
         }
         assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
-        press(&mut screen, Code::Enter, 8_000);
-        assert_eq!(lit(screen.frame()), None);
-        assert!(
-            place(screen.frame(), "Read these rows first.").is_some(),
-            "{size:?}"
-        );
+        assert!(in_queue(screen.frame(), "step-0").is_some(), "{size:?}");
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 8_000), ["keys"]);
     }
 }
 
@@ -7518,6 +7533,16 @@ fn down_after_scrolling_and_ticking_a_choice_returns_to_the_visible_page() {
             Some(at),
             "{button}"
         );
+        let (col, row) = in_queue(frame, "Send").unwrap();
+        screen.input(Input::Tap { col, row }, 5_000);
+        assert_eq!(
+            asked(&mut screen),
+            [HomeRequest::Answer {
+                need: request.id.clone(),
+                seen: request.seen.clone(),
+                given: Given::Several(vec!["1".into()]),
+            }]
+        );
     }
 }
 
@@ -7572,8 +7597,6 @@ fn long_requests_keep_the_answers_above_the_text_and_page_by_tap() {
         };
         let allow = place(screen.frame(), "Allow once").expect("pinned answer");
         assert!(allow.1 < place(screen.frame(), "./step-0").unwrap().1);
-        // Answering early visits the first unseen row. It never queues a future answer.
-        assert_eq!(hit(&mut screen, "Allow once"), NONE);
         for _ in 0..84 {
             if place(screen.frame(), "./step-83").is_some() {
                 break;
@@ -7588,7 +7611,7 @@ fn long_requests_keep_the_answers_above_the_text_and_page_by_tap() {
 
 // [queue.show-all] [queue.changed] [screen.guard]
 #[test]
-fn jumping_to_the_end_does_not_skip_review_or_answer_a_replacement() {
+fn jumping_to_the_end_and_resizing_cannot_answer_a_replacement() {
     let request = Need {
         text: (0..80).map(|i| format!("step-{i}\n")).collect(),
         ..keys()
@@ -7602,17 +7625,11 @@ fn jumping_to_the_end_does_not_skip_review_or_answer_a_replacement() {
     let end = tap(&mut screen, "End");
     assert_eq!(answered(&mut screen, end, 3_500), NONE);
     assert!(place(screen.frame(), "step-79").is_some());
-    let allow = tap(&mut screen, "Allow once");
-    assert_eq!(answered(&mut screen, allow.clone(), 4_000), NONE);
-    assert!(
-        place(screen.frame(), "step-79").is_none(),
-        "Return to the skipped rows"
-    );
-    // Reflow changes what fits. The previous review does not carry over.
     screen.resize(27, 14);
     screen.frame();
     let next = tap(&mut screen, "Next");
     assert_eq!(answered(&mut screen, next, 4_500), NONE);
+    let allow = tap(&mut screen, "Allow once");
     let replacement = Need {
         seen: "2".into(),
         text: "Something else".into(),
@@ -7645,7 +7662,8 @@ fn writing_above_a_long_question_does_not_hide_later_or_open() {
             NONE
         );
         assert!(place(screen.frame(), "Plans").is_some());
-        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_500), NONE);
+        screen.input(pressed(Code::Enter), 4_500);
+        assert_eq!(asked(&mut screen), [said(&name(), "Plans")]);
     }
 }
 
@@ -7685,11 +7703,8 @@ fn the_arrows_continue_where_a_tap_or_wheel_left_a_long_request() {
                 );
             }
         }
-        assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
-        assert!(
-            place(screen.frame(), "step-99").is_none(),
-            "skipped rows still need review"
-        );
+        assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), ["keys"]);
     }
 }
 
@@ -7738,7 +7753,6 @@ fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
         let mut screen = home([q]);
         let mut queue = entered(&screen);
         let context = cx(width);
-        read(&mut queue, &screen, &context);
         press_in(
             &mut queue,
             &screen,
@@ -7810,7 +7824,6 @@ fn edit_draft_opens_the_current_answer_with_a_key_or_tap() {
         let cx = cx(width);
         for mouse in [false, true] {
             let mut queue = entered(&home);
-            read(&mut queue, &home, &cx);
             let before = draw(&queue, &home, width);
             assert!(
                 before.contains("Small")
@@ -7919,7 +7932,7 @@ fn tapping_edit_draft_shows_the_last_line_on_a_short_phone_screen() {
 // [queue.show-all] [screen.widths] A page count must not include
 // rows hidden above a draft that opened under the person's finger.
 #[test]
-fn a_short_pane_shows_the_rows_it_asks_the_person_to_read() {
+fn a_short_pane_can_page_past_a_blank_line_above_the_draft() {
     let q = Need {
         // Codex separates its question from its first choice.
         text: (1..=10)
@@ -7949,14 +7962,16 @@ fn a_short_pane_shows_the_rows_it_asks_the_person_to_read() {
         let (col, row) = place(screen.frame(), label).unwrap();
         answered(screen, Input::Tap { col, row }, ms)
     };
-    assert_eq!(tap(&mut screen, "Send", 4_000), NONE);
-    assert!(in_queue(screen.frame(), "Question line 07").is_some());
+    assert!(in_queue(screen.frame(), "Next").is_some());
+    let mut saw_seven = false;
     for step in 0..10 {
+        saw_seven |= in_queue(screen.frame(), "Question line 07").is_some();
         if in_queue(screen.frame(), "Question line 10").is_some() {
             break;
         }
         assert_eq!(tap(&mut screen, "Next", 5_000 + step * 500), NONE);
     }
+    assert!(saw_seven);
     assert!(in_queue(screen.frame(), "Question line 10").is_some());
     assert_eq!(tap(&mut screen, "Send", 11_000), [q.id]);
 }
@@ -8036,7 +8051,6 @@ fn a_late_draft_cannot_take_focus_or_replace_a_choice() {
     let cx = cx(WIDE);
     for replaced in [true, false] {
         let mut queue = entered(&first);
-        read(&mut queue, &first, &cx);
         assert_eq!(
             press_in(&mut queue, &first, &[Code::Enter], &cx),
             ask(request.clone())
@@ -8072,7 +8086,6 @@ fn escape_can_cancel_an_unfinished_draft_read() {
     let home = home([q.clone()]);
     let cx = cx(WIDE);
     let mut queue = entered(&home);
-    read(&mut queue, &home, &cx);
     let request = HomeRequest::ReadAnswer {
         need: q.id,
         seen: q.seen,
@@ -8121,7 +8134,6 @@ fn an_answer_named_edit_draft_does_not_read_the_draft() {
                 assert!(queue.desktop_question(&home, &cx).is_none());
                 assert!(queue.desktop_answer(&home, &cx, &q, 1).is_none());
             }
-            read(&mut queue, &home, &cx);
             let lines = queue.lines(&home, &cx);
             assert_eq!(
                 tap_in(&mut queue, &home, &lines, label, &cx),
@@ -8143,7 +8155,6 @@ fn reopening_a_draft_waits_for_the_new_read() {
         need: q.id,
         seen: q.seen,
     };
-    read(&mut queue, &home, &cx);
     for number in [1, 2] {
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &cx),
@@ -8184,7 +8195,6 @@ fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
         let cx = cx(width);
         for next in [&live, &replacement, &home([])] {
             let mut queue = entered(&live);
-            read(&mut queue, &live, &cx);
             assert_eq!(queue.paste("Canary", &live, &cx), Did::Done);
             queue.changed(&away, &cx);
             queue.changed(&away, &cx);
@@ -8196,7 +8206,6 @@ fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
             assert_eq!(press_in(&mut queue, &away, &[Code::Enter], &cx), Did::Done);
             queue.changed(next, &cx);
             if next == &live {
-                read(&mut queue, &live, &cx);
                 assert!(draw(&queue, &live, width).contains("Canary2"));
                 assert_eq!(
                     press_in(&mut queue, &live, &[Code::Enter], &cx),
@@ -8258,7 +8267,6 @@ fn a_refused_draft_survives_only_the_same_client_form() {
         let cx = cx(width);
         for refusal_first in [false, true] {
             let mut queue = entered(&live);
-            read(&mut queue, &live, &cx);
             queue.paste("Garden", &live, &cx);
             let Did::And(Then::Ask(to)) = press_in(&mut queue, &live, &[Code::Enter], &cx) else {
                 panic!("no answer went out");

@@ -237,10 +237,17 @@ fn warning_footer(text: &str) -> bool {
                 .is_some_and(|key| eq_norm_words(key, "f2")))
 }
 
-/// The badge shares a row with the shortcuts. While the turn runs it can
-/// include a clock, as in "∞ Persistent (1m 02s)".
-fn persistent_badge(text: &str) -> bool {
-    let Some(rest) = text.trim().strip_prefix("Persistent") else {
+/// Codex can add the cycle hint while idle or a clock during a turn.
+fn mode_badge(text: &str) -> bool {
+    let text = text.trim();
+    if matches!(
+        text,
+        "Plan mode" | "Plan mode (⇧tab to cycle)" | "Plan mode (shift+tab to cycle)"
+    ) {
+        return true;
+    }
+    let text = text.strip_prefix("∞ ").unwrap_or(text).trim_start();
+    let Some(rest) = text.strip_prefix("Persistent") else {
         return false;
     };
     if rest.is_empty() {
@@ -262,27 +269,30 @@ fn persistent_badge(text: &str) -> bool {
 /// Require the model above a lone side control or badge, since a continuation
 /// of the draft can contain the same words while the footer is being drawn.
 fn hint_footer(text: &str, after_model: bool) -> bool {
-    // Codex 0.180 also draws the clock without ∞, padded to the
-    // right of the shortcuts. Still check both parts of the row.
-    if after_model && text.starts_with("Persistent") {
-        return badge_and_warnings(text);
-    }
-    let keys = if after_model
-        && !text.contains('∞')
-        && let Some((keys, _)) = text.split_once("  Persistent")
+    // A plain mode badge can stand alone or sit just one space
+    // after the left shortcuts. Verify the two sides separately.
+    let plain = !text.contains('∞') && after_model;
+    let keys = if plain && let Some(at) = text.find("Persistent").or_else(|| text.find("Plan mode"))
     {
-        if !badge_and_warnings(text[keys.len()..].trim_start()) {
+        let (keys, badge) = text.split_at(at);
+        if !badge_and_warnings(badge) {
+            return false;
+        }
+        if keys.is_empty() {
+            return true;
+        }
+        if !keys.ends_with(' ') {
             return false;
         }
         keys.trim_end()
     } else if let Some(at) = text.find(['∞', '⚠']) {
         let (left, status) = text.split_at(at);
-        let badge = status.strip_prefix("∞ ");
-        if !badge.map_or_else(|| warning_footer(status), badge_and_warnings) {
+        let badge = status.starts_with("∞ ");
+        if !(warning_footer(status) || badge && badge_and_warnings(status)) {
             return false;
         }
         if left.is_empty() {
-            return after_model || badge.is_none();
+            return after_model || !badge;
         }
         let left = left.trim_end();
         left.strip_suffix(is_hint_separator).unwrap_or(left)
@@ -318,13 +328,13 @@ fn hint_footer(text: &str, after_model: bool) -> bool {
 /// alone or followed only by the warning count: "Persistent (5s) · ⚠ 5 · f2".
 fn badge_and_warnings(text: &str) -> bool {
     let Some((badge, _)) = text.split_once('⚠') else {
-        return persistent_badge(text);
+        return mode_badge(text);
     };
     let warning = &text[badge.len()..];
     badge
         .trim_end()
         .strip_suffix(is_hint_separator)
-        .is_some_and(persistent_badge)
+        .is_some_and(mode_badge)
         && (warning_footer(warning)
             || warning.strip_prefix("⚠ ").is_some_and(|n| {
                 !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())

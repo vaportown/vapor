@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 Workspace {
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     members: ["policy", "surfaces"]
     grants: [Grant { via: ["tui", "terminal"], source: .Blood, caps: [.Env], allow_ffi: true }]
 }

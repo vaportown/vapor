@@ -22,7 +22,7 @@ On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app an
 bash scripts/build-mac-app.sh
 ```
 
-That command builds the terminal view with the Rust toolchain. To add the native overview, put Blood 0.0.29 on your path, fetch the locked packages, and enable the desktop feature.
+That command builds the terminal view with the Rust toolchain. To add the native overview, put Blood 0.0.30 on your path, fetch the locked packages, and enable the desktop feature.
 
 ```sh
 (cd blood/policy && blood pkg fetch)

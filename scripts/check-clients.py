@@ -140,7 +140,7 @@ CLIENTS = {
              dict(id="q2", header="Parser", options=PARSER["options"],
                   question=PARSER["question"] + "\n\n" + "\n".join(f"{i}. Compare the samples" for i in range(1, 45)))]}),
              "question Which lexer should stay? | Old | New | None of the above", "vapor-vt/src/question.rs",
-             ("\x1b[C", "expand Which parser should stay?")),
+             ("\r", "expand Which parser should stay?")),
          "a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
             {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
             "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
@@ -534,6 +534,21 @@ def opens(home, name, port, session, limit=20):
     return False
 
 
+def codex_progress(output, readings):
+    """Identify a missing step without logging client text or a draft."""
+    screen = Screen(COLUMNS, ROWS)
+    screen.feed(output.decode("utf-8", "replace"))
+    drawn = screen.text()
+    parts = {"prompt": PARSER["question"], "working": "esc to interrupt", "queue": "Queued follow-up inputs",
+             "count": "? 1 question", "shortcut": " to answer", "editor": "› ", "hint": "Ask Codex to do anything",
+             "model": "Astra persistent", "answer": " submit ", "notes": "clear notes", "page": "pgup",
+             "search": "reverse-i-search", "warning": "⚠", "limit": "Usage limit", "sign-in": "Sign in"}
+    seen = [name for name, words in parts.items() if words in drawn]
+    states = ["queued", "preview", "question", "notes", "expand", "text", "request", "folder"]
+    found = [name for name in states if any(row.startswith(name + " ") for row in readings)]
+    return f"Screen had {', '.join(seen) or 'no known markers'}. Reader found {', '.join(found) or 'no form'}."
+
+
 def pages(home, key, dialog, port, session, limit=20):
     """Read the prompt before and after opening the queue or moving to the next question."""
     folder = session / "work"
@@ -582,14 +597,18 @@ trust_level = "trusted"
         move, next_page = dialog.after
         for expected in (dialog.found, next_page):
             # Codex updates a clock even when waiting for an answer.
-            check = 0
+            check, readings = 0, ()
             while time.monotonic() < until:
                 output += read()
                 if time.monotonic() >= check:
-                    if expected in (reads(output, key=key) or ()):
+                    readings = reads(output, key=key) or ()
+                    if expected in readings:
                         break
                     check = time.monotonic() + QUIET
             else:
+                if key == "codex":
+                    when = "before" if expected == dialog.found else "after"
+                    print(f"Codex timed out {when} the key. {codex_progress(output, readings)}", flush=True)
                 return False
             if expected == dialog.found:
                 types(move)

@@ -55,6 +55,25 @@ impl Question {
         self.original.get(..self.choices_at?)
     }
 
+    /// [queue.changed] The question number, independent of the page
+    /// within a long prompt. Only a verified request has this counter.
+    #[must_use]
+    pub fn request_position(&self) -> Option<(usize, usize)> {
+        if self.kind != Kind::Request {
+            return None;
+        }
+        let header = if self.control == Control::Recover(Recovery::Expand) {
+            self.private.first()?.trim_start()
+        } else {
+            self.body.lines().next()?
+        };
+        if let Some(page) = header.strip_prefix("page ") {
+            fraction(page.split_once(" · Q")?.1)
+        } else {
+            fraction(header.strip_prefix("Question ")?.split_once(' ')?.0)
+        }
+    }
+
     /// [queue.unsure] Keep the editor boundary through a resize, even
     /// if the available space will only fit a prompt and a hint.
     #[must_use]
@@ -418,14 +437,14 @@ pub(super) fn option(line: &str) -> Option<(usize, &str)> {
 // Codex lines up the descriptions with its own final option. Only
 // remove text in that column from buttons. The full form keeps both.
 fn description_column(rows: &[String]) -> Option<usize> {
-    let label = rows.iter().rev().find_map(|line| {
+    let (number, label) = rows.iter().rev().find_map(|line| {
         let row = strip_box_frame(line);
-        option(row.strip_prefix("› ").unwrap_or(row)).map(|(_, label)| label)
+        option(row.strip_prefix("› ").unwrap_or(row))
     })?;
     let right = label.strip_prefix("None of the above  ")?.trim_start();
     right
         .starts_with("Optionally,")
-        .then(|| text_width(label) - text_width(right))
+        .then(|| text_width(label) - text_width(right) + usize::from(number >= 10))
 }
 
 fn button_part(row: &str, column: Option<usize>) -> &str {
@@ -548,8 +567,13 @@ fn preceding_hint(rows: &[&str]) -> bool {
         let mut keys = key_letters(&rows[i..]).map(|c| c.to_ascii_lowercase());
         match rows[i].as_bytes().first().map(u8::to_ascii_lowercase) {
             Some(b'o') => {
-                keys.by_ref().take(6).eq("option".chars())
-                    && keys.all(|c| c.is_ascii_digit() || c == '/')
+                if !keys.by_ref().take(6).eq("option".chars()) {
+                    return false;
+                }
+                let tail = keys.skip_while(|c| c.is_ascii_digit() || *c == '/');
+                tail.clone().next().is_none()
+                    || tail.clone().eq("tabtoaddnotes".chars())
+                    || tail.eq("taboresctoclearnotes".chars())
             }
             Some(b't') => {
                 keys.clone().eq("tabtoaddnotes".chars()) || keys.eq("taboresctoclearnotes".chars())
@@ -621,6 +645,9 @@ fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
                     return Some((Kind::Async, start, known));
                 }
             }
+            _ if short_request(&parts).is_some() => {
+                return Some((Kind::Request, start, false));
+            }
             _ if (parts.contains(" to submit answer") || parts.contains(" to submit all"))
                 && (parts.ends_with(" to interrupt") || parts.ends_with("to submit answer")) =>
             {
@@ -655,13 +682,29 @@ fn fraction(text: &str) -> Option<(usize, usize)> {
     (i <= n).then_some((i, n))
 }
 
-// [queue.unsure] Short panes split the prompt itself across pages.
-// The menu can still look complete. Only a resize may follow this draw.
-fn paged_request(
+// Scrolling leaves very little room for the shortcuts below a menu
+// or its notes editor. A partial footer can only request a resize.
+fn short_request(binding: &str) -> Option<usize> {
+    let (counter, hint) = binding.strip_prefix("option ")?.split_once(' ')?;
+    let (selected, total) = fraction(counter)?;
+    (total <= 32
+        && matches!(
+            hint,
+            "tab to add notes enter to submit answer"
+                | "tab or esc to clear notes"
+                | "tab or esc to clear notes enter to submit answer"
+        ))
+    .then_some(selected)
+}
+
+// [queue.unsure] Short panes split the prompt itself across pages
+// or scroll the options above a notes editor. Only request a resize.
+fn request_fragment(
     rows: &[String],
     stop: usize,
     screen: Option<&crate::VtScreen>,
     top: usize,
+    selected: Option<usize>,
 ) -> Option<Question> {
     let header = rows.first()?.strip_prefix("  ")?;
     let page = if let Some(compact) = header.strip_prefix("page ") {
@@ -676,22 +719,40 @@ fn paged_request(
         }) {
             return None;
         }
-        page
-    } else {
-        let (counter, page) = header.split_once(" · page ")?;
+        Some(page)
+    } else if let Some((counter, page)) = header.split_once(" · page ") {
         if !dialog::numbered_question(&[counter]) {
             return None;
         }
-        page.strip_suffix(" (⌥pgup/⌥pgdn)")
-            .or_else(|| page.strip_suffix(" (alt+pgup/alt+pgdn)"))?
+        Some(
+            page.strip_suffix(" (⌥pgup/⌥pgdn)")
+                .or_else(|| page.strip_suffix(" (alt+pgup/alt+pgdn)"))?,
+        )
+    } else if selected.is_some() && dialog::numbered_question(&[header]) {
+        None
+    } else {
+        return None;
     };
-    let (at, total) = fraction(page)?;
-    if total < 2
-        || !rows[..stop].iter().any(|row| {
-            row.strip_prefix("  › ")
-                .is_some_and(|s| option(s).is_some() || s == "Type your answer (optional)")
-        })
-        || screen.is_some_and(|s| top >= s.rows() || !s.dim_from(top, 0))
+    let first = match page {
+        Some(s) => {
+            let (at, total) = fraction(s)?;
+            if total < 2 {
+                return None;
+            }
+            at == 1
+        }
+        None => true,
+    };
+    if !rows[..stop].iter().any(|row| {
+        let Some(text) = row.strip_prefix("  › ") else {
+            return false;
+        };
+        if let Some(selected) = selected {
+            option(text).is_some_and(|(n, _)| n == selected)
+        } else {
+            option(text).is_some() || text == "Type your answer (optional)"
+        }
+    }) || screen.is_some_and(|s| top >= s.rows() || !s.dim_from(top, 0))
     {
         return None;
     }
@@ -699,11 +760,11 @@ fn paged_request(
     // beneath the client's dim page counter can name the question.
     let title = rows
         .get(1)
-        .filter(|line| at == 1 && prompt_line(line) && !line.trim().is_empty() && screen.is_some());
+        .filter(|line| first && prompt_line(line) && !line.trim().is_empty() && screen.is_some());
     Some(Question {
         kind: Kind::Request,
         original: title
-            .map_or("Codex split this question across pages.", |s| s.trim())
+            .map_or("Codex needs more room to show this question.", |s| s.trim())
             .into(),
         ..request_space(rows.to_vec())
     })
@@ -1016,6 +1077,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             let row = strip_box_frame(s);
             [
                 "interrupt",
+                "tab or esc to clear notes",
                 "answer",
                 "main prompt",
                 "next question",
@@ -1044,7 +1106,11 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let end: Vec<_> = tail.iter().map(|s| strip_box_frame(s)).collect();
     let normal = footer(&end);
     let wrapped = match normal {
-        None | Some((_, _, false)) => wrapped_hint(&end),
+        // A suffix can look like a complete wrapped shortcut. Keep
+        // the option number that scopes it, even on a row of its own.
+        None | Some((_, _, false)) => {
+            wrapped_hint(&end).filter(|(at, _)| !preceding_hint(&end[..*at]))
+        }
         _ => None,
     };
     let (kind, index, known) = match wrapped {
@@ -1214,11 +1280,22 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     {
         return None;
     }
-    if kind == Kind::Request
-        && (known || notes_key || window.is_some())
-        && let Some(paged) = paged_request(region, stop - start, screen, bottom - region.len())
-    {
-        return Some(paged);
+    if kind == Kind::Request {
+        let short = short_request(&binding);
+        if short.is_some()
+            && binding.contains("clear notes")
+            && !region[..stop - start]
+                .iter()
+                .any(|row| row == "  › Add notes")
+        {
+            return None;
+        }
+        if (known || notes_key || window.is_some() || short.is_some())
+            && let Some(panel) =
+                request_fragment(region, stop - start, screen, bottom - region.len(), short)
+        {
+            return Some(panel);
+        }
     }
     let header = strip_box_frame(region.first()?);
     // A pointed line can be the person's editor, even when its text
@@ -1418,6 +1495,8 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 }
             }
             last_option = Some(index);
+            // The first nine labels start one cell before the tenth.
+            let details = details.map(|col| col - usize::from(n >= 10));
             let mut action = button_part(label, details).to_owned();
             if kind == Kind::Request && !editor {
                 // The two columns wrap independently. A continuation

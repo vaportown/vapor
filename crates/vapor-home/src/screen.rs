@@ -1624,13 +1624,6 @@ impl Screen {
         })
     }
 
-    /// Tells the parts which words that ask for an answer someone can have read.
-    fn tell_in_view(&mut self, arrived: u64) {
-        for (which, key, nth) in self.targets.in_view(arrived) {
-            self.parts[which as usize].was_in_view(key, nth);
-        }
-    }
-
     /// The rows of all parts under the prompt, each in the fullest form that has room. Every
     /// list shows something in every pane, so each of them hears how many rows it may take
     /// under its heading.
@@ -2073,9 +2066,8 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
-        if self.links.is_none() && !self.replies.open() {
-            self.tell_in_view(arrived);
-        } else if self.words_due.is_some()
+        if (self.links.is_some() || self.replies.open())
+            && self.words_due.is_some()
             && matches!(
                 input,
                 Input::Tap { .. }

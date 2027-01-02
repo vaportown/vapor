@@ -738,6 +738,102 @@ fn numbered_examples_stay_in_the_prompt_when_codex_opens_an_editor() {
     assert!(read(&text.replace("Type your answer (optional)", "1. Private draft")).is_none());
 }
 
+// [queue.unsure] Each shortcut may occupy its own line. Losing the
+// option count can turn a clipped menu into a different, complete one.
+#[test]
+fn a_window_keeps_its_position_when_every_shortcut_wraps() {
+    let body = "  Which parser?\n\n  › 1. Old\n    2. New";
+    for separator in [" | ", "\n  "] {
+        for next in [" | ", "\n  "] {
+            let footer = format!(
+                "  option 1/4{separator}tab to add notes{next}enter to submit answer\n  esc to interrupt"
+            );
+            let menu = format!("  Question 1/1 (1 unanswered)\n{body}\n\n{footer}");
+            let q = read(&menu).unwrap();
+            assert!(
+                matches!(
+                    q.control,
+                    Control::Window {
+                        selected: 1,
+                        total: 4
+                    }
+                ),
+                "{menu}"
+            );
+            let wrong = menu.replace("option 1/4", "option 2/4");
+            assert!(read(&wrong).unwrap().control == Control::Preview);
+            let clipped = menu.strip_suffix("\n  esc to interrupt").unwrap();
+            assert!(read(clipped).unwrap().control == Control::Recover(Recovery::Expand));
+            for page in ["⌥pgup/⌥pgdn", "alt+pgup/alt+pgdn"] {
+                let frame = format!("  page 1/3 · Q1/1\n{body}\n\n  {page} to page\n{footer}");
+                let q = read(&frame).unwrap();
+                assert!(q.control == Control::Recover(Recovery::Expand));
+                assert!(q.choice_prompt().is_none());
+                let clipped = frame.strip_suffix("\n  esc to interrupt").unwrap();
+                assert!(read(clipped).unwrap().control == Control::Recover(Recovery::Expand));
+            }
+        }
+    }
+}
+
+// [queue.unsure] A short editor can drop the submit key and the
+// first choices. It can request more room, never submit this draw.
+#[test]
+fn notes_below_a_scrolled_menu_can_only_ask_for_more_space() {
+    use vapor_vt::question::read_live_question;
+    for end in [
+        "",
+        " | enter to submit answer",
+        "\n  enter to submit answer",
+    ] {
+        for sep in [" | ", "\n  "] {
+            for (heading, hint) in [
+                ("Question 1/1 (1 unanswered)", ""),
+                ("page 1/2 · Q1/1", "  ⌥pgup/⌥pgdn to page\n"),
+            ] {
+                let screen = format!(
+                    "  \x1b[2m{heading}\x1b[m\n  Which parser?\n\n    2. New\n  › 3. None of the above  Optionally, add details in notes (tab)\n  ────────────\n  › Add notes\n  ────────────\n{hint}  option 3/3{sep}tab or esc to clear notes{end}"
+                );
+                let live = |frame: &str| {
+                    let mut vt = VtScreen::new(22, 120, 0);
+                    vt.feed(frame.replace('\n', "\r\n").as_bytes());
+                    read_live_question(ProviderKind::Codex, &vt, &vt.visible_lines())
+                };
+                let q = live(&screen).expect("short notes editor");
+                assert_eq!(q.original, "Which parser?");
+                assert!(q.body.is_empty() && q.control == Control::Recover(Recovery::Expand));
+                let hidden = screen.replace("Add notes", "Private plan");
+                assert!(live(&hidden).is_none_or(|q| !q.original.contains("Private")
+                    && !q.body.contains("Private")
+                    && q.control == Control::Recover(Recovery::Expand)));
+                for changed in [
+                    screen.replace("option 3/3", "option 2/3"),
+                    screen.replace("\x1b[2m", ""),
+                ] {
+                    assert!(live(&changed).is_none_or(|q| q.control == Control::Preview));
+                }
+            }
+        }
+    }
+}
+
+// [queue.first] Once option ten appears, the description still has
+// one fixed column. Its distance from the label changes by a cell.
+#[test]
+fn double_digit_choices_keep_the_description_out_of_the_button() {
+    let mut form = "  Question 1/1 (1 unanswered)\n  Which number?\n\n".to_owned();
+    for n in 1..=9 {
+        form.push_str(&format!("    {n}. Pick {n}              Example.\n"));
+    }
+    form.push_str("  › 10. None of the above  Optionally, add details in notes (tab)\n\n  tab to add notes | enter to submit answer | esc to interrupt");
+    let Control::Choices { labels, .. } = read(&form).unwrap().control else {
+        panic!("menu")
+    };
+    assert_eq!(labels.len(), 10);
+    assert_eq!(labels[0], "Pick 1");
+    assert_eq!(labels[9], "None of the above");
+}
+
 // [queue.first] [queue.unsure] A complete menu beside a partial prompt
 // cannot authorize an answer. A later page cannot supply the first line.
 #[test]
@@ -916,6 +1012,63 @@ fn an_uncertain_queue_keeps_only_the_count() {
         " · s",
     ] {
         assert!(read(&collapsed("? Which?", &format!("1 question{suffix}"))).is_none());
+    }
+}
+
+// [queue.first] [queue.unsure] Codex draws a mode on the right. The
+// left side can shrink to one shortcut or disappear with a draft.
+#[test]
+fn a_plan_badge_keeps_the_queue_and_leaves_the_draft_alone() {
+    for (shift, cycle) in [("⇧", "⇧tab"), ("shift+", "shift+tab")] {
+        let base = collapsed("? Which parser?", "1 question")
+            .replace('⇧', shift)
+            .replace("persistent", "medium");
+        for status in [
+            "← for agents     Plan mode · ⚠ 1 · f2",
+            "← for agents          Plan mode · ⚠ 1 warning · f2 to view",
+            "← for agents · ? for shortcuts Plan mode · ⚠ 1 warning · f2 to view",
+            "Plan mode",
+            &format!("Plan mode ({cycle} to cycle)"),
+        ] {
+            let frame = format!("{base}\n  {status}");
+            let panel = read(&frame).unwrap_or_else(|| panic!("missed {status}"));
+            assert_eq!(panel.original, "Which parser?");
+            assert!(panel.control == Control::Reveal);
+            assert!(read(&format!("{frame} · enter to confirm")).is_none());
+            assert!(read(&format!("{frame}\n• Finished.")).is_none());
+        }
+        let mut vt = VtScreen::new(24, 61, 0);
+        let mut view = |draft: &str, status: &str| {
+            let page = base.replace("Ask Codex to do anything", draft);
+            let draw = format!("\x1b[2J\x1b[H{page}\n  {status}").replace('\n', "\r\n");
+            vt.feed(draw.as_bytes());
+            let panel = vapor_vt::question::read_live_question(
+                ProviderKind::Codex,
+                &vt,
+                &vt.visible_lines(),
+            )
+            .unwrap();
+            assert_eq!(panel.original, "Which parser?");
+            assert!(!panel.body.contains("Private"));
+            panel.control
+        };
+        let empty = "\x1b[2mAsk Codex to do anything\x1b[m";
+        let ready = "← for agents          Plan mode · ⚠ 1 warning · f2 to view";
+        assert!(view(empty, ready) == Control::Reveal);
+        assert!(
+            view("Private draft", "tab to queue message        Plan mode") == Control::QueuedDraft
+        );
+        assert!(view(empty, ready) == Control::Reveal);
+        for invalid in [
+            "Not Plan mode",
+            "∞ Plan mode",
+            "← for agentsPlan mode",
+            "← for agents  Plan mode · ⚠ 1 approval",
+            "← for agents  Plan mode (enter to send)",
+            "tab to queue message   Plan mode · review",
+        ] {
+            assert!(read(&format!("{base}\n  {invalid}")).is_none(), "{invalid}");
+        }
     }
 }
 

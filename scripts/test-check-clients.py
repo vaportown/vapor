@@ -9,6 +9,13 @@ spec = importlib.util.spec_from_file_location("check", pathlib.Path(__file__).re
 check = sys.modules["check"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
+# A missed dialog should tell us which step failed without quoting a
+# client, even when the reader saw part of the question.
+shown = "PRIVATE\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer"
+assert check.codex_progress(shown.replace("\n", "\r\n").encode(), ["preview PRIVATE"]) == (
+    "Screen had queue, count, shortcut. Reader found preview.")
+assert check.codex_progress(b"PRIVATE", ["PRIVATE"]) == "Screen had no known markers. Reader found no form."
+
 # Codex can ask for a session title before its first turn. Even a title
 # request that repeats the prompt must leave the dialog for that turn.
 for dialog in check.CLIENTS["codex"].dialogs.values():
