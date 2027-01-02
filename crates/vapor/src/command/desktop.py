@@ -374,6 +374,54 @@ class ReaderFind:
         return True
 
 
+def reader_runs(paragraph):
+    """Convert Home's ordered source bytes to GTK character offsets in one pass."""
+    runs = paragraph.get("runs")
+    role = paragraph["role"]
+    if not runs or not isinstance(runs, list) or len(runs) > 256 or role not in (1, 4):
+        return []
+    allowed = range(1, 6) if role == 1 else range(6, 9)
+    source = paragraph["text"].encode("utf-8")
+    result = []
+    offset = units = 0
+    for run in runs:
+        if not isinstance(run, list) or len(run) != 3 or any(type(n) is not int for n in run):
+            return []
+        start, end, style = run
+        if not offset <= start < end <= len(source) or style not in allowed:
+            return []
+        try:
+            first = units + len(source[offset:start].decode("utf-8"))
+            units = first + len(source[start:end].decode("utf-8"))
+        except UnicodeDecodeError:
+            return []
+        result.append((first, units, style))
+        offset = end
+    return result
+
+
+def reader_styles(buffer, sizes):
+    """Overlay the existing selectable text. No markup or links come from these tags."""
+    heading, body, _, _, code = sizes
+    tag = buffer.create_tag
+    def tint(value):
+        color = Gdk.RGBA()
+        color.parse(value)
+        return color
+
+    fixed = dict(family="monospace", size_points=text_points(code))
+    return {
+        1: tag("reader-heading", size_points=text_points(heading), weight=600),
+        2: tag("reader-section", size_points=text_points((heading + body) / 2), weight=600),
+        3: tag("reader-listing", **fixed, background_rgba=tint("rgba(125,125,125,0.12)")),
+        4: tag("reader-code", **fixed, background_rgba=tint("rgba(125,125,125,0.2)")),
+        5: tag("reader-strong", weight=600),
+        6: tag("reader-add", background_rgba=tint("rgba(46,194,126,0.16)")),
+        7: tag("reader-remove", background_rgba=tint("rgba(224,65,75,0.14)")),
+        8: tag("reader-failure", weight=600, background_rgba=tint("rgba(255,163,38,0.18)")),
+    }
+
+
 def reader_block(paragraphs, start, end, links=()):
     """Count GTK's child anchors and paragraph breaks without copying them."""
     linked = {link["paragraph"] for link in links}
@@ -890,6 +938,20 @@ class Overview:
         self.resume = button(bar, "Terminal", self.show_terminal)
         # A click must not take focus away from the draft before we read its selection.
         self.resume.set_focus_on_click(False)
+        self.delivery = Gtk.Box(spacing=6, visible=False)
+        self.root.append(self.delivery)
+        self.delivery_message = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        self.delivery.append(self.delivery_message)
+        self.result = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.result.add_css_class("session-title")
+        self.result.add_css_class("attention")
+        self.advice = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.advice.add_css_class("session-meta")
+        self.delivery_message.append(self.result)
+        self.delivery_message.append(self.advice)
+        self.last_delivery = None
+        self.delivery_target = None
+        self.show_start = self.dismiss_result = None
         self.build_panes()
         self.root.append(self.panes)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
@@ -1422,6 +1484,7 @@ class Overview:
 
     def show_answers(self, popover):
         if not self.view or self.resizing() or not (panel := self.view.get("review")):
+            popover.popdown()
             return
         epoch, key = self.packet["epoch"], panel["key"]
         options = panel["options"]
@@ -1594,6 +1657,58 @@ class Overview:
                 or not 0 <= index < len(self.view.get("workers", []))):
             return
         self.open_reader({"op": "worker", "frame": frame, "index": index})
+
+    def delivery_action(self, target, show):
+        if (not self.current_results() or self.unsaved() or self.resizing() or self.covered()
+                or self.delivery_target is not target):
+            return
+        epoch, frame = self.packet["epoch"], self.packet["frame"]
+        notice = self.view.get("delivery")
+        if not notice or notice["waiting"] or target != (epoch, notice):
+            return
+        if show:
+            if not notice["problem"] and notice.get("session"):
+                self.read_session(epoch, frame, notice["session"])
+        else:
+            self.enqueue({"op": "dismiss_delivery", "frame": frame})
+
+    def show_delivery(self):
+        notice = self.view.get("delivery")
+        visible = bool(notice and not self.view.get("review") and not self.replying())
+        self.delivery.set_visible(visible)
+        if not visible:
+            self.delivery_target = self.last_delivery = None
+            return
+        target = (self.packet["epoch"], notice)
+        if target != self.delivery_target:
+            # A press that ended on a retired control cannot reach a
+            # different session. Keep the widgets on unrelated updates.
+            self.delivery_target = target
+            for old in (self.show_start, self.dismiss_result):
+                if old:
+                    self.delivery.remove(old)
+            self.show_start = Gtk.Button(label="Show session")
+            self.show_start.connect("clicked", lambda *_: self.delivery_action(target, True))
+            self.dismiss_result = Gtk.Button(label="Dismiss")
+            self.dismiss_result.update_property([Gtk.AccessibleProperty.LABEL], ["Dismiss delivery status"])
+            self.dismiss_result.connect("clicked", lambda *_: self.delivery_action(target, False))
+            self.delivery.append(self.show_start)
+            self.delivery.append(self.dismiss_result)
+        available = self.current_results() and not self.resizing() and not self.unsaved()
+        self.show_start.set_visible(not notice["waiting"] and not notice["problem"] and bool(notice.get("session")))
+        self.show_start.set_sensitive(available and self.view["connected"])
+        self.dismiss_result.set_visible(not notice["waiting"])
+        self.dismiss_result.set_sensitive(available)
+        self.result.set_text(notice["title"])
+        self.advice.set_text(notice["detail"])
+        self.advice.set_visible(notice["problem"])
+        self.result.update_property([Gtk.AccessibleProperty.DESCRIPTION], [notice["detail"]])
+        message = notice["title"] + " " + notice["detail"]
+        self.delivery_message.set_tooltip_text(message)
+        if message != self.last_delivery and self.app.window.is_active():
+            self.last_delivery = message
+            if hasattr(self.result, "announce"):
+                self.result.announce(message, Gtk.AccessibleAnnouncementPriority.MEDIUM)
 
     def read_session(self, epoch, frame, session):
         if (self.current_results() and self.packet["epoch"] == epoch and self.packet["frame"] == frame
@@ -1807,6 +1922,7 @@ class Overview:
                 column.append(client)
                 label = Gtk.Label(label=value["label"], xalign=0)
                 label.add_css_class("session-title")
+                label.add_css_class("balance")
                 column.append(label)
                 if value["left"] is not None:
                     gauge = Gtk.ProgressBar(fraction=value["left"] / 100)
@@ -1875,23 +1991,47 @@ class Overview:
                         label.add_css_class("session-" + role)
                         labels.append(label)
                         box.append(label)
+                    extra = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+                    extra.add_css_class("session-meta")
+                    box.append(extra)
+                    box.set_hexpand(True)
+                    labels[0].set_hexpand(True)
                     row = Gtk.ListBoxRow(child=entry)
-                    self.row_widgets.append((row, *labels, icon))
+                    self.row_widgets.append((row, *labels, icon, extra))
                     self.list.append(row)
-                row, title, meta, icon = self.row_widgets[index]
+                row, title, meta, icon, extra = self.row_widgets[index]
                 # The text and accessible name carry the full status even
                 # without a desktop icon theme or a symbolic SVG loader.
                 icon.set_text(self.MARKS.get(data["status"], "·"))
-                if data["status"] == "Needs you":
+                cues = data.get("cues", 2 if data["status"] == "Needs you" else 0)
+                owner = icon.get_parent()
+                if cues & 2:
                     icon.add_css_class("attention")
+                    title.add_css_class("attention")
                 else:
                     icon.remove_css_class("attention")
+                    title.remove_css_class("attention")
+                if cues & 1:
+                    owner.add_css_class("group-start")
+                else:
+                    owner.remove_css_class("group-start")
                 excerpt = data.get("excerpt", {})
-                description = [data["title"], data["status"], data["client"], excerpt.get("text")]
+                location = data.get("context")
+                inline = self.compact and not (cues & 4 or excerpt or location)
+                box = title.get_parent()
+                box.set_orientation(Gtk.Orientation.HORIZONTAL if inline else Gtk.Orientation.VERTICAL)
+                box.set_spacing(8 if inline else 2)
+                meta.set_xalign(1 if inline else 0)
+                meta.set_ellipsize(Pango.EllipsizeMode.MIDDLE if location and not excerpt else Pango.EllipsizeMode.END)
+                meta.set_width_chars(len(data["status"]) if inline else -1)
+                extra.set_visible(bool(location and excerpt))
+                extra.set_text(location or "")
+                description = [data["title"], data["status"], data["client"], location, excerpt.get("text")]
                 row.update_property([Gtk.AccessibleProperty.LABEL], [", ".join(filter(None, description))])
                 self.highlight(title, data["title"], data.get("marks", []))
                 info = f'{data["status"]}  ·  {data["client"]}'
-                self.highlight(meta, excerpt.get("text", info), excerpt.get("ranges", []))
+                subtitle = data["status"] if inline else (location or info)
+                self.highlight(meta, excerpt.get("text", subtitle), excerpt.get("ranges", []))
                 row.set_tooltip_text("\n".join([info, data["folder"], data["summary"]]))
                 if position and data["id"] == position[0]:
                     def restore(_, __, row=row):
@@ -1970,6 +2110,8 @@ class Overview:
         weight = (600, 400, 600, 500, 400)
         sizes = (heading, body, title, small, code)
         tags = {}
+        gaps = {}
+        formats = []
         actions = {link["paragraph"]: i for i, link in enumerate(links)}
         if (len(actions) != len(links) or any(not 0 <= i < len(view["reader"]) for i in actions)
                 or any(not link["label"] for link in links)):
@@ -1979,14 +2121,26 @@ class Overview:
             role, gap = paragraph["role"], paragraph["gap"]
             if not 0 <= role < len(sizes) or not 0 <= gap <= 32:
                 raise ValueError("unknown paragraph")
-            if (role, gap) not in tags:
+            if role not in tags:
                 extra = dict(family="monospace") if role == 4 else {}
-                tags[role, gap] = buffer.create_tag(None, size_points=text_points(sizes[role]),
-                    weight=weight[role], pixels_below_lines=gap, **extra)
-            buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role, gap])
+                tags[role] = buffer.create_tag(None, size_points=text_points(sizes[role]),
+                    weight=weight[role], pixels_below_lines=2, **extra)
+            if gap not in gaps:
+                gaps[gap] = buffer.create_tag(None, pixels_below_lines=gap)
+            start = buffer.get_char_count()
+            formats.extend((start + a, start + b, style) for a, b, style in reader_runs(paragraph))
+            buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role])
             if number in actions:
                 anchors.append((actions[number], buffer.create_child_anchor(buffer.get_end_iter())))
-            buffer.insert_with_tags(buffer.get_end_iter(), "\n", tags[role, gap])
+            last = buffer.get_end_iter()
+            last.set_line_offset(0)
+            line = last.get_offset()
+            buffer.insert_with_tags(buffer.get_end_iter(), "\n", tags[role])
+            buffer.apply_tag(gaps[gap], buffer.get_iter_at_offset(line), buffer.get_end_iter())
+        if formats:
+            styles = reader_styles(buffer, sizes)
+            for start, end, style in formats:
+                buffer.apply_tag(styles[style], buffer.get_iter_at_offset(start), buffer.get_iter_at_offset(end))
         buffer.place_cursor(buffer.get_start_iter())
         bounds = old.get_selection_bounds()
         if same and bounds:
@@ -2110,7 +2264,9 @@ class Overview:
                 .vapor-home .session {{ padding: {pad}px 5px; }}
                 .vapor-home .session-mark {{ min-width: 16px; min-height: 16px; font-size: 9pt; font-weight: 700; }}
                 .vapor-home .session-mark.attention {{ border: 1px solid currentColor; border-radius: 20px; }}
-                .vapor-home .session-title {{ font-size: {text_points(title)}pt; font-weight: 600; }}
+                .vapor-home .session.group-start {{ box-shadow: inset 0 1px alpha(currentColor, 0.17); }}
+                .vapor-home .session-title {{ font-size: {text_points(title)}pt; font-weight: 400; }}
+                .vapor-home .session-title.attention, .vapor-home .session-title.balance {{ font-weight: 600; }}
                 .vapor-home .session-meta {{ font-size: {text_points(meta)}pt; }}
                 .vapor-home .composer {{ font-size: {text_points(body)}pt; }}
                 .vapor-home .draft {{ border: 2px solid alpha(@theme_fg_color, 0.22); border-radius: 8px; }}
@@ -2180,6 +2336,7 @@ class Overview:
             self.info.set_text(message)
             self.info.set_tooltip_text(message)
             available = not self.switching() and not self.refused
+            self.show_delivery()
             self.editor.set_editable((not panel or writing) and draft["editable"] and available)
             self.hint.set_text("Write your answer…" if writing else "Write a reply…" if replying else "Describe a new task…")
             label = draft["model"] if replying or writing else "New session prompt"

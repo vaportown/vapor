@@ -494,6 +494,7 @@ def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
     os.environ["VAPOR_HOME_TEST_ROLE"] = role
+    os.environ["VAPOR_HOME_TEST_RECEIPT"] = "done" if role == "several" else ""
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]
@@ -503,6 +504,20 @@ def native(binary, role="history"):
     assert host["plain_paths"](refs + [Gio.File.new_for_uri("https://example.test/demo")]) is None
     assert host["plain_paths"](refs + [Gio.File.new_for_path("/demo/bad\nname")]) is None
     assert host["plain_paths"](refs * 17) is None
+    text = "🍎\r\n# Read\r\n\r\n**Run** `café`\n[Open](action:1)"
+    plan = {"role": 1, "text": text, "runs": [[6, 12, 1], [16, 23, 5], [24, 31, 4]]}
+    runs = host["reader_runs"](plan)
+    assert [(text[a:b], kind) for a, b, kind in runs] == [("# Read", 1), ("**Run**", 5), ("`café`", 4)]
+    for bad in [[[1, 2, 1]], [[6, 12, 1], [8, 11, 1]], [[6, 12, 8]], [[6, 99, 1]], [[0, 1]]]:
+        assert not host["reader_runs"]({**plan, "runs": bad})
+    sample_buffer = Gtk.TextBuffer()
+    sample_buffer.set_text(text)
+    styles = host["reader_styles"](sample_buffer, (21, 15, 14, 12, 13))
+    for a, b, kind in runs:
+        sample_buffer.apply_tag(styles[kind], sample_buffer.get_iter_at_offset(a), sample_buffer.get_iter_at_offset(b))
+    assert sample_buffer.get_iter_at_offset(text.index("café")).has_tag(styles[4])
+    assert not sample_buffer.get_iter_at_offset(text.index("Open")).get_tags()
+    assert host["text_of"](sample_buffer) == text
     command = "  echo café\n\t👩🏽‍💻  "
     paragraphs = [{"text": "更新"}, {"text": command}]
     assert host["reader_block"](paragraphs, 4, 8) == command
@@ -827,7 +842,9 @@ def native(binary, role="history"):
         rows = home.rows
         assert rows and all(r["status"] == "Needs you" for r in rows)
         assert home.filter.get_label() == "Filter · Needs you"
-        assert all(isinstance(icon, Gtk.Label) and icon.get_text() == "?" for _, _, _, icon in home.row_widgets)
+        assert all(isinstance(icon, Gtk.Label) and icon.get_text() == "?" for _, _, _, icon, _ in home.row_widgets)
+        assert all(title.has_css_class("attention") for _, title, *_ in home.row_widgets)
+        assert all(not icon.get_parent().has_css_class("group-start") for _, _, _, icon, _ in home.row_widgets)
         assert len(rows) == home.view["filters"][1]["count"]
         assert home.view["draft"]["text"] == snippet
         home.pick_filter(None, "old", home.packet["frame"], 0)
@@ -1092,6 +1109,54 @@ def native(binary, role="history"):
         app.home.terminal("prompt")
 
     # [queue.person-answers] [queue.answer-once] [screen.select]
+    if role == "article":
+        original = "🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."
+        sizes = []
+
+        def open_article(app):
+            home = app.home
+            home.read_session(home.packet["epoch"], home.packet["frame"], "s5")
+
+        def read_activity(app):
+            home = app.home
+            home.browse(None, home.packet["frame"], 2)
+
+        def formatted(app, _):
+            home = app.home
+            return (not home.waiting and not home.queue and home.view["controls"]["page"] == 2
+                    and original in host["text_of"](home.reader.get_buffer()))
+
+        def inspect(app):
+            home = app.home
+            buf = home.reader.get_buffer()
+            source = buf.get_slice(*buf.get_bounds(), True)
+
+            def tags(value):
+                return {tag.props.name for tag in buf.get_iter_at_offset(source.index(value)).get_tags()}
+
+            for text, name in (("# Release plan", "heading"), ("**local mode", "strong"),
+                               ("vapor home", "code"), ("vapor --version", "listing"),
+                               ("+ REVIEW", "add"), ("- DRAFT", "remove"), ("Failed  No preview", "failure")):
+                assert "reader-" + name in tags(text), (name, tags(text))
+            assert "reader-heading" not in tags("# just a command")
+            start = source.index("café")
+            buf.select_range(buf.get_iter_at_offset(start), buf.get_iter_at_offset(start + 4))
+            assert home.selected_block() == original
+            sizes.append(home.view["style"][1])
+            home.scale(10)
+
+        def enlarged(app):
+            home = app.home
+            assert home.selected_block() == original
+            assert home.view["style"][1] > sizes[0]
+            app.quit()
+
+        journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+                [(lambda app, _: app.window.get_mapped(), focus), (ready_to_type, open_article),
+                 (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, read_activity),
+                 (formatted, inspect), (formatted, enlarged)])
+        return
+
     if role in ("writing", "several", "other"):
         prompt = "Keep this prompt"
         words = "SQLite\nfor the café"
@@ -1159,11 +1224,26 @@ def native(binary, role="history"):
             # The shortcut may enter a preview. It can never confirm one.
             assert home.shortcut(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
             assert not effects.exists()
+            if role == "several":
+                home.review.emit("clicked")
+                return
             assert home.shortcut(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0))
 
+        def dismiss(app):
+            home = app.home
+            assert home.delivery.get_mapped() and home.result.get_text() == "Answer accepted"
+            assert home.dismiss_result.get_visible() and not home.show_start.get_visible()
+            assert effects.read_text().splitlines() == ["several"]
+            home.dismiss_result.emit("clicked")
+
         def finished(app):
-            assert not effects.exists()
-            assert app.home.editor.get_editable() and app.home.editor.has_focus()
+            if role == "several":
+                assert not app.home.delivery.get_visible()
+                assert effects.read_text().splitlines() == ["several"]
+            else:
+                assert not effects.exists()
+                assert app.home.editor.has_focus()
+            assert app.home.editor.get_editable()
             app.quit()
 
         steps = [(lambda app, _: app.window.get_mapped(), focus),
@@ -1181,8 +1261,12 @@ def native(binary, role="history"):
             if role == "writing":
                 steps.extend([(received, lambda app: app.home.edit_answer.emit("clicked")),
                               (has_text(words), preview)])
-        steps.extend([(lambda app, text: received(app, text) and app.home.review.get_sensitive(), check),
-                      (lambda app, text: not app.home.review_key and has_text(prompt)(app, text), finished)])
+        steps.append((lambda app, text: received(app, text) and app.home.review.get_sensitive(), check))
+        if role == "several":
+            steps.append((lambda app, text: app.home.delivery.get_mapped() and app.home.dismiss_result
+                          and app.home.dismiss_result.get_sensitive() and app.home.dismiss_result.get_visible(), dismiss))
+        steps.append((lambda app, text: not app.home.review_key and not app.home.view.get("delivery")
+                      and has_text(prompt)(app, text), finished))
         journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"], steps)
         return
 
@@ -1400,9 +1484,9 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            for role in ("review", "writing", "several", "other"):
+            for role in ("review", "writing", "several", "other", "article"):
                 subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
-        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other"):
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article"):
             native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))

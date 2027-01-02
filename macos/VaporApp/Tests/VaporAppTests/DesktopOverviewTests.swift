@@ -521,6 +521,52 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(view.reader.enclosingScrollView).frame.height, room)
     }
 
+    // [queue.answer-once] Dismissal is always about the current result.
+    func testDeliveryStaysWithThePromptAndCannotDismissAWritingOrNewerRequest() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 400)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        var sent = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { sent.append(intent) }
+        }
+        func show(_ frame: Int, waiting: Bool) throws {
+            var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Keep me", frame: frame)) as? [String: Any])
+            var page = try XCTUnwrap(message["overview"] as? [String: Any])
+            page["delivery"] = ["waiting": waiting, "problem": !waiting,
+                                "title": waiting ? "Sending answer…" : "Answer unconfirmed",
+                                "detail": "Check Needs you."] as [String: Any]
+            message["overview"] = page
+            model.receive(try JSONSerialization.data(withJSONObject: message))
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.editor.string, "Keep me")
+            let control = try XCTUnwrap(view.subviews.compactMap { $0 as? DesktopActionButton }
+                .first { $0.title == "Dismiss" })
+            XCTAssertEqual(control.isHidden, waiting)
+            if !waiting {
+                let title = try XCTUnwrap(view.subviews.compactMap { $0 as? NSTextField }
+                    .first { $0.stringValue == "Answer unconfirmed" })
+                XCTAssertFalse(title.isHidden)
+                XCTAssertLessThanOrEqual(title.frame.maxX, control.frame.minX)
+            }
+        }
+        try show(1, waiting: true)
+        model.dismissDelivery(epoch: "host", frame: 1)
+        try show(2, waiting: false)
+        model.dismissDelivery(epoch: "old", frame: 2)
+        model.dismissDelivery(epoch: "host", frame: 1)
+        XCTAssertFalse(sent.contains { $0["op"] as? String == "dismiss_delivery" })
+        model.dismissDelivery(epoch: "host", frame: 2)
+        XCTAssertEqual(sent.last?["op"] as? String, "dismiss_delivery")
+        XCTAssertEqual(sent.last?["frame"] as? Int, 2)
+    }
+
     // [sessions.open] [screen.select]
     func testReplyChangesCarryTheSelectionAndNeverRetargetEdits() throws {
         let model = DesktopModel()
@@ -887,6 +933,40 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(view.editor.string, "draft")
     }
 
+    // [sessions.search] [screen.widths]
+    func testARepeatedTitleCanShowTheSearchHitAndItsFolderAtTheSameTime() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 480)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("")) as? [String: Any])
+        var page = try XCTUnwrap(message["overview"] as? [String: Any])
+        page["total"] = 2
+        page["rows"] = [
+            ["id": "s0", "title": "Fix tests", "status": "Needs you", "client": "Example",
+             "folder": "/demo/α/api", "summary": "", "context": "α/api", "cues": 6] as [String: Any],
+            ["id": "s1", "title": "Fix tests", "status": "Working", "client": "Example",
+             "folder": "/demo/β/api", "summary": "", "context": "β/api", "cues": 13,
+             "excerpt": ["text": "Replayed a failure", "ranges": [[11, 18]]] as [String: Any]]
+        ]
+        message["overview"] = page
+        view.model.receive(try JSONSerialization.data(withJSONObject: message))
+        view.layoutSubtreeIfNeeded()
+        func labels(_ row: Int) throws -> [String] {
+            let cell = try XCTUnwrap(view.table.view(atColumn: 0, row: row, makeIfNecessary: true))
+            cell.layoutSubtreeIfNeeded()
+            return cell.subviews.compactMap { ($0 as? NSTextField).flatMap { $0.isHidden ? nil : $0.stringValue } }
+        }
+        XCTAssertEqual(try labels(0), ["Fix tests", "α/api"])
+        XCTAssertEqual(try labels(1), ["Fix tests", "Replayed a failure", "β/api"])
+        XCTAssertGreaterThan(view.table.rect(ofRow: 1).height, view.table.rect(ofRow: 0).height)
+        XCTAssertTrue(try XCTUnwrap(view.model.packet?.overview?.rows[0]).attention)
+        XCTAssertTrue(try XCTUnwrap(view.model.packet?.overview?.rows[1]).beginsGroup)
+    }
+
     // [sessions.search]
     func testClearingAFilterReturnsToTheSameRowAndOffsetAfterAnInsertion() throws {
         _ = NSApplication.shared
@@ -986,6 +1066,59 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertFalse(view.search.isHidden)
         XCTAssertEqual(view.editor.selectedRange(), NSRange(location: 1, length: 2))
         XCTAssertFalse(view.model.unsaved)
+    }
+
+    // [screen.select] [screen.widths]
+    func testStyledAnswersStaySelectableAndLiteralAcrossFrames() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        let text = "🍎\r\n# Read\r\n\r\n**Run** `café`\n[Open](action:1)"
+        let command = "# Plain\n+ new\n- old\nFailed  check"
+        func display(_ frame: Int, _ runs: [[Int]]) throws {
+            var data = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Draft", frame: frame)) as? [String: Any])
+            var overview = try XCTUnwrap(data["overview"] as? [String: Any])
+            overview["reader"] = [
+                ["role": 1, "gap": 14, "text": text, "runs": runs],
+                ["role": 4, "gap": 14, "text": command, "runs": [[8,13,6],[14,19,7],[20,33,8]]]
+            ]
+            data["overview"] = overview
+            view.model.receive(try JSONSerialization.data(withJSONObject: data))
+        }
+        try display(1, [[6,12,1], [16,23,5], [24,31,4]])
+        let reader = view.reader
+        let source = reader.string as NSString
+        XCTAssertEqual(reader.string, text + "\n" + command + "\n")
+        func attribute(_ key: NSAttributedString.Key, _ value: String) -> Any? {
+            let range = source.range(of: value)
+            guard range.location != NSNotFound else { return nil }
+            return reader.attributedString().attribute(key, at: range.location, effectiveRange: nil)
+        }
+        func font(_ value: String) throws -> NSFont { try XCTUnwrap(attribute(.font, value) as? NSFont) }
+        XCTAssertGreaterThan(try font("# Read").pointSize, try font("Open").pointSize)
+        XCTAssertTrue(try font("café").isFixedPitch)
+        XCTAssertFalse(try font("Open").isFixedPitch)
+        XCTAssertNil(attribute(.link, "Open"))
+        for part in ["+ new", "- old", "Failed"] { XCTAssertNotNil(attribute(.backgroundColor, part)) }
+        XCTAssertNil(attribute(.backgroundColor, "# Plain"))
+        XCTAssertEqual((attribute(.paragraphStyle, "# Plain") as? NSParagraphStyle)?.paragraphSpacing, 0)
+        XCTAssertEqual((attribute(.paragraphStyle, "Failed") as? NSParagraphStyle)?.paragraphSpacing, 14)
+        let selection = source.range(of: "café")
+        reader.setSelectedRange(selection)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        reader.copyDestination = board
+        XCTAssertTrue(reader.copyBlock(try XCTUnwrap(reader.block(containing: selection))))
+        XCTAssertEqual(board.string(forType: .string), text)
+        for (i, bad) in [[[1,2,1]], [[6,12,1],[8,11,1]], [[6,12,8]], [[6,99,1]], [[0,1]]].enumerated() {
+            try display(i + 2, bad)
+            XCTAssertEqual(view.model.packet?.frame, UInt64(i + 2))
+            XCTAssertEqual(reader.selectedRange(), selection)
+            XCTAssertEqual(try font("# Read").pointSize, try font("Open").pointSize)
+            XCTAssertEqual(reader.string, text + "\n" + command + "\n")
+        }
     }
 
     // [queue.changed] [screen.select] [missions.list]

@@ -724,6 +724,11 @@ final class DesktopTests: XCTestCase {
         }
     }
 
+    // [screen.select] [screen.widths]
+    func testNativeReaderKeepsTheSourceThroughZoomAndCopy() throws {
+        try followScreen(role: "article")
+    }
+
     private func followScreen(role: String) throws {
         guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_NATIVE_TERMINAL"] ?? "").isEmpty else {
             return
@@ -806,6 +811,49 @@ final class DesktopTests: XCTestCase {
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
+        if role == "article" {
+            let original = "🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."
+            let list = try XCTUnwrap(model.packet)
+            XCTAssertTrue(model.readSession(epoch: list.epoch, frame: list.frame, id: "s5"))
+            try wait("open release notes") { model.packet?.overview?.reading == "s5" }
+            XCTAssertTrue(model.browse(frame: try XCTUnwrap(model.packet?.frame), page: 2))
+            let reader = desktop.reader
+            try wait("formatted activity") { reader.string.contains(original) && reader.string.contains("Failed  No preview") }
+            func attribute(_ key: NSAttributedString.Key, _ phrase: String) -> Any? {
+                let range = (reader.string as NSString).range(of: phrase)
+                guard range.location != NSNotFound else { return nil }
+                return reader.attributedString().attribute(key, at: range.location, effectiveRange: nil)
+            }
+            func font(_ phrase: String) throws -> NSFont {
+                try XCTUnwrap(attribute(.font, phrase) as? NSFont)
+            }
+            let size = try font("Try **").pointSize
+            XCTAssertGreaterThan(try font("# Release plan").pointSize, size)
+            XCTAssertFalse(try font("Try **").isFixedPitch)
+            XCTAssertTrue(try font("vapor home").isFixedPitch)
+            XCTAssertTrue(try font("vapor --version").isFixedPitch)
+            for phrase in ["+ REVIEW", "- DRAFT", "Failed  No preview"] {
+                XCTAssertNotNil(attribute(.backgroundColor, phrase))
+            }
+            XCTAssertTrue(try font("# just a command").isFixedPitch)
+            try checkpoint("article")
+            let selection = (reader.string as NSString).range(of: "café")
+            reader.setSelectedRange(selection)
+            desktop.increase()
+            try wait("reflow with larger type") { ((try? font("Try **").pointSize) ?? 0) > size }
+            XCTAssertEqual(reader.selectedRange(), selection)
+            reader.copyDestination = pasteboard
+            XCTAssertTrue(reader.copyBlock(try XCTUnwrap(reader.block(containing: selection))))
+            XCTAssertEqual(pasteboard.string(forType: .string), original)
+            desktop.toggleSessions(nil)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(NSSize(width: 480, height: 560))
+            try wait("one reader column") { !model.resizing && desktop.bounds.width == 480 }
+            XCTAssertFalse(reader.isHiddenOrHasHiddenAncestor)
+            try checkpoint("article-narrow")
+            XCTAssertEqual(owner.pty?.pid, pid)
+            return
+        }
         if role == "writing" || role == "several" || role == "other" {
             let prompt = "Keep this prompt"
             let words = "SQLite\nfor the café"

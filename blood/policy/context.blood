@@ -1,0 +1,42 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Shared session list cues. These never add, reorder or hide results.
+namespace vaporpolicy
+
+/// Bits in facts: search, repeated title, excerpt, roomy spacing.
+/// Bits in the result: break before row, emphasis, second line, third line.
+/// Sections match sessions.blood. Zero is allowed only for the predecessor.
+@budget(max_heap_allocs: 0)
+@export("vapor_row_v1")
+pub fn row_cues(previous: u8, current: u8, facts: u8) -> u8 {
+    if previous > 6 || current == 0 || current > 6 || facts > 15 { return 255 }
+    let result = 0u8
+    if (facts & 1u8) == 0 && previous != 0 && previous != current { result |= 1u8 }
+    if current == 1 { result |= 2u8 }
+    if (facts & 14u8) != 0 { result |= 4u8 }
+    if (facts & 6u8) == 6 { result |= 8u8 }
+    result
+}
+
+/// Find the shortest distinguishing suffix starting at a component.
+/// Compare a folder with each neighbor in reverse-byte order and use
+/// the earlier boundary. Folder labels are display only, never targets.
+@budget(max_heap_allocs: 0)
+@export("vapor_path_tail_v1")
+pub fn path_tail(here: [u8], other: [u8]) -> u64 {
+    let end = here.len()
+    let peer = other.len()
+    while end > 1 && here[end - 1] == 47 { end -= 1 }
+    while peer > 1 && other[peer - 1] == 47 { peer -= 1 }
+    let i = end
+    let j = peer
+    while i > 0 && j > 0 && here[i - 1] == other[j - 1] {
+        i -= 1
+        j -= 1
+    }
+    if i == 0 && j == 0 { i = end }
+    else if j == 0 && i > 0 && here[i - 1] == 47 { i -= 1 }
+    while i > 0 && here[i - 1] != 47 { i -= 1 }
+    if i == end { 0u64 } else { i }
+}

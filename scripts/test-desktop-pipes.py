@@ -24,7 +24,8 @@ def identity(fd):
 
 
 class Window:
-    def __init__(self, terminal, profile, width, role="history"):
+    def __init__(self, terminal, profile, width, role="history", receipt=""):
+        self.receipt = receipt
         self.effects = Path(profile) / "saved.effects"
         intents, self.writer = os.pipe()
         self.reader, views = os.pipe()
@@ -37,7 +38,7 @@ class Window:
                 os.dup2(views, 61)
                 os.execve(terminal, [terminal, "--exact", "the_program_in_the_terminal", "--nocapture"], {
                     "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": role,
-                    "VAPOR_HOME_TEST_SAVED": profile + "/saved",
+                    "VAPOR_HOME_TEST_SAVED": profile + "/saved", "VAPOR_HOME_TEST_RECEIPT": receipt,
                     "VAPOR_DESKTOP_INTENTS": identity(60), "VAPOR_DESKTOP_VIEWS": identity(61),
                 })
             finally:
@@ -226,7 +227,24 @@ class Window:
             assert restored["draft"]["text"] == "Keep this prompt"
             assert (restored["draft"]["anchor"], restored["draft"]["caret"]) == (5, 9)
         else:
-            assert pending is None
+            assert not pending["review"] and not pending["draft"]["reply"]
+            notice = pending["delivery"]
+            if self.receipt:
+                if notice["waiting"]:
+                    pending = self.receive(lambda p: not p["overview"]["delivery"]["waiting"])["overview"]
+                    notice = pending["delivery"]
+                title = {"done": "Answer accepted", "started": "Session started",
+                         "failed": "Start unconfirmed", "changed": "Question changed or closed"}
+                assert notice["title"] == title[self.receipt]
+                assert notice["problem"] == (self.receipt in ("failed", "changed"))
+                if self.receipt == "failed":
+                    assert pending["draft"]["text"] == "Collect the notes\nfor the café" and pending["launch"]
+                self.ask("dismiss_delivery", frame=confirmed, error="stale")
+                cleared = self.ask("dismiss_delivery", frame=self.packet["frame"])
+                assert not cleared["delivery"]
+            else:
+                assert notice["waiting"] and not notice["session"]
+                self.ask("dismiss_delivery", frame=self.packet["frame"], error="stale")
         self.ask("confirm", frame=confirmed, key=key, error="not_ready")
         end = time.monotonic() + 3
         while not self.effects.exists() and time.monotonic() < end:
@@ -415,3 +433,13 @@ if __name__ == "__main__":
                 finally:
                     window.close()
                 print(f"One {kind} answer at {width} points reached the stand-in.")
+    for kind, result in (("prompt", "started"), ("prompt", "failed"), ("question", "done"),
+                         ("other", "changed"), ("writing", "done")):
+        with tempfile.TemporaryDirectory() as profile:
+            role = "review" if kind in ("prompt", "question") else kind
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, role, result)
+            try:
+                window.review(kind, 480)
+            finally:
+                window.close()
+            print(f"Stayed native through {kind} result {result}.")

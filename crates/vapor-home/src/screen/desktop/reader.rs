@@ -7,7 +7,7 @@
 use super::{Screen, Transcript, Which, pages, reading};
 use crate::{missions, queue, tiles, view::cut};
 use serde::Serialize;
-use vapor_core::presentation::{Paragraph, Reader};
+use vapor_core::presentation::{Paragraph, Reader, ReaderItem};
 use vapor_proto::home::{Mission, MissionState, Need, Session, SessionState};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -37,17 +37,13 @@ impl Document {
     fn line(&mut self, role: u8, text: impl Into<String>, gap: u8) {
         let text = text.into();
         if !text.is_empty() {
-            self.rows.push(Paragraph { role, text, gap });
+            self.rows.push(Paragraph::plain(role, text, gap));
         }
     }
 
     fn linked(&mut self, role: u8, text: impl Into<String>, label: &'static str, to: Target) {
         let paragraph = self.rows.len();
-        self.rows.push(Paragraph {
-            role,
-            text: text.into(),
-            gap: 6,
-        });
+        self.rows.push(Paragraph::plain(role, text.into(), 6));
         self.links.push(Link {
             paragraph,
             label,
@@ -110,6 +106,7 @@ impl Screen {
         worker: Option<&pages::Worker>,
         activity: bool,
         connected: bool,
+        previous: &[Paragraph],
     ) -> Option<Document> {
         let home = &self.home;
         let status = pages::session_status(s);
@@ -165,7 +162,7 @@ impl Screen {
         } else {
             Transcript::Latest
         };
-        let mut passages = reading(home, s, page);
+        let mut passages = reading(home, s, page, previous);
         if activity
             && let Some(text) =
                 crate::fuel::session(&home.fuel, &s.id).and_then(crate::fuel::summary)
@@ -174,25 +171,33 @@ impl Screen {
                 label: "Recent fuel use",
                 text,
                 code: false,
+                runs: Vec::new(),
             });
         }
         let texts: Vec<_> = passages
             .iter()
             .map(|p| (p.label, p.text.as_str(), p.code))
             .collect();
-        doc.rows.extend(
-            Reader {
-                selection: Some(["", "", "", ""]),
-                passages: &texts,
-                connected,
-                empty: false,
-                filtered: false,
-                usage: "",
-                missions: &[],
-                needs: &[],
+        let mut sources = Vec::new();
+        let mut body = Reader {
+            selection: Some(["", "", "", ""]),
+            passages: &texts,
+            connected,
+            empty: false,
+            filtered: false,
+            usage: "",
+            missions: &[],
+            needs: &[],
+        }
+        .paragraphs_with_items(|paragraph, item| {
+            if let ReaderItem::Passage(at) = item {
+                sources.push((paragraph, at));
             }
-            .paragraphs()?,
-        );
+        })?;
+        for (paragraph, at) in sources {
+            body[paragraph].runs = std::mem::take(&mut passages[at].runs);
+        }
+        doc.rows.extend(body);
         doc.line(4, &s.folder, 12);
         Some(doc)
     }
