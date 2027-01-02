@@ -300,21 +300,19 @@ pub(super) fn folders(cwd: &str, args: &[String]) -> Vec<String> {
 
 /// Whether the client opens a conversation that it had before, to go on with it or to fork it.
 pub(super) fn opens(kind: ProviderKind, args: &[String]) -> bool {
-    has(
-        args,
-        match kind {
-            ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
-            ProviderKind::Grok => &["--resume", "-r"],
-            ProviderKind::Codex => &["resume", "fork"],
-            ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
-        },
-    )
+    match kind {
+        ProviderKind::Claude => has(args, &["--resume", "-r", "--continue", "-c"]),
+        ProviderKind::Grok => has(args, &["--resume", "-r"]),
+        ProviderKind::Codex => has(args, &["resume", "fork"]),
+        ProviderKind::Antigravity => mode::agy_arguments(args, |_| {}).opens,
+    }
 }
 
 /// Whether the client goes on with a conversation, which brings its mode back. A fork starts
 /// like a new one.
 fn resumes(kind: ProviderKind, args: &[String]) -> bool {
-    opens(kind, args) && !has(args, &["--fork-session", "fork"])
+    opens(kind, args)
+        && (kind == ProviderKind::Antigravity || !has(args, &["--fork-session", "fork"]))
 }
 
 fn has(args: &[String], options: &[&str]) -> bool {

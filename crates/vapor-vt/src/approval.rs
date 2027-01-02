@@ -2377,6 +2377,33 @@ fn is_antigravity_edit_hint(row: &str) -> bool {
     starts_with_ci(row.trim(), "shift+tab to")
 }
 
+/// Antigravity folds unchanged context between two numbered rows. A marker alone
+/// can't rule out a wrapped path, a second file, or a missing part of the edit.
+fn antigravity_context_gap(body: &[&str], at: usize) -> bool {
+    let Some([before, marker, after, ..]) = at.checked_sub(1).and_then(|i| body.get(i..)) else {
+        return false;
+    };
+    let number = |text: &str| {
+        if text.starts_with(['0', '+']) {
+            return None;
+        }
+        text.parse::<usize>().ok()
+    };
+    let line = |row: &str| {
+        let row = row.strip_prefix(' ')?.trim_start_matches(' ');
+        number(row.split_once("     ").map_or(row, |(n, _)| n))
+    };
+    let gap = marker
+        .trim_start_matches(' ')
+        .strip_prefix("@@ ")
+        .and_then(|s| s.strip_suffix(" lines hidden @@"))
+        .and_then(number);
+    let (Some(start), Some(gap), Some(end)) = (line(before), gap, line(after)) else {
+        return false;
+    };
+    start.checked_add(gap).and_then(|n| n.checked_add(1)) == Some(end)
+}
+
 fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (end, whole) = antigravity_keys(rows)?;
     let mut menu = choices(
@@ -2490,6 +2517,7 @@ fn antigravity_target(
     // as a label. Otherwise it is the rows that start at the left edge, other than
     // `Reason:`; diff rows are indented. More than one such row may be a wrapped path or a
     // second file.
+    let mut folded = false;
     let target: Vec<&str> = match asking {
         Some(at) => {
             let target = &body[at + 1..];
@@ -2510,11 +2538,19 @@ fn antigravity_target(
             };
             let target: Vec<&str> = body
                 .iter()
-                .filter(|row| {
-                    !is_reason(row)
-                        && (indent(row) == 0 || !(kind == ApprovalKind::Edit && diff_row(row)))
+                .enumerate()
+                .filter_map(|(at, &row)| {
+                    if kind == ApprovalKind::Edit && indent(row) > 0 {
+                        if diff_row(row) {
+                            return None;
+                        }
+                        if antigravity_context_gap(body, at) {
+                            folded = true;
+                            return None;
+                        }
+                    }
+                    (!is_reason(row)).then_some(row)
                 })
-                .copied()
                 .collect();
             if target.len() > 1 {
                 unclear = unclear.or(Some(SPREAD));
@@ -2592,6 +2628,15 @@ fn antigravity_target(
         rows,
         about: vec![about],
     });
+    let shown = told.and_then(|told| shown(told, body, cols));
+    // Only unchanged context may be missing from a folded edit.
+    if folded
+        && shown
+            .as_ref()
+            .is_none_or(|s| s.text.chars().any(hides_text))
+    {
+        unclear = unclear.or(Some(UNREADABLE));
+    }
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         codex_context: None,
@@ -2604,7 +2649,7 @@ fn antigravity_target(
         unclear,
         readings,
         shortcut: None,
-        shown: told.and_then(|told| shown(told, body, cols)),
+        shown,
         part: None,
     })
 }
@@ -2613,11 +2658,12 @@ fn antigravity_target(
 /// file's name, such as `+1 -1`. A line is drawn as its number, a sign, and its text.
 fn whole_change(file: &str, rows: &[&str]) -> bool {
     let counts = &file[strip_diff_counts(file).len()..];
-    let signs = ['+', '-'].map(|sign| {
-        let counted = counts
+    let mut changed = false;
+    for sign in ['+', '-'] {
+        let mut numbers = counts
             .split_whitespace()
-            .find_map(|count| count.strip_prefix(sign)?.parse().ok())
-            .unwrap_or(0);
+            .filter_map(|count| count.strip_prefix(sign));
+        let counted = numbers.next().map_or(Some(0), |n| n.parse().ok());
         let drawn = rows
             .iter()
             .filter(|row| {
@@ -2629,10 +2675,12 @@ fn whole_change(file: &str, rows: &[&str]) -> bool {
                         .is_some_and(|line| line.starts_with(sign))
             })
             .count();
-        (counted, drawn)
-    });
-    signs.iter().any(|(counted, _)| *counted > 0)
-        && signs.iter().all(|(counted, drawn)| counted == drawn)
+        if numbers.next().is_some() || counted != Some(drawn) {
+            return false;
+        }
+        changed |= drawn > 0;
+    }
+    changed
 }
 
 /// Whether a subagent approval cue names a concrete action (rather than a bare badge

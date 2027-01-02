@@ -8974,7 +8974,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             unopened.retain(|id| *id != lease.account_id);
                             self.next_conversation.replace(next);
                             staged = Some(handoff);
-                            self.check_replacement_settings();
+                            let settings = self
+                                .config
+                                .settings
+                                .as_ref()
+                                .filter(|_| self.config.native_auto_review)
+                                .map(|(reader, _)| reader.replacement());
 
                             let mut announced_target = false;
                             if let Some(target_label) = last_target_label.take() {
@@ -9011,9 +9016,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 router,
                                 input,
                                 &mut overlay,
-                                move |reply| reply.send(pool.list_accounts()),
+                                move |reply| {
+                                    let accounts = pool.list_accounts();
+                                    let answer = settings
+                                        .filter(|_| accounts.is_ok() && reply.wanted())
+                                        .and_then(|read| read.wait(Duration::from_secs(1)));
+                                    reply.send((accounts, answer));
+                                },
                             );
-                            let Some(accounts) =
+                            let Some((accounts, answer)) =
                                 listed.inspect_err(|_| self.release_after_switch(lease.token))?
                             else {
                                 last_falls_back = false;
@@ -9045,6 +9056,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     .map_err(|e| format!("failed to show switch notice: {e}"))?;
                             }
                             let spawned = accounts.and_then(|accounts| {
+                                self.replacement_settings.set(answer);
                                 self.launch_accounts.replace(Some(accounts));
                                 self.spawn_for_lease(&lease, false)
                             });
@@ -9052,6 +9064,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             let mut rep = match spawned {
                                 Ok(pty) => pty,
                                 Err(reason) => {
+                                    // Enrollment can fail before the launch consumes the reply.
+                                    self.replacement_settings.set(None);
                                     last_falls_back = false;
                                     let label = accounts
                                         .into_iter()
@@ -10585,8 +10599,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .0)
     }
 
-    /// Read alongside the login lookup. A client can keep its own reviewer
-    /// until it exits. When the reply is late, keep review in the terminal.
+    /// Read ahead when reopening a conversation from Claude Code's picker.
+    /// If it has not returned by launch, keep review in the terminal.
     fn check_replacement_settings(&self) {
         self.replacement_settings.set(
             self.config
@@ -11008,48 +11022,8 @@ fn whole_paths(args: &mut [String], from: &str, to: &str) {
     }
 }
 
-/// [usage.actions] Antigravity takes one or two dashes for every option.
-/// Return the conversation it names and keep only arguments for a replacement.
-/// A value can itself look like a flag, even the end of options.
-fn agy_arguments(args: &[String], mut keep: impl FnMut(&String)) -> Option<&str> {
-    let mut words = args.iter();
-    let mut conversation = None;
-    while let Some(arg) = words.next() {
-        if arg == "--" {
-            break;
-        }
-        let flag = arg
-            .strip_prefix("--")
-            .or_else(|| arg.strip_prefix('-'))
-            .unwrap_or_default();
-        let (name, inline) = flag
-            .split_once('=')
-            .map_or((flag, None), |(name, value)| (name, Some(value)));
-        match name {
-            "conversation" | "resume" | "r" => {
-                conversation = inline.or_else(|| words.next().map(String::as_str));
-            }
-            "c" | "continue" => {}
-            "i" | "prompt-interactive" | "p" | "print" | "prompt" => {
-                if inline.is_none() {
-                    words.next();
-                }
-            }
-            "add-dir" | "agent" | "effort" | "hub-port" | "input-format" | "json-schema"
-            | "log-file" | "mode" | "model" | "output-format" | "print-timeout" | "project"
-            | "settings" => {
-                keep(arg);
-                if inline.is_none()
-                    && let Some(value) = words.next()
-                {
-                    keep(value);
-                }
-            }
-            _ if arg.starts_with("-i") => {}
-            _ => keep(arg),
-        }
-    }
-    conversation
+fn agy_arguments(args: &[String], keep: impl FnMut(&String)) -> Option<&str> {
+    vapor_providers::mode::agy_arguments(args, keep).conversation
 }
 
 /// Drops one-shot CLI initial prompts, Codex `resume`/`fork` subcommand targets, and what
@@ -21571,6 +21545,7 @@ esac
         assert!(!runner.native_review_for_launch(false));
         for (file, enabled, auto) in [
             (r#"{"mode":"off"}"#, true, false),
+            (r#"{"mode":"review"}"#, true, false),
             ("{}", false, false),
             ("{}", true, true),
         ] {
@@ -21580,6 +21555,75 @@ esac
             // The worker handles requests in order. No sleep or live client.
             reader.request().blocking_recv().unwrap();
             assert_eq!(runner.native_review_for_launch(false), auto);
+            assert!(!runner.native_review_for_launch(false));
+        }
+    }
+
+    // [settings.now] [limit.safe] The login lookup can finish before the
+    // settings reader. Forwarding the next redraw releases its answer.
+    #[test]
+    fn a_replacement_waits_for_its_settings_while_the_original_stays_live() {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.native_auto_review = true;
+        config.primer = false;
+        let mut next = codex_account("antigravity:next", "Next", Path::new("/fixture/agy"), false);
+        next.provider = ProviderKind::Antigravity;
+        let (reader, release) = settings::Reader::delayed(&config);
+        release.send(true).unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader.clone(), initial);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        for (cancel, allow, enabled) in [
+            (false, true, true),
+            (false, false, true),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let (mut pty, output, _, _) = idle_handoff_client();
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            let input = router.input_generation();
+            let settings = reader.replacement();
+            let mut sent = false;
+            let mut host = FailingHost(|_| {
+                if !std::mem::replace(&mut sent, true) {
+                    if cancel {
+                        router.forward(b"x");
+                    }
+                    release.send(allow).unwrap();
+                }
+                false
+            });
+            let mut overlay = selection::WalkOverlay {
+                notice: &mut renewal::SwitchNotice::new(),
+                notice_msg: "",
+                switching_msg: "",
+                last_osc_status: &mut None,
+                switching_osc_active: &mut false,
+            };
+            let current = pty
+                .ask_during_walk(
+                    &mut host,
+                    false,
+                    &router,
+                    input,
+                    &mut overlay,
+                    move |reply| {
+                        output
+                            .send(PtyEvent::Output(b"\x1b[?25l".to_vec()))
+                            .unwrap();
+                        reply.send(settings.wait(Duration::from_secs(1)));
+                    },
+                )
+                .unwrap();
+            assert_eq!(current.is_some(), !cancel);
+            assert!(sent);
+            runner.approval_control.set_enabled(enabled);
+            if let Some(answer) = current {
+                runner.replacement_settings.set(answer);
+                let spec = runner.build_spawn_spec(&next, false).unwrap();
+                let auto = Mode::of(next.provider, &spec.argv) == Some(Mode::Auto);
+                assert_eq!(auto, allow && enabled, "{:?}", spec.argv);
+            }
             assert!(!runner.native_review_for_launch(false));
         }
     }

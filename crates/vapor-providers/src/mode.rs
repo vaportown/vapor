@@ -138,6 +138,7 @@ impl Mode {
             match (kind, name) {
                 (Claude | Grok, "--permission-mode") => mode = Self::claude(value),
                 (Antigravity, "--mode") => mode = Self::antigravity(value),
+                (Antigravity, "--dangerously-skip-permissions") => free = !agy_false(value),
                 (Codex, "sandbox_mode") => {
                     mode = match value {
                         "read-only" => Some(Self::Read),
@@ -228,9 +229,89 @@ pub fn left_open(kind: ProviderKind, args: &[String]) -> bool {
         })
 }
 
+/// What Antigravity opens, and which options set its permissions.
+#[derive(Default)]
+pub struct AgyArguments<'a> {
+    pub conversation: Option<&'a str>,
+    pub opens: bool,
+    modes: Vec<(Range<usize>, &'static str, &'a str)>,
+}
+
+// Antigravity parses boolean options with Go's strconv.ParseBool.
+fn agy_false(value: &str) -> bool {
+    matches!(value, "0" | "f" | "F" | "false" | "False" | "FALSE")
+}
+
+/// [usage.actions] Antigravity accepts one or two dashes. A value can look
+/// like another option, even `--`. Keep only the words for a replacement.
+pub fn agy_arguments<S: AsRef<str>>(args: &[S], mut keep: impl FnMut(&S)) -> AgyArguments<'_> {
+    let mut parsed = AgyArguments::default();
+    let mut continues = false;
+    let mut at = 0;
+    while let Some(arg) = args.get(at).map(AsRef::as_ref) {
+        if arg == "--" {
+            break;
+        }
+        let first = at;
+        at += 1;
+        let flag = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .unwrap_or_default();
+        let (name, inline) = flag
+            .split_once('=')
+            .map_or((flag, None), |(name, value)| (name, Some(value)));
+        let mut value = || {
+            inline.or_else(|| {
+                let word = args.get(at)?;
+                at += 1;
+                Some(word.as_ref())
+            })
+        };
+        match name {
+            "conversation" | "resume" | "r" => {
+                parsed.conversation = value();
+                // Leave a missing ID for the client to report.
+                parsed.opens = true;
+                continue;
+            }
+            "c" | "continue" => {
+                continues = !inline.is_some_and(agy_false);
+                continue;
+            }
+            "i" | "prompt-interactive" | "p" | "print" | "prompt" => {
+                value();
+                continue;
+            }
+            "mode" => {
+                let mode = value().unwrap_or_default();
+                parsed.modes.push((first..at, "--mode", mode));
+            }
+            "dangerously-skip-permissions" => {
+                parsed.modes.push((
+                    first..at,
+                    "--dangerously-skip-permissions",
+                    inline.unwrap_or_default(),
+                ));
+            }
+            "add-dir" | "agent" | "effort" | "hub-port" | "input-format" | "json-schema"
+            | "log-file" | "model" | "output-format" | "print-timeout" | "project" | "settings" => {
+                value();
+            }
+            _ => {}
+        }
+        args[first..at].iter().for_each(&mut keep);
+    }
+    parsed.opens |= continues;
+    parsed
+}
+
 /// What `args` say about the mode: where, and the name and the value of the option or of
 /// Codex's setting.
 fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, &str, &str)> {
+    if kind == Antigravity {
+        return agy_arguments(args, |_| {}).modes;
+    }
     let args: Vec<_> = args
         .iter()
         .map(AsRef::as_ref)
@@ -254,9 +335,7 @@ fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, 
         let words = if joined.is_some() { 1 } else { 2 };
         let value = joined.unwrap_or_else(|| args.get(at + 1).copied().unwrap_or_default());
         let (words, option) = match (kind, name) {
-            (Claude | Grok, "--permission-mode") | (Antigravity, "--mode") => {
-                (words, Some((name, value)))
-            }
+            (Claude | Grok, "--permission-mode") => (words, Some((name, value))),
             (Codex, "--sandbox" | "-s") => (words, Some(("sandbox_mode", value))),
             (Codex, "--ask-for-approval" | "-a") => (words, Some(("approval_policy", value))),
             (Codex, "-c" | "--config") => {
@@ -265,7 +344,7 @@ fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, 
                 let known = ["sandbox_mode", "approval_policy", "approvals_reviewer"];
                 (words, known.contains(&key).then_some((key, value)))
             }
-            (Claude | Antigravity | Grok, "--dangerously-skip-permissions")
+            (Claude | Grok, "--dangerously-skip-permissions")
             | (
                 Codex,
                 "--approve-for-me"
@@ -301,6 +380,36 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    // [approvals.judge] [sessions.options]
+    #[test]
+    fn antigravity_reads_the_mode_only_in_option_position() {
+        for name in ["-mode", "--mode"] {
+            let mut args = words("-i --mode=auto --settings --mode=plan");
+            assert!(left_open(Antigravity, &args));
+            assert_eq!(Mode::of(Antigravity, &args), None);
+            args.extend([
+                name.into(),
+                "plan".into(),
+                "--".into(),
+                "--mode=auto".into(),
+            ]);
+            assert_eq!(Mode::of(Antigravity, &args), Some(Mode::Plan));
+            without(Antigravity, &mut args);
+            assert_eq!(
+                args,
+                words("-i --mode=auto --settings --mode=plan -- --mode=auto")
+            );
+            let literal = words(&format!("--prompt-interactive -- {name}=plan"));
+            assert_eq!(Mode::of(Antigravity, &literal), Some(Mode::Plan));
+        }
+        let mut args = words(
+            "-inspect --mode plan --dangerously-skip-permissions -dangerously-skip-permissions=false",
+        );
+        assert_eq!(Mode::of(Antigravity, &args), Some(Mode::Plan));
+        without(Antigravity, &mut args);
+        assert_eq!(args, words("-inspect"));
     }
 
     /// A client that is started in a mode is read back in it, or in one that may do less.

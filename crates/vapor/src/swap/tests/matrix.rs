@@ -7,6 +7,36 @@
 use super::*;
 use crate::rex::recovery;
 
+// [approvals.judge] A worker starts in Auto on every subscription client, including
+// when a new conversation takes over after a login switch.
+#[test]
+fn mission_workers_start_each_client_in_auto() {
+    let home = tempfile::tempdir().unwrap();
+    for kind in ProviderKind::ALL {
+        let key = vapor_providers::trail::account_key(kind, "worker@example.org");
+        let login = vapor_providers::import::signed_in(
+            kind,
+            Some(home.path()),
+            "worker@example.org",
+            Some(&key),
+        );
+        let mut config = RunnerConfig::new(kind, "/work");
+        config.worker = true;
+        config.mission = true;
+        config.native_auto_review = true;
+        config.primer = false;
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        for initial in [true, false] {
+            let spec = runner.build_spawn_spec(&login, initial).unwrap();
+            assert_eq!(
+                Mode::of(kind, &spec.argv),
+                Some(Mode::Auto),
+                "{kind:?} {initial}"
+            );
+        }
+    }
+}
+
 // [sessions.options]
 /// The person starts a session at `high`, goes on at a higher level, and closes it. Days later
 /// Vapor opens it again. It runs what it ran last, not what it was started with.
