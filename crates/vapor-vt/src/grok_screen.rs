@@ -364,7 +364,7 @@ pub(crate) fn question_panel(
             13,
             &parts,
             &mut text,
-            screen.cursor_shown,
+            screen.cursor_shown(),
         )?;
         (editor, text)
     } else if let [part] = parts[..] {

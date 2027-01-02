@@ -8,7 +8,7 @@
 //! each to a neutral one of the same length, so every cursor position in a recording still
 //! holds.
 //!
-//! - Claude Code 2.1.358 shows its theme picker and security notes in the two
+//! - Claude Code 2.1.358 shows its theme picker and security notes in the
 //!   claude-setup recordings, with a fresh profile and a dummy provider.
 //! - `claude-folder-question-120x40.raw`: Claude Code asks about the folder, pointer on
 //!   "No, exit".
@@ -463,7 +463,8 @@ fn antigravitys_answered_question_left_on_the_screen_is_not_asked_again() {
 }
 
 // [approvals.judge] The short pane has lost the welcome header. It can ask
-// for a redraw. A wrapped help link on the next page is intact.
+// for a redraw. At 38 and 39 columns, the labels fit but Claude repeats
+// the diff markers in the wrapped preview. The next page is intact.
 #[test]
 fn claude_setup_reads_only_complete_pages() {
     let provider = ProviderKind::ClaudeCode;
@@ -473,6 +474,18 @@ fn claude_setup_reads_only_complete_pages() {
             80,
             include_str!("fixtures/claude-setup-80x24.raw"),
             Ready(Theme),
+        ),
+        (
+            50,
+            39,
+            include_str!("fixtures/claude-setup-39x50.raw"),
+            StartupScreen::Clipped,
+        ),
+        (
+            50,
+            38,
+            include_str!("fixtures/claude-setup-38x50.raw"),
+            StartupScreen::Clipped,
         ),
         (
             18,
@@ -500,6 +513,71 @@ fn claude_setup_reads_only_complete_pages() {
     }
 }
 
+// [approvals.judge] In the smallest panes even Claude's hint wraps. Its
+// security link or highlighting shortcut can request room, never a key.
+#[test]
+fn claude_requests_a_redraw_for_wrapped_setup_hints() {
+    let client = ProviderKind::ClaudeCode;
+    for (rows, cols, text) in [
+        (
+            6,
+            12,
+            "continue ·\r\nctrl+t to\r\ndisable\r\nhighlighti\r\nng",
+        ),
+        (
+            3,
+            40,
+            "enter to continue · ctrl+t to enable\r\nhighlighting",
+        ),
+        (
+            13,
+            12,
+            "trust\r\nLearn\r\nmore:\r\nhttps://\r\ncode.cla\r\nude.com/\r\ndocs/en/\r\nsecurity\r\nPress Enter\r\nto\r\ncontinue",
+        ),
+        (
+            6,
+            20,
+            "ude.com/docs/en/\r\nsecurity\r\nPress Enter to\r\ncontinue",
+        ),
+        (
+            19,
+            30,
+            "v2.1.358\r\nSecurity notes:\r\n1. Claude can make mistakes.\r\n\
+             You're responsible for\r\nClaude's actions and\r\nshould always\r\nreview them, especially\r\nwhen running code.\r\n\
+             2. Due to prompt injection\r\nrisks, only use it with\r\ncode you trust\r\n\
+             Learn more: https://code.c\r\nlaude.com/docs/en/security\r\nPress Enter to continue",
+        ),
+    ] {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        screen.feed(text.as_bytes());
+        let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+        assert_eq!(read(&screen), Some(StartupScreen::Clipped), "{cols}x{rows}");
+        screen.feed(b"\r\nSend?");
+        assert_eq!(read(&screen), None);
+    }
+}
+
+// [approvals.judge] At ten columns, Claude wraps the number and text
+// separately, moving each period to the next row.
+#[test]
+fn claude_requests_room_for_split_numbering_without_confirming_it() {
+    let provider = ProviderKind::ClaudeCode;
+    for title in ["", "Welcome to\r\nClaude\r\nCode\r\n"] {
+        let mut screen = VtScreen::new(80, 10, 0);
+        let notes = "v2.1.358\r\nSecurity\r\nnotes:\r\n1 Claude\r\n. can\r\nmake mi\r\nstakes.\r\n\
+            You're\r\nrespons\r\nible\r\nfor Cla\r\nude's\r\nactions\r\nand\r\nshould\r\nalways\r\n\
+            review\r\nthem,\r\nespecia\r\nlly\r\nwhen\r\nrunning\r\ncode.\r\n2 Due to\r\n. prompt\r\n\
+            injecti\r\non\r\nrisks,\r\nonly\r\nuse it\r\nwith\r\ncode\r\nyou\r\ntrust\r\nLearn\r\n\
+            more:\r\nhttps:/\r\n/code.c\r\nlaude.c\r\nom/docs\r\n/en/sec\r\nurity\r\nPress\r\nEnter to\r\ncontinue";
+        screen.feed(title.as_bytes());
+        screen.feed(notes.as_bytes());
+        let read = |s: &VtScreen| read_startup(provider, s, &client_rows(provider, s));
+        assert_eq!(read(&screen), Some(StartupScreen::Clipped));
+        screen.feed(b"\x1b[HSign in?");
+        assert_eq!(read(&screen), None);
+    }
+}
+
 // [approvals.judge] The old pointer and the new button can coexist between
 // reads. A change in the wording, checkbox, or focus invalidates the page.
 #[test]
@@ -517,6 +595,16 @@ fn sharing_must_stay_off_and_the_prompt_must_match() {
         "Gemini 4 Carbon · medium",
         "Gemini 4 Hydrogen · low",
         "Gemini 4 Neon · high",
+        "Gemini 4 Neon · xhigh",
+        "plan · Gemini 4 Neon · high",
+        "accept-edits · Gemini 4 Neon · xhigh",
+        "auto · Claude Opus 5.5 · medium",
+        "Claude Opus 5.5 (High)",
+        "plan · Claude Opus 5.6 (Low)",
+        "accept-edits · Claude Sonnet 5.5 (Medium)",
+        "GPT-OSS 120B (Medium)",
+        "Gemini 4 Carbon · high · ▅ 60%(4d)",
+        "plan · Claude Opus 5.5 (High) · ▅ 60%(4d)",
     ] {
         let changed: Vec<_> = lines
             .iter()
@@ -538,6 +626,15 @@ fn sharing_must_stay_off_and_the_prompt_must_match() {
         ("high", "Enter also shares my interactions"),
         ("Gemini 3.8 Flash", "> Allow sharing · Gemini 3.8 Flash"),
         ("Gemini 3.8 Flash", "auto · Confirm changes"),
+        ("Gemini 3.8 Flash", "plan · auto · Gemini 4 Neon"),
+        ("Gemini 3.8 Flash", "accept-edits · Gemini 4 Neon · Share"),
+        ("Gemini 3.8 Flash", "plan · Claude Opus 5.5 · Subscribe"),
+        ("Gemini 3.8 Flash", "Claude Opus 5.5 (High)"),
+        ("Gemini 3.8 Flash · high", "Claude Opus 5.5 (Buy)"),
+        ("high", "high · ▅ 60%(4d) · Subscribe"),
+        ("high", "high · ▅ 60%(share)"),
+        ("high", "high · ▅ 101%(4d)"),
+        ("high", "high · ⚑ 1 needs you · alt+[ agents"),
         ("Gemini 3.8 Flash", "Gemini needs your approval"),
     ] {
         let changed: Vec<_> = lines.iter().map(|l| l.replace(before, after)).collect();
@@ -549,6 +646,79 @@ fn sharing_must_stay_off_and_the_prompt_must_match() {
     screen.feed(b"\x1b[?2026l");
     screen.resize(40, 120);
     assert_eq!(read_startup(provider, &screen, &lines), None);
+}
+
+// [approvals.judge] With TERM=vt100, Antigravity draws on the primary
+// screen with the cursor hidden. A transcript with a visible cursor waits.
+#[test]
+fn antigravity_setup_on_the_primary_screen_keeps_its_mode_and_effort() {
+    let client = ProviderKind::Antigravity;
+    let recording = include_str!("fixtures/antigravity-tall-request-80x24.raw");
+    let mut source = VtScreen::new(24, 80, 0);
+    let mut frames = recording.split_inclusive("\x1b[?2026l");
+    for page in [Theme, SharingOff, Previous, Done] {
+        source.feed(frames.next().unwrap().as_bytes());
+        let mut lines = client_rows(client, &source);
+        let footer = lines.iter_mut().find(|s| s.contains("Gemini")).unwrap();
+        *footer = "plan · Gemini 4 Neon · xhigh".into();
+        let mut screen = VtScreen::new(26, 80, 0);
+        screen.feed(lines.join("\r\n").as_bytes());
+        let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+        assert_eq!(read(&screen), None);
+        screen.feed(b"\x1b[?25l");
+        assert_eq!(read(&screen), Some(Ready(page)));
+        screen.feed(b"\x1b[?25h");
+        assert_eq!(read(&screen), None);
+        // A soft reset retains the menu text and resets cursor
+        // visibility (VT510, DECSTR, table 5-9).
+        screen.feed(b"\x1b[?25l\x1b[!p");
+        assert_eq!(read(&screen), None);
+        screen.feed(b"\x1b[?25l\x1bc");
+        screen.feed(lines.join("\r\n").as_bytes());
+        assert_eq!(read(&screen), None);
+    }
+}
+
+// [approvals.judge] A shallow pane can lose the title. A tall pane can
+// lose the ends of both links without showing the scroll hint.
+#[test]
+fn clipped_antigravity_controls_can_only_request_a_redraw() {
+    let client = ProviderKind::Antigravity;
+    for (rows, cols, text) in [
+        (
+            6,
+            80,
+            "(1–1 of 13 lines)\r\n[Next]\r\n↑/↓ navigate · enter confirm · shift+↑/↓ scroll\r\nGemini 4 Neon · high",
+        ),
+        (6, 12, "[Next]\r\n↑/↓ naviga\r\nenter conf\r\nshift+↑/↓"),
+        (
+            50,
+            10,
+            "Welcome to\r\nChoose you\r\n> termin\r\n(widen t\r\n[Next]\r\n↑/↓ navi\r\nenter co",
+        ),
+        (
+            50,
+            12,
+            "Terms of Ser\r\n> [ ] Yes,\r\n(1–43 of 8\r\n[Previou\r\n↑/↓ naviga\r\nenter togg\r\nshift+↑/↓",
+        ),
+        (
+            50,
+            30,
+            "Terms of Service & Data Use\r\n> [ ] Yes, I agree to help\r\n\
+            - Terms of Service:\r\nhttps://antigravity.google/ter\r\n\
+            - Privacy Policy:\r\nhttps://policies.google.com/pr\r\n\
+            [Previous]      [Done]\r\n↑/↓ navigate · enter toggle",
+        ),
+    ] {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        screen.feed(b"\x1b[?1049h");
+        screen.feed(text.as_bytes());
+        assert_eq!(
+            read_startup(client, &screen, &client_rows(client, &screen)),
+            Some(StartupScreen::Clipped),
+            "{cols}x{rows}"
+        );
+    }
 }
 
 // [approvals.judge]
@@ -584,17 +754,65 @@ fn the_scroll_hint_can_be_on_the_enter_row_or_below_it() {
 // [approvals.judge]
 #[test]
 fn only_the_codex_subscription_receipt_can_advance() {
-    let head = "\x1b[?1049h  Welcome to Codex, OpenAI's command-line coding agent\r\n\r\n";
-    let receipt = "✓ Signed in with your ChatGPT account\r\n  You're in control\r\n\
-        Learn about permissions and approvals in the Codex docs\r\n\
-        Codex can make mistakes\r\nReview the code it writes and commands it runs\r\n\
-        Included with your ChatGPT plan\r\nYour plan's rate limits and training data preferences apply";
+    let (title, receipt) = vapor_vt::samples::CODEX_CHATGPT_RECEIPT
+        .strip_prefix("\x1b[2J\x1b[H\x1b[?25l")
+        .unwrap()
+        .strip_suffix("\r\n\r\n  Press enter to continue")
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    let head = format!("\x1b[?1049h{title}\r\n\r\n");
     let client = ProviderKind::Codex;
+    // Codex 0.180 draws its logo in Braille cells above the welcome text
+    // in a tall pane. --no-alt-screen keeps the same page on the primary.
+    for entry in ["\x1b[?1049h", "\x1b[?25l"] {
+        let mut screen = VtScreen::new(48, 105, 0);
+        screen.feed(
+            format!("{entry} ⣀⣤⣤⣤⣀⣀\r\n ⣿⣿ ⣷⣦⣀\r\n{title}\r\n\r\n{receipt}\r\n\r\n  Press enter to continue")
+            .as_bytes(),
+        );
+        let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+        assert_eq!(read(&screen), Some(Ready(SignedIn)));
+        screen.feed(b"\x1b[H");
+        screen.feed("⣿".repeat(61).as_bytes());
+        assert_eq!(read(&screen), None);
+        screen.feed(b"\x1b[HChoose an account");
+        assert_eq!(read(&screen), None);
+    }
+    // When even the account line is clipped, a hidden cursor and the
+    // Codex title can request a larger frame. The picker also has that title.
+    for (rows, cols, start) in [
+        (1, 3, "  W"),
+        (2, 8, "  Welcom\r\ne to"),
+        (4, 5, "  Wel\r\ncome\r\nto\r\nCodex"),
+        (1, 12, "  Welcome to"),
+        (
+            9,
+            12,
+            "  Welcome to\r\nCodex,\r\nOpenAI's\r\ncommand-line\r\ncoding agent\r\n\r\n\
+             ✓ Signed in\r\nwith your\r\nChatGPT",
+        ),
+        (2, 80, title),
+        (
+            4,
+            40,
+            "Welcome to Codex, OpenAI's\r\ncommand-line coding agent\r\n\r\n✓ Signed in with your",
+        ),
+    ] {
+        let mut short = VtScreen::new(rows, cols, 0);
+        short.feed(format!("\x1b[?25l{start}").as_bytes());
+        let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+        assert_eq!(read(&short), Some(StartupScreen::Clipped));
+        short.feed(b"\x1b[?25h");
+        assert_eq!(read(&short), None);
+        short.feed(b"\x1b[?25l\r\nChoose a sign-in method");
+        assert_eq!(read(&short), None);
+    }
     for body in [
         receipt,
         "✓ Signed in with your\r\nChatGPT account\r\nYou're in",
     ] {
-        let mut clipped = VtScreen::new(10, 60, 0);
+        let mut clipped = VtScreen::new(14, 60, 0);
         clipped.feed(format!("{head}{body}").as_bytes());
         assert_eq!(
             read_startup(client, &clipped, &client_rows(client, &clipped)),
@@ -646,11 +864,13 @@ proptest::proptest! {
     fn startup_input_splits_preserve_the_focused_control(
         sizes in proptest::collection::vec(1usize..80, 1..15),
         count in 1usize..=4,
+        primary in proptest::prelude::any::<bool>(),
         suffix in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..32),
     ) {
         let client = ProviderKind::Antigravity;
         let recording = include_str!("fixtures/antigravity-tall-request-80x24.raw");
-        let mut bytes = recording.split_inclusive("\x1b[?2026l").take(count).collect::<String>().into_bytes();
+        let frames = recording.split_inclusive("\x1b[?2026l").take(count).collect::<String>();
+        let mut bytes = if primary { frames.replace("\x1b[?1049h", "") } else { frames }.into_bytes();
         bytes.extend_from_slice(&suffix);
         let mut whole = VtScreen::new(24, 80, 0);
         whole.feed(&bytes);

@@ -146,6 +146,13 @@ impl ReportedStatuses {
         })
     }
 
+    /// [approvals.judge] Only the client's own setup notice, with no
+    /// competing work or request, can stand in for a missing title.
+    pub(super) fn finishing_setup(&self) -> bool {
+        self.records.iter().any(|record| record.finish_setup)
+            && self.allows_setup(ProviderKind::Antigravity)
+    }
+
     /// Whether the client itself waits at a dialog that it doesn't name.
     pub(super) fn unnamed_dialog(&self) -> bool {
         self.records.iter().any(|record| record.modal_dialog)

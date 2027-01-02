@@ -16325,14 +16325,150 @@ mod tests {
         assert!(written.text().is_empty(), "wrote {:?}", written.text());
     }
 
-    const SIGNED_IN: &str = "\x1b[?1049hWelcome to Codex, OpenAI's command-line coding agent\r\n\
-        ✓ Signed in with your ChatGPT account\r\nYou're in control\r\n\
-        Learn about permissions and approvals in the Codex docs\r\n\
-        Codex can make mistakes\r\nReview the code it writes and commands it runs\r\n\
-        Included with your ChatGPT plan\r\nYour plan's rate limits and training data preferences apply\r\n\
-        Press enter to continue";
+    use vapor_vt::samples::CODEX_CHATGPT_RECEIPT as SIGNED_IN;
     const HOOKS_WAIT: &str =
         "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x07";
+
+    // [approvals.judge] Claude leaves a blank last row. A one-row
+    // terminal can have the entire menu above the visible area.
+    #[test]
+    fn scrolled_off_setup_can_request_room_without_becoming_a_question() {
+        for (size, frame, redraw) in [
+            ((1, 40), "\x1b[?25lctrl+t to enable highlighting\r\n", true),
+            ((2, 12), "\x1b[?25ldisable\r\nhighlighti\r\nng\r\n", true),
+            ((1, 1), "\x1b[?25l\r\n\r\n", true),
+            ((1, 40), "\x1b[?25l", false),
+            ((1, 40), "transcript\r\n", false),
+            ((1, 40), "\x1b[?25ltranscript\r\n\x1b[?25h", false),
+            ((1, 40), "\x1b[?1049h\x1b[?25lother\r\n", false),
+            (
+                (1, 40),
+                "\x1b[?25lother\r\n\x1b]7501;state=blocked:kind=auth:app=claude-code\x07",
+                false,
+            ),
+            ((24, 80), "\x1b[?25lordinary output\r\n", false),
+        ] {
+            let (mut client, _tx, written, pace) = idle_handoff_client();
+            client.screen = VtScreen::new(size.0, size.1, SCREEN_SCROLLBACK);
+            client.draw(frame.as_bytes());
+            let start = Instant::now();
+            let folder = FolderAnswerer::new(true, vec![], start, pace);
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert!(!client.fit_folder(start, &view, &folder, false, None));
+            assert_eq!(
+                client.fit_folder(start, &view, &folder, true, None),
+                redraw,
+                "{size:?} {frame:?}"
+            );
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] Neither a blank row nor a check mark on its
+    // own can authorize input when Codex's title is out of view.
+    #[test]
+    fn codex_margin_alone_can_only_request_room() {
+        for (cols, frame, redraw) in [
+            (1, "\x1b[?25l ", true),
+            (2, "\x1b[?1049h\x1b[?25l  ", true),
+            (1, "\x1b[?25l✓", true),
+            (2, "\x1b[?25l✓ ", true),
+            (2, "\x1b[?25l✓S", false),
+            (3, "\x1b[?25l  ", false),
+            (2, "\x1b[?25l> ", false),
+            (2, "\x1b[?1049h  ", false),
+            (2, "\x1b[?25l  \x1b[?25h", false),
+            (
+                2,
+                "\x1b[?25l  \x1b]7501;state=blocked:kind=auth:app=codex\x07",
+                false,
+            ),
+        ] {
+            let (mut client, _tx, written, _) = idle_handoff_client();
+            client.provider = ProviderKind::Codex;
+            client.screen = VtScreen::new(1, cols, 0);
+            client.draw(frame.as_bytes());
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert_eq!(client.setup_out_of_view(&view), redraw, "{frame:?}");
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] With a very small pane, even the buttons can fall
+    // off the screen. The client's report can ask for room, never a key.
+    #[test]
+    fn antigravity_setup_report_can_only_request_a_redraw() {
+        let setup =
+            "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07";
+        for (size, status, clipped) in [
+            ((2, 2), setup, true),
+            ((3, 40), setup, true),
+            ((60, 6), setup, true),
+            ((24, 80), setup, false),
+            ((2, 2), "", false),
+            (
+                (2, 2),
+                "\x1b]7501;state=blocked:kind=auth:app=antigravity\x07",
+                false,
+            ),
+            (
+                (2, 2),
+                "\x1b]7501;state=blocked:kind=question:app=antigravity\x07",
+                false,
+            ),
+        ] {
+            let (mut client, _tx, written, _) = idle_handoff_client();
+            client.provider = ProviderKind::Antigravity;
+            client.screen = VtScreen::new(size.0, size.1, 0);
+            client.draw(format!("\x1b[?1049h\x1b[?25lsh{status}").as_bytes());
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert_eq!(client.setup_out_of_view(&view), clipped, "{size:?}");
+            client.draw(b"\x1b]7501;state=working:app=antigravity:id=task/1\x07");
+            assert!(!client.setup_out_of_view(&ScreenView::read(&client)));
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] On a primary-screen launch the client can draw a
+    // clipped setup menu. Keep a private redraw through the blank frame.
+    #[test]
+    fn clipped_setup_on_the_primary_screen_can_request_room_once() {
+        for (provider, frame) in [
+            (
+                ProviderKind::Antigravity,
+                "Welcome to Antigravity CLI!\r\n[Next]\r\n↑/↓ navigate · enter confirm\r\nshift+↑/↓ scroll",
+            ),
+            (
+                ProviderKind::Codex,
+                "Welcome to Codex, OpenAI's command-line\r\ncoding agent\r\n✓ Signed in with your ChatGPT account",
+            ),
+        ] {
+            let (mut client, _tx, written, pace) = idle_handoff_client();
+            client.provider = provider;
+            client.screen = VtScreen::new(10, 40, 0);
+            client.draw(format!("\x1b[?25l{frame}").as_bytes());
+            let start = Instant::now();
+            let folder = FolderAnswerer::new(true, vec![], start, pace);
+            let small = ScreenView::read(&client);
+            assert_eq!(small.startup, Some(vapor_vt::StartupScreen::Clipped));
+            assert!(!client.fit_folder(start, &small, &folder, false, None));
+            assert!(client.fit_folder(start, &small, &folder, true, None));
+            assert_eq!(client.screen.cols(), 200);
+            client.draw(b"\x1b[2J\x1b[H");
+            let blank = ScreenView::read(&client);
+            assert!(!client.fit_folder(start, &blank, &folder, true, None));
+            let late = start + Duration::from_secs(10);
+            assert!(client.fit_folder(late, &blank, &folder, true, None));
+            assert_eq!(client.screen.cols(), 40);
+            client.draw(format!("\x1b[2J\x1b[H{frame}").as_bytes());
+            let again = ScreenView::read(&client);
+            assert!(!client.fit_folder(late, &again, &folder, true, None));
+            assert!(written.text().is_empty());
+        }
+    }
 
     // [approvals.judge] The old pane can receive input while the replacement
     // waits for a frame. Its first key is due in that same polling pass.

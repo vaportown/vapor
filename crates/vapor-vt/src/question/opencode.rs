@@ -235,7 +235,14 @@ pub fn opencode_write_in(
     }
     let mut text = unwrapped(&parts, width)?;
     if active {
-        editing(screen, row, column, &parts, &mut text, screen.cursor_shown)?;
+        editing(
+            screen,
+            row,
+            column,
+            &parts,
+            &mut text,
+            screen.cursor_shown(),
+        )?;
     } else if !marked
         && selected
         && let Some(last) = previous

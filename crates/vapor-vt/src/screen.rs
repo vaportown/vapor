@@ -250,8 +250,9 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
-    /// A client has explicitly shown its insertion cursor (DEC mode 25).
-    pub(crate) cursor_shown: bool,
+    /// DEC mode 25. Until a client sets it, neither a shown insertion
+    /// cursor nor a hidden menu cursor has been observed.
+    cursor_visible: Option<bool>,
     /// Controls that move the cursor or the rows and that this model doesn't know.
     unread_moves: u64,
     /// The last one of them.
@@ -317,7 +318,7 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
-            cursor_shown: false,
+            cursor_visible: None,
             unread_moves: 0,
             unread_control: None,
             wrap_pending: false,
@@ -554,7 +555,13 @@ impl VtScreen {
     /// Visibility can change without moving the cursor or redrawing a cell.
     #[must_use]
     pub const fn cursor_shown(&self) -> bool {
-        self.cursor_shown
+        matches!(self.cursor_visible, Some(true))
+    }
+
+    /// True only after the client has explicitly hidden the cursor.
+    #[must_use]
+    pub const fn cursor_hidden(&self) -> bool {
+        matches!(self.cursor_visible, Some(false))
     }
 
     /// Returns the monotonic screen epoch counter.
@@ -844,7 +851,6 @@ impl VtScreen {
                 self.soft_reset();
                 self.restore_cursor();
                 self.synchronized_since = None;
-                self.cursor_shown = false;
                 self.resize_epoch = None;
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
@@ -1003,7 +1009,7 @@ impl VtScreen {
     fn set_private_mode(&mut self, mode: u16, on: bool) {
         match mode {
             7 => self.wraps = on,
-            25 => self.cursor_shown = on,
+            25 => self.cursor_visible = Some(on),
             47 => self.show_alternate(on),
             1047 => {
                 if !on && self.alternate {
@@ -1214,9 +1220,10 @@ impl VtScreen {
         self.bold = self.saved.bold;
     }
 
-    /// What `CSI ! p` sets back. The text and the cursor stay.
+    /// What `CSI ! p` sets back. The text and cursor position stay.
     fn soft_reset(&mut self) {
         self.saved = SavedCursor::default();
+        self.cursor_visible = None;
         self.margins = (0, self.rows - 1);
         self.wraps = true;
         self.inserts = false;

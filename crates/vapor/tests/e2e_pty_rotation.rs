@@ -7408,6 +7408,22 @@ perl -0777 -MIO::Select -e '
         );
     }
 
+    // [approvals.judge] With --no-alt-screen, the subscription receipt
+    // and the worker's folder each take one Enter on the primary screen.
+    fn real_pty_codex_worker_confirms_its_sign_in_then_its_folder() {
+        let dir = unique_temp_dir("launch-codex-receipt");
+        let (root, _, tree) = repository(&dir);
+        answers_mission_question(
+            &dir,
+            &tree,
+            &root,
+            ProviderKind::Codex,
+            200,
+            &[(samples::CODEX_CHATGPT_RECEIPT, "0d")],
+            &codex_repository_question(&root, &tree),
+        );
+    }
+
     // [approvals.judge] The native notice has no path. The menu that follows
     // it wraps the worker's path in a narrow pane.
     fn real_pty_answers_antigravitys_wrapped_mission_folder_once() {
@@ -20520,6 +20536,7 @@ exec perl -e '
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
+        real_pty_codex_worker_confirms_its_sign_in_then_its_folder,
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_answers_antigravitys_wrapped_mission_folder_once,
         real_pty_antigravity_worker_finishes_setup_without_sharing,

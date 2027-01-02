@@ -51,6 +51,7 @@ enum Look {
     Folder {
         until: Instant,
         original: TermSize,
+        setup: bool,
         undrawn: Undrawn,
     },
     /// The client draws for [`SIZE`].
@@ -208,6 +209,55 @@ impl LivePty {
         }
     }
 
+    /// [approvals.judge] At the smallest sizes even the hints can fall
+    /// off the pane. Ask for room once without classifying the visible
+    /// fragment as a menu. Only the new screen can authorize a key.
+    pub(super) fn setup_out_of_view(&self, view: &ScreenView) -> bool {
+        if self.looks.tried_setup
+            || (self.screen.cols() >= 12 && self.screen.rows() > 8)
+            || !self.screen.redrawn()
+            || self.declinable.get().is_some()
+            || self.enters_written.get() != 0
+            || view.agent_focus
+            || view.startup.is_some()
+            || view.folder_question.is_some()
+            || view.approval.is_some()
+            || view.dialog.is_some()
+            || view.account_copy.is_some()
+        {
+            return false;
+        }
+        let hidden = self.screen.cursor_hidden()
+            && self
+                .reported
+                .as_ref()
+                .is_none_or(|r| r.allows_setup(self.provider));
+        match self.provider {
+            ProviderKind::Antigravity => self
+                .reported
+                .as_ref()
+                .is_some_and(ReportedStatuses::finishing_setup),
+            // Claude's primary screen scrolls the entire menu away in
+            // one row. Never use the old text to decide what to press.
+            ProviderKind::Claude => {
+                hidden && !self.screen.alternate() && self.screen.scrollback_len() > 0
+            }
+            // Codex indents the title by two columns. With no room for
+            // text, it can draw the receipt's check mark in the same row.
+            ProviderKind::Codex => {
+                hidden
+                    && self.screen.rows() == 1
+                    && self.screen.cols() <= 2
+                    && self
+                        .screen
+                        .visible_lines()
+                        .iter()
+                        .all(|line| matches!(line.as_str(), "" | "✓"))
+            }
+            _ => false,
+        }
+    }
+
     /// Give clipped setup and folder pages more room once each. The launch
     /// reader must verify the new frame before each key. Hidden replacements
     /// have no host picture to restore.
@@ -226,18 +276,21 @@ impl LivePty {
             && answerer.left_to_person().is_none()
             && at.saturating_duration_since(self.started) <= crate::autopilot::STARTUP_WINDOW
             && local.is_none_or(|input| input.generation == 0 && input.read == 0);
-        // Claude clears and repaints the primary screen on a resize.
-        // Codex and Antigravity use the alternate screen for this.
+        // A recognized setup menu can also repaint on the primary screen.
+        // Remember that through blank frames at the larger size.
         let repaints = self.screen.alternate() || self.provider == ProviderKind::Claude;
         if let Some(Look::Folder {
-            until, original, ..
+            until,
+            original,
+            setup,
+            ..
         }) = self.looks.on
         {
             let whole =
                 self.output_current() && self.screen.frame_complete() && self.screen.redrawn();
             if allowed
                 && at < until
-                && repaints
+                && (repaints || setup)
                 && (!whole
                     || view.folder_question.is_some()
                     || matches!(view.startup, Some(StartupScreen::Ready(_)))
@@ -254,13 +307,13 @@ impl LivePty {
             self.resize(original);
             return true;
         }
-        let setup = view.startup == Some(StartupScreen::Clipped);
+        let setup = view.startup == Some(StartupScreen::Clipped) || self.setup_out_of_view(view);
         if !allowed
             || (setup && self.looks.tried_setup)
             || (!setup && self.looks.tried_folder)
             || self.looks.on()
             || self.redraw_restore.is_some()
-            || !repaints
+            || !(repaints || setup)
             || !self.screen.frame_complete()
             || !self.output_current()
         {
@@ -290,6 +343,7 @@ impl LivePty {
         self.looks.tried_setup |= setup;
         self.looks.tried_folder |= !setup;
         self.looks.on = Some(Look::Folder {
+            setup,
             // The sharing page has two separately verified pointer moves.
             until: at + if setup { LIMIT * 4 } else { LIMIT },
             original: TermSize {
