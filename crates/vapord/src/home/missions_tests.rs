@@ -2710,6 +2710,10 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         ask(&state, &agent, &proposal).await,
         Said::Proposed { .. }
     ));
+    // [missions.chat] The Archive tap was sent before Home learned of
+    // the new edit. Leave both the mission and the person's choice intact.
+    assert!(act(&state, id.clone(), MissionAct::Archive).await.is_err());
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), before);
     let home = crate::home::read(&state);
     let stopped = home.missions.iter().find(|m| m.id == id).unwrap();
     assert_eq!(home.needs.len(), 1);
@@ -2812,7 +2816,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     }
 
     // Only a deliberate action in Missions archives this report.
-    set(&state, id.clone(), MissionAct::Archive).await.unwrap();
+    act(&state, id.clone(), MissionAct::Archive).await.unwrap();
     assert_eq!(
         db.mission_record(&id).unwrap().unwrap().status,
         Status::Archived
@@ -2891,6 +2895,8 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     };
     let labels: Vec<&str> = answers.iter().map(|a| a.label.as_str()).collect();
     assert_eq!(labels, ["Allow 1 more check", "End as failed"]);
+    assert!(act(&state, id2.clone(), MissionAct::Archive).await.is_err());
+    assert_eq!(crate::home::needs::read(&state), needs);
 
     // Mission chat cannot bypass the bound by calling `vapor mission resume`.
     let (_, chat2_token) = session(&state, "m2-chat", Some((&id2, Role::Chat))).await;

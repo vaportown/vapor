@@ -842,6 +842,9 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     assert_eq!(set(MissionAct::Pause), paused, "twice is once");
     assert_eq!(open_questions(&db).len(), 1);
     assert_eq!(db.managed_missions().unwrap().len(), 1, "a worker is open");
+    assert!(db.archive_mission_from_home(HOST, id, &[], NOW).is_err());
+    assert_eq!(db.mission_record(id).unwrap().unwrap(), paused);
+    assert_eq!(open_questions(&db).len(), 1);
     assert_eq!(set(MissionAct::Resume).check_at, Some(NOW + 60));
 
     set(MissionAct::Archive);
@@ -853,6 +856,20 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     let reopened = set(MissionAct::Reopen);
     assert_eq!(reopened.status, Status::Active);
     assert_eq!(reopened.check_at, Some(NOW + 60 + FIRST_CHECK_SECS));
+}
+
+// [missions.chat] A client can ask through a hook without a notification row.
+#[test]
+fn home_archive_preserves_a_native_question_only_in_its_own_mission() {
+    let db = store();
+    let first = start(&db, "first");
+    let other = start(&db, "other");
+    db.upsert_task(&session(&first.id, Role::Worker, "worker"))
+        .unwrap();
+    let archive = |id| db.archive_mission_from_home(HOST, id, &["worker".into()], NOW);
+    assert!(archive(&first.id).is_err());
+    assert_eq!(db.mission_record(&first.id).unwrap().unwrap(), first);
+    assert_eq!(archive(&other.id).unwrap().status, Status::Archived);
 }
 
 // [missions.stop] A question sent before a pause cannot start another turn.

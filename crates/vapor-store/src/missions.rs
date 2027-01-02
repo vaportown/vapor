@@ -2348,6 +2348,30 @@ impl VaporStore {
         get(conn, id)
     }
 
+    /// [missions.chat] A tap can arrive after a new request. Check the
+    /// sessions with live client prompts and the saved questions in the
+    /// transaction that would withdraw them. Explicit commands use set_mission.
+    pub fn archive_mission_from_home(
+        &self,
+        host: &str,
+        id: &str,
+        native_sessions: &[String],
+        now: Secs,
+    ) -> Result<MissionRecord, String> {
+        const WAIT: &str = "Review the request in Needs you before archiving this mission.";
+        self.write_missions(|conn| {
+            if notifications::mission_waits_for_person(conn, id)? {
+                return Err(WAIT.into());
+            }
+            for session in native_sessions {
+                if of_session(conn, session)?.as_deref() == Some(id) {
+                    return Err(WAIT.into());
+                }
+            }
+            Self::set_mission_in(conn, host, id, MissionAct::Archive, now)
+        })
+    }
+
     /// Pauses, resumes, archives, or reopens a mission. Doing it twice changes nothing.
     ///
     /// Pausing an archived mission brings it back without a next check, so the person can look

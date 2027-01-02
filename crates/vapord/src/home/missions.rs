@@ -938,7 +938,24 @@ fn title(prompt: &str) -> String {
 }
 
 pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Reply {
-    set(state, id, act).await?;
+    if act == MissionAct::Archive {
+        let daemon = state.clone();
+        db(state, move |db, now| {
+            usage::change_activity(&daemon, db, false, || {
+                let native = daemon
+                    .notifications()
+                    .menus
+                    .native_sessions(&daemon)
+                    .ok_or("Could not check for questions. Try Archive again.")?;
+                db.archive_mission_from_home(&daemon.host_id().0, &id, &native, now)
+            })
+            .map(drop)
+        })
+        .await?;
+        changed(state);
+    } else {
+        set(state, id, act).await?;
+    }
     Ok(HomeReply::Done)
 }
 
