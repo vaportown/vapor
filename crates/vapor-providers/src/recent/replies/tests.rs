@@ -388,7 +388,71 @@ fn a_replayed_claude_uuid_or_antigravity_step_cannot_restore_private_text() {
         let mut next = user.clone();
         next["uuid"] = "b".into();
         next["step_index"] = 3.into();
+        let mut answer = answer;
+        answer["step_index"] = 4.into();
         assert_eq!(parse(kind, &[hidden, next, answer]).rows.len(), 1);
+    }
+}
+
+#[test]
+fn antigravity_an_earlier_step_cannot_answer_a_later_request() {
+    let hidden = json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":1,
+        "content":"Hidden","is_secret":true});
+    let visible = json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":3,
+        "content":"Visible"});
+    let response = |index, content: &str| {
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"DONE","step_index":index,"content":content})
+    };
+    let good = response(4, "Public answer");
+    // The window can start on an old answer. A replay after the next
+    // request must not claim it even if its step number fits.
+    let orphan = response(4, "Earlier branch");
+    let history = parse(
+        ProviderKind::Antigravity,
+        &[orphan.clone(), visible.clone(), orphan],
+    );
+    assert!(history.rows.is_empty() && history.partial);
+    for index in [2, 3] {
+        for dated in [false, true] {
+            let mut stale = response(index, "Private answer");
+            if dated {
+                stale["created_at"] = "2026-12-13T01:00:09Z".into();
+            }
+            let history = parse(
+                ProviderKind::Antigravity,
+                &[hidden.clone(), visible.clone(), stale.clone()],
+            );
+            assert!(history.rows.is_empty(), "step {index}, dated {dated}");
+            assert!(history.partial);
+            for (a, b) in [(&good, &stale), (&stale, &good)] {
+                let history = parse(
+                    ProviderKind::Antigravity,
+                    &[hidden.clone(), visible.clone(), a.clone(), b.clone()],
+                );
+                assert!(history.partial);
+                assert_eq!(history.rows.len(), 1, "step {index}, dated {dated}");
+                assert_eq!(history.rows[0].prompt, "Visible");
+                assert_eq!(history.rows[0].answer, "Public answer");
+            }
+        }
+    }
+}
+
+#[test]
+fn antigravity_cannot_match_an_indexed_step_to_an_unindexed_one() {
+    let hidden = json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":1,
+        "content":"Hidden","is_secret":true});
+    let visible = json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":3,
+        "content":"Visible"});
+    let stale = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,
+        "content":"Private answer"});
+    for missing in [1, 2] {
+        let mut rows = [hidden.clone(), visible.clone(), stale.clone()];
+        rows[missing].as_object_mut().unwrap().remove("step_index");
+        let history = parse(ProviderKind::Antigravity, &rows);
+        assert!(history.rows.is_empty(), "missing index on row {missing}");
+        assert!(history.partial);
     }
 }
 

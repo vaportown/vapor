@@ -445,9 +445,13 @@ fn chunks(out: &mut String, action: &str, more: &str, data: &str) {
     while !rest.is_empty() {
         let (part, after) = rest.split_at(rest.len().min(4096));
         rest = after;
-        let _ = write!(out, "\x1b_G{action},");
+        out.push_str("\x1b_G");
         if first {
-            let _ = write!(out, "{more},f=100,q=2,");
+            let _ = write!(out, "{action},{more},f=100,q=2,");
+        } else if action == "a=f" {
+            // Kitty continues a still image with m alone. Only frames
+            // repeat their action on each chunk.
+            out.push_str("a=f,");
         }
         let _ = write!(out, "m={};{part}\x1b\\", u8::from(!rest.is_empty()));
         first = false;
@@ -708,6 +712,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Wall {
         images: Vec<u32>,
+        /// Only an animation frame repeats its action on later chunks.
+        continuation: Option<&'static str>,
         /// The place and width of each copy, by its picture and its own number.
         copies: BTreeMap<(u32, u32), (u16, u16, u16)>,
         pub(crate) sent: usize,
@@ -735,13 +741,29 @@ pub(crate) mod tests {
                     self.command(command, at);
                 }
             }
+            assert!(self.continuation.is_none(), "incomplete image transmission");
         }
 
         fn command(&mut self, command: &str, at: (u16, u16)) {
             let (keys, data) = command.split_once(';').unwrap_or((command, ""));
             assert!(data.len() <= 4096);
+            if let Some(prefix) = self.continuation {
+                let more = keys.strip_prefix(prefix).expect("wrong continuation keys");
+                assert!(matches!(more, "1" | "0"));
+                if more == "0" {
+                    self.continuation = None;
+                }
+                return;
+            }
             let keys: BTreeMap<&str, &str> =
                 keys.split(',').filter_map(|k| k.split_once('=')).collect();
+            if keys.get("m") == Some(&"1") {
+                self.continuation = Some(match keys["a"] {
+                    "t" => "m=",
+                    "f" => "a=f,m=",
+                    other => panic!("unexpected chunked action {other}"),
+                });
+            }
             let number = |name| keys.get(name).map(|v| v.parse::<u32>().unwrap());
             let (id, copy) = (number("i"), number("p"));
             match (keys["a"], id) {
@@ -770,8 +792,6 @@ pub(crate) mod tests {
                     self.copies.retain(|(of, _), _| *of != id);
                 }
                 ("f" | "a", Some(id)) => assert!(self.images.contains(&id)),
-                // The rest of a picture that didn't fit into one command.
-                ("t" | "f", None) => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -782,6 +802,17 @@ pub(crate) mod tests {
             places.sort_unstable();
             places
         }
+    }
+
+    #[test]
+    fn only_animation_frames_repeat_the_action_after_the_first_chunk() {
+        let mut out = String::new();
+        let data = "AAAA".repeat(2049);
+        chunks(&mut out, "a=t", "i=7", &data);
+        chunks(&mut out, "a=f", "i=7,z=10", &data);
+        Wall::default().play(&out);
+        assert_eq!(out.matches("\x1b_Gm=").count(), 2);
+        assert_eq!(out.matches("\x1b_Ga=f,m=").count(), 2);
     }
 
     #[test]
@@ -865,12 +896,10 @@ pub(crate) mod tests {
         };
         let (out, sent, places, _) = show(&[at(40, 16)]);
         let chunks: String = out
-            .split("\x1b_Ga=t,")
+            .split("\x1b_G")
             .skip(1)
-            .map(|part| {
-                let (_, data) = part.split_once(';').unwrap();
-                data.split_once("\x1b\\").unwrap().0
-            })
+            .filter_map(|part| part.split_once("\x1b\\").unwrap().0.split_once(';'))
+            .map(|(_, data)| data)
             .collect();
         assert_eq!(chunks, png);
         assert_eq!((sent, places), (1, vec![(4, 4, 40)]));

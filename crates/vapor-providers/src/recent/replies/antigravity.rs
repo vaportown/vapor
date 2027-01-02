@@ -34,7 +34,8 @@ fn retained<'a>(
     let mut steps = Vec::<Step>::new();
     let mut seen = HashSet::new();
     let mut latest = None;
-    let mut asked = None;
+    let mut asked_at = None;
+    let mut asked_step = None;
     for line in lines {
         let position = offset;
         offset += line.len() as u64;
@@ -54,16 +55,33 @@ fn retained<'a>(
         let response = row["type"] == "PLANNER_RESPONSE";
         let at = record_ms(&row["created_at"]);
         let mut boundary_only = false;
-        if let Some(i) = index {
+        let replay = if let Some(i) = index {
             if !public_message(&row) {
                 private.insert(i);
             }
-            // A discarded answer can return without its original clock.
-            // Keep only a fingerprint per step inside the bounded window.
-            let replay = (request || response && agy_finished(&row))
-                && agy_written(&row).is_some_and(|s| !seen.insert((i, request, Sha256::digest(s))));
+            // Fingerprint even a discarded answer. It can return without
+            // its original clock after a rewind.
+            (request || response && agy_finished(&row))
+                && agy_written(&row).is_some_and(|s| !seen.insert((i, request, Sha256::digest(s))))
+        } else {
+            false
+        };
+        // A timestamp cannot assign an older step to a later request. Drop
+        // it before rewinding so a valid answer already here survives.
+        // Accept unnumbered exchanges only when both sides omit the index.
+        if response
+            && match (asked_step, index) {
+                (Some(start), Some(end)) => end <= start,
+                (None, None) => false,
+                _ => true,
+            }
+        {
+            *partial = true;
+            continue;
+        }
+        if let Some(i) = index {
             let late = at.zip(latest).is_some_and(|(time, prior)| time < prior);
-            let newer = at.zip(asked).is_some_and(|(time, start)| time > start);
+            let newer = at.zip(asked_at).is_some_and(|(time, start)| time > start);
             if late || replay && !newer {
                 *partial = true;
                 if !request {
@@ -90,7 +108,8 @@ fn retained<'a>(
             }
         }
         if request {
-            asked = at;
+            asked_at = at;
+            asked_step = index;
         }
         if request || response {
             steps.push(Step {

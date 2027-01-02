@@ -4,6 +4,7 @@
 """Read an earlier reply and review a changed decision through a private Rex session."""
 import base64
 import json
+import random
 import re
 import struct
 import zlib
@@ -68,7 +69,9 @@ def earlier_reply(home):
 
 
 def chart(file, bar):
-    """A tiny PNG with two bars. The new bar changes on each revision."""
+    """Two bars on a textured background so the PNG spans several Kitty commands."""
+    shade = random.Random(8)
+
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
@@ -77,7 +80,7 @@ def chart(file, bar):
             return b"\x34\xae\xac"
         if 10 <= x < bar and 36 <= y < 52:
             return b"\x64\x82\xd2"
-        return b"\x15\x21\x32"
+        return bytes((0x15, 0x21, shade.randrange(0x2b, 0x3b)))
 
     pixels = b"".join(b"\0" + b"".join(pixel(x, y) for x in range(200)) for y in range(64))
     file.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 200, 64, 8, 2, 0, 0, 0))
@@ -115,6 +118,7 @@ def compare(home):
         until(lambda: len(charts(me)) == 2, "Rex did not get both comparison images")
         me.picture("pair")
     original = charts(me)
+    home.check(all(len(png) > 3072 for png in original), "a chart fit in one 4096-byte base64 chunk")
     me.key("right")
     until(lambda: len(charts(me)) == 1, "the solo view did not remove the other image")
     replaced = charts(me)
