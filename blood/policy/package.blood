@@ -9,5 +9,5 @@ Package {
     test_caps: [.Fs]
     deps: [Dep { name: "ui.doc", source: .Blood }, Dep { name: "ui.authority", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    ffi: Ffi { symbols: ["vapor_answer_v1", "vapor_search_v1", "vapor_marks_v1", "vapor_held_v1", "vapor_observe_v1", "vapor_edit_v1", "vapor_style_v1", "vapor_admit_v1", "vapor_reader_v1", "vapor_navigation_v1", "vapor_toolbar_v1", "vapor_panes_v1", "vapor_correspond_v1", "vapor_read_v1", "vapor_turn_v1", "vapor_reach_v1", "vapor_join_v1", "vapor_paint_v1", "vapor_notice_v1", "vapor_sections_v1", "vapor_focus_v1", "vapor_mission_v1", "vapor_watch_v1", "vapor_forecast_v1"] }
+    ffi: Ffi { symbols: ["vapor_page_v1", "vapor_retained_v1", "vapor_answer_v1", "vapor_search_v1", "vapor_marks_v1", "vapor_held_v1", "vapor_observe_v1", "vapor_edit_v1", "vapor_style_v1", "vapor_admit_v1", "vapor_reader_v1", "vapor_navigation_v1", "vapor_toolbar_v1", "vapor_panes_v1", "vapor_correspond_v1", "vapor_read_v1", "vapor_turn_v1", "vapor_reach_v1", "vapor_join_v1", "vapor_paint_v1", "vapor_notice_v1", "vapor_sections_v1", "vapor_focus_v1", "vapor_mission_v1", "vapor_watch_v1", "vapor_forecast_v1", "vapor_reservations_v1"] }
 }
