@@ -4784,21 +4784,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .fit(whole, &active.screen, looks, last_resize_check)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let size = fit.size;
-                    if self.client_resized(whole, fit, &router.input) {
-                        // The host's own resize makes the client redraw; no nudge is owed.
-                        active.redraw_restore = None;
+                    let resized = self.client_resized(whole, fit, &router.input);
+                    if resized || fit.moved {
                         approver.withdraw_offer();
-                        active.look_ends(last_resize_check);
-                        active.resize(size);
-                        if let Some(rep) = pending_pty.as_mut() {
+                        active.pane_changed(last_resize_check, size, resized);
+                        if resized && let Some(rep) = pending_pty.as_mut() {
                             rep.resize(size);
                         }
-                        // A new size invalidates even an identical-looking menu.
-                        view = ScreenView::read(&active);
-                    } else if fit.moved {
-                        approver.withdraw_offer();
-                        active.look_ends(last_resize_check);
-                        active.force_redraw(size);
                         view = ScreenView::read(&active);
                     }
                 }
@@ -16449,14 +16441,204 @@ mod tests {
         assert!(written.text().is_empty(), "wrote {:?}", written.text());
     }
 
-    const SIGNED_IN: &str = "\x1b[?1049hWelcome to Codex, OpenAI's command-line coding agent\r\n\
-        ✓ Signed in with your ChatGPT account\r\nYou're in control\r\n\
-        Learn about permissions and approvals in the Codex docs\r\n\
-        Codex can make mistakes\r\nReview the code it writes and commands it runs\r\n\
-        Included with your ChatGPT plan\r\nYour plan's rate limits and training data preferences apply\r\n\
-        Press enter to continue";
+    use vapor_vt::samples::CODEX_CHATGPT_RECEIPT as SIGNED_IN;
     const HOOKS_WAIT: &str =
         "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x07";
+
+    // [approvals.judge] Claude leaves a blank last row. A one-row
+    // terminal can have the entire menu above the visible area.
+    #[test]
+    fn scrolled_off_setup_can_request_room_without_becoming_a_question() {
+        for (size, frame, redraw) in [
+            ((1, 40), "\x1b[?25lctrl+t to enable highlighting\r\n", true),
+            ((2, 12), "\x1b[?25ldisable\r\nhighlighti\r\nng\r\n", true),
+            ((1, 1), "\x1b[?25l\r\n\r\n", true),
+            ((1, 40), "\x1b[?25l", false),
+            ((1, 40), "transcript\r\n", false),
+            ((1, 40), "\x1b[?25ltranscript\r\n\x1b[?25h", false),
+            ((1, 40), "\x1b[?1049h\x1b[?25lother\r\n", false),
+            (
+                (1, 40),
+                "\x1b[?25lother\r\n\x1b]7501;state=blocked:kind=auth:app=claude-code\x07",
+                false,
+            ),
+            ((24, 80), "\x1b[?25lordinary output\r\n", false),
+        ] {
+            let (mut client, _tx, written, pace) = idle_handoff_client();
+            client.screen = VtScreen::new(size.0, size.1, SCREEN_SCROLLBACK);
+            client.draw(frame.as_bytes());
+            let start = Instant::now();
+            let folder = FolderAnswerer::new(true, vec![], start, pace);
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert!(!client.fit_folder(start, &view, &folder, false, None));
+            assert_eq!(
+                client.fit_folder(start, &view, &folder, true, None),
+                redraw,
+                "{size:?} {frame:?}"
+            );
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] Neither a blank row nor a check mark on its
+    // own can authorize input when Codex's title is out of view.
+    #[test]
+    fn codex_margin_alone_can_only_request_room() {
+        for (cols, frame, redraw) in [
+            (1, "\x1b[?25l ", true),
+            (2, "\x1b[?1049h\x1b[?25l  ", true),
+            (1, "\x1b[?25l✓", true),
+            (2, "\x1b[?25l✓ ", true),
+            (2, "\x1b[?25l✓S", false),
+            (3, "\x1b[?25l  ", false),
+            (2, "\x1b[?25l> ", false),
+            (2, "\x1b[?1049h  ", false),
+            (2, "\x1b[?25l  \x1b[?25h", false),
+            (
+                2,
+                "\x1b[?25l  \x1b]7501;state=blocked:kind=auth:app=codex\x07",
+                false,
+            ),
+        ] {
+            let (mut client, _tx, written, _) = idle_handoff_client();
+            client.provider = ProviderKind::Codex;
+            client.screen = VtScreen::new(1, cols, 0);
+            client.draw(frame.as_bytes());
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert_eq!(client.setup_out_of_view(&view), redraw, "{frame:?}");
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] With a very small pane, even the buttons can fall
+    // off the screen. The client's report can ask for room, never a key.
+    #[test]
+    fn antigravity_setup_report_can_only_request_a_redraw() {
+        let setup =
+            "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07";
+        for (size, status, clipped) in [
+            ((2, 2), setup, true),
+            ((3, 40), setup, true),
+            ((60, 6), setup, true),
+            ((24, 80), setup, false),
+            ((2, 2), "", false),
+            (
+                (2, 2),
+                "\x1b]7501;state=blocked:kind=auth:app=antigravity\x07",
+                false,
+            ),
+            (
+                (2, 2),
+                "\x1b]7501;state=blocked:kind=question:app=antigravity\x07",
+                false,
+            ),
+        ] {
+            let (mut client, _tx, written, _) = idle_handoff_client();
+            client.provider = ProviderKind::Antigravity;
+            client.screen = VtScreen::new(size.0, size.1, 0);
+            client.draw(format!("\x1b[?1049h\x1b[?25lsh{status}").as_bytes());
+            let view = ScreenView::read(&client);
+            assert_eq!(view.startup, None);
+            assert_eq!(client.setup_out_of_view(&view), clipped, "{size:?}");
+            client.draw(b"\x1b]7501;state=working:app=antigravity:id=task/1\x07");
+            assert!(!client.setup_out_of_view(&ScreenView::read(&client)));
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] On a primary-screen launch the client can draw a
+    // clipped setup menu. Keep a private redraw through the blank frame.
+    #[test]
+    fn clipped_setup_on_the_primary_screen_can_request_room_once() {
+        for (provider, frame) in [
+            (
+                ProviderKind::Antigravity,
+                "Welcome to Antigravity CLI!\r\n[Next]\r\n↑/↓ navigate · enter confirm\r\nshift+↑/↓ scroll",
+            ),
+            (
+                ProviderKind::Codex,
+                "Welcome to Codex, OpenAI's command-line\r\ncoding agent\r\n✓ Signed in with your ChatGPT account",
+            ),
+        ] {
+            let (mut client, _tx, written, pace) = idle_handoff_client();
+            client.provider = provider;
+            client.screen = VtScreen::new(10, 40, 0);
+            client.draw(format!("\x1b[?25l{frame}").as_bytes());
+            let start = Instant::now();
+            let folder = FolderAnswerer::new(true, vec![], start, pace);
+            let small = ScreenView::read(&client);
+            assert_eq!(small.startup, Some(vapor_vt::StartupScreen::Clipped));
+            assert!(!client.fit_folder(start, &small, &folder, false, None));
+            assert!(client.fit_folder(start, &small, &folder, true, None));
+            assert_eq!(client.screen.cols(), 200);
+            client.draw(b"\x1b[2J\x1b[H");
+            let blank = ScreenView::read(&client);
+            assert!(!client.fit_folder(start, &blank, &folder, true, None));
+            let slow = start + Duration::from_millis(300);
+            assert!(!client.fit_folder(slow, &blank, &folder, true, None));
+            client.draw(format!("\x1b[2J\x1b[H{frame}").as_bytes());
+            let repeated = ScreenView::read(&client);
+            assert!(!client.fit_folder(slow, &repeated, &folder, true, None));
+            let late = start + Duration::from_secs(10);
+            assert!(client.fit_folder(late, &repeated, &folder, true, None));
+            assert_eq!(client.screen.cols(), 40);
+            client.draw(format!("\x1b[2J\x1b[H{frame}").as_bytes());
+            let again = ScreenView::read(&client);
+            assert!(!client.fit_folder(late, &again, &folder, true, None));
+            assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] Two pane changes can land before the client's
+    // private redraw. Restore only the last size, even if it matches.
+    #[test]
+    fn resizing_the_pane_keeps_one_setup_redraw_and_its_deadline() {
+        let large = TermSize {
+            cols: 200,
+            rows: 80,
+        };
+        for last in [TermSize { cols: 36, rows: 15 }, large] {
+            for typed in [false, true] {
+                let (mut client, _tx, written, pace) = idle_handoff_client();
+                client.provider = ProviderKind::Codex;
+                let router = InputRouter::new(Arc::clone(&client.writer));
+                client.screen = VtScreen::new(1, 2, 0);
+                client.draw(b"\x1b[?25l  ");
+                let start = Instant::now();
+                let folder = FolderAnswerer::new(true, vec![], start, pace);
+                let small = ScreenView::read(&client);
+                let selection = || Some(router.selection());
+                assert!(client.fit_folder(start, &small, &folder, true, selection()));
+                let change = start + Duration::from_secs(5);
+                client.pane_changed(change, TermSize { cols: 31, rows: 14 }, true);
+                client.pane_changed(change, last, true);
+                client.pane_changed(change, last, false);
+                assert_eq!((client.screen.cols(), client.screen.rows()), (200, 80));
+                assert!(client.looks.folder());
+                client.draw(b"\x1b[2J\x1b[H");
+                let blank = ScreenView::read(&client);
+                assert!(!client.fit_folder(change, &blank, &folder, true, selection()));
+                let end = if typed {
+                    router.forward(b"n");
+                    change
+                } else {
+                    start + Duration::from_secs(9)
+                };
+                assert!(client.fit_folder(end, &blank, &folder, true, selection()));
+                assert!(!client.looks.folder());
+                if last == large {
+                    assert_eq!(client.screen.rows(), 79);
+                    client.redraw_restore = Some(start);
+                    assert!(client.regains(last));
+                }
+                assert_eq!(client.screen.cols(), usize::from(last.cols));
+                assert_eq!(client.screen.rows(), usize::from(last.rows));
+                assert_eq!(written.text(), if typed { "n" } else { "" });
+            }
+        }
+    }
 
     // [approvals.judge] The old pane can receive input while the replacement
     // waits for a frame. Its first key is due in that same polling pass.
@@ -16495,6 +16677,80 @@ mod tests {
         assert!(matches!(result, AdmissionResult::Unwanted));
     }
 
+    const AGY_SIGNING_IN: &str = "Signing in...\x1b]7501;state=working:app=antigravity\x07";
+    const AGY_FINISH_SETUP: &str =
+        "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07";
+
+    // [approvals.judge] Antigravity reports work while restoring a login.
+    // Its next report and the theme can arrive in separate terminal reads.
+    #[test]
+    fn setup_survives_antigravity_signing_in_before_the_first_page() {
+        let recording =
+            include_str!("../../vapor-vt/tests/fixtures/antigravity-tall-request-80x24.raw");
+        let theme = recording.split_inclusive("\x1b[?2026l").next().unwrap();
+        let working = AGY_SIGNING_IN;
+        let finish = AGY_FINISH_SETUP;
+        let idle = "\x1b]7501;state=idle:app=antigravity\x07";
+        let auth = "\x1b]7501;state=blocked:kind=auth:app=antigravity\x07";
+        let task = "\x1b]7501;state=working:app=antigravity:id=task/1\x07";
+        let other = "\x1b]7501;state=working:app=codex\x07";
+        for primary in [false, true] {
+            let page = theme.replace("\x1b[?1049h", if primary { "" } else { "\x1b[?1049h" });
+            let complete = format!("{finish}{page}");
+            let combined = format!("{working}{complete}");
+            let ended = format!("{working}{idle}");
+            let signed_out = format!("{auth}{finish}");
+            let interrupted = format!("{finish}{working}{finish}");
+            for (frames, expected) in [
+                (vec![combined.as_str()], "\r"),
+                (vec![working, &complete], "\r"),
+                (vec![working, finish, &page], "\r"),
+                (vec![working, &page, finish], "\r"),
+                (vec![working, working, &complete], "\r"),
+                (vec![working, &page], ""),
+                (vec![working, idle, &page], ""),
+                (vec![&ended, &page], ""),
+                (vec![working, auth, &complete], ""),
+                (vec![&signed_out, &page], ""),
+                (vec![&interrupted, &page], ""),
+                (vec![task, &complete], ""),
+                (vec![other, &complete], ""),
+            ] {
+                let (mut client, _tx, written, pace) = idle_handoff_client();
+                client.provider = ProviderKind::Antigravity;
+                client.screen = VtScreen::new(24, 80, 0);
+                let router = InputRouter::new(Arc::clone(&client.writer));
+                let gate = SessionApproval::new(true);
+                let start = Instant::now();
+                let mut setup =
+                    startup::Setup::new(&FolderAnswerer::new(true, vec![], start, pace));
+                let mut ms = 0;
+                for frame in &frames {
+                    assert_eq!(written.text(), "");
+                    client.draw(frame.as_bytes());
+                    let view = ScreenView::read(&client);
+                    for _ in 0..3 {
+                        setup.observe(
+                            &mut client,
+                            start + Duration::from_millis(ms),
+                            &view,
+                            &gate,
+                            startup::Input::Foreground(router.selection()),
+                            &mut None,
+                        );
+                        ms += 600;
+                    }
+                }
+                assert_eq!(
+                    written.text(),
+                    expected,
+                    "primary={primary}, reads={}",
+                    frames.len()
+                );
+            }
+        }
+    }
+
     // [approvals.judge] A report can arrive before the screen changes.
     #[test]
     fn setup_yields_to_a_new_request_without_waiting_for_a_redraw() {
@@ -16510,6 +16766,10 @@ mod tests {
                 "",
             ),
             ("\x1b]7501;state=working:app=codex\x07", ""),
+            (
+                "\x1b]7501;state=blocked:app=codex:kind=auth\x07\x1b]7501;state=idle:app=codex\x07",
+                "",
+            ),
             ("\x1b]7501;state=idle:app=codex\x07", "\r"),
         ] {
             let (mut client, _tx, written, pace) = idle_handoff_client();
@@ -16579,13 +16839,25 @@ mod tests {
             (
                 ProviderKind::Antigravity,
                 vec![
+                    AGY_SIGNING_IN,
+                    pages.next().unwrap(),
+                    AGY_FINISH_SETUP,
                     pages.next().unwrap(),
                     pages.next().unwrap(),
                     pages.next().unwrap(),
-                    pages.next().unwrap(),
+                    "\x1b]7501;state=idle:app=antigravity\x07",
                     ANTIGRAVITY_IDLE,
                 ],
-                vec!["", "\r", "\r\x1b[B", "\r\x1b[B\x1b[C", "\r\x1b[B\x1b[C\r"],
+                vec![
+                    "",
+                    "",
+                    "",
+                    "\r",
+                    "\r\x1b[B",
+                    "\r\x1b[B\x1b[C",
+                    "\r\x1b[B\x1b[C\r",
+                    "\r\x1b[B\x1b[C\r",
+                ],
             ),
             (
                 ProviderKind::Claude,
@@ -16639,6 +16911,7 @@ mod tests {
             "disabled",
             "adopted",
             "background",
+            "working",
             "renamed",
         ] {
             let (mut client, tx, written, pace) = idle_handoff_client();
@@ -16685,6 +16958,11 @@ mod tests {
                 "queued" => tx.send(PtyEvent::Output(b"\x1b[2J".to_vec())).unwrap(),
                 "background" => client
                     .draw(b"\x1b]7501;state=blocked:kind=permission:app=antigravity:id=task/1\x07"),
+                "working" => {
+                    client.draw(b"\x1b]7501;state=working:app=antigravity\x07");
+                    observe(&mut client, 100);
+                    client.draw(AGY_FINISH_SETUP.as_bytes());
+                }
                 "renamed" => client.draw(
                     b"\x1b]7501;state=blocked:kind=question:app=antigravity:msg=Q29udGludWU/\x07",
                 ),

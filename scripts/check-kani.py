@@ -65,6 +65,13 @@ EXPECTED = {
     "screen::kani_proofs::proof_character_of_any_width_invariants": (
         "a wide character begins in the next row", "a mark joins the character before it",
     ),
+    "screen::kani_proofs::proof_mode_list_invariants": (
+        "cursor mode at the last slot", "cursor mode past the last slot",
+        "mode number too large",
+    ),
+    "screen::kani_proofs::proof_buffer_redraw_invariants": (
+        "redrawn alternate screen", "redrawn primary screen",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),

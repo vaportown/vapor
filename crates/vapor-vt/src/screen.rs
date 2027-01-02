@@ -47,6 +47,9 @@ struct CsiAccumulator {
     has_param: bool,
     current_param: u16,
     private_prefix: Option<u8>,
+    /// Only complete lists of decimal numbers can change terminal modes.
+    /// Other controls, including colors, can have different syntax.
+    invalid_modes: bool,
 }
 
 impl CsiAccumulator {
@@ -57,6 +60,7 @@ impl CsiAccumulator {
             current_param: 0,
             has_param: false,
             private_prefix: None,
+            invalid_modes: false,
         }
     }
 
@@ -65,23 +69,20 @@ impl CsiAccumulator {
         self.current_param = 0;
         self.has_param = false;
         self.private_prefix = None;
+        self.invalid_modes = false;
     }
 
     fn push_digit(&mut self, digit: u8) {
-        self.current_param = self
-            .current_param
-            .saturating_mul(10)
-            .saturating_add(u16::from(digit));
+        let value = u32::from(self.current_param) * 10 + u32::from(digit);
+        self.invalid_modes |= value > u32::from(u16::MAX);
+        self.current_param = u16::try_from(value).unwrap_or(u16::MAX);
         self.has_param = true;
     }
 
     fn push_separator(&mut self) {
+        self.invalid_modes |= !self.has_param || self.param_count >= MAX_CSI_PARAMS;
         if self.param_count < MAX_CSI_PARAMS {
-            self.params[self.param_count] = if self.has_param {
-                self.current_param
-            } else {
-                0
-            };
+            self.params[self.param_count] = self.current_param;
             self.param_count += 1;
         }
         self.current_param = 0;
@@ -89,13 +90,8 @@ impl CsiAccumulator {
     }
 
     fn finish(&mut self) {
-        if (self.has_param || self.param_count > 0) && self.param_count < MAX_CSI_PARAMS {
-            self.params[self.param_count] = if self.has_param {
-                self.current_param
-            } else {
-                0
-            };
-            self.param_count += 1;
+        if self.has_param || self.param_count > 0 {
+            self.push_separator();
         }
     }
 
@@ -148,7 +144,7 @@ struct SavedCursor {
 /// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RowState {
-    /// It can still contain part of a menu from a different size.
+    /// It can contain part of a menu from a different size or buffer.
     stale: bool,
     /// Its text can be another one on a terminal, or for the program that drew it. They can
     /// differ in how wide a character is, and in what is left of one that was cut in half.
@@ -250,8 +246,9 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
-    /// A client has explicitly shown its insertion cursor (DEC mode 25).
-    pub(crate) cursor_shown: bool,
+    /// DEC mode 25. Until a client sets it, neither a shown insertion
+    /// cursor nor a hidden menu cursor has been observed.
+    cursor_visible: Option<bool>,
     /// Controls that move the cursor or the rows and that this model doesn't know.
     unread_moves: u64,
     /// The last one of them.
@@ -278,6 +275,9 @@ pub struct VtScreen {
     /// draws the whole screen uses the alternate one, and the shell's rows come back after it.
     hidden: Option<Box<HiddenScreen>>,
     alternate: bool,
+    /// Keep both buffers on a damaged mode change without assuming
+    /// that the client still has the same one in view.
+    alternate_known: bool,
     state: ParserState,
     csi: CsiAccumulator,
     utf8_buf: [u8; 4],
@@ -317,7 +317,7 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
-            cursor_shown: false,
+            cursor_visible: None,
             unread_moves: 0,
             unread_control: None,
             wrap_pending: false,
@@ -332,6 +332,7 @@ impl VtScreen {
             bold: false,
             hidden: None,
             alternate: false,
+            alternate_known: true,
             state: ParserState::Ground,
             csi: CsiAccumulator::new(),
             utf8_buf: [0; 4],
@@ -417,10 +418,9 @@ impl VtScreen {
             if !hidden.row_ids.is_empty() {
                 hidden.row_ids.resize(rows, 0);
             }
-            hidden.states.iter_mut().for_each(|row| row.stale = true);
             hidden.undrawn |= new_width;
         }
-        self.states.iter_mut().for_each(|row| row.stale = true);
+        self.require_redraw();
 
         self.cursor_row = self.cursor_row.min(self.rows - 1);
         self.cursor_col = self.cursor_col.min(self.cols - 1);
@@ -453,10 +453,17 @@ impl VtScreen {
         self.resize_epoch != Some(self.screen_epoch)
     }
 
-    /// Whether the child has drawn every row anew since the terminal's size last changed.
+    /// Whether the child has redrawn every row since a resize or an ambiguous buffer switch.
     #[must_use]
     pub fn redrawn(&self) -> bool {
         self.drawn_since_resize() && self.stale_rows() == 0
+    }
+
+    fn require_redraw(&mut self) {
+        self.states.iter_mut().for_each(|row| row.stale = true);
+        if let Some(hidden) = &mut self.hidden {
+            hidden.states.iter_mut().for_each(|row| row.stale = true);
+        }
     }
 
     /// Whether the child draws on the alternate screen, which it draws anew for each size.
@@ -465,8 +472,14 @@ impl VtScreen {
         self.alternate
     }
 
+    /// A cursor change applies to either screen. Only a screen selection
+    /// or a full reset can resolve an ambiguous buffer switch.
+    pub(crate) const fn active_buffer_known(&self) -> bool {
+        self.alternate_known
+    }
+
     /// How many rows, from the top, reach to the last one that can still contain part of a
-    /// menu from a different size.
+    /// menu from a different size or buffer.
     pub(crate) fn stale_rows(&self) -> usize {
         let last = self.states.iter().rposition(|row| row.stale);
         last.map_or(0, |last| last + 1)
@@ -554,7 +567,13 @@ impl VtScreen {
     /// Visibility can change without moving the cursor or redrawing a cell.
     #[must_use]
     pub const fn cursor_shown(&self) -> bool {
-        self.cursor_shown
+        matches!(self.cursor_visible, Some(true))
+    }
+
+    /// True only after the client has explicitly hidden the cursor.
+    #[must_use]
+    pub const fn cursor_hidden(&self) -> bool {
+        matches!(self.cursor_visible, Some(false))
     }
 
     /// Returns the monotonic screen epoch counter.
@@ -844,7 +863,6 @@ impl VtScreen {
                 self.soft_reset();
                 self.restore_cursor();
                 self.synchronized_since = None;
-                self.cursor_shown = false;
                 self.resize_epoch = None;
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
@@ -893,10 +911,13 @@ impl VtScreen {
                     && self.csi.private_prefix.is_none()
                 {
                     self.csi.private_prefix = Some(byte);
+                } else {
+                    self.csi.invalid_modes = true;
                 }
             }
             0x20..=0x2F => {
                 // One of these names another sequence. None of those draws.
+                self.csi.invalid_modes = true;
                 self.csi.private_prefix = Some(byte);
             }
             0x40..=0x7E => {
@@ -905,7 +926,7 @@ impl VtScreen {
                 self.csi.reset();
                 self.state = ParserState::Ground;
             }
-            _ => {}
+            _ => self.csi.invalid_modes = true,
         }
     }
 
@@ -971,15 +992,32 @@ impl VtScreen {
 
     fn dispatch_csi(&mut self, final_byte: u8) {
         match (self.csi.private_prefix, final_byte) {
+            // [approvals.judge] A damaged list can join two digits or
+            // drop a final show command. Do not apply even its prefix.
+            (_, b'h' | b'l') if self.csi.invalid_modes => self.forget_menu_modes(),
             (None, _) => self.dispatch_plain_csi(final_byte),
             (Some(b'?'), b'h' | b'l') => {
                 for index in 0..self.csi.param_count {
                     self.set_private_mode(self.csi.param(index), final_byte == b'h');
                 }
             }
+            // XTRESTORE can restore a screen or a cursor setting we never saw.
+            (Some(b'?'), b'r') => {
+                let modes = &self.csi.params[..self.csi.param_count];
+                if self.csi.invalid_modes || modes.iter().any(|m| matches!(m, 47 | 1047 | 1049)) {
+                    self.forget_menu_modes();
+                } else if modes.contains(&25) {
+                    self.cursor_visible = None;
+                }
+            }
             (Some(b'!'), b'p') => self.soft_reset(),
             _ => self.note_unread(final_byte),
         }
+    }
+
+    fn forget_menu_modes(&mut self) {
+        self.cursor_visible = None;
+        self.alternate_known = false;
     }
 
     /// Most controls that this model doesn't know ask something, or set what the text looks
@@ -1003,7 +1041,7 @@ impl VtScreen {
     fn set_private_mode(&mut self, mode: u16, on: bool) {
         match mode {
             7 => self.wraps = on,
-            25 => self.cursor_shown = on,
+            25 => self.cursor_visible = Some(on),
             47 => self.show_alternate(on),
             1047 => {
                 if !on && self.alternate {
@@ -1013,8 +1051,9 @@ impl VtScreen {
             }
             1048 if on => self.save_cursor(),
             1048 => self.restore_cursor(),
-            // Asking twice for the same screen changes nothing.
-            1049 if on == self.alternate => {}
+            // Asking twice for the same screen need not clear it. Never
+            // infer an erase from a switch whose starting screen was unknown.
+            1049 if on == self.alternate || !self.alternate_known => self.show_alternate(on),
             1049 if on => {
                 self.save_cursor();
                 self.show_alternate(true);
@@ -1214,9 +1253,10 @@ impl VtScreen {
         self.bold = self.saved.bold;
     }
 
-    /// What `CSI ! p` sets back. The text and the cursor stay.
+    /// What `CSI ! p` sets back. The text and cursor position stay.
     fn soft_reset(&mut self) {
         self.saved = SavedCursor::default();
+        self.cursor_visible = None;
         self.margins = (0, self.rows - 1);
         self.wraps = true;
         self.inserts = false;
@@ -1227,11 +1267,9 @@ impl VtScreen {
     /// Shows the alternate screen or the main one. Both keep their rows and their saved
     /// cursor, and share the rest.
     fn show_alternate(&mut self, on: bool) {
-        if on == self.alternate {
+        if on == self.alternate && self.alternate_known {
             return;
         }
-        self.alternate = on;
-        self.wrap_pending = false;
         let undrawn = !self.drawn_since_resize();
         let hidden = self.hidden.get_or_insert_with(|| {
             Box::new(HiddenScreen {
@@ -1242,13 +1280,23 @@ impl VtScreen {
                 undrawn: false,
             })
         });
-        std::mem::swap(&mut self.grid, &mut hidden.grid);
-        std::mem::swap(&mut self.states, &mut hidden.states);
-        std::mem::swap(&mut self.row_ids, &mut hidden.row_ids);
-        std::mem::swap(&mut self.saved, &mut hidden.saved);
-        let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
-        self.bump_epoch();
-        self.resize_epoch = undrawn.then_some(self.screen_epoch);
+        if on != self.alternate {
+            self.alternate = on;
+            self.wrap_pending = false;
+            std::mem::swap(&mut self.grid, &mut hidden.grid);
+            std::mem::swap(&mut self.states, &mut hidden.states);
+            std::mem::swap(&mut self.row_ids, &mut hidden.row_ids);
+            std::mem::swap(&mut self.saved, &mut hidden.saved);
+            let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
+            self.bump_epoch();
+            self.resize_epoch = undrawn.then_some(self.screen_epoch);
+        }
+        if !self.alternate_known {
+            // [approvals.judge] Either buffer could contain a picker, even
+            // the one we just allocated. A receipt needs a fresh redraw.
+            self.require_redraw();
+            self.alternate_known = true;
+        }
     }
 
     fn erase_in_display(&mut self, mode: u16) {
@@ -1777,6 +1825,88 @@ mod kani_proofs {
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// [terminal.safe] One more digit and the end of a mode list, from
+    /// every bounded count and accumulated number. Damage is permanent
+    /// for this list, including when its final mode would hide the cursor.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_mode_list_invariants() {
+        let mut screen = VtScreen::new(2, 2, 1);
+        screen.feed(b"\x1b[?");
+        let prev_epoch = screen.screen_epoch;
+        let list = &mut screen.csi;
+        let count = usize::from(kani::any::<u8>());
+        let number: u16 = kani::any();
+        let digit: u8 = kani::any();
+        let damaged = kani::any();
+        kani::assume(count <= MAX_CSI_PARAMS && digit <= 9);
+        list.param_count = count;
+        list.current_param = number;
+        list.has_param = true;
+        list.invalid_modes = damaged;
+
+        list.push_digit(digit);
+        list.finish();
+
+        let value = number
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(digit.into()));
+        assert_eq!(list.param_count, (count + 1).min(MAX_CSI_PARAMS));
+        assert_eq!(
+            list.invalid_modes,
+            damaged || count == MAX_CSI_PARAMS || value.is_none()
+        );
+        if count < MAX_CSI_PARAMS {
+            assert_eq!(list.param(count), value.unwrap_or(u16::MAX));
+        }
+        // Keep each witness on one path through the verifier.
+        kani::cover!(
+            (count + 1 == MAX_CSI_PARAMS) & !list.invalid_modes & (list.param(count) == 25),
+            "cursor mode at the last slot"
+        );
+        kani::cover!(
+            (count == MAX_CSI_PARAMS) & (value == Some(25)) & !damaged & list.invalid_modes,
+            "cursor mode past the last slot"
+        );
+        kani::cover!(
+            (count == 0) & value.is_none() & !damaged & list.invalid_modes,
+            "mode number too large"
+        );
+
+        let discarded = list.invalid_modes;
+        screen.dispatch_csi(b'l');
+        assert_eq!(screen.active_buffer_known(), !discarded);
+        assert_eq!(
+            screen.cursor_hidden(),
+            !damaged && count < MAX_CSI_PARAMS && value == Some(25)
+        );
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, 2, 2, 1);
+    }
+
+    /// [terminal.safe] After an ambiguous switch, a clear makes only
+    /// the selected buffer usable. Check the two-row grid separately
+    /// from the sixteen entries in a mode list.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_buffer_redraw_invariants() {
+        let mut screen = VtScreen::new(2, 2, 1);
+        let prev_epoch = screen.screen_epoch;
+        screen.forget_menu_modes();
+        let alternate = kani::any();
+        screen.set_private_mode(1049, alternate);
+        assert!(screen.active_buffer_known() && !screen.redrawn());
+        assert_eq!(screen.alternate(), alternate);
+        screen.erase_in_display(2);
+        assert!(screen.redrawn());
+        kani::cover!(alternate, "redrawn alternate screen");
+        kani::cover!(!alternate, "redrawn primary screen");
+        screen.set_private_mode(47, !alternate);
+        assert!(!screen.redrawn());
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, 2, 2, 1);
     }
 
     #[kani::proof]
