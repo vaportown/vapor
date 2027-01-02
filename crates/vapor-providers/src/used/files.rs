@@ -41,6 +41,16 @@ impl Reader {
         self.place.at
     }
 
+    /// [sessions.live] Can a chart keep its earlier answers when a file grows?
+    /// Check the same bytes that would make the next read start over. Grok
+    /// replaces the entire document, so every change needs a fresh chart.
+    pub fn can_resume(&self, path: &Path) -> bool {
+        self.writer != Writer::Grok
+            && open_record(path)
+                .and_then(|mut file| self.place.before(&mut file))
+                .is_ok_and(|mark| mark == self.place.mark)
+    }
+
     /// The latest evidence of each helper here. Its own file may have newer evidence.
     pub fn agents(&self) -> impl Iterator<Item = super::Agent> + '_ {
         self.place.agents.latest.iter().copied()

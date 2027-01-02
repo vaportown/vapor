@@ -10,6 +10,7 @@
 //! OpenCode isn't here. Vapor reads none of its files, so what it used is never known.
 
 use crate::antigravity::parse_rfc3339_to_unix_secs;
+use memchr::memmem::Finder;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::OnceLock;
 use vapor_proto::ProviderKind;
 
 mod agents;
@@ -183,11 +185,11 @@ impl Place {
             }
             self.at += read;
             // The end of a line that is too long isn't one, so nobody can read it.
-            if whole && let Ok(text) = std::str::from_utf8(&line) {
+            if whole {
                 if track_agents {
-                    self.agents.observe(writer, own, text);
+                    self.agents.observe(writer, own, &line);
                 }
-                answers.extend(writer.read_text(text, own, &mut self.memory));
+                answers.extend(writer.read(&line, own, &mut self.memory));
             }
         }
         let more = self.at < len && self.at - from >= limit;
@@ -226,33 +228,52 @@ impl Writer {
 
     /// The answers that a line tells of. `own` is the ID of the conversation in this file.
     pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Vec<Answer> {
-        let text = std::str::from_utf8(line).unwrap_or_default();
-        self.read_text(text, own, memory)
-    }
-
-    fn read_text(self, text: &str, own: &str, memory: &mut Memory) -> Vec<Answer> {
-        // Most of a file is what people, tools, and models said. That needs no parsing.
-        let may = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        static CLAUDE: Words = Words::new(&["\"assistant\"", "compact_boundary"]);
+        static AGY: Words = Words::new(&["_tokens\"", "PLANNER_RESPONSE"]);
+        let text = || std::str::from_utf8(line).ok();
         let answers = match self {
-            Self::Claude if may(&["\"assistant\"", "compact_boundary"]) => claude(text),
-            Self::ClaudeCalls => claude_call(text, memory),
-            Self::Codex if may(&CODEX) => codex(text, own, memory),
-            Self::Antigravity if may(&["_tokens\"", "PLANNER_RESPONSE"]) => {
-                antigravity(text, own).map(|answer| vec![answer])
-            }
+            Self::Claude if CLAUDE.matches(line) => text().and_then(claude),
+            Self::ClaudeCalls => text().and_then(|s| claude_call(s, memory)),
+            Self::Codex if CODEX.matches(line) => text().and_then(|s| codex(s, own, memory)),
+            Self::Antigravity if AGY.matches(line) => text()
+                .and_then(|s| antigravity(s, own))
+                .map(|answer| vec![answer]),
             _ => None,
         };
         answers.unwrap_or_default()
     }
 }
 
+/// [sessions.live] [usage.line] Most bytes are messages and tool output.
+/// Prepare each search once and decode only lines that can affect a count.
+struct Words {
+    words: &'static [&'static str],
+    searches: OnceLock<Vec<Finder<'static>>>,
+}
+
+impl Words {
+    const fn new(words: &'static [&'static str]) -> Self {
+        Self {
+            words,
+            searches: OnceLock::new(),
+        }
+    }
+
+    fn matches(&self, line: &[u8]) -> bool {
+        self.searches
+            .get_or_init(|| self.words.iter().copied().map(Finder::new).collect())
+            .iter()
+            .any(|search| search.find(line).is_some())
+    }
+}
+
 /// The lines of Codex that say something about what it used.
-const CODEX: [&str; 4] = [
+static CODEX: Words = Words::new(&[
     "token_usage_record",
     "last_token_usage",
     "session_meta",
     "thread_settings_applied",
-];
+]);
 
 /// Eight bytes tell answers apart: among a million, two are the same once in 40 million times.
 pub fn id(client: &str, name: &str) -> u64 {

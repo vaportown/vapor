@@ -85,7 +85,7 @@ pub(super) struct Reading {
     changes: u64,
     began: Instant,
     /// When the next reading may begin.
-    rested: Instant,
+    pub(super) rested: Instant,
     pub(super) home: Home,
 }
 
