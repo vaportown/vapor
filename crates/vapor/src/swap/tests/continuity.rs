@@ -4535,17 +4535,149 @@ fn the_time_for_a_new_client_runs_from_its_first_words() {
         reader
             .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
             .unwrap();
-        wait_for_replacement_admission(
+        let initial = pty.absorbed_reads;
+        let result = wait_for_replacement_admission(
             &mut pty,
             Duration::ZERO,
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
             |_, _| wanted,
-        )
+        );
+        (result, pty.absorbed_reads - initial)
     };
-    assert!(matches!(start("", true), AdmissionResult::Admitted));
-    assert!(matches!(start("Starting", true), AdmissionResult::TimedOut));
-    assert!(matches!(start("", false), AdmissionResult::Unwanted));
+    // A zero budget cannot admit a transient prompt. A blank terminal
+    // still receives its first text before the budget starts running.
+    assert!(matches!(start("", true), (AdmissionResult::TimedOut, 1)));
+    assert!(matches!(
+        start("Starting", true),
+        (AdmissionResult::TimedOut, 0)
+    ));
+    assert!(matches!(start("", false), (AdmissionResult::Unwanted, 0)));
+}
+
+// [limit.safe] VT synchronization ends a frame even if another redraw
+// follows in the same read and there is no separate progress report.
+#[test]
+fn the_quiet_period_observes_frames_overwritten_inside_a_read() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING, CODEX_IDLE};
+    let frame = |body: &str| format!("\x1b[?2026h{body}\x1b[?2026l");
+    let draft = CLAUDE_IDLE.replace("❯ ", "❯ Still editing");
+    for (middle, continuous) in [
+        (CLAUDE_WORKING, false),
+        (draft.as_str(), false),
+        (CLAUDE_IDLE, true),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.draw(CLAUDE_IDLE.as_bytes());
+        let mut welcome = false;
+        let mut held = Some((Instant::now(), client.progress_seq));
+        let redraw = frame(middle) + &frame(CLAUDE_IDLE);
+        let end = client.admission_output(redraw.as_bytes(), &mut held, &mut welcome);
+        assert!(end.at_empty_prompt);
+        assert_eq!(held.is_some(), continuous);
+        assert!(!welcome && written.text().is_empty());
+    }
+
+    let welcome_frame = CODEX_IDLE.replace("• Done.", "  >_ OpenAI Codex (v0.180.0)");
+    let on = "\x1b[?2004h";
+    let off = "\x1b[?2004l";
+    let first = format!("{on}{}", frame(&welcome_frame));
+    let redraw = format!("{first}{off}{}", frame(CODEX_IDLE));
+    for split in [
+        0,
+        on.len() - 1,
+        on.len(),
+        first.len(),
+        first.len() + 5,
+        first.len() + off.len(),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.provider = ProviderKind::Codex;
+        let mut welcome = false;
+        let mut held = None;
+        let (head, tail) = redraw.as_bytes().split_at(split);
+        if !head.is_empty() {
+            client.admission_output(head, &mut held, &mut welcome);
+        }
+        client.admission_output(tail, &mut held, &mut welcome);
+        assert!(client.admission_welcome(welcome), "split at {split}");
+        assert!(!client.modes.bracketed_paste);
+        assert!(written.text().is_empty());
+    }
+}
+
+// [limit.safe] With an open reader there is no EOF when the launcher
+// exits. At the final child poll either the child or the screen changes.
+#[test]
+fn a_replacement_gets_a_final_liveness_and_output_check_after_waiting() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    for exit in [true, false] {
+        let (mut client, reader, written, _) = idle_handoff_client();
+        reader.send(PtyEvent::Output(CLAUDE_IDLE.into())).unwrap();
+        let mut child = FakeChild::default();
+        let ended = Arc::clone(&child.exited);
+        let polls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&polls);
+        let next = reader.clone();
+        child.each_poll = Some(Arc::new(move || {
+            // The first two polls precede the initial read and the
+            // following 20 ms wait. The third is the final inspection.
+            if seen.fetch_add(1, Ordering::Relaxed) == 2 {
+                if exit {
+                    ended.store(true, Ordering::Relaxed);
+                } else {
+                    next.send(PtyEvent::Output(CLAUDE_WORKING.into())).unwrap();
+                }
+            }
+        }));
+        client.child = Box::new(child);
+        let result = wait_for_replacement_admission(
+            &mut client,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |_, _| polls.load(Ordering::Relaxed) < 3,
+        );
+        assert!(matches!(result, AdmissionResult::Unwanted), "exit={exit}");
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
+        assert!(written.text().is_empty());
+    }
+}
+
+// [limit.safe] An empty prompt can be just the first read of a busy frame.
+// Deliver the rest from the very next inspection, with no timing assumptions.
+#[test]
+fn a_replacement_waits_for_the_end_of_a_split_status_report() {
+    use vapor_vt::samples::CLAUDE_IDLE;
+    for status in ["working", "blocked:kind=question", "idle"] {
+        let (mut client, reader, written, _) = idle_handoff_client();
+        let (editor, tail) = CLAUDE_IDLE.split_once("  ? for shortcuts").unwrap();
+        reader.send(PtyEvent::Output(editor.into())).unwrap();
+        let mut split = false;
+        let result = wait_for_replacement_admission(
+            &mut client,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |client, view| {
+                if view.at_empty_prompt && !split {
+                    split = true;
+                    let rest = format!("  ? for shortcuts{tail}\x1b]7501;state={status}\x07");
+                    reader.send(PtyEvent::Output(rest.into_bytes())).unwrap();
+                } else if split && client.native_activity() != SessionActivity::Idle {
+                    reader.send(PtyEvent::Eof).unwrap();
+                }
+                true
+            },
+        );
+        assert!(split, "the empty editor was admitted on its own");
+        assert_eq!(
+            matches!(result, AdmissionResult::Admitted),
+            status == "idle",
+            "{status}"
+        );
+        assert!(written.text().is_empty());
+    }
 }
 
 #[test]
@@ -4653,7 +4785,12 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
             _ => panic!("expected {expected:?}"),
         };
         assert_eq!(asked, expected);
-        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+        if expected.is_some() {
+            assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+        } else {
+            // An empty editor stays hidden for at least one more observation.
+            assert!(pty.rx.try_recv().is_err());
+        }
     }
 }
 

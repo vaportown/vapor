@@ -16,9 +16,6 @@ pub(super) const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
 const SLOWEST_START: Duration = Duration::from_secs(45);
 /// How long after its end the last words of a client can come.
 const LAST_WORDS: Duration = Duration::from_millis(250);
-/// Codex can show its empty editor for one frame before the startup
-/// animation covers it. Wait for the editor to stay empty through a redraw.
-const WELCOME_SETTLE: Duration = Duration::from_millis(200);
 /// Codex 0.180 finishes the animation at the usual 15-second timeout.
 /// Allow the last repaint and the stable editor check once per launch.
 const WELCOME_GRACE: Duration = Duration::from_secs(1);
@@ -76,6 +73,37 @@ impl StartQuestion {
 }
 
 impl LivePty {
+    // TermModes has consumed the entire chunk by the time a frame is
+    // observed. Remember the two facts independently so disabling paste
+    // for a repaint cannot erase a welcome seen earlier in the same read.
+    pub(super) fn admission_welcome(&self, seen: bool) -> bool {
+        seen && (self.modes.bracketed_paste || self.modes.enabled_paste)
+    }
+
+    /// Inspect frames overwritten within one read as well as the last one.
+    /// A busy grid breaks the hold even when the client emits no status
+    /// report. The longer welcome interval applies to all later frames.
+    pub(super) fn admission_output(
+        &mut self,
+        chunk: &[u8],
+        empty_since: &mut Option<(Instant, u64)>,
+        welcome: &mut bool,
+    ) -> ScreenView {
+        let mut notice_welcome = |pty: &Self| {
+            if !*welcome && pty.provider == ProviderKind::Codex {
+                *welcome = vapor_vt::classify::codex_welcome(&pty.screen);
+            }
+        };
+        self.absorb_observing(chunk, true, &mut |frame| {
+            notice_welcome(frame);
+            if empty_since.is_some() && !frame.ready_for_swap_editor() {
+                *empty_since = None;
+            }
+        });
+        notice_welcome(self);
+        ScreenView::read(self)
+    }
+
     /// Answers a question on a terminal that nobody sees. Whether the answer is on its way.
     fn answer_unseen<Q: LaunchQuestion>(
         &mut self,
@@ -160,7 +188,7 @@ pub(super) fn wait_for_replacement_admission(
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
     let mut welcome = false;
-    let mut empty_since = None;
+    let mut empty_since: Option<(Instant, u64)> = None;
 
     loop {
         if !wanted(rep, &view) {
@@ -188,7 +216,7 @@ pub(super) fn wait_for_replacement_admission(
         if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
             ended = Some(now);
         }
-        let grace = if welcome {
+        let grace = if rep.admission_welcome(welcome) {
             WELCOME_GRACE
         } else {
             Duration::ZERO
@@ -210,14 +238,7 @@ pub(super) fn wait_for_replacement_admission(
             .map_or_else(|| rep.rx.recv_timeout(remaining), Ok)
         {
             Ok(PtyEvent::Output(chunk)) => {
-                rep.absorb(&chunk, true);
-                view = ScreenView::read(rep);
-                if !welcome && rep.provider == ProviderKind::Codex && rep.modes.bracketed_paste {
-                    welcome = vapor_vt::classify::codex_welcome(&rep.screen);
-                }
-                if !view.at_empty_prompt {
-                    empty_since = None;
-                }
+                view = rep.admission_output(&chunk, &mut empty_since, &mut welcome);
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
                 starting &= view.classification
@@ -255,6 +276,8 @@ pub(super) fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        // Any startup prompt or interrupted check below breaks the hold.
+        let prior = empty_since.take();
         if rep.end_answered_question(now) {
             view = ScreenView::read(rep);
         }
@@ -418,14 +441,34 @@ pub(super) fn wait_for_replacement_admission(
             }
             continue;
         }
-        if view.at_empty_prompt && rep.delivery_refusal(false, false).is_none() {
-            if welcome
-                && (now.duration_since(*empty_since.get_or_insert(now)) < WELCOME_SETTLE
-                    || !rep.output_current())
-            {
-                continue;
+        use vapor_core::replacement::{Editor, Step};
+        // A read can end between the empty prompt and its busy report.
+        // Preserve the quiet period through decorations, but restart it
+        // after activity, even if the same read ends in another idle frame.
+        let since = prior
+            .filter(|(_, seq)| *seq == rep.progress_seq)
+            .map_or(now, |(at, _)| at);
+        let editor = Editor {
+            empty: view.at_empty_prompt,
+            clear: view.at_empty_prompt && rep.delivery_refusal(false, false).is_none(),
+            complete: rep.screen.frame_complete(),
+            current: pending_output.is_none() && rep.output_current(),
+            running: ended.is_none(),
+            welcome: rep.admission_welcome(welcome),
+        };
+        let elapsed = now.duration_since(since).as_millis().min(u64::MAX as u128) as u64;
+        match editor.after(elapsed) {
+            Step::Restart => {}
+            Step::Observe => empty_since = Some((since, rep.progress_seq)),
+            Step::Admit => {
+                // recv_timeout may have slept through the launcher's exit.
+                // A descendant can hold its terminal open without an EOF.
+                if !matches!(rep.child.try_wait(), Ok(None)) {
+                    ended = Some(Instant::now());
+                } else if rep.output_current() && Instant::now() < deadline {
+                    return AdmissionResult::Admitted;
+                }
             }
-            return AdmissionResult::Admitted;
         }
     }
 }
