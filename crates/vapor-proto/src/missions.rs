@@ -6,6 +6,8 @@
 //! A mission is a brief, a log, one chat, and some workers. While it is active it always has
 //! a next check, and that is what keeps it from stopping. Times are Unix seconds.
 
+pub mod repairs;
+
 use crate::TaskRecord;
 use crate::home::{
     Client, Effort, Family, MissionAct, MissionFuel, MissionState, Role, Secs, SessionState,
@@ -367,6 +369,13 @@ pub enum Act {
         state: Disposition,
         detail: String,
     },
+    Repair {
+        key: String,
+        stage: repairs::Stage,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<String>,
+    },
     /// Correct an earlier estimate. This never removes a recorded finding.
     CorrectCount {
         reason: String,
@@ -714,6 +723,10 @@ pub enum TurnCount {
     Findings {
         findings: u64,
     },
+    /// Older schedulers cannot preserve standing acceptance or review times.
+    FollowUp {
+        follow_up: u64,
+    },
     /// Until the worker starts, the scheduler must recheck spare capacity.
     Scaling {
         scaling: u64,
@@ -727,6 +740,7 @@ impl TurnCount {
             | Self::Planned { planned: n }
             | Self::Watched { watched: n }
             | Self::Findings { findings: n }
+            | Self::FollowUp { follow_up: n }
             | Self::Scaling { scaling: n } => n,
         })
     }
@@ -954,6 +968,12 @@ impl Shepherd {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
+    Route {
+        from: String,
+        to: String,
+        prefix: String,
+        action: repairs::RouteAction,
+    },
     Take {
         mission: Option<String>,
         from: String,
@@ -1047,6 +1067,14 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    Route {
+        from: String,
+        to: String,
+        prefix: String,
+        action: repairs::RouteAction,
+        eligible: Vec<String>,
+        held: Vec<(String, repairs::Alert)>,
+    },
     Missions {
         missions: Vec<Shown>,
     },
@@ -1103,6 +1131,8 @@ pub struct MissionCheckIn {
     pub summary: MissionSummary,
     pub expected_findings: Option<FindingTotals>,
     pub findings_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repairs: Option<repairs::RepairTotals>,
 }
 
 /// A paused schedule alone says nothing about who paused it.
@@ -1401,6 +1431,8 @@ pub struct Shown {
     pub expected_findings: Option<FindingTotals>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub findings: Findings,
+    #[serde(default, skip_serializing_if = "repairs::FollowUp::is_empty")]
+    pub follow_up: repairs::FollowUp,
     /// Current state of each linked mission that Vapor could read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub links: BTreeMap<String, MissionState>,

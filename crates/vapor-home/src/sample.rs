@@ -922,6 +922,7 @@ pub fn mission_result() -> Home {
     ]
     .into_iter()
     .map(|text| FindingLine {
+        repair_status: None,
         text,
         mission: None,
     })

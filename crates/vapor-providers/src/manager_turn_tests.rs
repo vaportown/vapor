@@ -278,6 +278,7 @@ impl Bench {
         use_it(&Facts {
             mission: &self.mission,
             manager: &self.manager,
+            receipts: &BTreeMap::new(),
             seen: &self.seen,
             log: &self.log,
             open: &open,
@@ -2234,4 +2235,110 @@ fn independent_offers_survive_every_manager_reply_format() {
             assert_eq!(reply.actions, expected, "{provider:?} wrapped {wrapped}");
         }
     }
+}
+
+// [missions.recover] [missions.any-client]
+#[test]
+fn every_manager_can_investigate_an_overdue_repair_without_closing_it() {
+    use vapor_proto::missions::repairs::{Alert, Progress, Stage as RepairStage};
+    let mut bench = Bench::new();
+    bench.manager.findings = serde_json::from_value(json!({
+        "retry":{"priority":"P1","title":"Retry the upload","state":"open",
+        "detail":"Run the interruption test.","from":"m-audit"}
+    }))
+    .unwrap();
+    bench.manager.follow_up.progress.insert(
+        "retry".into(),
+        Progress {
+            stage: Some(RepairStage::Review),
+            pr: Some("https://github.com/example/docs/pull/42".into()),
+            review_at: Some(NOW),
+            alert: Some(Alert::Conflict),
+            ..Default::default()
+        },
+    );
+    let prompt = bench.prompt();
+    for hint in [
+        r#""review_due":true"#,
+        r#""alert":"conflict""#,
+        "example/docs/pull/42",
+        "verification evidence",
+    ] {
+        assert!(prompt.contains(hint), "{hint}");
+    }
+    let schema: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+    let forms = schema["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let repair = forms
+        .iter()
+        .find(|form| form["properties"]["do"]["enum"][0] == "repair")
+        .unwrap();
+    assert_eq!(
+        repair["properties"]["stage"]["enum"],
+        json!(RepairStage::ALL)
+    );
+    assert_eq!(repair["additionalProperties"], false);
+    assert_eq!(repair["required"].as_array().unwrap().len(), 5);
+    let mut value: Value = serde_json::from_str(ANSWER).unwrap();
+    for stage in RepairStage::ALL {
+        value["actions"] = json!([{"do":"repair", "key":"retry", "stage":stage,
+            "detail":"Replay one interrupted upload.", "pr":"https://github.com/example/docs/pull/42"}]);
+        for provider in CLIENTS {
+            let outcome = hear(provider, said(provider, &value.to_string()));
+            let Outcome::Answer(answer, _) = outcome else {
+                panic!("{provider:?} {outcome:?}")
+            };
+            assert_eq!(
+                serde_json::to_value(answer.actions).unwrap(),
+                value["actions"]
+            );
+            let mut invalid = value.clone();
+            invalid["actions"][0]["stage"] = json!("verified");
+            assert!(!matches!(
+                hear(provider, said(provider, &invalid.to_string())),
+                Outcome::Answer(..)
+            ));
+        }
+    }
+}
+
+// [missions.stop] Keep the dated report separate from the receiving
+// mission's current result. Don't copy that mission's text into the prompt.
+#[test]
+fn reporting_managers_see_current_receipts_and_unknown_results() {
+    let mut bench = Bench::new();
+    bench.manager.findings = serde_json::from_value(json!({
+        "upload":{"priority":"P1","title":"Upload","state":"reported","to":"m-target","detail":"old steps"},
+        "review":{"priority":"P1","title":"Review","state":"reported","to":"m-target","detail":"old steps"}
+    })).unwrap();
+    let receipts = BTreeMap::from([(
+        "upload".into(),
+        vapor_core::missions::repairs::Receipt {
+            state: vapor_proto::missions::Disposition::Verified,
+            stage: None,
+            alert: None,
+        },
+    )]);
+    let dir = test_dir();
+    let prompt = bench.with(|facts| {
+        Facts {
+            receipts: &receipts,
+            ..*facts
+        }
+        .write(&dir)
+        .unwrap()
+    });
+    let rows: Vec<Value> = prompt
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| matches!(row["finding"].as_str(), Some("upload" | "review")))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|row| row["finding"] == "upload").unwrap();
+    assert_eq!(row["state"], "reported");
+    assert_eq!(row["receipt"]["state"], "verified");
+    let missing = rows.iter().find(|row| row["finding"] == "review").unwrap();
+    assert_eq!(missing.get("receipt"), Some(&Value::Null));
+    assert!(!prompt.contains("old steps"));
 }

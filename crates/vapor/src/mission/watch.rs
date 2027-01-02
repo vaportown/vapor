@@ -107,6 +107,7 @@ pub(super) fn arrange(verb: &str, rest: &[String]) -> Result<(Request, bool), St
         "cancel" => &["--mission"],
         "signal" => &["--mission", "--key"],
         "track" => &["--mission", "--state", "--evidence", "--next"],
+        "repair" => &["--mission", "--stage", "--detail", "--pr"],
         "finding" => &["--mission", "--state", "--title", "--priority", "--detail"],
         _ => &[
             "--mission",
@@ -131,6 +132,14 @@ pub(super) fn arrange(verb: &str, rest: &[String]) -> Result<(Request, bool), St
     }
     let key = (*name).to_owned();
     let action = match verb {
+        "repair" => Act::Repair {
+            key,
+            stage: serde_json::from_value(serde_json::json!(args.get("--stage")))
+                .map_err(|_| "Choose --stage investigating, reproduced, fixing, review, merged, or verifying.")?,
+            detail: args.get("--detail").filter(|s| !s.trim().is_empty())
+                .ok_or("Give evidence and the next step with --detail.")?.into(),
+            pr: args.get("--pr").map(Into::into),
+        },
         "finding" => Act::Finding {
             key,
             state: match args.get("--state") {

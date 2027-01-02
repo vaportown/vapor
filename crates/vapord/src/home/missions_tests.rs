@@ -361,7 +361,11 @@ fn a_stopped_report_names_the_most_urgent_unassigned_findings() {
             finding(Priority::P0, "Already fixed", Disposition::Verified),
         ),
     ];
-    reports.remember("audit", MissionState::Done, items.into());
+    reports.remember(
+        "audit",
+        MissionState::Done,
+        (Status::Paused, items.into(), Default::default()),
+    );
     let lines = reports.summary("audit");
     let text = lines
         .iter()
@@ -412,7 +416,11 @@ async fn a_report_links_to_evidence_beyond_the_visible_archives() {
     reports.remember(
         "audit",
         MissionState::Done,
-        [("retry".into(), sent.clone())].into(),
+        (
+            Status::Paused,
+            [("retry".into(), sent.clone())].into(),
+            Default::default(),
+        ),
     );
     let owned = Finding {
         from: Some("audit".into()),
@@ -445,7 +453,7 @@ async fn a_report_links_to_evidence_beyond_the_visible_archives() {
     ] {
         listed.manager = saved;
         reports.include_archives(&[&listed]);
-        let (items, links) = reports.for_mission("audit");
+        let (items, links, _) = reports.for_mission("audit");
         assert_eq!(items["retry"].state, Disposition::Open);
         assert!(items["retry"].detail.contains("unavailable"));
         assert!(links.is_empty());
@@ -453,7 +461,7 @@ async fn a_report_links_to_evidence_beyond_the_visible_archives() {
     }
     listed.manager = receipt(owned.clone());
     reports.include_archives(&[&listed]);
-    let (items, links) = reports.for_mission("audit");
+    let (items, links, _) = reports.for_mission("audit");
     assert_eq!(items["retry"].state, Disposition::Verified);
     assert_eq!(items["retry"].detail, owned.detail);
     assert_eq!(links[&owner], MissionState::Archived);
@@ -471,7 +479,11 @@ async fn a_report_links_to_evidence_beyond_the_visible_archives() {
             ..sent
         },
     );
-    reports.remember("audit", MissionState::Done, mixed);
+    reports.remember(
+        "audit",
+        MissionState::Done,
+        (Status::Paused, mixed, Default::default()),
+    );
     let lines = reports.summary("audit");
     assert_eq!(
         lines[0].text,
@@ -3741,4 +3753,271 @@ async fn mission_summary_uses_only_the_current_missions_live_landing() {
     row.mission = Some(id);
     row.place = Place::Nowhere;
     assert_eq!(show(&row).summary.activity, None);
+}
+
+// [missions.stop] [missions.list]
+#[tokio::test]
+async fn repair_routes_need_the_person_and_a_preview_writes_nothing() {
+    use wire::repairs::RouteAction;
+    let (_home, state) = state();
+    let source = new_mission(&state, "report").await;
+    let owner = new_mission(&state, "repair").await;
+    let (_, chat) = session(&state, "repair-chat", Some((&owner, Role::Chat))).await;
+    let (_, worker) = session(&state, "repair-w1", Some((&owner, Role::Worker))).await;
+    let finding = Request::Arrange {
+        mission: Some(source.clone()),
+        action: Act::Finding {
+            key: "docs-retry".into(),
+            title: Some("Private title".into()),
+            priority: Some(wire::Priority::P1),
+            state: wire::Disposition::Reported,
+            detail: "Private next step.".into(),
+        },
+    };
+    assert!(matches!(
+        ask(&state, "person", &finding).await,
+        Said::Mission { .. }
+    ));
+    let route = |action| Request::Route {
+        from: source.clone(),
+        to: owner.clone(),
+        prefix: "docs-".into(),
+        action,
+    };
+    let read = || {
+        state
+            .vapor_store()
+            .unwrap()
+            .list_missions(None, 100)
+            .unwrap()
+    };
+    let before = read();
+    for actor in [&worker, &chat] {
+        // The list already exposes the records. Agents may prepare the
+        // same read-only preview as a person before requesting a decision.
+        let Said::Route { eligible, held, .. } =
+            ask(&state, actor, &route(RouteAction::Preview)).await
+        else {
+            panic!("missing preview")
+        };
+        assert_eq!(eligible, ["docs-retry"]);
+        assert!(held.is_empty());
+        assert_eq!(read(), before);
+        for action in [RouteAction::Accept, RouteAction::Remove] {
+            assert!(matches!(
+                ask(&state, actor, &route(action)).await,
+                Said::Refused { .. }
+            ));
+        }
+        let direct = Request::Take {
+            mission: Some(owner.clone()),
+            from: source.clone(),
+            keys: vec!["docs-retry".into()],
+            replace_owner: None,
+        };
+        assert!(matches!(
+            ask(&state, actor, &direct).await,
+            Said::Refused { .. }
+        ));
+    }
+    let Said::Route { eligible, held, .. } =
+        ask(&state, "person", &route(RouteAction::Preview)).await
+    else {
+        panic!()
+    };
+    assert_eq!(eligible, ["docs-retry"]);
+    assert!(held.is_empty());
+    assert_eq!(read(), before);
+    for action in [RouteAction::Accept, RouteAction::Remove] {
+        let before = read();
+        assert!(matches!(
+            ask(&state, "person", &route(action)).await,
+            Said::Route { .. }
+        ));
+        let saved = read();
+        for previous in &before {
+            let row = saved
+                .iter()
+                .find(|row| row.mission.id == previous.mission.id)
+                .unwrap();
+            assert_eq!(row.mission.last_line, previous.mission.last_line + 1);
+            assert_eq!(row.mission.run_at, previous.mission.run_at);
+        }
+        assert!(matches!(
+            ask(&state, "person", &route(action)).await,
+            Said::Route { .. }
+        ));
+        assert_eq!(read(), saved);
+        let Said::Summaries { missions } = ask(
+            &state,
+            "person",
+            &Request::List {
+                all: false,
+                summary: true,
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        let desk = missions.iter().find(|m| m.id == source).unwrap();
+        let totals = desk.repairs.unwrap();
+        assert_eq!(totals.unassigned.p1, 1);
+        assert_eq!(totals.verified.p1, 0);
+        let output = serde_json::to_string(&missions).unwrap();
+        for private in ["docs-retry", "docs-", "Private title", "Private next step."] {
+            assert!(!output.contains(private));
+        }
+    }
+}
+
+// [missions.stop] Keep private evidence in show, not in a summary or list row.
+#[test]
+fn a_report_shows_only_the_current_owners_stage_and_does_not_count_a_merge_as_a_repair() {
+    use wire::{
+        Disposition, Finding, Priority,
+        repairs::{Alert, FollowUp, Progress, Stage},
+    };
+    let mut reports = findings::Reports::default();
+    let sent = Finding {
+        priority: Priority::P1,
+        title: "Retry upload".into(),
+        state: Disposition::Reported,
+        detail: "Report steps.".into(),
+        from: None,
+        to: Some("repairs".into()),
+    };
+    let mut report = FollowUp::default();
+    report.progress.insert(
+        "retry".into(),
+        Progress {
+            alert: Some(Alert::StalledOwner),
+            review_at: Some(20),
+            ..Progress::default()
+        },
+    );
+    reports.remember(
+        "audit",
+        MissionState::Resting,
+        (
+            Status::Active,
+            [("retry".into(), sent.clone())].into(),
+            report,
+        ),
+    );
+    let mut book = FollowUp::default();
+    book.progress.insert(
+        "retry".into(),
+        Progress {
+            stage: Some(Stage::Merged),
+            review_at: Some(90),
+            pr: Some("https://github.com/example/docs/pull/9".into()),
+            ..Progress::default()
+        },
+    );
+    for (state, disposition, reason) in [
+        (
+            MissionState::Resting,
+            Disposition::Open,
+            Some(Alert::StalledOwner),
+        ),
+        (
+            MissionState::Paused,
+            Disposition::Open,
+            Some(Alert::Stopped),
+        ),
+        (MissionState::Archived, Disposition::Verified, None),
+        (MissionState::Archived, Disposition::Deferred, None),
+    ] {
+        let owned = Finding {
+            from: Some("audit".into()),
+            to: None,
+            state: disposition,
+            detail: "Private case evidence.".into(),
+            ..sent.clone()
+        };
+        reports.remember(
+            "repairs",
+            state,
+            (
+                match state {
+                    MissionState::Paused => Status::Paused,
+                    MissionState::Archived => Status::Archived,
+                    _ => Status::Active,
+                },
+                [("retry".into(), owned)].into(),
+                book.clone(),
+            ),
+        );
+        let (items, links, follow) = reports.for_mission("audit");
+        assert_eq!(items["retry"].state, disposition);
+        assert_eq!(links["repairs"], state);
+        assert_eq!(follow.progress["retry"].stage, Some(Stage::Merged));
+        assert_eq!(follow.progress["retry"].alert, reason);
+        assert_eq!(follow.progress["retry"].review_at, reason.map(|_| 20));
+        let counts = vapor_core::missions::repairs::totals(&items, &follow).unwrap();
+        assert_eq!(counts.open.p1, u32::from(disposition == Disposition::Open));
+        assert_eq!(
+            counts.verified.p1,
+            u32::from(disposition == Disposition::Verified)
+        );
+        assert_eq!(
+            counts.deferred.p1,
+            u32::from(disposition == Disposition::Deferred)
+        );
+        assert_eq!(counts.unassigned.p1, 0);
+        let summary = serde_json::to_string(&(counts, reports.summary("audit"))).unwrap();
+        assert!(!summary.contains("Private") && !summary.contains("pull/9"));
+    }
+}
+
+#[test]
+fn repair_review_requires_an_active_schedule_even_if_the_owner_is_also_the_report() {
+    use wire::{
+        Disposition, Finding, Priority,
+        repairs::{Alert, FollowUp, Progress},
+    };
+    let item = Finding {
+        priority: Priority::P1,
+        title: "Retry upload".into(),
+        state: Disposition::Open,
+        detail: "Test one retry.".into(),
+        from: None,
+        to: None,
+    };
+    let mut book = FollowUp::default();
+    book.progress.insert(
+        "retry".into(),
+        Progress {
+            review_at: Some(90),
+            ..Default::default()
+        },
+    );
+    let mut reports = findings::Reports::default();
+    for (status, state, watching) in [
+        (Status::Paused, MissionState::NeedsYou, false),
+        (Status::Archived, MissionState::Archived, false),
+        (Status::Paused, MissionState::Done, false),
+        (Status::Active, MissionState::Done, true),
+        (Status::Active, MissionState::NeedsYou, true),
+    ] {
+        reports.remember(
+            "owner",
+            state,
+            (
+                status,
+                [("retry".into(), item.clone())].into(),
+                book.clone(),
+            ),
+        );
+        let (items, _, copy) = reports.for_mission("owner");
+        assert_eq!(copy.progress["retry"].review_at, watching.then_some(90));
+        assert_eq!(
+            copy.progress["retry"].alert,
+            (!watching).then_some(Alert::Stopped)
+        );
+        let counts = vapor_core::missions::repairs::totals(&items, &copy).unwrap();
+        assert_eq!(counts.needs_review.p1, u32::from(!watching));
+        assert_eq!(counts.open.p1, 1);
+    }
 }

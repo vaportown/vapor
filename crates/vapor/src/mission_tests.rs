@@ -680,6 +680,7 @@ fn a_mission_reads_from_top_to_bottom() {
         findings: Default::default(),
         summary: Default::default(),
         expected_findings: None,
+        follow_up: Default::default(),
         links: Default::default(),
         plan: None,
         progress: None,
@@ -1271,6 +1272,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
         findings: Default::default(),
         summary: Default::default(),
         expected_findings: None,
+        follow_up: Default::default(),
         links: Default::default(),
         plan: None,
         progress: None,
@@ -1568,5 +1570,95 @@ fn maintaining_a_service_precludes_all_automatic_completion_bounds() {
             )
             .is_err()
         );
+    }
+}
+
+// [missions.stop]
+#[test]
+fn repair_routes_preview_first_and_require_an_explicit_scope() {
+    use vapor_proto::missions::repairs::RouteAction;
+    let args = [
+        "route", "--from", "m-desk", "--to", "m-fix", "--prefix", "docs-",
+    ];
+    assert_eq!(
+        request(&args),
+        Request::Route {
+            from: "m-desk".into(),
+            to: "m-fix".into(),
+            prefix: "docs-".into(),
+            action: RouteAction::Preview,
+        }
+    );
+    for (flag, action) in [
+        ("--accept", RouteAction::Accept),
+        ("--remove", RouteAction::Remove),
+    ] {
+        let mut full = args.to_vec();
+        full.push(flag);
+        assert!(matches!(request(&full), Request::Route {action: a, ..} if a == action));
+    }
+    for extra in [
+        &[][..],
+        &["--prefix", "*"],
+        &["--all", "--prefix", "x"],
+        &["--accept", "--remove", "--all"],
+        &["--all", "--preview", "--accept"],
+        &["--prefix", ""],
+        &["--prefix", "bad/key"],
+    ] {
+        let mut bad = args[..5].to_vec();
+        bad.extend_from_slice(extra);
+        assert!(plan(&bad, "").is_err(), "{bad:?}");
+    }
+    assert!(plan(&["route", "--from", "m-a", "--to", "m-a", "--all"], "").is_err());
+    let repair = request(&[
+        "repair",
+        "docs-upload",
+        "--stage",
+        "review",
+        "--pr",
+        "https://github.com/example/docs/pull/7",
+        "--detail",
+        "Two pages arrive.",
+        "--mission",
+        "m-fix",
+    ]);
+    assert_eq!(
+        serde_json::to_value(repair).unwrap(),
+        serde_json::json!({
+            "do":"arrange", "mission":"m-fix", "action":{
+                "do":"repair","key":"docs-upload","stage":"review","pr":"https://github.com/example/docs/pull/7",
+                "detail":"Two pages arrive."
+            }
+        })
+    );
+    assert!(
+        plan(
+            &["repair", "x", "--stage", "verified", "--detail", "Merged."],
+            ""
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn repairs_reads_a_snapshot_and_takes_no_repair_or_routing_flags() {
+    assert_eq!(
+        plan(&["repairs", "--all", "--json", "--summary"], "").unwrap(),
+        Plan::Repairs {
+            all: true,
+            json: true,
+            summary: true,
+        }
+    );
+    for arg in [
+        "--accept",
+        "--to",
+        "--remove",
+        "retry",
+        "--stage",
+        "--summary-only",
+    ] {
+        assert!(plan(&["repairs", arg], "").is_err());
     }
 }

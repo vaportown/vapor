@@ -1145,6 +1145,33 @@ fn scaling_forecast(home: &Home, now: Secs) -> String {
 /// [missions.stop] A receiving mission can verify a repair after the
 /// manager's final line. Keep the dated report in the details.
 pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
+    let current = latest_status(mission, cx);
+    let current_pass = matches!(mission.state, MissionState::Resting | MissionState::Working)
+        || (mission.state == MissionState::Done && active(mission));
+    if current_pass
+        && !mission.failed
+        && !mission.summary.incomplete
+        && !mission.checks.as_ref().is_some_and(|c| c.problem.is_some())
+        && !mission
+            .summary
+            .latest
+            .as_ref()
+            .is_some_and(|r| r.kind == EntryKind::Problem)
+        && let Some(urgent) = mission
+            .findings
+            .iter()
+            .find_map(|f| f.repair_status.as_deref())
+    {
+        return if current.is_empty() {
+            one_line(urgent)
+        } else {
+            format!("{} · {current}", one_line(urgent))
+        };
+    }
+    current
+}
+
+fn latest_status(mission: &Mission, cx: &Cx) -> String {
     if mission.summary.incomplete {
         return "History incomplete. Check the log.".into();
     }

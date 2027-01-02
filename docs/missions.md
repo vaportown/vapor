@@ -293,6 +293,10 @@ Tap a mission or select it with the arrow keys and press Enter to read its brief
 
 A completed audit can leave repairs unassigned. With `--until-done`, the manager marks the brief complete and Vapor stops scheduled checks. In `vapor mission show REPORT_ID --json`, `state` can be `done` while the schedule’s `status` is `paused`. Check `findings` for the work that remains.
 
+Run `vapor mission repairs` to see open and unassigned P0 and P1 findings across missions. Each confirmed handoff appears once, even when both missions are active. Use `--summary` for totals by priority and `--all` to include archives. In `--summary --json`, `counts.p1.pending` sums `unassigned`, `owned`, and `unconfirmed`. The `needs_review` count includes pending items with an alert or stalled progress. With `--json`, read `incomplete` for mission IDs where the history, finding counts, or acceptance records need checking. A route can name a destination while the owner is still empty. If you see `unconfirmed_owner`, check both records before assigning work again.
+
+Use `vapor mission list --summary --json` to see how many urgent findings still need an owner. The `repairs` counts separate unassigned, open, verified, and deferred work by priority. The `needs_review` count overlaps open and unassigned work. Both missions can show the same finding. Count it once in the original report.
+
 For example, record a failed upload in the audit. If a second mission has permission to fix it, accept the finding there. Replace both IDs with the ones from `vapor mission list`.
 
 ```sh
@@ -301,6 +305,38 @@ vapor mission finding retry --mission REPORT_ID --priority P1 --title "Duplicate
 vapor mission take retry --from REPORT_ID --mission REPAIR_ID
 vapor mission show REPORT_ID
 ```
+
+### Send recurring reports to a repair mission
+
+You can let two active missions share matching findings across folders. Check that the receiving brief covers the repairs. From your terminal, replace both IDs and preview the keys that start with `upload-`.
+
+```sh
+vapor mission route --from REPORT_ID --to REPAIR_ID --prefix upload-
+```
+
+The preview lists eligible findings and any that need attention. To accept current and future matches, add `--accept`. Use `--all` in place of `--prefix upload-` only if the repair brief covers every P0 and P1 in this report.
+
+```sh
+vapor mission route --from REPORT_ID --to REPAIR_ID --prefix upload- --accept
+vapor mission show REPORT_ID --json
+vapor mission show REPAIR_ID --json
+```
+
+Vapor copies the key, priority, title, and detail. Both missions record acceptance together. The original review deadline follows the work, including when you transfer it. Each mission keeps its brief and folder. A route grants no extra permission to read files or merge changes. The receiving manager decides how to proceed. The report’s manager sees the current disposition, stage, and alert in its next review. The owner’s evidence and PR link stay out of that update.
+
+Only unassigned P0 and P1 findings qualify. A continuing mission can finish a pass and accept new work later. A paused mission or one finishing under `--until-done` accepts nothing automatically. An existing key in the receiving mission or a full list leaves that finding with the report. Each mission can keep 128 findings. The report stays open while matching keys await acceptance. You can set up to 16 routes with separate prefixes on one report. If a brief changes, check both scopes and accept again. Use `--remove` with the same IDs and prefix to stop future handoffs. Existing owners keep their work.
+
+**Ask your agent** · “Check the report and repair briefs. Run a preview. Show me which urgent keys the repair mission can accept and any differences in scope.”
+
+### Check repair progress
+
+While the mission is active, the manager revisits unassigned and open P0 findings within an hour and P1 findings within a day. Usage and retry limits still apply. The regular worker keeps its schedule. Check `follow_up` for the stage, next review, and alerts.
+
+```sh
+vapor mission repair retry --mission REPAIR_ID --stage reproduced --detail "A lost reply sent two uploads."
+```
+
+Choose `investigating`, `reproduced`, `fixing`, `review`, `merged`, or `verifying`. Add `--pr` with the full HTTPS pull request URL. Omitting it keeps the current link. Vapor uses local PR observations and calls the manager when checks fail, the change stalls, or a merge needs verification. If the same finding changes repeatedly, Vapor shows the latest alert and spaces extra reviews at least 15 minutes apart. An earlier priority deadline still applies. Linking a PR starts no watcher. A missing observation prompts investigation. Test the original case on the resulting build before marking the finding verified.
 
 The manager counts P0 and P1 findings across the report. Before accepting completion, Vapor compares both counts with the recorded findings, including verified and deferred entries. If a turn ends before the manager records every finding, Vapor keeps the earlier count across restarts. The manager must record the missing findings or explain a counting error in the log. A correction leaves every recorded finding in place.
 

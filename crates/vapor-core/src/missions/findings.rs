@@ -111,7 +111,7 @@ fn describe(items: &Findings, compact: bool) -> (String, Option<String>) {
     (result, (!outcomes.is_empty()).then(|| outcomes.join(", ")))
 }
 
-fn words(input: &str, max: usize) -> Result<String, String> {
+pub(super) fn words(input: &str, max: usize) -> Result<String, String> {
     let text = one_line(input);
     if text.trim().is_empty() || text.len() > max {
         return Err(format!("Give 1 to {max} bytes of text for this finding."));
@@ -333,6 +333,14 @@ pub fn take(
         }
         target.findings.insert(key.clone(), owned);
         item.to = Some(target_id.into());
+        target.changed_disposition(key, now);
+        if let Some((_, old)) = &mut previous {
+            target.inherit_repair(key, old);
+            old.changed_disposition(key, now);
+        } else {
+            target.inherit_repair(key, source);
+        }
+        source.changed_disposition(key, now);
     }
     if !taken.is_empty() {
         if report.status == Status::Active {

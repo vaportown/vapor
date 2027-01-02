@@ -2178,6 +2178,7 @@ fn a_report_shows_ownership_and_verification_while_open() {
         report.auto_stop = Some(Default::default());
         report.status = "The audit found a duplicate upload.".into();
         report.findings = vec![FindingLine {
+            repair_status: None,
             text: "Current findings · 1 unassigned".into(),
             mission: None,
         }];
@@ -2192,10 +2193,12 @@ fn a_report_shows_ownership_and_verification_while_open() {
         );
         home.missions[0].findings = vec![
             FindingLine {
+                repair_status: None,
                 text: "Current findings · 1 verified".into(),
                 mission: None,
             },
             FindingLine {
+                repair_status: None,
                 text: "Owner m-fix · archived".into(),
                 mission: Some("m-fix".into()),
             },
@@ -3149,4 +3152,39 @@ fn offer_explanations_expire_and_old_replies_still_read() {
             ..
         })
     ));
+}
+
+// [missions.stop] [screen.widths]
+#[test]
+fn urgent_findings_stay_visible_between_reports_without_hiding_problems() {
+    for width in [40, 60, 80] {
+        let mut home = Home::empty();
+        let mut desk = mission("desk", "Review uploads", MissionState::Resting);
+        desk.status = "The daily checks finished.".into();
+        desk.findings = vec![vapor_proto::home::FindingLine {
+            text: "Current findings · 4 unassigned · 4 P1 pending".into(),
+            repair_status: Some("4 P1 unassigned".into()),
+            mission: None,
+        }];
+        home.missions.push(desk);
+        let cx = tall(width, 30);
+        let part = entered(&home, &cx);
+        let visible = text(&part.tile("desk", &home, &cx));
+        assert!(visible.contains("4 P1 unassigned"), "{width} {visible}");
+        assert!(list_status(&home.missions[0], &cx).contains("daily checks"));
+        home.missions[0].state = MissionState::Done;
+        home.missions[0].next_check = Some(cx.now + 3600);
+        assert!(list_status(&home.missions[0], &cx).contains("4 P1 unassigned"));
+        home.missions[0].next_check = None;
+        assert_eq!(
+            list_status(&home.missions[0], &cx),
+            home.missions[0].findings[0].text
+        );
+        home.missions[0].state = MissionState::Working;
+        home.missions[0].summary.incomplete = true;
+        assert!(list_status(&home.missions[0], &cx).contains("incomplete"));
+        home.missions[0].summary.incomplete = false;
+        home.missions[0].findings[0].repair_status = None;
+        assert!(!list_status(&home.missions[0], &cx).contains("unassigned"));
+    }
 }

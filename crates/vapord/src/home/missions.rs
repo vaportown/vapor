@@ -38,7 +38,7 @@ use vapor_proto::missions::{
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
 
-mod findings;
+pub(crate) mod findings;
 
 /// How much of a mission the screen gets. Its chat and `vapor mission show` have the rest.
 const LINES: usize = 12;
@@ -285,7 +285,7 @@ fn on_the_screen(
     sessions: &[Session],
     needs: &[Need],
     title: impl Fn(&str) -> String,
-) -> (Mission, wire::Findings) {
+) -> (Mission, findings::Records) {
     let (record, manager) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
@@ -323,6 +323,7 @@ fn on_the_screen(
             .expected_findings
             .into_iter()
             .map(|counts| vapor_proto::home::FindingLine {
+                repair_status: None,
                 text: vapor_core::missions::findings::earlier_count(counts),
                 mission: None,
             })
@@ -366,7 +367,7 @@ fn on_the_screen(
                 }
             }),
     };
-    (row, manager.findings)
+    (row, (mission.status, manager.findings, manager.follow_up))
 }
 
 fn open_workers(
@@ -1699,6 +1700,27 @@ async fn answer(
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await
         }
+        Request::Route {
+            from,
+            to,
+            prefix,
+            action,
+        } => {
+            if *caller != Caller::Person && action != wire::repairs::RouteAction::Preview {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can accept or remove a repair route from their terminal.",
+                ));
+            }
+            let (reply, saved) = db(state, move |db, now| {
+                findings::route(db, &from, &to, &prefix, action, now)
+            })
+            .await?;
+            if saved {
+                changed(state);
+            }
+            Ok(reply)
+        }
         Request::Take {
             mission,
             from,
@@ -1753,12 +1775,13 @@ async fn answer(
                 | Act::Wait { .. }
                 | Act::Track { .. }
                 | Act::Finding { .. }
+                | Act::Repair { .. }
                 | Act::Signal { .. }
                 | Act::Cancel { .. } => caller.may_change(&id)?,
                 _ => {
                     return Err(No::new(
                         Refusal::Failed,
-                        "Choose a watch, wait, cancellation, signal, objective, or finding.",
+                        "Choose a watch, wait, cancellation, signal, objective, finding, or repair.",
                     ));
                 }
             }
@@ -1920,7 +1943,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 let open_request = has_open_request(&mission, &needs);
                 let doing = session_state(&sessions);
                 let state = shown(&mission, &manager, open_request, doing);
-                reports.remember(&mission.id, state, std::mem::take(&mut manager.findings));
+                reports.remember(&mission.id, state, (mission.status, std::mem::take(&mut manager.findings), std::mem::take(&mut manager.follow_up)));
                 if !requested {
                     return None;
                 }
@@ -1939,6 +1962,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     summary,
                     expected_findings: manager.expected_findings,
                     findings: Default::default(),
+                    follow_up: Default::default(),
                     links: Default::default(),
                     plan: (manager.plan != wire::Plan::default()).then(|| manager.plan.clone()),
                     progress: Some(serde_json::json!({
@@ -1969,7 +1993,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 })
             }).collect();
         for shown in &mut missions {
-            (shown.findings, shown.links) = reports.for_mission(&shown.mission.id);
+            (shown.findings, shown.links, shown.follow_up) = reports.for_mission(&shown.mission.id);
         }
         Ok(missions)
     })

@@ -307,7 +307,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Keep work going after the session closes",
         subcommands: &[
             "create", "list", "show", "log", "edit", "worker", "pause", "resume", "archive",
-            "reopen",
+            "reopen", "finding", "take", "route", "repair", "repairs",
         ],
         flags: &["-h", "--help"],
     },
