@@ -51,6 +51,8 @@ struct VaporMainMenu {
         view.addItem(withTitle: "Find Sessions…", action: #selector(DesktopView.findSessions(_:)), keyEquivalent: "f")
         view.addItem(withTitle: "Find in Reader…", action: #selector(DesktopView.findInReader(_:)), keyEquivalent: "f")
             .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Open Reference Copy", action: #selector(DesktopView.pinReader(_:)), keyEquivalent: "p")
+            .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Find Next", action: #selector(DesktopView.findNext(_:)), keyEquivalent: "g")
         view.addItem(withTitle: "Find Previous", action: #selector(DesktopView.findPrevious(_:)), keyEquivalent: "g")
             .keyEquivalentModifierMask = [.command, .shift]

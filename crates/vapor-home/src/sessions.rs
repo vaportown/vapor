@@ -113,7 +113,7 @@ pub struct Sessions {
 
 /// A mission lists its own sessions. The chat of an archived one is here, because the row that
 /// leads to the archive goes with the last open mission.
-fn own(home: &Home, session: &Session) -> bool {
+pub(crate) fn own(home: &Home, session: &Session) -> bool {
     let archived = |mission: &Mission| {
         mission.state == MissionState::Archived && mission.chat.as_ref() == Some(&session.id)
     };
