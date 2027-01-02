@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- Copyright 2027 XTE Industries LLC
+     SPDX-License-Identifier: MIT -->
+<meta charset="utf-8">
+<title>Waiting for the Claude form</title>
+<main></main>
+<script>
+// [queue.next] Exercise the provider's expressions on local pages. Only the
+// location is a stand-in. Chrome handles the selectors, layout, and focus.
+(() => {
+  const location = { origin: 'https://claude.ai', pathname: '/login' };
+  function inspect() { return /* inspect */ }
+  function focusCode() { return /* focus */ }
+  const page = document.querySelector('main');
+  const form = '<button>Continue with email</button>';
+  const input = '<input autocomplete="one-time-code">';
+  let edited = false;
+  for (const event of ['click', 'input', 'submit']) {
+    page.addEventListener(event, e => { e.preventDefault(); edited = true; });
+  }
+  function check(html, step = 'signIn') {
+    document.title = 'Failed at ' + location.pathname + ' ' + html;
+    page.innerHTML = html;
+    const result = inspect();
+    if (result.includes('fixture-only') || (JSON.parse(result).emailStep || 'signIn') !== step)
+      throw Error('Wrong directions');
+    if (document.activeElement !== document.body) throw Error('Inspection took focus');
+    const field = step === 'codeField';
+    const target = field ? page.querySelector('input') : document.body;
+    if (focusCode() !== field || document.activeElement !== target || edited)
+      throw Error('Unexpected interaction');
+  }
+
+  check(form, 'emailForm');
+  check(input, 'codeField');
+  check('<input aria-label="Enter verification code">', 'codeField');
+  check('<input placeholder="Enter verification code">', 'codeField');
+  check('<input type="email">');
+  check('<input readonly autocomplete="one-time-code">');
+  check('<fieldset disabled>' + input + '</fieldset>');
+  check('<div hidden>' + input + '</div>');
+  check(input + input);
+  location.pathname = '/magic-link';
+  check('<p>fixture-only</p><button>Copy code</button>', 'codeShown');
+  check('<button>Copied</button>', 'codeShown');
+  check('<h1>Use verification code to continue</h1>', 'codeShown');
+  check(input);
+  location.pathname = '/login';
+  check(form, 'emailForm');
+  check(input, 'codeField');
+  location.origin = 'https://example.org';
+  check(input);
+  document.title = 'Claude form passed';
+})();
+</script>

@@ -99,12 +99,14 @@ pub enum SignInState {
     Returned,
 }
 
-/// Home needs the same instruction as the page, and the time left on
-/// the running login. Only the provider keeps the browser handle.
+/// Home follows the current step of the running login. Only the
+/// provider keeps the browser handle.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SignInProgress {
     pub message: String,
     pub remaining: Duration,
+    /// Opening the browser also focuses the provider's verification field.
+    pub code_field: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +278,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
         Ok(SignInProgress {
             message,
             remaining: deadline.saturating_duration_since(self.client.now()),
+            code_field: false,
         })
     }
 

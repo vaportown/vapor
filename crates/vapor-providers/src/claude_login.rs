@@ -176,6 +176,17 @@ pub struct PageButton {
     pub disabled: bool,
 }
 
+/// The email link can show a code in the window that used to accept it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmailStep {
+    #[default]
+    SignIn,
+    EmailForm,
+    CodeField,
+    CodeShown,
+}
+
 /// What [`PAGE_INSPECTION_JS`] reports. It carries the page's origin and path but
 /// never its query, which holds OAuth state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +201,23 @@ pub struct PageObservation {
     #[serde(default)]
     pub is_challenge_page: bool,
     #[serde(default)]
+    pub email_step: EmailStep,
+    #[serde(default)]
     pub buttons: Vec<PageButton>,
+}
+
+impl PageObservation {
+    // Page hints only change the directions. They never grant permission to click.
+    fn email_step(&self) -> EmailStep {
+        if self.origin != AUTHORIZE_ORIGIN || !self.is_login_page {
+            return EmailStep::SignIn;
+        }
+        match (trimmed_path(&self.path), self.email_step) {
+            ("/login", EmailStep::EmailForm | EmailStep::CodeField)
+            | ("/magic-link", EmailStep::CodeShown) => self.email_step,
+            _ => EmailStep::SignIn,
+        }
+    }
 }
 
 /// What the page in the tab is, for the email the harness is signed in to.
@@ -293,6 +320,37 @@ macro_rules! verification {
     };
 }
 
+// Only offer to focus a single editable field on Claude's email form.
+// The page can change between showing the action and the person choosing it.
+macro_rules! email_field {
+    () => {
+        r#"(() => {
+  if (location.origin !== 'https://claude.ai' || !/^\/login\/?$/.test(location.pathname)) return null;
+  const fields = Array.from(document.querySelectorAll('input[autocomplete~="one-time-code" i], input[aria-label="Enter verification code" i], input[placeholder="Enter verification code" i]'))
+    .filter(el => {
+      if (!['text', 'tel', 'number'].includes(el.type) || el.matches(':disabled, [readonly]') ||
+          el.closest('[inert], [aria-hidden="true"], [aria-disabled="true"]')) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 &&
+        el.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true});
+    });
+  return fields.length === 1 ? fields[0] : null;
+})()"#
+    };
+}
+
+const FOCUS_CODE_JS: &str = concat!(
+    r#"(() => {
+  const field = "#,
+    email_field!(),
+    r#";
+  if (!field) return false;
+  field.scrollIntoView({block: 'center'});
+  field.focus();
+  return document.activeElement === field;
+})();"#
+);
+
 /// Synchronous: Vapor Browser's `eval` cannot return a Promise.
 pub const PAGE_INSPECTION_JS: &str = concat!(
     r#"(() => {
@@ -305,6 +363,26 @@ pub const PAGE_INSPECTION_JS: &str = concat!(
     return rect.width > 0 && rect.height > 0;
   };
   const path = location.pathname || '';
+  const origin = location.origin || '';
+  if (origin === 'https://claude.ai') {
+    const signIn = emailStep => JSON.stringify({
+      origin, path, isLoginPage: true, isChallengePage: emailStep === 'codeField', emailStep, buttons: []
+    });
+    const named = (selector, pattern) => Array.from(document.querySelectorAll(selector))
+      .some(el => isVisible(el) && el.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true}) &&
+        pattern.test(normalize(el.innerText || el.getAttribute('aria-label'))));
+    if (/^\/magic-link\/?$/.test(path)) {
+      // Copy code can change to Copied. Check the labels without returning the code.
+      const shown = named('h1, h2, [role="heading"], button, [role="button"]',
+        /^(?:Use verification code to continue|Copy code|Copied)$/i);
+      return signIn(shown ? 'codeShown' : 'signIn');
+    }
+    if ("#,
+    email_field!(),
+    r#") return signIn('codeField');
+    if (/^\/login\/?$/.test(path) && named('button, [role="button"]', /^Continue with email$/i))
+      return signIn('emailForm');
+  }
   const lowerPath = path.toLowerCase();
   const body = normalize(document.body ? document.body.innerText : '');
   const loggedInAs = [];
@@ -324,7 +402,7 @@ pub const PAGE_INSPECTION_JS: &str = concat!(
       disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
     }));
   return JSON.stringify({
-    origin: location.origin || '', path, loggedInAs, isLoginPage, isChallengePage, buttons
+    origin, path, loggedInAs, isLoginPage, isChallengePage, buttons
   });
 })();"#
 );
@@ -513,7 +591,32 @@ pub fn renew_message(label: &str) -> String {
 }
 
 pub fn sign_in_message(email: &str) -> String {
-    format!("Use Vapor Browser. Enter codes on Claude’s page. Sign in as {email}.")
+    format!(
+        "Use Vapor Browser. Sign in as {email}. If Claude asks for a code, open the email link in another browser and paste the code in the original form."
+    )
+}
+
+fn browser_message(email: &str) -> String {
+    format!(
+        "Open Claude’s email link in another browser. If it opened here, choose “Copy code”, then Back. Sign in as {email}."
+    )
+}
+
+impl EmailStep {
+    fn message(self, email: &str) -> String {
+        match self {
+            Self::SignIn => sign_in_message(email),
+            Self::EmailForm => format!(
+                "Use Vapor Browser. Choose “Continue with email” for {email}. Open the newest link in another browser, then return to enter the code."
+            ),
+            Self::CodeField => format!(
+                "Use Vapor Browser. Paste the code into “Enter verification code” and choose “Verify email address”. To get the code, open the newest link sent to {email} in another browser."
+            ),
+            Self::CodeShown => format!(
+                "Copy code. Go Back in Vapor Browser. If you see “Continue with email”, request a new link for {email}. Open it in another browser."
+            ),
+        }
+    }
 }
 
 pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
@@ -562,6 +665,7 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
     let mut window = SignInTab::new(client, &tab);
     let mut authorize_since: Option<Instant> = None;
     let mut clicked_at: Option<Instant> = None;
+    let mut reported = None;
     let mut known = false;
     loop {
         if let Some(success) = process.try_wait() {
@@ -582,9 +686,13 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                 "Sign-in timed out after 10 minutes. Choose Renew sign-in and request a new code.",
             ));
         }
-        window
-            .poll(who.interactive && (who.again)(), deadline)
-            .map_err(Failure::new)?;
+        let again = who.interactive && (who.again)();
+        window.poll(again, deadline).map_err(Failure::new)?;
+        if again && reported == Some(EmailStep::CodeField) && !(who.cancelled)() {
+            // Reopening verified the handoff. Recheck the page in the same
+            // operation that focuses the field. The person enters the code.
+            let _ = client.eval_js(&tab.id, FOCUS_CODE_JS, window.inspect_by(deadline));
+        }
         if clicked_at.is_some_and(|at| now.saturating_duration_since(at) >= AFTER_CLICK_TIMEOUT) {
             return Err(Failure::new(
                 "Claude Code did not finish after Authorize. In Needs you, choose “Use Claude Code…” to sign in.",
@@ -616,11 +724,9 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                     *at = now;
                 }
                 if !window.waiting() {
-                    progress(
-                        window
-                            .show(sign_in_message(who.email), deadline)
-                            .map_err(|_| Failure::new(NOT_SHOWN))?,
-                    );
+                    window
+                        .show(browser_message(who.email), deadline)
+                        .map_err(|_| Failure::new(NOT_SHOWN))?;
                 }
             }
             PageState::Authorize { enabled } => {
@@ -658,6 +764,19 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                 }
             }
         }
+        // [queue.next] Follow redirects without raising the window over the
+        // person's email. Keep the last prompt through an unreadable page.
+        if window.waiting()
+            && let Some(step) = page.as_ref().map(PageObservation::email_step)
+            && reported != Some(step)
+        {
+            reported = Some(step);
+            progress(Progress {
+                message: step.message(who.email),
+                remaining: deadline.saturating_duration_since(client.now()),
+                code_field: step == EmailStep::CodeField,
+            });
+        }
         client.sleep(PAGE_POLL);
     }
 }
@@ -675,8 +794,6 @@ mod tests {
             origin: AUTHORIZE_ORIGIN.into(),
             path: AUTHORIZE_PATH.into(),
             logged_in_as: vec![email.into()],
-            is_login_page: false,
-            is_challenge_page: false,
             buttons: vec![
                 PageButton {
                     text: "Authorize".into(),
@@ -691,6 +808,7 @@ mod tests {
                     disabled: false,
                 },
             ],
+            ..Default::default()
         }
     }
 
@@ -891,6 +1009,70 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+        // [queue.next] Only Claude's matching page can change the instructions.
+        #[test]
+        fn email_directions_require_the_expected_origin_and_path(
+            suffix in proptest::prop_oneof![
+                proptest::strategy::Just(String::new()),
+                proptest::strategy::Just("/".to_owned()),
+                ".{1,20}",
+            ],
+            on_login: bool,
+            field: bool,
+        ) {
+            let path = if on_login { "/login" } else { "/magic-link" };
+            let mut page: PageObservation = serde_json::from_value(json!({
+                "origin": AUTHORIZE_ORIGIN,
+                "path": format!("{path}{suffix}"),
+                "isLoginPage": true,
+                "emailStep": if field { "codeField" } else { "codeShown" },
+            })).unwrap();
+            let expected = if field == on_login && matches!(suffix.as_str(), "" | "/") {
+                page.email_step
+            } else {
+                EmailStep::SignIn
+            };
+            proptest::prop_assert_eq!(page.email_step(), expected);
+            page.origin.push_str(".example.org");
+            proptest::prop_assert_eq!(page.email_step(), EmailStep::SignIn);
+            proptest::prop_assert_eq!(classify(&page, EMAIL), PageState::Loading);
+        }
+    }
+
+    // [queue.next] The form may have changed since Needs you was drawn.
+    #[test]
+    fn the_email_form_leaves_code_entry_to_the_person() {
+        for expression in [PAGE_INSPECTION_JS, FOCUS_CODE_JS] {
+            assert!(expression.contains(email_field!()));
+            for disallowed in [
+                ".value",
+                ".click(",
+                ".submit(",
+                "location.href",
+                "location.search",
+                "location.hash",
+            ] {
+                assert!(!expression.contains(disallowed), "{disallowed}");
+            }
+        }
+        assert!(!PAGE_INSPECTION_JS.contains(".focus("));
+        assert!(FOCUS_CODE_JS.contains("field.focus()"));
+
+        // CI runs the same expressions in Chrome after the timed tests.
+        if let Some(path) = std::env::var_os("VAPOR_TEST_CLAUDE_PAGE") {
+            use std::io::Write;
+            let page = include_str!("../tests/claude_email.html")
+                .replace("/* inspect */", PAGE_INSPECTION_JS)
+                .replace("/* focus */", FOCUS_CODE_JS);
+            fs::File::create_new(path)
+                .unwrap()
+                .write_all(page.as_bytes())
+                .unwrap();
+        }
+    }
+
     /// A page that walks through `pages` one inspection at a time and stays on the
     /// last, with virtual time.
     struct MockBrowser {
@@ -898,6 +1080,7 @@ mod tests {
         profiles: Vec<String>,
         pages: RefCell<Vec<PageObservation>>,
         clicks: Cell<usize>,
+        focuses: Cell<usize>,
         shown: RefCell<Vec<(bool, Option<String>)>>,
         opened: Cell<usize>,
         closed: Cell<usize>,
@@ -905,6 +1088,7 @@ mod tests {
         open_error: bool,
         handoff: Cell<Result<crate::browser::SignInState, crate::browser::SignInError>>,
         miss_next_poll: Cell<bool>,
+        miss_next_inspection: Cell<bool>,
     }
 
     impl MockBrowser {
@@ -914,6 +1098,7 @@ mod tests {
                 profiles: vec!["claude:work".into()],
                 pages: RefCell::new(pages),
                 clicks: Cell::new(0),
+                focuses: Cell::new(0),
                 shown: RefCell::default(),
                 opened: Cell::new(0),
                 closed: Cell::new(0),
@@ -921,6 +1106,7 @@ mod tests {
                 open_error: false,
                 handoff: Cell::new(Ok(crate::browser::SignInState::Waiting)),
                 miss_next_poll: Cell::new(false),
+                miss_next_inspection: Cell::new(false),
             }
         }
     }
@@ -949,7 +1135,15 @@ mod tests {
             self.opened.set(self.opened.get() + 1);
             Ok("tab-1".into())
         }
-        fn eval_js(&self, _: &str, expression: &str, _: Instant) -> Result<Value, String> {
+        fn eval_js(&self, tab: &str, expression: &str, _: Instant) -> Result<Value, String> {
+            assert_eq!(tab, "tab-1");
+            if expression == FOCUS_CODE_JS {
+                self.focuses.set(self.focuses.get() + 1);
+                return Ok(Value::Bool(true));
+            }
+            if expression == PAGE_INSPECTION_JS && self.miss_next_inspection.replace(false) {
+                return Err("The page is loading.".into());
+            }
             if expression.contains("el.click()") {
                 let pages = self.pages.borrow();
                 let page = pages.first().unwrap();
@@ -1133,12 +1327,13 @@ mod tests {
             reported,
             [Progress {
                 message: sign_in_message(EMAIL),
-                remaining: LOGIN_TIMEOUT
+                remaining: LOGIN_TIMEOUT,
+                code_field: false,
             }]
         );
         assert_eq!(
             browser.shown.borrow()[0],
-            (true, Some(sign_in_message(EMAIL)))
+            (true, Some(browser_message(EMAIL)))
         );
         assert_eq!(browser.clicks.get(), 1);
     }
@@ -1229,11 +1424,115 @@ mod tests {
             reported,
             [Progress {
                 message: sign_in_message(EMAIL),
-                remaining: LOGIN_TIMEOUT
+                remaining: LOGIN_TIMEOUT,
+                code_field: false,
             }]
         );
         let shown = browser.shown.borrow();
         assert_eq!(shown.iter().filter(|(visible, _)| *visible).count(), 2);
+    }
+
+    // [queue.next] Opening the email link in the sign-in tab can replace
+    // the code field. Back can then return to the email form.
+    #[test]
+    fn the_email_link_and_the_field_that_accepts_its_code_need_different_directions() {
+        let page = |path: &str, step: &str| -> PageObservation {
+            serde_json::from_value(json!({
+                "origin": AUTHORIZE_ORIGIN, "path": path, "isLoginPage": true,
+                "emailStep": step,
+            }))
+            .unwrap()
+        };
+        let email = page("/login", "emailForm");
+        let field = page("/login", "codeField");
+        let link = page("/magic-link", "codeShown");
+        let browser = MockBrowser::new(vec![
+            email.clone(),
+            field.clone(),
+            field.clone(),
+            link.clone(),
+            link,
+            email,
+            field,
+            authorize(EMAIL, false),
+        ]);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let mut reports = Vec::new();
+        drive(&browser, &mut login, URL, &who(PERSON), &mut |p| {
+            browser.miss_next_inspection.set(p.code_field);
+            reports.push(p)
+        })
+        .unwrap();
+        assert_eq!(reports.len(), 6);
+        assert!(reports[0].message.contains("Continue with email"));
+        assert!(reports[0].message.contains("newest"));
+        assert_eq!(
+            reports.iter().map(|p| p.code_field).collect::<Vec<_>>(),
+            [false, true, false, false, true, false]
+        );
+        assert!(reports[1].message.contains("Enter verification code"));
+        assert!(reports[1].message.contains("another browser"));
+        assert!(reports[2].message.contains("Back"));
+        assert!(reports[2].message.contains("Continue with email"));
+        assert_eq!(reports[3].message, reports[0].message);
+        assert!(!reports[3].message.contains("Back"));
+        assert_eq!(reports[4].message, reports[1].message);
+        assert!(!reports[5].message.contains("Enter verification code"));
+        assert!(
+            reports
+                .windows(2)
+                .all(|pair| pair[0].remaining > pair[1].remaining)
+        );
+        assert_eq!(browser.opened.get(), 1);
+        assert_eq!(
+            browser.shown.borrow().len(),
+            2,
+            "only the initial show and final hide"
+        );
+        assert_eq!(browser.focuses.get(), 0);
+        assert_eq!(browser.clicks.get(), 1);
+    }
+
+    // [queue.next] [queue.changed]
+    #[test]
+    fn enter_code_only_focuses_the_original_waiting_form_on_request() {
+        use crate::browser::SignInError::{Cancelled, Gone};
+        use std::sync::atomic::AtomicBool;
+        for lost in [None, Some(Gone), Some(Cancelled)] {
+            let field = PageObservation {
+                origin: AUTHORIZE_ORIGIN.into(),
+                path: "/login".into(),
+                is_login_page: true,
+                email_step: EmailStep::CodeField,
+                ..Default::default()
+            };
+            let browser = MockBrowser::new(vec![field.clone(), field, authorize(EMAIL, false)]);
+            let mut login = MockLogin {
+                browser: &browser,
+                exits_after_click: true,
+            };
+            let again = AtomicBool::new(false);
+            let asks = Renewal {
+                again: &|| again.swap(false, Ordering::Relaxed),
+                ..who(PERSON)
+            };
+            let result = drive(&browser, &mut login, URL, &asks, &mut |step| {
+                if !step.code_field {
+                    return;
+                }
+                assert_eq!(browser.focuses.get(), 0);
+                if let Some(error) = lost {
+                    browser.handoff.set(Err(error));
+                }
+                again.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(result.is_ok(), lost.is_none());
+            assert_eq!(browser.focuses.get(), usize::from(lost.is_none()));
+            assert_eq!(browser.clicks.get(), usize::from(lost.is_none()));
+        }
     }
 
     // [queue.next] The code can be on a redirect with none of the original form.
