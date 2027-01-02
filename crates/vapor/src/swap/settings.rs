@@ -200,10 +200,32 @@ impl Reader {
         self.read(None)
     }
 
+    /// Check permissions alongside the login lookup. The settings worker
+    /// signals the lookup thread only after it has sent the answer.
+    pub(super) fn replacement(&self) -> Replacement {
+        let (wake, ready) = mpsc::channel();
+        let answer = self.read(Some(wake));
+        Replacement { answer, ready }
+    }
+
     fn read(&self, wake: Option<mpsc::Sender<PtyEvent>>) -> oneshot::Receiver<Reply> {
         let (reply, receive) = oneshot::channel();
         let _ = self.requests.send(Request { reply, wake });
         receive
+    }
+}
+
+pub(super) struct Replacement {
+    answer: oneshot::Receiver<Reply>,
+    ready: mpsc::Receiver<PtyEvent>,
+}
+
+impl Replacement {
+    /// Only the lookup thread waits. The original terminal keeps taking input.
+    /// A timeout or a disconnected reader leaves review in the terminal.
+    pub(super) fn wait(self, limit: Duration) -> Option<oneshot::Receiver<Reply>> {
+        self.ready.recv_timeout(limit).ok()?;
+        Some(self.answer)
     }
 }
 
@@ -486,6 +508,21 @@ impl<T> Cached<T> {
 
 #[cfg(test)]
 impl Reader {
+    /// Complete each read only when the test supplies the access decision.
+    pub(super) fn delayed(config: &RunnerConfig) -> (Self, mpsc::Sender<bool>) {
+        let (release, replies) = mpsc::channel();
+        let reader = Self::start_with_access(
+            config,
+            Permissions::default(),
+            false,
+            None,
+            |_| None,
+            move || replies.recv().unwrap_or(false),
+        )
+        .unwrap();
+        (reader, release)
+    }
+
     /// One that nobody answers as long as the test keeps the other end.
     pub(super) fn unanswered() -> (Self, impl Sized) {
         let (requests, taken) = mpsc::channel();
@@ -528,6 +565,15 @@ mod tests {
 
     fn now(reader: &Reader) -> SessionSettings {
         reader.request().blocking_recv().unwrap().0
+    }
+
+    // [approvals.off] No launch can reuse a late reply or a previous mode.
+    #[test]
+    fn a_replacement_without_a_settings_reply_keeps_review_in_the_terminal() {
+        let (reader, pending) = Reader::unanswered();
+        assert!(reader.replacement().wait(Duration::ZERO).is_none());
+        drop(pending);
+        assert!(reader.replacement().wait(Duration::from_secs(1)).is_none());
     }
 
     // [sessions.by-hand] [usage.actions]
