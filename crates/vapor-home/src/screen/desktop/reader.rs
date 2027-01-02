@@ -22,6 +22,7 @@ pub(super) struct Link {
 pub(super) enum Target {
     Request((String, String)),
     Preference(Box<crate::settings::Preference>),
+    Recovery(Box<crate::usage::Recovery>),
     Missions,
     Mission(String),
     ToggleLog,
@@ -55,6 +56,7 @@ impl Document {
     pub fn page_link(&mut self, paragraph: usize, to: Target) {
         let label = match &to {
             Target::Request(_) => "Select request",
+            Target::Recovery(offer) => offer.link(),
             Target::Preference(offer) if offer.item.on => "Review turning off…",
             Target::Preference(_) => "Review turning on…",
             _ => return,

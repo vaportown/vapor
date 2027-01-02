@@ -1,0 +1,61 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [usage.actions] The terminal menu and the one-click path to review
+/// see the same first choice. No name, account ID or credential crosses
+/// the boundary. The caller owns the login and performs every action.
+namespace vaporpolicy
+
+/// State: ready, empty, signed out, held, parked, reserved, unknown.
+/// Slot: other client, private, active, parked, switching.
+/// Files: none, own, shared, separate.
+/// Flags: not default, trouble, reset, named, late, expires, has first.
+/// Actions: read, private sign-in, sign-in, resume, activate, review reset,
+/// start, set default, review separation, review sharing, review removal.
+@budget(max_heap_allocs: 0)
+@export("vapor_recovery_v1")
+pub fn login_menu(state: u8, slot: u8, files: u8, flags: u8, mut out: [u8]) -> u8 {
+    if state > 6 || slot > 4 || files > 3 || flags > 127 || out.len() < 10 { return 0 }
+    let ready = state == 0
+    let unknown = state == 6
+    let problem = (flags & 2u8) != 0
+    let credit = (flags & 4u8) != 0
+    let named = (flags & 8u8) != 0
+    let late = (flags & 16u8) != 0
+    let parked = slot == 3 && (state == 2 || state == 4)
+    let separate = files == 3
+    let prefer = (slot == 1 || slot == 2) && (flags & 1u8) != 0 && (ready || (unknown && !problem))
+
+    // Don't suggest replacing a shared sign-in while it is moving.
+    let first = if slot == 4 { 1u8 }
+        else if parked { 2u8 }
+        else if state == 2 { 3u8 }
+        else if state == 3 { 4u8 }
+        else if state == 4 && slot == 0 { 5u8 }
+        else if state == 1 && credit { 6u8 }
+        else if named { 7u8 }
+        else if unknown || problem || late { 1u8 }
+        else if ready && separate { 7u8 }
+        else { 1u8 }
+
+    let other: [u8; 9] = [
+        if parked { 5u8 } else { 0u8 },
+        if prefer { 8u8 } else { 0u8 },
+        if named || (ready && separate) { 7u8 } else { 0u8 },
+        1u8,
+        if credit && state != 2 { 6u8 } else { 0u8 },
+        if (flags & 32u8) != 0 { 3u8 } else { 0u8 },
+        if files != 0 && !separate { 9u8 } else { 0u8 },
+        if separate || (files == 1 && (flags & 64u8) != 0) { 10u8 } else { 0u8 },
+        11u8
+    ]
+    out[0] = first
+    let n = 1u64
+    for action in other {
+        if action != 0 && action != first {
+            out[n] = action
+            n += 1
+        }
+    }
+    n.to_u8()
+}

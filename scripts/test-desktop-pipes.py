@@ -160,7 +160,7 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         answering = kind in ("writing", "other", "several")
         replying = kind in ("reply", "queue", "steer")
-        if replying or answering or kind == "setting":
+        if replying or answering or kind in ("setting", "refresh"):
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Keep this prompt", typing=False)
         if replying:
@@ -177,12 +177,24 @@ class Window:
         elif kind == "prompt":
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Collect the notes\nfor the café", typing=False)
-        if kind == "setting":
-            self.ask("browse", frame=self.packet["frame"], page=6)
+        if kind in ("setting", "refresh"):
+            self.ask("browse", frame=self.packet["frame"], page=6 if kind == "setting" else 5)
         elif not replying:
             assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
 
         def offer():
+            if kind == "refresh":
+                page = self.packet["overview"]
+                assert page["controls"]["page"] == 5 and not page["links"]
+                link = page["actions"][0]
+                assert link["label"] == "Review refresh…"
+                assert "Synthetic reading" in page["reader"][link["paragraph"]]["text"]
+                assert "only-recipient" not in json.dumps(page["actions"])
+                view = self.ask("follow", frame=self.packet["frame"], index=0)
+                assert view["review"]["confirm"] == "Read again" and not view["review"]["ready"]
+                assert any("local clients" in p["text"] for p in view["reader"])
+                assert view["draft"]["text"] == "Keep this prompt"
+                return view["review"]["key"]
             if kind == "setting":
                 page = self.packet["overview"]
                 assert page["controls"]["page"] == 6 and not page["links"]
@@ -254,6 +266,9 @@ class Window:
                          "failed": "Start unconfirmed", "changed": "Question changed or closed"}
                 if kind == "setting":
                     title = {"done": "Setting saved", "failed": "Save unconfirmed"}
+                    assert pending["draft"]["text"] == "Keep this prompt"
+                if kind == "refresh":
+                    title = {"done": "Usage check finished", "failed": "Usage check unconfirmed"}
                     assert pending["draft"]["text"] == "Keep this prompt"
                 assert notice["title"] == title[self.receipt]
                 assert notice["problem"] == (self.receipt in ("failed", "changed"))
@@ -475,7 +490,8 @@ if __name__ == "__main__":
                 window.close()
             print(f"Older host saw the {kind} handoff to the same Home.")
     for kind, result in (("prompt", "started"), ("prompt", "failed"), ("question", "done"),
-                         ("other", "changed"), ("writing", "done"), ("setting", "done"), ("setting", "failed")):
+                         ("other", "changed"), ("writing", "done"), ("setting", "done"), ("setting", "failed"),
+                         ("refresh", "done"), ("refresh", "failed")):
         with tempfile.TemporaryDirectory() as profile:
             role = "review" if kind in ("prompt", "question") else kind
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, role, result)
