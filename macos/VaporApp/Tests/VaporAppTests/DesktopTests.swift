@@ -470,6 +470,11 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(find.target)
         XCTAssertEqual(find.keyEquivalent, "f")
         XCTAssertEqual(find.action, #selector(DesktopView.findSessions(_:)))
+        let pin = try XCTUnwrap(view.item(withTitle: "Open Reference Copy"))
+        XCTAssertNil(pin.target)
+        XCTAssertEqual(pin.keyEquivalent, "p")
+        XCTAssertEqual(pin.keyEquivalentModifierMask, [.command, .shift])
+        XCTAssertEqual(pin.action, #selector(DesktopView.pinReader(_:)))
         let reset = try XCTUnwrap(view.item(withTitle: "Actual Size"))
         XCTAssertEqual(reset.keyEquivalentModifierMask, [.command, .option])
         let reopen = try XCTUnwrap(menus.window.item(withTitle: "Show Vapor"))
@@ -815,7 +820,18 @@ final class DesktopTests: XCTestCase {
             let original = "🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."
             let list = try XCTUnwrap(model.packet)
             XCTAssertTrue(model.readSession(epoch: list.epoch, frame: list.frame, id: "s5"))
-            try wait("open release notes") { model.packet?.overview?.reading == "s5" }
+            try wait("open release notes") { model.packet?.overview?.reading == "s5" && model.canPin }
+            let initial = desktop.reader.string
+            let revision = model.packet?.revision
+            desktop.pinReader(nil)
+            try wait("open a read-only copy") { desktop.reference != nil }
+            let copy = try XCTUnwrap(desktop.reference)
+            XCTAssertFalse(copy.reader.isEditable)
+            XCTAssertEqual(copy.reader.string, initial)
+            XCTAssertFalse(copy.window.isVisible, "Keep the offscreen test inactive")
+            XCTAssertEqual(model.packet?.revision, revision)
+            let marker = NSRange(location: 0, length: 1)
+            copy.reader.setSelectedRange(marker)
             XCTAssertTrue(model.browse(frame: try XCTUnwrap(model.packet?.frame), page: 2))
             let reader = desktop.reader
             try wait("formatted activity") { reader.string.contains(original) && reader.string.contains("Failed  No preview") }
@@ -851,6 +867,13 @@ final class DesktopTests: XCTestCase {
             try wait("one reader column") { !model.resizing && desktop.bounds.width == 480 }
             XCTAssertFalse(reader.isHiddenOrHasHiddenAncestor)
             try checkpoint("article-narrow")
+            XCTAssertEqual(copy.reader.selectedRange(), marker)
+            XCTAssertEqual(copy.reader.string, initial)
+            XCTAssertTrue(copy === desktop.reference)
+            copy.window.close()
+            try wait("release reference") { desktop.reference == nil && model.packet?.overview?.reference == nil }
+            XCTAssertTrue(copy.reader.string.isEmpty)
+            XCTAssertEqual(reader.selectedRange(), selection)
             XCTAssertEqual(owner.pty?.pid, pid)
             return
         }
@@ -881,19 +904,30 @@ final class DesktopTests: XCTestCase {
                     model.packet?.overview?.review?.checked == selected && !model.switching
                 }
             }
+            func tapAnswer(_ label: String, selected: [Int], writing: Bool = false) throws {
+                let reader = desktop.reader
+                let range = (reader.string as NSString).range(of: label)
+                guard range.location != NSNotFound else { return XCTFail("Missing answer action \(label)") }
+                let action = try XCTUnwrap(reader.attributedString().attribute(.link, at: range.location, effectiveRange: nil))
+                reader.clicked(onLink: action, at: range.location)
+                try wait("choose in the reader") {
+                    model.packet?.overview?.review?.checked == selected &&
+                        model.packet?.overview?.review?.editing == writing && !model.switching
+                }
+            }
             try begin()
             if role == "several" {
-                try pick(2, selected: [2])
+                try tapAnswer("Select 3", selected: [2])
                 try pick(1, selected: [1, 2])
-                try pick(0, selected: [0, 1, 2])
-                try pick(1, selected: [0, 2])
+                try tapAnswer("Select 1", selected: [0, 1, 2])
+                try tapAnswer("Remove 2", selected: [0, 2])
                 XCTAssertFalse(desktop.editor.isEditable)
                 XCTAssertTrue(desktop.reader.string.contains("✓ 1. Redis"))
                 XCTAssertTrue(desktop.reader.string.contains("✓ 3. In memory"))
             } else {
                 if role == "other" {
                     try pick(1, selected: [1])
-                    try pick(3, selected: [1])
+                    try tapAnswer("Write…", selected: [1], writing: true)
                 }
                 try wait("the queue field") { desktop.editor.isEditable && desktop.editor.string.isEmpty }
                 XCTAssertTrue(window.firstResponder === desktop.editor)

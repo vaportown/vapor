@@ -1117,7 +1117,22 @@ def native(binary, role="history"):
             home = app.home
             home.read_session(home.packet["epoch"], home.packet["frame"], "s5")
 
+        def pin(app):
+            home = app.home
+            assert home.view.get("pinnable")
+            assert home.shortcut(None, Gdk.KEY_p, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+
         def read_activity(app):
+            home = app.home
+            reference = home.reference
+            assert not reference.reader.get_editable()
+            assert host["text_of"](reference.reader.get_buffer()) == host["text_of"](home.reader.get_buffer())
+            assert reference.shortcut(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+            assert reference.find.bar.get_visible()
+            reference.find.close()
+            focus(app)
+
+        def switch_page(app):
             home = app.home
             home.browse(None, home.packet["frame"], 2)
 
@@ -1149,12 +1164,23 @@ def native(binary, role="history"):
             home = app.home
             assert home.selected_block() == original
             assert home.view["style"][1] > sizes[0]
+            assert home.reference is not None
+            assert "Failed  No preview" not in host["text_of"](home.reference.reader.get_buffer())
+            home.reference.window.close()
+
+        def unpinned(app, _):
+            return not app.home.reference and not app.home.view["reference"] and not app.home.waiting
+
+        def done(app):
+            assert app.home.selected_block() == original
             app.quit()
 
         journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
                 [(lambda app, _: app.window.get_mapped(), focus), (ready_to_type, open_article),
-                 (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, read_activity),
-                 (formatted, inspect), (formatted, enlarged)])
+                 (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, pin),
+                 (lambda app, _: app.home.reference and app.home.reference.window.get_mapped(), read_activity),
+                 (lambda app, _: app.window.is_active() and not app.home.waiting and not app.home.queue, switch_page),
+                 (formatted, inspect), (formatted, enlarged), (unpinned, done)])
         return
 
     if role in ("writing", "several", "other"):
@@ -1184,8 +1210,26 @@ def native(binary, role="history"):
                 picker.field.emit("activate")
             return click
 
+        old_choices = []
+
+        def inline(label):
+            def click(app):
+                home = app.home
+                assert not home.covered() and not home.switching()
+                for retired in old_choices:
+                    retired.emit("clicked")
+                    assert not home.switching()
+                choice, = [b for b in home.reader_buttons if b.get_label() == label]
+                assert Gtk.test_accessible_has_property(choice, Gtk.AccessibleProperty.LABEL)
+                assert not effects.exists() or not effects.read_text()
+                old_choices.append(choice)
+                choice.emit("clicked")
+                assert home.switching()
+            return click
+
         def insert(app):
             home = app.home
+            assert not home.reader_buttons
             assert home.view["draft"]["answer"] == home.review_key
             assert home.editor.has_focus() and home.editor.get_editable()
             assert not home.review.get_sensitive()
@@ -1250,10 +1294,11 @@ def native(binary, role="history"):
                  (ready_to_type, paste(prompt)),
                  (has_text(prompt), lambda app: app.home.navigate("requests"))]
         if role == "several":
-            steps.extend((received, choose(label)) for label in ("In memory", "Postgres", "Redis", "Postgres"))
+            steps.extend((received, action) for action in (inline("Select 3"), choose("Postgres"),
+                                                            inline("Select 1"), inline("Remove 2")))
         else:
             if role == "other":
-                steps.extend([(received, choose("Postgres")), (received, choose("Other"))])
+                steps.extend([(received, choose("Postgres")), (received, inline("Write…"))])
             steps.extend([(lambda app, text: received(app, text) and ready_to_type(app, text), insert),
                           (has_text(words), lambda app: history(app, False)),
                           (has_text(""), lambda app: history(app, True)),

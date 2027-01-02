@@ -55,6 +55,12 @@ enum Intent {
     DismissDelivery {
         frame: u64,
     },
+    Pin {
+        frame: u64,
+    },
+    Unpin {
+        source: u64,
+    },
     Visible {
         active: bool,
     },
@@ -449,8 +455,20 @@ fn reading(
     rows
 }
 
+/// Only the host holds the immutable text from the acknowledged frame.
+/// Home supplies identity and live status, without a second input channel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct Reference {
+    source: u64,
+    session: String,
+    title: String,
+    status: &'static str,
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    reference: Option<Reference>,
+    pinnable: bool,
     layout: presentation::Layout,
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
@@ -505,6 +523,7 @@ struct Packet<'a> {
 #[derive(Default)]
 struct State {
     epoch: String,
+    pin: Option<(u64, String)>,
     receipts: bool,
     requested: bool,
     visible: bool,
@@ -785,7 +804,35 @@ impl Screen {
             .as_ref()
             .filter(|_| review.is_none() && draft.reply.is_none())
             .map(|ticket| ticket.notice(&rows));
+        // [screen.guard] The comparison belongs to Home. Filtering the
+        // sidebar never changes its target. Removing the session does.
+        let ordinary =
+            |s: &&Session| crate::sessions::own(home, s) && s.state != SessionState::Closed;
+        let prior = state
+            .pin
+            .as_ref()
+            .and_then(|(source, id)| home.session(id).filter(ordinary).map(|s| (*source, s)));
+        let current = selected_session.filter(ordinary);
+        let (keep, pinnable) = presentation::reference([
+            connected,
+            prior.is_some(),
+            current.is_some() && controls.page == 1,
+            review.is_some(),
+            current.is_some_and(|s| {
+                s.state == SessionState::NeedsYou || tiles::need(s, home).is_some()
+            }),
+            draft.reply.is_some(),
+            !draft.editable || delivery.is_some(),
+        ]);
+        let reference = prior.filter(|_| keep).map(|(source, s)| Reference {
+            source,
+            session: s.id.clone(),
+            title: s.title.clone(),
+            status: pages::session_status(s),
+        });
         Some(Overview {
+            reference,
+            pinnable,
             delivery,
             layout,
             requests,
@@ -956,6 +1003,7 @@ impl State {
                     | Intent::Resize { .. }
                     | Intent::Visible { .. }
                     | Intent::Presented { .. }
+                    | Intent::Unpin { .. }
                     | Intent::Terminal { .. }
             )
         {
@@ -1238,6 +1286,19 @@ impl State {
                 screen.last_key = screen.ms;
                 screen.stale = true;
             }
+            Intent::Pin { frame } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.pinnable {
+                    return Err("unavailable");
+                }
+                self.pin = Some((frame, view.selected.clone().ok_or("missing")?));
+            }
+            Intent::Unpin { source } => {
+                // A closing window cannot remove a newer reference.
+                if self.pin.as_ref().is_some_and(|(at, _)| *at == source) {
+                    self.pin = None;
+                }
+            }
             Intent::Read { frame, session } => {
                 let view = self.check_frame(screen, frame)?;
                 if let Some(id) = &session
@@ -1421,6 +1482,9 @@ impl State {
         } else {
             None
         };
+        if next.as_ref().is_none_or(|v| v.reference.is_none()) {
+            self.pin = None;
+        }
         if self.view != next || self.frame == 0 {
             if self.view.as_ref().map(|v| &v.draft) != next.as_ref().map(|v| &v.draft) {
                 self.revision += 1;
@@ -1563,6 +1627,7 @@ mod tests {
     mod answers;
     mod conversation;
     mod receipts;
+    mod reference;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);

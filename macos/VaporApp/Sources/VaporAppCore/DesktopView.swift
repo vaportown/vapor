@@ -343,6 +343,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var narrowReader = false
     private var editorEpoch: String?
     private var readerEpoch: String?
+    private(set) var reference: DesktopReference?
+    private var referenceSource: (frame: UInt64, session: String)?
     private var previousReader: String?
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
@@ -488,7 +490,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         reader.isEditable = false
         reader.onNavigate = { [weak self] epoch, frame, index in
             guard let self, !hasComposition else { return }
-            if model.follow(epoch: epoch, frame: frame, index: index) { showReader() }
+            if model.packet?.overview?.review != nil {
+                model.chooseInline(epoch: epoch, frame: frame, index: index)
+            } else if model.follow(epoch: epoch, frame: frame, index: index) { showReader() }
         }
         reader.usesFindPanel = false
         reader.setAccessibilityLabel("Session reader")
@@ -614,6 +618,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     func attach(_ active: Bool) {
         attached = active
+        if !active { reference?.window.close() }
         sendVisibility()
     }
 
@@ -623,6 +628,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func disconnect() {
+        clearReference()
         palette.dismiss(restore: false)
         resetReader()
         lastActive = nil
@@ -792,6 +798,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         switch choice.target {
         case let .section(page):
             if model.browse(frame: source.frame, page: page) { showReader() }
+        case .reference:
+            pinReader(nil)
         case let .session(id):
             if model.readSession(epoch: source.epoch, frame: source.frame, id: id) { showReader() }
         case let .request(index):
@@ -896,6 +904,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                           selected: !returning && controls.page == entry.page, target: .section(entry.page))
         }
         var choices = pages + requestChoices(packet) + workerChoices(packet)
+        if model.canPin {
+            choices.append(Choice(title: reference == nil ? "Open Reference Copy" : "Replace Reference Copy",
+                                  group: "Read only · ⇧⌘P", selected: false, target: .reference))
+        }
         if model.canChooseSession, let view = packet.overview, view.connected {
             choices += view.rows.map { row in
                 Choice(title: row.title, group: "Session · \(row.client) · \(row.folder)",
@@ -996,6 +1008,40 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if let block = currentBlock { reader.copyBlock(block) }
     }
 
+    @objc func pinReader(_ sender: Any?) {
+        guard !hasComposition, !isHidden, palette.isHidden, referenceSource != nil else { return }
+        model.pin()
+    }
+
+    private func clearReference() {
+        reference?.retire()
+        reference = nil
+        referenceSource = nil
+    }
+
+    private func showReference(_ packet: DesktopPacket) {
+        guard packet.epoch == readerEpoch, let info = packet.overview?.reference else {
+            if reference != nil || packet.epoch != readerEpoch { clearReference() }
+            return
+        }
+        if let reference, reference.source == info.source && reference.session == info.session {
+            reference.update(info)
+            return
+        }
+        // Copy only the last displayed frame, before drawing the next one.
+        let same = referenceSource?.frame == info.source && referenceSource?.session == info.session
+        clearReference()
+        guard same else { return }
+        let copy = DesktopReference(info, copying: reader, beside: window)
+        reference = copy
+        copy.dismissed = { [weak self, weak copy] in
+            guard let self, let copy, reference === copy else { return }
+            reference = nil
+            model.unpin(copy.source)
+        }
+        copy.present()
+    }
+
     @objc func findSessions(_ sender: Any?) { focusSearch() }
     @objc func findInReader(_ sender: Any?) {
         guard !isHidden, model.packet?.overview != nil, !hasComposition, !reader.string.isEmpty else { return }
@@ -1054,6 +1100,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(changeDensity(_:)): menuItem.state = compact ? .on : .off
         case #selector(showTerminal(_:)): return !model.refused
         case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
+        case #selector(pinReader(_:)):
+            menuItem.title = reference == nil ? "Open Reference Copy" : "Replace Reference Copy"
+            return model.canPin && referenceSource != nil
         case #selector(findInReader(_:)): return !reader.string.isEmpty
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
             return !findBar.isHidden && !findBar.field.stringValue.isEmpty
@@ -1099,6 +1148,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             return super.performKeyEquivalent(with: event)
         }
         switch event.charactersIgnoringModifiers?.lowercased() {
+        case "p" where flags.contains(.shift): pinReader(nil)
         case "f" where flags.contains(.shift): findInReader(nil)
         case "g" where !findBar.isHidden: findBar.move(backwards: flags.contains(.shift))
         case "f": focusSearch()
@@ -1405,6 +1455,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     private func resetReader() {
+        referenceSource = nil
         findBar.close()
         previousReader = nil
         readerEpoch = nil
@@ -1459,6 +1510,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     private func refresh() {
         guard let packet = model.packet else { return }
+        showReference(packet)
         if packet.overview == nil {
             palette.dismiss(restore: false)
         } else if let source = palette.source, !source.matches(packet) || model.refused {
@@ -1649,6 +1701,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
         if readings != (view.balances ?? []) || reflow { setBalances(view.balances ?? []) }
         readerEpoch = packet.epoch
+        referenceSource = view.pinnable == true ? view.reading.map { (packet.frame, $0) } : nil
         populateReader(view)
         needsLayout = true
         if changed || changedReview || changedDocument { window?.makeFirstResponder(preferredResponder) }
@@ -1708,7 +1761,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             [.font: NSFont.monospacedSystemFont(ofSize: style[4], weight: .semibold),
              .backgroundColor: NSColor.systemOrange.withAlphaComponent(0.18)]
         ]
-        let links = Dictionary(uniqueKeysWithValues: (view.links ?? []).enumerated().map { ($1.paragraph, $0) })
+        let actions = view.readerActions
+        let links = Dictionary(uniqueKeysWithValues: actions.enumerated().map { ($1.paragraph, $0) })
         for (number, item) in view.reader.enumerated() where !item.text.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byWordWrapping
@@ -1724,7 +1778,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 let range = NSRange(location: start + run.location, length: run.length)
                 body.addAttributes(formats[format - 1], range: range)
             }
-            if let index = links[number], let link = view.links?[index], let packet = model.packet {
+            if let index = links[number], let packet = model.packet {
+                let link = actions[index]
                 body.append(NSAttributedString(string: "   ", attributes: attributes))
                 body.append(NSAttributedString(string: link.label, attributes: [
                     .font: label, .paragraphStyle: paragraph,

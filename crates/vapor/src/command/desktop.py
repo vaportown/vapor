@@ -482,6 +482,120 @@ def text_points(size):
     return size * 72 / 96
 
 
+def reader_document(view, links=()):
+    buffer = Gtk.TextBuffer()
+    heading, body, title, small, code = view["style"][:5]
+    weight = (600, 400, 600, 500, 400)
+    sizes = (heading, body, title, small, code)
+    # Later tags win in GTK. Every paragraph gap must outrank every
+    # base role, including roles first used after a previous gap.
+    tags = [buffer.create_tag(None, size_points=text_points(size), weight=weight[role],
+                              pixels_below_lines=2, **({"family": "monospace"} if role == 4 else {}))
+            for role, size in enumerate(sizes)]
+    gaps = {}
+    formats = []
+    actions = {link["paragraph"]: i for i, link in enumerate(links)}
+    if (len(actions) != len(links) or any(not 0 <= i < len(view["reader"]) for i in actions)
+            or any(not link["label"] for link in links)):
+        raise ValueError("unknown reader link")
+    anchors = []
+    for number, paragraph in enumerate(view["reader"]):
+        role, gap = paragraph["role"], paragraph["gap"]
+        if not 0 <= role < len(sizes) or not 0 <= gap <= 32:
+            raise ValueError("unknown paragraph")
+        if gap not in gaps:
+            gaps[gap] = buffer.create_tag(None, pixels_below_lines=gap)
+        start = buffer.get_char_count()
+        formats.extend((start + a, start + b, style) for a, b, style in reader_runs(paragraph))
+        buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role])
+        if number in actions:
+            anchors.append((actions[number], buffer.create_child_anchor(buffer.get_end_iter())))
+        last = buffer.get_end_iter()
+        last.set_line_offset(0)
+        line = last.get_offset()
+        buffer.insert_with_tags(buffer.get_end_iter(), "\n", tags[role])
+        buffer.apply_tag(gaps[gap], buffer.get_iter_at_offset(line), buffer.get_end_iter())
+    if formats:
+        styles = reader_styles(buffer, sizes)
+        for start, end, style in formats:
+            buffer.apply_tag(styles[style], buffer.get_iter_at_offset(start), buffer.get_iter_at_offset(end))
+    buffer.place_cursor(buffer.get_start_iter())
+    return buffer, anchors
+
+
+class ReferenceWindow:
+    """An in-memory copy of one displayed frame. Only its status stays live."""
+
+    def __init__(self, home, info, previous):
+        self.home = home
+        self.source = info["source"]
+        self.session = info["session"]
+        self.window = Gtk.Window(default_width=540, default_height=560)
+        self.window.set_transient_for(home.app.window)
+        self.window.set_destroy_with_parent(True)
+        self.window.connect("close-request", self.closed)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.window.set_child(panel)
+        header = Gtk.Box(spacing=10, margin_top=10, margin_start=12, margin_end=12)
+        panel.append(header)
+        self.status = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        header.append(self.status)
+        self.reader = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, hexpand=True,
+                                   left_margin=16, right_margin=16, top_margin=8, bottom_margin=16)
+        self.reader.set_editable(False)
+        self.reader.update_property([Gtk.AccessibleProperty.LABEL], ["Reference text"])
+        buffer, _ = reader_document(previous)
+        self.reader.set_buffer(buffer)
+        self.find = ReaderFind(self.reader)
+        search = Gtk.Button(label="Find")
+        search.connect("clicked", lambda _: self.find.open())
+        search.set_tooltip_text("Find in this copy (Ctrl+F)")
+        header.append(search)
+        panel.append(self.find.bar)
+        viewport = Gtk.ScrolledWindow(vexpand=True)
+        viewport.set_child(self.reader)
+        panel.append(viewport)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.shortcut)
+        self.window.add_controller(keys)
+        self.update(info)
+        self.window.present()
+        self.reader.grab_focus()
+
+    def update(self, info):
+        self.window.set_title(info["title"] + " — Reference")
+        self.status.set_label("Text as opened   ·   Now " + info["status"])
+
+    def shortcut(self, _, key, code, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if self.find.composing:
+            return False
+        if self.find.shortcut(key, mods):
+            return True
+        if mods == Gdk.ModifierType.CONTROL_MASK:
+            if key == Gdk.KEY_f:
+                self.find.open()
+                return True
+            if key == Gdk.KEY_w:
+                self.window.close()
+                return True
+        return False
+
+    def clear(self):
+        self.reader.set_buffer(Gtk.TextBuffer())
+        self.find.close()
+        self.home = None
+
+    def closed(self, _):
+        if self.home and self.home.reference is self:
+            home = self.home
+            home.reference = None
+            self.clear()
+            home.enqueue({"op": "unpin", "source": self.source})
+        return False
+
+
 class ChoiceList(Gtk.Box):
     """Filter local labels without renumbering Home's choices or editing the session search."""
 
@@ -609,6 +723,7 @@ class Overview:
     def __init__(self, app):
         self.app = app
         self.channel = HomeChannel(self.receive, self.disconnect)
+        self.reference = None
         self.packet = self.view = self.waiting = None
         self.next = 0
         self.queue = []
@@ -651,7 +766,33 @@ class Overview:
             if tag is not None:
                 GLib.source_remove(tag)
         self.menu_release = None
+        self.close_reference()
         self.channel.close()
+
+    def close_reference(self):
+        if self.reference:
+            old, self.reference = self.reference, None
+            old.clear()
+            old.window.destroy()
+
+    def pin(self):
+        if (self.view and self.view.get("pinnable") and not self.marked and not self.refused
+                and not self.switching() and not self.waiting and not self.queue):
+            self.enqueue({"op": "pin", "frame": self.packet["frame"]})
+
+    def update_reference(self, before, packet):
+        info = (packet.get("overview") or {}).get("reference")
+        if not before or packet["epoch"] != before["epoch"] or not info:
+            self.close_reference()
+            return
+        if self.reference and (self.reference.source, self.reference.session) == (info["source"], info["session"]):
+            self.reference.update(info)
+            return
+        self.close_reference()
+        previous = before.get("overview")
+        if (previous and previous.get("pinnable") and info["source"] == before["frame"]
+                and info["session"] == previous.get("selected")):
+            self.reference = ReferenceWindow(self, info, previous)
 
     def reset_reader(self):
         self.reader_key = self.reader_id = None
@@ -659,6 +800,7 @@ class Overview:
             self.reader_find.close()
 
     def disconnect(self):
+        self.close_reference()
         self.reset_reader()
         interrupted = self.unsaved()
         self.packet = self.view = self.waiting = None
@@ -841,6 +983,7 @@ class Overview:
             self.refused = True
             self.waiting = None
             self.queue.clear()
+        prior_packet = self.packet
         self.packet = packet
         if self.waiting is not None and packet["ack"] == self.next:
             if packet["error"] and self.waiting["op"] in ("replace", "undo"):
@@ -872,6 +1015,7 @@ class Overview:
             self.app.stack.set_visible_child(self.app.terminal)
             self.app.terminal.grab_focus()
             self.visibility(force=True)
+        self.update_reference(prior_packet, packet)
         if fresh:
             self.visibility(force=True)
             self.metrics("overview")
@@ -1580,6 +1724,8 @@ class Overview:
                 self.enqueue({"op": "undo", "redo": bool(mods & shift) or key == Gdk.KEY_y})
         elif key in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_minus):
             self.scale(-10 if key == Gdk.KEY_minus else 10)
+        elif mods == ctrl | shift and key in (Gdk.KEY_p, Gdk.KEY_P):
+            self.pin()
         elif mods == ctrl | shift and key in (Gdk.KEY_o, Gdk.KEY_O):
             self.pick_paths(None, False)
         elif mods == ctrl | shift and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
@@ -1737,6 +1883,9 @@ class Overview:
         for index, entry in enumerate(self.view.get("workers", [])):
             add(entry["label"], lambda i=index: self.inspect_worker(None, epoch, frame, i), "Worker")
         add("Find in reader…", self.find_in_reader)
+        if self.view.get("pinnable"):
+            title = "Replace reference copy" if self.reference else "Open reference copy"
+            add(title, self.pin, "Read only · Ctrl Shift P")
         if not self.view["style"][6]:
             if self.zoom < 200:
                 add("Larger text", lambda: self.change_reading(None, 10))
@@ -2068,6 +2217,19 @@ class Overview:
         if buffer == self.reader.get_buffer():
             self.copy_block.set_enabled(self.selected_block() is not None)
 
+    def choose_inline(self, _, epoch, frame, index):
+        if (not self.view or self.refused or self.switching() or self.marked or self.resizing()
+                or self.covered() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
+                or not self.view["connected"] or not (panel := self.view.get("review"))
+                or panel["key"] != self.review_key or panel.get("writing")
+                or not 0 <= index < len(panel.get("choices", []))):
+            return
+        choice = panel["choices"][index]["choice"]
+        if not 0 <= choice < len(panel["options"]):
+            return
+        self.review.set_sensitive(False)
+        self.enqueue({"op": "choose", "key": panel["key"], "frame": frame, "index": choice})
+
     def bind_reader_links(self, links, source, buffer=None):
         focused = next((i for i, b in enumerate(self.reader_buttons) if b.is_focus()), None)
         for button in self.reader_buttons:
@@ -2079,11 +2241,19 @@ class Overview:
             button = Gtk.Button(label=links[index]["label"], margin_start=8)
             button.add_css_class("flat")
             button.add_css_class("link")
-            button.connect("clicked", self.follow, *source, index)
+            if self.review_key:
+                option = self.view["review"]["options"][links[index]["choice"]]
+                button.update_property([Gtk.AccessibleProperty.LABEL], [f"{links[index]['label']} · {option}"])
+                button.connect("clicked", self.choose_inline, *source, index)
+            else:
+                button.connect("clicked", self.follow, *source, index)
             self.reader.add_child_at_anchor(button, anchor)
             self.reader_buttons.append(button)
-        if buffer is None and focused is not None:
-            self.reader_buttons[focused].grab_focus()
+        if focused is not None and (buffer is None or self.review_key):
+            if focused < len(self.reader_buttons):
+                self.reader_buttons[focused].grab_focus()
+            else:
+                self.reader.grab_focus()
 
     def render_reader(self):
         view = self.view
@@ -2092,6 +2262,17 @@ class Overview:
         selected = ((self.review_key, bool(view["review"].get("writing"))) if self.review_key else
                     (section, view.get("mission"), self.reading_session(), request))
         links = view.get("links", [])
+        if self.review_key:
+            panel = view["review"]
+            choices = panel.get("choices", [])
+            if (links or (choices and panel.get("writing"))
+                    or len({link["choice"] for link in choices}) != len(choices)
+                    or any(not 0 <= link["choice"] < len(panel["options"])
+                           or link["choice"] == panel["picked"] for link in choices)):
+                raise ValueError("unknown answer choice")
+            links = choices
+        elif any("choice" in link for link in links):
+            raise ValueError("answer outside a question")
         source = (self.packet["epoch"], self.packet["frame"]) if links else None
         key = (view["style"], selected, view["reader"], links, source)
         if key == self.reader_key:
@@ -2107,43 +2288,7 @@ class Overview:
         old = self.reader.get_buffer()
         scroll = self.transcript.get_vadjustment()
         offset = scroll.get_value() if same else 0
-        buffer = Gtk.TextBuffer()
-        heading, body, title, small, code = view["style"][:5]
-        weight = (600, 400, 600, 500, 400)
-        sizes = (heading, body, title, small, code)
-        # Later tags win in GTK. Every paragraph gap must outrank every
-        # base role, including roles first used after a previous gap.
-        tags = [buffer.create_tag(None, size_points=text_points(size), weight=weight[role],
-                                  pixels_below_lines=2, **({"family": "monospace"} if role == 4 else {}))
-                for role, size in enumerate(sizes)]
-        gaps = {}
-        formats = []
-        actions = {link["paragraph"]: i for i, link in enumerate(links)}
-        if (len(actions) != len(links) or any(not 0 <= i < len(view["reader"]) for i in actions)
-                or any(not link["label"] for link in links)):
-            raise ValueError("unknown reader link")
-        anchors = []
-        for number, paragraph in enumerate(view["reader"]):
-            role, gap = paragraph["role"], paragraph["gap"]
-            if not 0 <= role < len(sizes) or not 0 <= gap <= 32:
-                raise ValueError("unknown paragraph")
-            if gap not in gaps:
-                gaps[gap] = buffer.create_tag(None, pixels_below_lines=gap)
-            start = buffer.get_char_count()
-            formats.extend((start + a, start + b, style) for a, b, style in reader_runs(paragraph))
-            buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role])
-            if number in actions:
-                anchors.append((actions[number], buffer.create_child_anchor(buffer.get_end_iter())))
-            last = buffer.get_end_iter()
-            last.set_line_offset(0)
-            line = last.get_offset()
-            buffer.insert_with_tags(buffer.get_end_iter(), "\n", tags[role])
-            buffer.apply_tag(gaps[gap], buffer.get_iter_at_offset(line), buffer.get_end_iter())
-        if formats:
-            styles = reader_styles(buffer, sizes)
-            for start, end, style in formats:
-                buffer.apply_tag(styles[style], buffer.get_iter_at_offset(start), buffer.get_iter_at_offset(end))
-        buffer.place_cursor(buffer.get_start_iter())
+        buffer, anchors = reader_document(view, links)
         bounds = old.get_selection_bounds()
         if same and bounds:
             part = old.get_slice(*bounds, True)
