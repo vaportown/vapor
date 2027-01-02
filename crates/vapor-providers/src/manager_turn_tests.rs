@@ -1552,6 +1552,41 @@ printf '%s\n' '{}' '{}' '{}'
 }
 
 #[test]
+fn a_meter_pass_lists_each_codex_day_once_per_folder() {
+    let home = test_dir();
+    let make = |profile: &str, day: u8, id: &str| {
+        let folder = home.join(format!("{profile}/sessions/2026/12/{day}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("rollout-2026-12-{day}T10-00-00-{id}.jsonl"));
+        std::fs::write(&path, "{}\n").unwrap();
+        path
+    };
+    let first = CONVERSATION;
+    let second = "01a29d31-8d00-7000-8000-000000000002";
+    let one = login(ProviderKind::Codex, None);
+    let two = login(ProviderKind::Codex, Some(&home.join("second")));
+    let path = make(".codex", 22, first);
+    let mut pass = Transcripts::default();
+    assert_eq!(pass.find(&one, &home, "/", "../bad"), None);
+    assert_eq!(pass.find(&one, &home, "/", first), Some(path));
+    let next = make(".codex", 22, second);
+    let other = make("second", 23, second);
+    assert_eq!(pass.find(&one, &home, "/", second), None);
+    assert_eq!(pass.find(&two, &home, "/", second), Some(other));
+    let mut pass = Transcripts::default();
+    assert_eq!(pass.find(&one, &home, "/", second), Some(next));
+    let newer = make(".codex", 21, first);
+    let writer = std::fs::File::options().write(true).open(&newer).unwrap();
+    writer
+        .set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        Transcripts::default().find(&one, &home, "/", first),
+        Some(newer)
+    );
+}
+
+#[test]
 fn a_conversation_is_found_by_its_id() {
     let home = test_dir();
     let make = |path: String| {

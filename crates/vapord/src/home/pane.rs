@@ -98,9 +98,16 @@ pub(crate) async fn read(
         if request.have != Some(pane.version) || Instant::now() >= until {
             return Ok(Json(pane));
         }
-        if expanded && let Some(data) = &pane.details {
+        let first_chart = if expanded && let Some(data) = &pane.details {
             chart.get_or_insert_with(|| state.used().pane_reader(&data.session.id));
-        }
+            let missing = !data
+                .fuel
+                .iter()
+                .any(|h| matches!(&h.subject, Subject::Session(_)));
+            missing.then_some(|| state.used().has_chart(&data.session.id))
+        } else {
+            None
+        };
         // Sights and completed checks can change without waking Home.
         let refresh = if enabled {
             (began + QUIET).min(until)
@@ -111,12 +118,34 @@ pub(crate) async fn read(
             biased;
             _ = async { let _ = closing.wait_for(|closing| *closing).await; } => return Err(StatusCode::SERVICE_UNAVAILABLE),
             _ = sleep_until(refresh) => {}
-            _ = wake.changed() => sleep_until((began + PACE).min(until)).await,
+            () = changed(&mut wake, reading.rested, (began + PACE).min(until), first_chart) => {}
         }
         reading = Reading::shared(&state, &mut wake, None)
             .await
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     }
+}
+
+async fn changed(
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+    rested: Instant,
+    due: Instant,
+    first_chart: Option<impl Fn() -> bool>,
+) {
+    let _ = wake.changed().await;
+    // [sessions.live] The meter can finish between two unrelated updates.
+    // Wait for this pane's bars, respecting the shared snapshot's deadline.
+    if let Some(ready) = first_chart
+        && rested < due
+        && matches!(
+            tokio::time::timeout_at(due, wake.wait_for(|_| ready())).await,
+            Ok(Ok(_))
+        )
+    {
+        sleep_until(rested).await;
+        return;
+    }
+    sleep_until(due).await;
 }
 
 fn current(state: &DaemonState, wrapper: &str, pid: u32, data: &Details) -> bool {
@@ -139,6 +168,36 @@ fn current(state: &DaemonState, wrapper: &str, pid: u32, data: &Details) -> bool
             })
         })
         .unwrap_or(false)
+}
+
+// [sessions.live] A change to an unrelated pane can arrive before the chart.
+// Neither should force Home to read the same snapshot twice.
+#[tokio::test(start_paused = true)]
+async fn the_first_chart_can_interrupt_the_pane_pause() {
+    use std::cell::Cell;
+    use tokio::time::timeout;
+
+    let (tx, mut wake) = tokio::sync::watch::channel(0);
+    let start = Instant::now();
+    let tick = Duration::from_millis(20);
+    let ready = Cell::new(false);
+    let mut wait = Box::pin(changed(
+        &mut wake,
+        start + tick * 3,
+        start + PACE,
+        Some(|| ready.get()),
+    ));
+    tx.send_replace(1);
+    assert!(timeout(tick, &mut wait).await.is_err());
+    ready.set(true);
+    tx.send_replace(2);
+    assert!(timeout(tick, &mut wait).await.is_err());
+    timeout(tick * 2, &mut wait).await.expect("first chart");
+    drop(wait);
+    let start = Instant::now();
+    tx.send_replace(3);
+    changed(&mut wake, start, start + PACE, Some(|| false)).await;
+    assert!(start.elapsed() >= PACE);
 }
 
 /// Home limits the size of each mission in its shared feed. Read the

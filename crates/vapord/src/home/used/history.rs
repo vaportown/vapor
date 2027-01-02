@@ -13,9 +13,14 @@ use vapor_proto::missions::mission_of;
 use vapor_proto::work::Subject;
 use vapor_store::used::FuelMark;
 
+#[path = "reuse.rs"]
+mod reuse;
+pub(super) use reuse::Saved;
+use reuse::Stamp;
+
 const WEEK: Secs = 7 * DAY;
 const MAX_ANSWERS: usize = 65_536;
-const MAX_MODELS: usize = 32;
+const MAX_MODELS: usize = pricing::MODELS;
 
 /// Preserve the meter's total across the reduction in precision. Rounding
 /// each bar up independently can add a whole fuel to the displayed sum.
@@ -51,6 +56,8 @@ pub(super) struct Session {
     answers: HashMap<u64, UsedAnswer>,
     partial: bool,
     truncated: bool,
+    future: bool,
+    since: Secs,
 }
 
 /// When the meter hasn't reached a file or the session predates the
@@ -62,12 +69,20 @@ struct Past {
 }
 
 impl Past {
-    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, since: Secs, through: Secs) {
-        self.sources.watch(task, at, &mut self.files);
-        self.sources.rollouts(self.files.iter(), through, since);
+    fn watch(
+        &mut self,
+        task: &TaskRecord,
+        at: &At<'_>,
+        since: Secs,
+        through: Secs,
+        transcripts: &mut Transcripts,
+    ) {
+        let mut files = Listing::new(&mut self.files);
+        self.sources.watch(task, at, &mut files, transcripts);
+        self.sources.rollouts(files.rows.iter(), through, since);
         let mut next = 0;
-        while next < self.files.len() {
-            self.sources.follow_helpers(&mut self.files, next);
+        while next < files.rows.len() {
+            self.sources.follow_helpers(&mut files, next);
             next += 1;
         }
     }
@@ -75,7 +90,72 @@ impl Past {
 
 struct Cursor {
     reader: Reader,
-    done: Option<(u64, Option<SystemTime>)>,
+    owner: Owner,
+    stamp: Stamp,
+    complete: bool,
+}
+
+// A reopened session can use the original conversation's files.
+// Match the native ID and login before restricting answers to this run.
+fn roots(task: &TaskRecord) -> impl Iterator<Item = Option<(&str, &str)>> {
+    let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+    task.facets
+        .get(NATIVE_SESSION_FACET)
+        .into_iter()
+        .chain(earlier.into_iter().flatten())
+        .map(|native| {
+            let login = native["account_id"]
+                .as_str()
+                .or_else(|| task.account_id.as_ref().map(|id| id.0.as_str()));
+            native["id"].as_str().zip(login)
+        })
+}
+
+struct Input<'a> {
+    file: &'a Followed,
+    owner: &'a Owner,
+    stamp: Stamp,
+}
+
+/// The meter and the private search can discover the same helper. Use
+/// its first occurrence so deduplication keeps the same timestamps.
+fn inputs<'a>(
+    task: &TaskRecord,
+    files: impl Iterator<Item = &'a Followed>,
+    mut inspect: impl FnMut(&Path) -> Option<std::fs::Metadata>,
+) -> (Vec<Input<'a>>, bool) {
+    let mut incomplete = false;
+    let mut wanted = HashSet::new();
+    for root in roots(task) {
+        if let Some(key) = root {
+            wanted.insert(key);
+        } else {
+            incomplete = true;
+        }
+    }
+    let mut missing = wanted.clone();
+    let mut paths = HashSet::new();
+    let mut found = Vec::new();
+    for file in files {
+        let Some(owner) = &file.owner else { continue };
+        let key = (owner.root.as_str(), owner.login.0.as_str());
+        if !wanted.contains(&key) || !paths.insert(&file.path) {
+            continue;
+        }
+        let Some(meta) = inspect(&file.path).filter(|m| m.is_file()) else {
+            incomplete = true;
+            continue;
+        };
+        if owner.root == file.reader.own {
+            missing.remove(&key);
+        }
+        found.push(Input {
+            file,
+            owner,
+            stamp: Stamp::of(&meta),
+        });
+    }
+    (found, incomplete || !missing.is_empty())
 }
 
 impl Session {
@@ -91,53 +171,49 @@ impl Session {
     ) -> bool {
         let since = task.created_at_secs.max(*window.start());
         let now = *window.end();
-        self.answers.retain(|_, a| a.at >= since);
-        self.partial = self.truncated;
-        // A reopened session can use the original conversation's files.
-        // Match the native id and login, then restrict answers to this run.
-        let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
-        let mut roots = HashSet::new();
-        for native in task
-            .facets
-            .get(NATIVE_SESSION_FACET)
-            .into_iter()
-            .chain(earlier.into_iter().flatten())
-        {
-            let login = native["account_id"]
-                .as_str()
-                .or_else(|| task.account_id.as_ref().map(|id| id.0.as_str()));
-            if let Some(key) = native["id"].as_str().zip(login) {
-                roots.insert(key);
-            } else {
-                self.partial = true;
-            }
-        }
-        let mut missing = roots.clone();
         let older = self.past.iter().flat_map(|p| &p.files);
-        for file in files.iter().chain(older) {
-            let Some(owner) = &file.owner else { continue };
-            let key = (owner.root.as_str(), owner.login.0.as_str());
-            if !roots.contains(&key) {
-                continue;
-            }
-            if owner.root == file.reader.own {
-                missing.remove(&key);
-            }
-            let Some(meta) = file.path.metadata().ok().filter(|m| m.is_file()) else {
-                self.partial = true;
-                continue;
-            };
-            let stamp = Some((meta.len(), meta.modified().ok()));
+        let (found, incomplete) =
+            inputs(task, files.iter().chain(older), |path| path.metadata().ok());
+        // Deduplication folds copies from multiple files together. Rebuild
+        // if a source vanished or changed in place, or the window grew back.
+        let retained = found
+            .iter()
+            .filter(|input| {
+                let Some(old) = self.files.get(&input.file.path) else {
+                    return false;
+                };
+                old.owner == *input.owner
+                    && old.reader.own == input.file.reader.own
+                    && old.reader.writer == input.file.reader.writer
+                    && (old.stamp == input.stamp
+                        || old.stamp.grew_to(input.stamp)
+                            && old.reader.can_resume(&input.file.path))
+            })
+            .count();
+        if retained != self.files.len() || since < self.since {
+            self.files.clear();
+            self.answers.clear();
+            self.truncated = false;
+            self.future = false;
+        }
+        self.since = since;
+        self.answers.retain(|_, a| a.at >= since);
+        self.partial = self.truncated || incomplete;
+        for Input { file, owner, stamp } in found {
             let cursor = self
                 .files
                 .entry(file.path.clone())
                 .or_insert_with(|| Cursor {
                     reader: Reader::new(file.reader.writer, &file.reader.own),
-                    done: None,
+                    owner: owner.clone(),
+                    stamp,
+                    complete: false,
                 });
-            if stamp == cursor.done {
+            if cursor.complete && cursor.stamp == stamp {
                 continue;
             }
+            cursor.stamp = stamp;
+            cursor.complete = false;
             let reader = &mut cursor.reader;
             loop {
                 if *budget == 0 {
@@ -160,6 +236,7 @@ impl Session {
                 *budget = budget.saturating_sub(bytes);
                 // A client can append while we read. Keep it for the next
                 // chart if its timestamp has just passed the scan time.
+                self.future |= answers.iter().any(|a| a.at > now);
                 for mut answer in answers
                     .into_iter()
                     .filter(|a| (since..=now.saturating_add(60)).contains(&a.at))
@@ -195,38 +272,20 @@ impl Session {
                 }
                 // Stop at the length we saw on entry. A busy writer can
                 // append faster than we read. Its new stamp prompts a retry.
-                if !more || reader.at() >= meta.len() {
-                    cursor.done = stamp;
+                if !more || reader.at() >= stamp.len {
+                    cursor.complete = true;
                     break;
                 }
             }
         }
-        self.partial |= !missing.is_empty();
         false
     }
 
-    pub(super) fn chart(
-        &self,
-        id: &str,
-        began: Secs,
-        now: Secs,
-        mut price: impl FnMut(&UsedDay) -> Price,
-    ) -> Option<FuelHistory> {
+    pub(super) fn totals(&self, began: Secs, now: Secs) -> Option<Totals> {
         if self.answers.is_empty() {
             return None;
         }
-        let span = now.saturating_sub(began).min(WEEK);
-        let step = [60, 300, 900, 1_800, 3_600, 10_800]
-            .into_iter()
-            .find(|s| span / s < 64)
-            .unwrap_or(21_600);
-        // Keep the boundaries steady as an older session moves through the week.
-        let start = if span == WEEK {
-            (now - span).div_ceil(step) * step
-        } else {
-            now - span
-        };
-        let mut bins = vec![0_u128; ((now - start) / step + 1) as usize];
+        let (start, step, count) = interval(began, now);
         let mut partial = self.partial;
         let mut sums = std::collections::BTreeMap::new();
         for answer in self
@@ -245,7 +304,7 @@ impl Session {
             }
             let (longest, readings) = sums
                 .entry(key)
-                .or_insert_with(|| (0, vec![[0u64; 5]; bins.len()]));
+                .or_insert_with(|| (0, vec![[0u64; 5]; count]));
             let largest = tokens[..4].iter().copied().fold(0, u64::saturating_add);
             *longest = largest.max(*longest);
             let bin = &mut readings[((answer.at - start) / step) as usize];
@@ -253,29 +312,76 @@ impl Session {
                 *sum = sum.saturating_add(n);
             }
         }
-        for ((client, model), (largest, readings)) in sums {
+        let models = sums
+            .into_iter()
+            .map(|((client, model), (largest, readings))| {
+                let row = UsedDay {
+                    client: client.to_owned(),
+                    model: model.to_owned(),
+                    largest,
+                    ..UsedDay::default()
+                };
+                (row, readings)
+            })
+            .collect();
+        Some(Totals {
+            start,
+            step,
+            count,
+            partial,
+            models,
+        })
+    }
+}
+
+fn interval(began: Secs, now: Secs) -> (Secs, Secs, usize) {
+    let span = now.saturating_sub(began).min(WEEK);
+    let step = [60, 300, 900, 1_800, 3_600, 10_800]
+        .into_iter()
+        .find(|s| span / s < 64)
+        .unwrap_or(21_600);
+    // Keep the boundaries steady as an older session moves through the week.
+    let start = if span == WEEK {
+        (now - span).div_ceil(step) * step
+    } else {
+        now - span
+    };
+    (start, step, ((now - start) / step + 1) as usize)
+}
+
+pub(super) struct Totals {
+    start: Secs,
+    step: Secs,
+    count: usize,
+    partial: bool,
+    models: Vec<(UsedDay, Vec<Tokens>)>,
+}
+
+impl Totals {
+    pub(super) fn chart(&self, id: &str, mut price: impl FnMut(&UsedDay) -> Price) -> FuelHistory {
+        let mut bins = vec![0_u128; self.count];
+        let mut partial = self.partial;
+        for (row, readings) in &self.models {
+            let rates = price(row);
             let mut row = UsedDay {
-                client: client.to_owned(),
-                model: model.to_owned(),
-                largest,
+                largest: row.largest,
                 ..UsedDay::default()
             };
-            let rates = price(&row);
-            for (bin, tokens) in bins.iter_mut().zip(readings) {
+            for (bin, &tokens) in bins.iter_mut().zip(readings) {
                 row.tokens = tokens;
                 let (cost, gap) = amount(&row, &rates);
                 partial |= gap || rates.silent;
                 *bin = bin.saturating_add(cost);
             }
         }
-        Some(FuelHistory {
+        FuelHistory {
             subject: Subject::Session(id.into()),
-            start,
-            step,
+            start: self.start,
+            step: self.step,
             partial,
             microfuel: microfuel(bins.into_iter()),
             events: Vec::new(),
-        })
+        }
     }
 }
 
@@ -286,6 +392,16 @@ pub(super) struct Charts {
 }
 
 impl Board {
+    pub(in crate::home) fn has_chart(&self, id: &str) -> bool {
+        !self.fails()
+            && self
+                .charts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .contains_key(id)
+    }
+
     /// An expanded Rex pane needs a chart but is not a Home screen.
     /// Only the validated long poll holds a strong reference. Cancellation
     /// drops it without marking a question seen or claiming an editor.
@@ -367,6 +483,13 @@ impl Books {
             }
         }
         self.readers.retain(|id, _| readers.contains(id));
+        if self
+            .recent
+            .as_ref()
+            .is_some_and(|saved| !saved.recent(at.now))
+        {
+            self.recent = None;
+        }
         if readers.is_empty() {
             // Keep at most one chart's worth of rates across visits.
             // Unknown models get another chance on the next open.
@@ -377,6 +500,7 @@ impl Books {
         let mut budget = MOST;
         let mut pending = Vec::new();
         let mut prices = true;
+        let mut transcripts = Transcripts::default();
         for id in readers {
             let Some(task) = state
                 .get_task(&id)
@@ -416,17 +540,43 @@ impl Books {
             if meter != Meter::Current || since < cutoff {
                 let past = reader.past.get_or_insert_with(Past::default);
                 if since < cutoff {
-                    past.watch(&task, at, since, last.min(cutoff));
+                    past.watch(&task, at, since, last.min(cutoff), &mut transcripts);
                 }
                 // A helper can start after the last prompt. Search recent
                 // days too, skipping the gap for a long-idle session.
                 if meter != Meter::Current && through >= cutoff {
-                    past.watch(&task, at, cutoff, through);
+                    past.watch(&task, at, cutoff, through, &mut transcripts);
                 }
             } else if let Some(past) = &mut reader.past {
                 // Release the directory index. Keep the files with this
                 // reader so an interrupted helper can finish its scan.
                 past.sources = Sources::default();
+            }
+            let mut render = |totals: &Totals| {
+                Price::load(
+                    &mut self.chart_prices,
+                    Some(&self.prices),
+                    totals.models.iter().map(|(row, _)| row),
+                    at.now,
+                    &mut prices,
+                    ask,
+                );
+                totals.chart(&id, |row| Price::lookup(&self.chart_prices, row))
+            };
+            let older = reader.past.iter().flat_map(|past| &past.files);
+            if meter == Meter::Current
+                && reader.files.is_empty()
+                && let Some(saved) = &self.recent
+                && let Some(totals) = saved.get(
+                    &task,
+                    through,
+                    idle.then_some(last),
+                    files.iter().chain(older),
+                )
+            {
+                charts.sessions.insert(id.clone(), render(totals));
+                self.readers.insert(id, reader);
+                continue;
             }
             // [sessions.live] Fill one chart before pricing or publishing it.
             // Recheck demand between batches and give accounting the same
@@ -450,17 +600,13 @@ impl Books {
             } else {
                 through
             };
-            let chart = reader.chart(&id, task.created_at_secs, end, |row| {
-                Price::lookup(
-                    &mut self.chart_prices,
-                    Some(&self.prices),
-                    row,
-                    at.now,
-                    &mut prices,
-                    ask,
-                )
-            });
-            if let Some(chart) = chart {
+            if let Some(totals) = reader.totals(task.created_at_secs, end) {
+                let chart = render(&totals);
+                if !chart.partial
+                    && let Some(saved) = Saved::save(&task, through, at.now, &reader, totals)
+                {
+                    self.recent = Some(saved);
+                }
                 charts.sessions.insert(id.clone(), chart);
             }
             self.readers.insert(id, reader);
@@ -872,7 +1018,9 @@ mod tests {
         }
         let mut calls = 0;
         let h = reader
-            .chart("s", start, start + 120, |row| {
+            .totals(start, start + 120)
+            .unwrap()
+            .chart("s", |row| {
                 assert_eq!(row.largest, 300_000);
                 calls += 1;
                 Price {
@@ -880,8 +1028,7 @@ mod tests {
                     rates: [Some(PROBE), None, None, None, None],
                     ..Price::default()
                 }
-            })
-            .unwrap();
+            });
         assert!(h.partial);
         assert_eq!(h.microfuel, [1, 300_000, 2]);
         assert_eq!(calls, 1);

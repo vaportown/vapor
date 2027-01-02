@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.24";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.26";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let mut name = std::ffi::OsString::from(EXECUTABLE);
@@ -29,7 +29,7 @@ pub fn executable_path() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Trail 0.6.24 rejects other providers in both helper receipts and meter batches.
+/// Trail 0.6.26 rejects other providers in both helper receipts and meter batches.
 /// An account may have a local key before Trail can price or index its work.
 pub fn accepts_usage(provider: &str) -> bool {
     matches!(provider, "openai" | "anthropic" | "google")

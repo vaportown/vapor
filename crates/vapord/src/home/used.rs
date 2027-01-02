@@ -15,6 +15,7 @@ mod letters;
 
 use crate::state::DaemonState;
 use crate::tasks::EARLIER;
+use crate::trail::pricing::{self, Probe};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +23,7 @@ use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
 use vapor_proto::home::{Client, Gap, MissionFuel, Secs, TokenRate};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
-use vapor_providers::manager_turn::transcript;
+use vapor_providers::manager_turn::Transcripts;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
 use vapor_store::VaporStore;
 use vapor_store::locks::Mutex;
@@ -166,7 +167,7 @@ pub(crate) async fn keep(state: DaemonState) {
             eprintln!("vapord: can't count what the missions used: {why}");
         }
         said = why;
-        let next = tokio::time::sleep(if more { SOON } else { LOOK });
+        let next = pause(&state, more);
         if books.whole {
             tokio::select! {
                 () = next => {}
@@ -175,6 +176,26 @@ pub(crate) async fn keep(state: DaemonState) {
         } else {
             // A moment's trouble fails one look, however often somebody asks for another.
             next.await;
+        }
+    }
+}
+
+/// [usage.line] Give other writers a turn between batches. Without Home,
+/// keep the background pace until a screen opens. A failed scan or a
+/// current meter keeps the full interval.
+async fn pause(state: &DaemonState, more: bool) {
+    if !more {
+        tokio::time::sleep(LOOK).await;
+        return;
+    }
+    let signal = state.home_signal();
+    let opened = signal.screen_opened.notified();
+    if signal.looks.any() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    } else {
+        tokio::select! {
+            () = tokio::time::sleep(SOON) => {}
+            () = opened => {}
         }
     }
 }
@@ -239,9 +260,9 @@ fn offset(at: Secs) -> i32 {
     vapor_os::terminal::utc_offset(at).unwrap_or(0)
 }
 
-/// What a call would cost: provider, model, and tokens. The inner `None` says that Trail has
-/// no price for it. The error says that Trail didn't answer.
-type Ask<'a> = dyn FnMut(&str, &str, Tokens) -> Result<Option<u64>, ()> + 'a;
+/// The quotes have the same order as the probes. A missing rate is
+/// local to a probe. A broken reply invalidates the entire batch.
+type Ask<'a> = dyn FnMut(&[Probe<'_>]) -> Result<Vec<Option<u64>>, ()> + 'a;
 
 /// Where and when a look happens.
 struct At<'a> {
@@ -255,7 +276,7 @@ struct At<'a> {
 }
 
 /// Helpers belong to the session that started them, even after it changes logins.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Owner {
     login: AccountId,
     root: String,
@@ -271,6 +292,48 @@ struct Followed {
     done: Option<(u64, Option<SystemTime>)>,
 }
 
+/// [usage.line] Keep the order in which we found the files. Build the
+/// path index only if this pass discovers a conversation or a helper.
+struct Listing<'a> {
+    rows: &'a mut Vec<Followed>,
+    positions: Option<HashMap<PathBuf, usize>>,
+}
+
+impl<'a> Listing<'a> {
+    fn new(rows: &'a mut Vec<Followed>) -> Self {
+        Self {
+            rows,
+            positions: None,
+        }
+    }
+
+    fn follow(&mut self, path: PathBuf, reader: Reader, since: Secs, owner: Option<Owner>) {
+        let positions = self.positions.get_or_insert_with(|| {
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(i, file)| (file.path.clone(), i))
+                .collect()
+        });
+        if let Some(&i) = positions.get(&path) {
+            let file = &mut self.rows[i];
+            file.since = file.since.min(since);
+            if file.owner.is_none() {
+                file.owner = owner;
+            }
+        } else {
+            positions.insert(path.clone(), self.rows.len());
+            self.rows.push(Followed {
+                path,
+                owner,
+                since,
+                reader,
+                done: None,
+            });
+        }
+    }
+}
+
 /// What a look remembers for the next one. After a restart it comes back from the database.
 #[derive(Default)]
 struct Books {
@@ -278,6 +341,7 @@ struct Books {
     missions: Sources,
     personal: Sources,
     readers: HashMap<String, history::Session>,
+    recent: Option<history::Saved>,
     sessions: Vec<Followed>,
     pruned: Option<Secs>,
     catching_up: bool,
@@ -325,9 +389,9 @@ impl Books {
     ) -> Result<bool, String> {
         let db = state.vapor_store().map_err(|e| e.to_string())?;
         let trail = crate::trail::executable();
-        let mut ask = |provider: &str, model: &str, tokens: Tokens| {
+        let mut ask = |probes: &[Probe<'_>]| {
             let path = trail.as_deref().ok_or(())?;
-            handle.block_on(receipt(path, provider, model, tokens))
+            handle.block_on(pricing::rates(path, probes)).ok_or(())
         };
         let at = At {
             home: &state.effective_home_dir(),
@@ -451,19 +515,20 @@ impl Books {
             self.personal = Sources::default();
             self.sessions.clear();
         }
+        let mut transcripts = Transcripts::default();
+        let mut files = Listing::new(&mut self.sessions);
         for task in tasks {
-            self.personal.watch(task, at, &mut self.sessions);
+            self.personal.watch(task, at, &mut files, &mut transcripts);
         }
         if !self.catching_up {
             self.personal.rollouts(
-                self.sessions.iter(),
+                files.rows.iter(),
                 at.now,
                 at.now.saturating_sub(vapor_store::token_rates::HISTORY),
             );
         }
         let mut left = MOST;
-        self.personal
-            .count(db, None, &mut self.sessions, at, &mut left)?;
+        self.personal.count(db, None, &mut files, at, &mut left)?;
         self.catching_up = left == 0;
         Ok(self.catching_up)
     }
@@ -482,8 +547,9 @@ impl Books {
         // What can't be read of one mission doesn't stop the others.
         let mut partly = HashSet::new();
         let open = |m: &&Counted| !m.settled;
+        let mut transcripts = Transcripts::default();
         for mission in missions.iter().filter(open) {
-            match self.sessions(db, mission, began, at) {
+            match self.sessions(db, mission, began, at, &mut transcripts) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) => why = Some(e),
@@ -498,10 +564,10 @@ impl Books {
         self.missions.rollouts(files, at.now, 0);
         let mut left = MOST;
         for mission in missions.iter().filter(open) {
-            let files = self.files.entry(mission.id.clone()).or_default();
+            let mut files = Listing::new(self.files.entry(mission.id.clone()).or_default());
             match self
                 .missions
-                .count(db, Some(&mission.id), files, at, &mut left)
+                .count(db, Some(&mission.id), &mut files, at, &mut left)
             {
                 Ok(Scan::Quiet) if mission.archived && !partly.contains(&mission.id) => {
                     db.settle_used(&mission.id, mission.revision)?;
@@ -527,10 +593,11 @@ impl Books {
                 continue;
             }
             let days = db.used_days(&mission.id)?;
-            let mut price = |day: &UsedDay| {
-                Price::lookup(&mut self.prices, None, day, at.now, &mut answers, ask)
-            };
-            let (mut fuel, mut week) = fuel(&days, at, &mut price);
+            for group in days.chunks(pricing::MODELS) {
+                let metered = group.iter().filter(|day| day.tokens != [0; 5]);
+                Price::load(&mut self.prices, None, metered, at.now, &mut answers, ask);
+            }
+            let (mut fuel, mut week) = fuel(&days, at, &mut |day| Price::lookup(&self.prices, day));
             if partly.contains(&mission.id) {
                 week.at_least = true;
                 fuel = fuel.map(incomplete);
@@ -555,6 +622,7 @@ impl Books {
         mission: &Counted,
         began: Secs,
         at: &At<'_>,
+        transcripts: &mut Transcripts,
     ) -> Result<bool, String> {
         if !self.files.contains_key(&mission.id) {
             let files = db.used_files(&mission.id)?.into_iter().filter_map(|file| {
@@ -582,6 +650,7 @@ impl Books {
             gaps.push(unknown("vapor", &mission.id, began));
         }
         let mut complete = true;
+        let mut files = Listing::new(self.files.entry(mission.id.clone()).or_default());
         for task in db.mission_sessions(&mission.id)? {
             if super::sessions::client(&task) == Client::OpenCode {
                 // Vapor reads no numbers from it, so the days on which it worked are unknown.
@@ -590,8 +659,7 @@ impl Books {
                 gaps.push(unknown("opencode", &name, when));
                 continue;
             }
-            let files = self.files.entry(mission.id.clone()).or_default();
-            complete &= self.missions.watch(&task, at, files);
+            complete &= self.missions.watch(&task, at, &mut files, transcripts);
         }
         if !gaps.is_empty() {
             db.count_used(&mission.id, None, &gaps, at.now)?;
@@ -601,12 +669,18 @@ impl Books {
 }
 
 impl Sources {
-    fn watch(&mut self, task: &TaskRecord, at: &At<'_>, files: &mut Vec<Followed>) -> bool {
+    fn watch(
+        &mut self,
+        task: &TaskRecord,
+        at: &At<'_>,
+        files: &mut Listing<'_>,
+        transcripts: &mut Transcripts,
+    ) -> bool {
         let mut complete = true;
         let now = task.facets.get(NATIVE_SESSION_FACET);
         let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
         for its in now.into_iter().chain(earlier.into_iter().flatten()) {
-            complete &= self.conversation(task, its, at, files);
+            complete &= self.conversation(task, its, at, files, transcripts);
         }
         complete
     }
@@ -617,7 +691,8 @@ impl Sources {
         task: &TaskRecord,
         its: &serde_json::Value,
         at: &At<'_>,
-        files: &mut Vec<Followed>,
+        files: &mut Listing<'_>,
+        transcripts: &mut Transcripts,
     ) -> bool {
         let Some(id) = its["id"].as_str() else {
             return false;
@@ -643,9 +718,12 @@ impl Sources {
         // Older records don't name the client.
         let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
         let login = login.filter(|login| login.provider.as_str() == client);
-        let Some((provider, path)) = login
-            .and_then(|login| Some((login.provider, transcript(login, at.home, &task.cwd, id)?)))
-        else {
+        let Some((provider, path)) = login.and_then(|login| {
+            Some((
+                login.provider,
+                transcripts.find(login, at.home, &task.cwd, id)?,
+            ))
+        }) else {
             self.missing.insert(key, (changed, at.now));
             return false;
         };
@@ -661,38 +739,13 @@ impl Sources {
             root: id.to_owned(),
         };
         self.found.insert(key);
-        Self::follow(
-            files,
+        files.follow(
             path,
             Reader::new(writer, id),
             task.created_at_secs,
             Some(owner),
         );
         true
-    }
-
-    fn follow(
-        files: &mut Vec<Followed>,
-        path: PathBuf,
-        reader: Reader,
-        since: Secs,
-        owner: Option<Owner>,
-    ) {
-        match files.iter_mut().find(|file| file.path == path) {
-            Some(file) => {
-                file.since = file.since.min(since);
-                if file.owner.is_none() {
-                    file.owner = owner;
-                }
-            }
-            None => files.push(Followed {
-                path,
-                owner,
-                since,
-                reader,
-                done: None,
-            }),
-        }
     }
 
     /// Look in each Codex folder once for all of its sessions.
@@ -709,14 +762,14 @@ impl Sources {
         }
     }
 
-    fn follow_helpers(&mut self, files: &mut Vec<Followed>, next: usize) {
-        let file = &files[next];
+    fn follow_helpers(&mut self, files: &mut Listing<'_>, next: usize) {
+        let file = &files.rows[next];
         let since = file.since;
         let helpers = self.helpers.of(&file.path, &file.reader);
         if !helpers.is_empty() {
             let owner = file.owner.clone();
             for (path, reader) in helpers {
-                Self::follow(files, path, reader, since, owner.clone());
+                files.follow(path, reader, since, owner.clone());
             }
         }
     }
@@ -727,16 +780,16 @@ impl Sources {
         &mut self,
         db: &VaporStore,
         mission: Option<&str>,
-        files: &mut Vec<Followed>,
+        files: &mut Listing<'_>,
         at: &At<'_>,
         left: &mut u64,
     ) -> Result<Scan, String> {
         let mut next = 0;
         let mut quiet = true;
         let mut partial = false;
-        while next < files.len() {
+        while next < files.rows.len() {
             self.follow_helpers(files, next);
-            let file = &mut files[next];
+            let file = &mut files.rows[next];
             if mission.is_none()
                 && file.done.is_none()
                 && file.reader.at() == 0
@@ -792,65 +845,121 @@ type Prices = HashMap<(&'static str, String), Price>;
 impl Price {
     /// A session chart may use a known mission price. Its own quotes,
     /// including missing prices, can never affect a mission's limit.
-    fn lookup(
+    fn load<'a>(
         prices: &mut Prices,
         known: Option<&Prices>,
-        day: &UsedDay,
+        rows: impl Iterator<Item = &'a UsedDay>,
         now: Secs,
         answers: &mut bool,
         ask: &mut Ask<'_>,
-    ) -> Price {
-        let Some((provider, model)) = listed(&day.client, &day.model) else {
-            return Price::default();
-        };
-        let entry = prices.entry((provider, model.to_owned()));
-        let known = known.and_then(|rates| rates.get(entry.key()));
-        let price = entry.or_default();
-        if let Some(known) = known
-            && known.asked > price.asked
-        {
-            *price = known.clone();
-        }
-        // The list learns a new model's price within hours.
-        let good = if price.rates == [None; 5] {
-            DAY / 24
-        } else {
-            DAY
-        };
-        if price.asked.is_none_or(|asked| now > asked + good) && *answers {
-            let rates = [0, 1, 2, 3, 4].map(|kind| {
-                let mut tokens = [0; 5];
-                tokens[kind] = PROBE;
-                let rate = if *answers {
-                    ask(provider, model, tokens)
+    ) {
+        // Several days, or two client spellings, can share the same rates.
+        // Each distinct context may cross a different price threshold.
+        let mut wanted = std::collections::BTreeMap::new();
+        for day in rows {
+            let Some((provider, model)) = listed(&day.client, &day.model) else {
+                continue;
+            };
+            let entry = prices.entry((provider, model.to_owned()));
+            let known = known.and_then(|rates| rates.get(entry.key()));
+            let price = entry.or_default();
+            if let Some(known) = known
+                && known.asked > price.asked
+            {
+                *price = known.clone();
+            }
+            if !*answers {
+                continue;
+            }
+            let good = if price.rates == [None; 5] {
+                DAY / 24
+            } else {
+                DAY
+            };
+            let renew = price
+                .asked
+                .is_none_or(|asked| now.saturating_sub(asked) > good);
+            let check = u32::try_from(day.largest).is_ok()
+                && if renew {
+                    day.largest > PROBE
                 } else {
-                    Err(())
+                    price.rates[0].is_some()
+                        && day.largest > price.usual
+                        && day.largest < price.dearer
                 };
-                *answers &= rate.is_ok();
-                rate.unwrap_or(None)
-            });
-            if *answers {
+            if renew || check {
+                let (_, contexts) = wanted
+                    .entry((provider, model))
+                    .or_insert_with(|| (renew, Vec::new()));
+                if check {
+                    contexts.push(day.largest);
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let mut probes = Vec::new();
+        for (&(provider, model), (renew, contexts)) in &mut wanted {
+            let mut add = |tokens| {
+                probes.push(Probe {
+                    provider,
+                    model,
+                    tokens,
+                })
+            };
+            if *renew {
+                for kind in 0..5 {
+                    let mut tokens = [0; 5];
+                    tokens[kind] = PROBE;
+                    add(tokens);
+                }
+            }
+            contexts.sort_unstable();
+            contexts.dedup();
+            for &size in contexts.iter() {
+                add([size, 0, 0, 0, 0]);
+            }
+        }
+        let Some(reply) = ask(&probes).ok().filter(|v| v.len() == probes.len()) else {
+            *answers = false;
+            return;
+        };
+        let mut amounts = reply.into_iter();
+        for ((provider, model), (renew, contexts)) in wanted {
+            let price = prices.entry((provider, model.to_owned())).or_default();
+            if renew {
                 *price = Price {
-                    rates,
+                    rates: std::array::from_fn(|_| amounts.next().unwrap()),
                     usual: PROBE,
                     dearer: u64::MAX,
                     asked: Some(now),
                     silent: false,
                 };
             }
-        }
-        let open = day.largest > price.usual && day.largest < price.dearer;
-        if open && price.rates[0].is_some() && *answers {
-            match ask(provider, model, [day.largest, 0, 0, 0, 0]) {
-                Ok(Some(_)) => price.usual = day.largest,
-                Ok(None) => price.dearer = day.largest,
-                Err(()) => *answers = false,
+            for size in contexts {
+                let amount = amounts.next().unwrap();
+                if price.rates[0].is_some() && size < price.dearer {
+                    if amount.is_some() {
+                        price.usual = size;
+                    } else {
+                        price.dearer = size;
+                    }
+                }
             }
         }
-        Price {
-            silent: price.asked.is_none(),
-            ..price.clone()
-        }
+    }
+
+    fn lookup(prices: &Prices, day: &UsedDay) -> Price {
+        let Some((provider, model)) = listed(&day.client, &day.model) else {
+            return Price::default();
+        };
+        let mut price = prices
+            .get(&(provider, model.to_owned()))
+            .cloned()
+            .unwrap_or_default();
+        price.silent = price.asked.is_none();
+        price
     }
 }
 
@@ -942,7 +1051,7 @@ fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
     // `claude-opus-5-6[1m]` can read more, at the same price.
     let model = model.split('[').next().unwrap_or(model);
     let word = |c: char| c.is_ascii_alphanumeric() || "-_.:".contains(c);
-    if model.is_empty() || !model.chars().all(word) {
+    if model.is_empty() || model.len() > 128 || !model.chars().all(word) {
         return None;
     }
     let kind = ProviderKind::parse_str(client)?;
@@ -962,14 +1071,19 @@ fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
 async fn an_unpriced_login_leaves_the_price_service_available() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("absent");
+    let query = |provider, model| Probe {
+        provider,
+        model,
+        tokens: [1, 0, 0, 0, 0],
+    };
     assert_eq!(
-        receipt(&path, "xai", "grok-5-beta", [1, 0, 0, 0, 0]).await,
-        Ok(None)
+        pricing::rates(&path, &[query("xai", "grok-5-beta")]).await,
+        Some(vec![None])
     );
     assert!(
-        receipt(&path, "openai", "test", [1, 0, 0, 0, 0])
+        pricing::rates(&path, &[query("openai", "test")])
             .await
-            .is_err()
+            .is_none()
     );
 }
 
@@ -982,34 +1096,16 @@ async fn a_price_needs_a_basis_even_for_a_mission() {
         &bin,
         r#"#!/bin/sh
 cat >/dev/null
-echo '{"microfuel":3}'
+echo '[{"microfuel":3}]'
 "#,
         0o700,
     );
-    assert!(
-        receipt(&bin, "openai", "test", [1, 0, 0, 0, 0])
-            .await
-            .is_err()
-    );
-}
-
-async fn receipt(
-    trail: &Path,
-    provider: &str,
-    model: &str,
-    tokens: Tokens,
-) -> Result<Option<u64>, ()> {
-    use crate::trail::pricing::{Counts, Receipt};
-    match Counts::split(tokens)
-        .ok_or(())?
-        .quote(trail, provider, model)
-        .await
-        .ok_or(())?
-    {
-        Receipt::Priced { microfuel, .. } => Ok(Some(microfuel)),
-        Receipt::Unpriced => Ok(None),
-        Receipt::NoUsage => Err(()),
-    }
+    let probe = Probe {
+        provider: "openai",
+        model: "test",
+        tokens: [1, 0, 0, 0, 0],
+    };
+    assert!(pricing::rates(&bin, &[probe]).await.is_none());
 }
 
 /// Something of the last seven days may be missing.

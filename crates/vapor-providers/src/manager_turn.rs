@@ -25,6 +25,7 @@ use crate::installation::executable;
 use crate::judge::{strict_frame, successful_frame};
 use crate::used::{self, Tokens};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -859,8 +860,66 @@ fn own_folder(login: &AccountRecord, home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(crate::installation(login.provider).folder))
 }
 
+/// A snapshot of Codex file names for one discovery pass. Drop it between
+/// passes so a missing conversation or directory can appear on the next one.
+#[derive(Default)]
+pub struct Transcripts {
+    days: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
+}
+
+impl Transcripts {
+    pub fn find(
+        &mut self,
+        login: &AccountRecord,
+        home: &Path,
+        cwd: &str,
+        id: &str,
+    ) -> Option<PathBuf> {
+        find_transcript(login, home, cwd, id, |folder, matches| {
+            let by_id = self.days.entry(folder).or_insert_with_key(|day| {
+                let mut names = HashMap::<String, Vec<PathBuf>>::new();
+                for file in std::fs::read_dir(day).into_iter().flatten().flatten() {
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    // IDs are validated UUIDs. The prefix may contain dashes.
+                    let Some(stem) = name.strip_suffix(".jsonl") else {
+                        continue;
+                    };
+                    let start = stem.len().saturating_sub(1 + id.len());
+                    if let Some(key) = stem.get(start..).and_then(|s| s.strip_prefix('-'))
+                        && key.len() == id.len()
+                    {
+                        names.entry(key.into()).or_default().push(file.path());
+                    }
+                }
+                names
+            });
+            if let Some(paths) = by_id.get(id) {
+                matches.extend_from_slice(paths);
+            }
+        })
+    }
+}
+
 /// The file in which a login's client keeps the conversation `id` that it had in `cwd`.
 pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<PathBuf> {
+    find_transcript(login, home, cwd, id, |folder, matches| {
+        let end = format!("-{id}.jsonl");
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if file.file_name().to_string_lossy().ends_with(&end) {
+                matches.push(file.path());
+            }
+        }
+    })
+}
+
+fn find_transcript(
+    login: &AccountRecord,
+    home: &Path,
+    cwd: &str,
+    id: &str,
+    mut codex: impl FnMut(PathBuf, &mut Vec<PathBuf>),
+) -> Option<PathBuf> {
     // An ID becomes part of a path.
     if !is_conversation_id(id) {
         return None;
@@ -880,15 +939,17 @@ pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Op
             // An ID begins with the milliseconds at which its conversation did, and the file is
             // in the folder of that day. Which day it was depends on the time zone.
             let began = i64::from_str_radix(&id.replace('-', "")[..12], 16).ok()? / 86_400_000;
-            let days = (began - 1..=began + 1).flat_map(|day| {
+            let mut matches = Vec::new();
+            for day in began - 1..=began + 1 {
                 let (year, month, day) = civil_from_days(day);
                 let folder = own.join(format!("sessions/{year}/{month:02}/{day:02}"));
-                std::fs::read_dir(folder).into_iter().flatten().flatten()
-            });
-            let end = format!("-{id}.jsonl");
-            let its = days.filter(|at| at.file_name().to_string_lossy().ends_with(&end));
-            let newest = its.max_by_key(|at| at.metadata().and_then(|meta| meta.modified()).ok());
-            newest.map(|at| at.path())
+                codex(folder, &mut matches);
+            }
+            matches.into_iter().max_by_key(|path| {
+                path.symlink_metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            })
         }
         ProviderKind::Grok => crate::grok::transcript(&own, cwd, id),
         ProviderKind::Antigravity => {

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 libc = { workspace = true }
+memchr = "2"
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-os = { workspace = true }
