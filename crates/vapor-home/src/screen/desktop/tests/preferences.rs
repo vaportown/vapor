@@ -274,3 +274,32 @@ fn a_child_follows_the_exact_enabled_parent_disclosure() {
         }
     }
 }
+
+// [settings.now] The current note can be a delay with no recipient list.
+#[test]
+fn an_interruption_is_not_a_list_of_readers() {
+    let mut summary = row(Setting::SummarizeSessions, true);
+    summary.note = Some("Waiting for a new price.".into());
+    let (screen, _) = settings(vec![summary, row(Setting::LocalSummaries, true)]);
+    let offer = screen.parts[Which::Usage as usize]
+        .desktop_preference(&screen.home, Setting::LocalSummaries)
+        .unwrap();
+    assert!(
+        offer
+            .explanation
+            .iter()
+            .any(|s| s == "Waiting for a new price.")
+    );
+    assert!(
+        offer
+            .explanation
+            .iter()
+            .any(|s| s.contains("remote providers"))
+    );
+    assert!(
+        !offer
+            .explanation
+            .iter()
+            .any(|s| s.contains("readers above"))
+    );
+}

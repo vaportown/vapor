@@ -262,9 +262,9 @@ impl List {
                     say("Current summary policy");
                     say(notice);
                     say(if item.on {
-                        "Turning this off skips local Ollama. The remote readers above can still receive session text."
+                        "Turning this off skips local Ollama. The summary policy can still send session text to remote providers."
                     } else {
-                        "Using local Ollama first still allows the remote readers above to receive session text."
+                        "Using local Ollama first still allows the summary policy to send session text to remote providers."
                     });
                 } else {
                     say(notice);
