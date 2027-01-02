@@ -539,6 +539,12 @@ impl Endpoint {
         item: &Value,
         rows: Option<&crate::below::Rows>,
     ) -> Delivery {
+        // [queue.changed] A second, identical form can already be
+        // visible while we are waiting to poll the first. Verify its
+        // server identity before the terminal binds a new edit.
+        let mut checks = rows
+            .filter(|_| path.starts_with("form/"))
+            .map(|r| r.opencode_checks());
         let answer = collect(client, session, item, rows);
         tokio::pin!(answer);
         let (id, data) = loop {
@@ -547,6 +553,14 @@ impl Endpoint {
                     Some(value)=>break value,
                     None=>return Delivery::Unsent,
                 },
+                Some(ticket) = async {
+                    let checks = checks.as_mut()?;
+                    checks.changed().await.ok()?;
+                    Some(*checks.borrow_and_update())
+                } => {
+                    if !self.current(path,item).await {return Delivery::Unsent;}
+                    if let Some(rows) = rows { rows.opencode_confirm(ticket); }
+                }
                 _=sleep(Duration::from_secs(2))=>{
                     if !self.current(path,item).await {return Delivery::Unsent;}
                 }

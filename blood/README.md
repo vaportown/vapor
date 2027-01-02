@@ -1,6 +1,6 @@
 # Check the shared rules
 
-Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) to build the same rules as the release packages. Run these commands from the repository root. Fetching the pinned dependencies needs a network connection. The builds and checks that follow can run offline.
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) to build the same rules as the release packages. On Apple Silicon, install Apple Clang 17 or later or upstream Clang 18 or later. Linux ARM64 needs Clang 18 or later. Run these commands from the repository root. Fetching the pinned dependencies needs a network connection. The builds and checks that follow can run offline.
 
 ```sh
 (cd blood && blood pkg fetch)
@@ -11,8 +11,11 @@ cargo test --locked -p vapor-home --features desktop --lib
 python3 -IB scripts/test-desktop-pipes.py "$(python3 -IB scripts/desktop-fixture.py --desktop)"
 cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::
 cargo test --locked -p vapor-notify --features blood --lib
-cargo test --locked -p vapor-store --features blood --lib notifications::tests
+cargo test --locked -p vapor-events --features blood --lib
+cargo test --locked -p vapor-store --features blood --lib -- notifications::tests field:: events::
 cargo build --locked -p vapor-store --example field_trace -p vapor-field --bin vapor-field
+python3 -IB scripts/field-lab/check_blood.py
+cargo build --locked -p vapor-store --example field_trace -p vapor-field --bin vapor-field --features vapor-store/blood
 python3 -IB scripts/field-lab/check_blood.py
 cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api notifications::
 ```
@@ -51,8 +54,12 @@ The [mission watch model](policy/mission_watch_tests.blood) checks the shared de
 
 [The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds per case and introduces one defect per temporary copy. For example, delaying a watch until one second after its cooldown must fail exactly at the deadline. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
 
+[The event rules](policy/events.blood) decide how far a filtered read advances and which old positions leave the log. A full page stops at its final event. A short database page has searched through the head. A remote listener can then withhold host-only events. A page shortened this way keeps its original cursor, which must advance if the head is ahead. A reader already beyond the head keeps its position. Both the store and the CLI reject events inside a reported gap or outside the cursor range. A failed retention call leaves the previous cut in place. The library sees positions and limits only. Rust owns event bodies, identity, filtering and SQLite snapshots.
+
 [The Field tests](../scripts/field-lab/check_blood.py) launch separate commands in temporary home folders. Each of 62 histories must admit a serial order that respects calls that finished before another began. Two interrupt a writer after another client sees its change and before the writer can send its reply. Blood has to account for the read without assuming the interrupted command succeeded. The tests also try 50 continuations across copies of one database and 256 combinations of replay prerequisites.
 
-The [reservation model](policy/field_change_tests.blood) explores 207 transitions across nine states. Each file can be at revision one, at revision two, or released. The [Rust example](../crates/vapor-store/examples/field_trace.rs) compares each incremental view with a fresh SQLite read. Blood checks both revisions and each conflict against the model. These checks cover the modeled operations and the sampled histories. Field uses Rust and SQLite in both builds.
+The [reservation model](policy/field_change_tests.blood) explores 207 transitions across nine states. Each file can be at revision one, at revision two, or released. The [Rust example](../crates/vapor-store/examples/field_trace.rs) compares each incremental view with a fresh SQLite read. Blood checks both revisions and each conflict against the model. Run the replay with each build. These checks cover the modeled operations and the sampled histories.
+
+In release builds [Blood](policy/reservations.blood) checks the whole batch before Field reserves, renews or releases any file. Field passes one observation per target, including missing and expired entries. For a new reservation it passes only the current holders. The store keeps the SQLite writer lock through lookup, checks and commit. A conflict anywhere prevents every change. A malformed result stops the transaction. Rust owns the clock, identities, receipts and SQL in both builds. The source build without Blood supplies an independent comparison for every pair of observations.
 
 The watch model checks the production decision on each transition. A three-page reader model compares the production disclosure and control checks on 81 transitions. A host that accepts an old control must fail conformance. The layout tests cover 192 combinations. A replay catches a regression that hides balances with the sidebar. The inbox model checks 45 transitions. The linked Rust tests compare the notification decisions at zero, an ordinary timestamp, and the latest representable instant. Store tests cover concurrent clients, lost replies, restart, and retention. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.

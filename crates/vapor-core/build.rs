@@ -11,7 +11,9 @@ fn main() {
 fn build_policy() {
     use std::{env, fs, path::PathBuf, process::Command};
 
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../blood/policy");
+    // Cargo can reuse this executable across checkouts. Resolve both
+    // inputs and change tracking relative to the crate being built.
+    let source = PathBuf::from("../../blood/policy");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let header = out.join("vapor_policy.h");
     println!("cargo:rerun-if-changed={}", source.display());
@@ -63,6 +65,9 @@ fn build_policy() {
         "extern uint8_t vapor_mission_v1(uint8_t flags, uint64_t now, uint64_t report, uint64_t poll);",
         "extern uint8_t vapor_watch_v1(uint8_t flags, const uint64_t *times_ptr, size_t times_len, uint64_t *until_ptr, size_t until_len);",
         "extern uint8_t vapor_forecast_v1(uint64_t previous, uint64_t latest, uint64_t now, uint8_t resets, uint64_t back);",
+        "extern uint8_t vapor_page_v1(uint8_t mode, const uint64_t *bounds_ptr, size_t bounds_len, const uint64_t *rows_ptr, size_t rows_len, uint64_t *cursor_ptr, size_t cursor_len);",
+        "extern uint64_t vapor_retained_v1(uint64_t aged, uint64_t head, uint64_t previous, uint64_t capacity);",
+        "extern uint8_t vapor_reservations_v1(uint8_t op, uint8_t named, uint8_t *rows_ptr, size_t rows_len);",
         "extern uint8_t vapor_notice_v1(uint8_t op, uint8_t flags, uint64_t now, uint64_t updated, uint64_t until, uint64_t expires, uint64_t arg);",
         "extern uint8_t vapor_join_v1(uint8_t flags, uint64_t start, uint64_t added, uint64_t next, uint64_t removed);",
         "extern uint32_t vapor_paint_v1(uint8_t *cells_ptr, size_t cells_len);",
@@ -126,7 +131,8 @@ fn darwin_waits(out: &std::path::Path) {
         "x86_64" => "x86_64-apple-macos14.0",
         other => panic!("Unsupported macOS architecture {other}"),
     };
-    let wait = concat!(env!("CARGO_MANIFEST_DIR"), "/apple_wait.c");
+    let wait = env::current_dir().unwrap().join("apple_wait.c");
+    let wait = wait.to_str().expect("compiler input path must be UTF-8");
     run(
         "clang",
         &[

@@ -14,6 +14,14 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("replay a skipped event after a full page", "events.blood",
+     "if rows.len() == limit && cursor[0] != last", "if rows.len() > limit && cursor[0] != last"),
+    ("replay a stalled page after host filtering", "events.blood",
+     "if after < head && cursor[0] == after", "if after < head && cursor[0] < after"),
+    ("replay a retained row inside an event gap", "events.blood",
+     "if row <= last || row > head", "if row < last || row > head"),
+    ("[field.project] replay one stale target in a valid batch", "reservations.blood",
+     "if (row & 8u8) == 0 { return 3 }", "if (row & 8u8) == 0 { return 0 }"),
     ("[missions.wait] replay a pulse held through cooldown", "mission_watch.blood",
      "if now < allowed", "if now <= allowed"),
     ("[queue.answer-once] replay a changed choice before confirmation", "answers.blood",
@@ -37,7 +45,11 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.event cursors follow a retained prefix and a filtered suffix",
+    "vaporpolicy.event retention is monotone and bounded even at the last position",
     "vaporpolicy.[queue.person-answers] every selection needs a separate read and confirmation",
+    "vaporpolicy.[field.project] production renewal and release match every reservation edge",
+    "vaporpolicy.[field.project] admission and release distinguish named writers and local people",
     "vaporpolicy.[field.project] competing writes have one commit point and the last read sees it",
     "vaporpolicy.[field.project] both paths cover every revision and expiry",
     "vaporpolicy.[missions.wait] a gap cannot prove absence or continuous readiness",

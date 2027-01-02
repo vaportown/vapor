@@ -194,8 +194,17 @@ fn confirm(expected: Expect) -> Step<'static> {
     Step::Native(Key::Move(FolderStep::Confirm), Some(expected))
 }
 
+// [queue.changed] A partial Claude draw can put a named option
+// where the saved answer should be. Only an arrow to that row and
+// a matching edit footer can distinguish the two.
+pub(super) fn reopen(kind: Kind, field: &Native) -> bool {
+    field.editor == Editor::Summary || kind == Kind::Claude && field.editor == Editor::Saved
+}
+
 fn focus(kind: Kind, field: &Native) -> Step<'static> {
-    if field.selected == field.labels.len() + 1 {
+    if kind == Kind::Claude {
+        move_to(field.selected, field.labels.len() + 1)
+    } else if field.selected == field.labels.len() + 1 {
         confirm(Expect::Focus)
     } else if kind == Kind::Grok {
         Step::Native(Key::Literal(b'z'), Some(Expect::Focus))
@@ -245,7 +254,7 @@ pub(super) fn step<'a>(
             (0..field.labels.len()).find(|i| was.contains(i) != picks.contains(i))
         }
         (None, Value::Text(_) | Value::Choice(_)) => None,
-        (_, Value::ReadDraft) if field.editor == Editor::Summary => return focus(kind, field),
+        (_, Value::ReadDraft) if reopen(kind, field) => return focus(kind, field),
         _ => return Step::Stop,
     };
     if let Some(text) = target

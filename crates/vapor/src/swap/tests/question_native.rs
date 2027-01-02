@@ -336,6 +336,28 @@ fn claude_cannot_focus_a_missing_write_in_by_accepting_the_last_name() {
     }
 }
 
+// [queue.changed] With the first name highlighted, a missing editor
+// makes the last name look exactly like a saved answer. It must never
+// travel as the person's words, even if the rest of the form matches.
+#[test]
+fn a_claude_name_is_not_a_saved_answer_when_the_write_in_is_missing() {
+    let last =
+        claude_away(&draw(ProviderKind::Claude, "")).replace("    3. Type something else\r\n", "");
+    let first = last
+        .replace("  ❯ 2. Fit", "    2. Fit")
+        .replace("    1. Original", "  ❯ 1. Original");
+    let mut s = Session::new(ProviderKind::Claude);
+    assert!(s.see(&first).is_empty());
+    let form = s.link.shown().0.unwrap();
+    s.answer(Value::ReadDraft);
+    let pressed = s.see(&first);
+    assert!(s.link.take_draft(Some(&form)).is_none());
+    assert_eq!(pressed, b"\x1b[B");
+    assert!(s.see(&last).is_empty());
+    assert!(s.link.take_draft(Some(&form)).is_none());
+    assert_eq!(s.link.shown().1.map(|r| r.pressed), Some(false));
+}
+
 // [queue.answer-once] Selecting a replacement must not put a digit
 // in the editor or attach the old text to the named choice.
 #[test]
@@ -452,9 +474,11 @@ fn claude_retains_the_saved_note_beside_a_named_choice() {
         .replace("Type something else", "My note")
         .replace("↑/↓ to navigate · ", "");
     assert!(s.see(&page).is_empty());
-    s.answer(Value::ReadDraft);
-    assert!(s.see(&page).is_empty());
     let form = s.link.shown().0.unwrap();
+    s.answer(Value::ReadDraft);
+    assert_eq!(s.see(&page), b"\x1b[B");
+    assert!(s.link.take_draft(Some(&form)).is_none());
+    assert!(s.see(&draw(ProviderKind::Claude, "My note")).is_empty());
     assert_eq!(s.link.take_draft(Some(&form)).unwrap().text, "My note");
 }
 

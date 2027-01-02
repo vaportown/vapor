@@ -79,7 +79,7 @@ if [[ $app_only == 0 && -z "$runtime" ]]; then
     # Mac archives. Allow a terminal-only source build without the compiler.
     features=()
     if [[ -n "${VAPOR_MAC_BUILD:-}" || "${VAPOR_BLOOD_DESKTOP:-0}" == 1 ]]; then
-      features=(--features "vapor-home/desktop,vapor-notify/blood")
+      features=(--features "vapor-home/desktop,vapor-store/blood")
       if [[ -n "${VAPOR_MAC_BUILD:-}" ]]; then
         source scripts/remap-registry.sh aarch64-apple-darwin
       fi

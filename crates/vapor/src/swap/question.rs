@@ -776,7 +776,7 @@ impl Questions {
             live.panel.clone_from(now);
             live.phase = Phase::Driving(checked);
         }
-        let reopen = matches!(&live.panel.control, Control::Native(field) if field.editor == Editor::Summary)
+        let reopen = matches!(&live.panel.control, Control::Native(field) if native::reopen(live.panel.kind, field))
             || matches!(
                 live.panel.control,
                 Control::Draft {

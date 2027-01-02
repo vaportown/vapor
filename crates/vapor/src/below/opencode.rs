@@ -21,7 +21,21 @@ pub(super) struct Reader {
     // previous draft. Remember a local comparison value, not the words.
     key: RandomState,
     claimed: Option<(u64, Arc<Need>)>,
+    // [queue.changed] A person can answer in OpenCode and start the
+    // next form before the broker learns that the first one closed.
+    // Ask once at the start of an edit, without sending the text.
+    check: watch::Sender<u64>,
+    owner: Owner,
+    prior: Option<String>,
     answer: Option<(String, Vec<usize>)>,
+}
+
+#[derive(Default)]
+enum Owner {
+    #[default]
+    Unknown,
+    Checking,
+    Current,
 }
 
 struct Pages {
@@ -38,6 +52,7 @@ impl Reader {
             .filter(|n| vapor_proto::below::opencode_field(n));
         let active = candidates.next().filter(|_| candidates.next().is_none());
         if active != self.need.as_deref() {
+            self.owner = Owner::Unknown;
             self.need = active.cloned().map(Arc::new);
             self.frame = None;
             self.answer = None;
@@ -45,6 +60,9 @@ impl Reader {
     }
 
     pub(super) fn draft(&self) -> Option<(&Need, &str, &[usize])> {
+        if self.check.is_closed() {
+            return None;
+        }
         let (text, picks) = self.answer.as_ref()?;
         Some((self.need.as_deref()?, text, picks))
     }
@@ -132,6 +150,36 @@ impl Reader {
 }
 
 impl Rows {
+    // Register before the broker asks for the first field. A field
+    // already on screen at that point belongs to the previous form.
+    pub(crate) fn opencode_checks(&self) -> watch::Receiver<u64> {
+        let mut state = self.state();
+        let source = &mut state.opencode;
+        source.prior = source.need.as_ref().map(|n| n.seen.clone());
+        source.owner = Owner::Unknown;
+        source.frame = None;
+        let checks = source.check.subscribe();
+        if source.answer.take().is_some() {
+            state.version += 1;
+            self.tell(&mut state);
+        }
+        checks
+    }
+
+    pub(crate) fn opencode_confirm(&self, ticket: u64) {
+        let mut state = self.state();
+        let source = &mut state.opencode;
+        if matches!(source.owner, Owner::Checking)
+            && *source.check.borrow() == ticket
+            && !source.check.is_closed()
+        {
+            source.owner = Owner::Current;
+            // Read the latest terminal draw, including anything typed
+            // while the broker checked the form.
+            source.frame = None;
+        }
+    }
+
     pub(crate) fn opencode_pages(&self, fields: &[Field], active: watch::Sender<Option<usize>>) {
         let mut state = self.state();
         state.opencode.pages = Some(Pages {
@@ -152,7 +200,7 @@ impl Rows {
         }
         let frame = (screen.frame_complete() && screen.drawn_since_resize())
             .then(|| (screen.screen_epoch(), screen.cursor()));
-        if frame == source.frame {
+        if frame == source.frame && !(source.answer.is_some() && source.check.is_closed()) {
             return;
         }
         source.frame = frame;
@@ -170,15 +218,36 @@ impl Rows {
             {
                 return None;
             }
-            let answer = source.read(screen)?;
-            if answer.0.is_empty() {
-                source.claimed = None;
-                return None;
-            }
-            let need = source.need.as_ref()?;
-            source.claimed = Some((source.key.hash_one(&answer.0), Arc::clone(need)));
-            Some(answer)
+            source.read(screen)
         });
+        let answer = match answer {
+            Some((text, _)) if text.is_empty() => {
+                source.claimed = None;
+                source.owner = Owner::Unknown;
+                None
+            }
+            Some(answer) => source.need.as_ref().and_then(|need| {
+                if source.check.is_closed() || source.prior.as_ref() == Some(&need.seen) {
+                    return None;
+                }
+                match source.owner {
+                    Owner::Unknown => {
+                        source.owner = Owner::Checking;
+                        source.check.send_modify(|n| *n = n.wrapping_add(1));
+                        None
+                    }
+                    Owner::Checking => None,
+                    Owner::Current => {
+                        source.claimed = Some((source.key.hash_one(&answer.0), Arc::clone(need)));
+                        Some(answer)
+                    }
+                }
+            }),
+            None => {
+                source.owner = Owner::Unknown;
+                None
+            }
+        };
         if answer != source.answer {
             source.answer = answer;
             state.version += 1;
@@ -190,7 +259,7 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::below::tests::{asking, question};
+    use crate::below::tests::question;
     use vapor_proto::{
         below::Fetch,
         home::{Client, Need, Reply},
@@ -235,8 +304,19 @@ mod tests {
         )
     }
 
+    fn asking(needs: Vec<Need>) -> (Rows, watch::Receiver<u64>) {
+        let rows = crate::below::tests::asking(vec![]);
+        let checks = rows.opencode_checks();
+        rows.ask(needs);
+        (rows, checks)
+    }
+
     fn see(rows: &Rows, screen: &mut VtScreen, raw: &str) {
         screen.feed(raw.as_bytes());
+        rows.opencode(screen);
+        // The usual case has a live form on the private server.
+        let ticket = *rows.state().opencode.check.borrow();
+        rows.opencode_confirm(ticket);
         rows.opencode(screen);
         rows.draw();
     }
@@ -246,7 +326,7 @@ mod tests {
     #[test]
     fn opencode_custom_answer_survives_leaving_the_field_and_wrapping() {
         for many in [false, true] {
-            let rows = asking(vec![]);
+            let (rows, _checks) = asking(vec![]);
             let mut screen = VtScreen::new(32, 44, 0);
             rows.set(super::super::Asks {
                 editor: Some(Box::new(field(many))),
@@ -312,7 +392,7 @@ mod tests {
         let mut changed = field(false);
         changed.id = format!("native-{:032x}", 2);
         for fields in [vec![other], vec![changed], vec![field(false), field(true)]] {
-            let rows = asking(fields);
+            let (rows, _checks) = asking(fields);
             let mut screen = VtScreen::new(32, 82, 0);
             see(&rows, &mut screen, &panel(false, "Watch"));
             assert!(rows.told().borrow().writing.is_empty());
@@ -330,7 +410,7 @@ mod tests {
             .text
             .replace("Target · 2", "Format · 1")
             .replace("Which targets?", "Which format?");
-        let rows = asking(vec![format.clone()]);
+        let (rows, _checks) = asking(vec![format.clone()]);
         let mut screen = VtScreen::new(32, 82, 0);
         let frame = panel(true, "Mine").replace("Target  Submit", "Format  Target  Submit");
         let page = |n: &Need| Field {
@@ -370,7 +450,7 @@ mod tests {
     #[test]
     fn changing_an_unshown_opencode_title_cannot_reclaim_the_old_words() {
         let mut n = field(false);
-        let rows = asking(vec![n.clone()]);
+        let (rows, _checks) = asking(vec![n.clone()]);
         let mut screen = VtScreen::new(32, 82, 0);
         see(&rows, &mut screen, &panel(false, "Watch"));
         assert_eq!(rows.told().borrow().writing.len(), 1);
@@ -378,7 +458,7 @@ mod tests {
         n.seen = vapor_proto::below::opencode_version(2, false);
         n.text = n.text.replace("Target", "Another");
         rows.ask(vec![n]);
-        rows.opencode(&screen);
+        see(&rows, &mut screen, "");
         assert!(rows.told().borrow().writing.is_empty());
     }
 
@@ -386,7 +466,7 @@ mod tests {
     // resize is outside the editor. Wait for a complete redraw.
     #[test]
     fn opencode_does_not_copy_a_stale_cell_past_the_right_margin() {
-        let rows = asking(vec![field(false)]);
+        let (rows, _checks) = asking(vec![field(false)]);
         let mut screen = VtScreen::new(32, 48, 0);
         let line = "Check the choice and then check the";
         let frame = panel(false, &format!("{line}\n   end"));
@@ -407,7 +487,7 @@ mod tests {
     fn compact_opencode_frames_require_one_rail_and_preserve_repeat_edits() {
         for (cols, many) in [(40, false), (40, true), (32, false), (32, true), (30, true)] {
             let mut n = field(many);
-            let rows = asking(vec![n.clone()]);
+            let (rows, _checks) = asking(vec![n.clone()]);
             let mut screen = VtScreen::new(32, cols, 0);
             let frame = panel(many, "Watch")
                 .replace("  ┃", " ┃")
@@ -459,8 +539,60 @@ mod tests {
             n.id = format!("native-{:032x}", 2);
             n.seen = vapor_proto::below::opencode_version(2, many);
             rows.ask(vec![n]);
+            see(&rows, &mut screen, "");
+            assert_eq!(rows.told().borrow().writing.len(), 1);
+        }
+    }
+
+    // [queue.changed] Answering in OpenCode can replace a form before
+    // the broker's next poll. The first request is still registered
+    // when the next empty menu and the person's paste both arrive.
+    #[test]
+    fn a_retiring_opencode_request_cannot_claim_the_next_paste() {
+        for many in [true, false] {
+            let mut old = field(many);
+            let (rows, mut checks) = asking(vec![old.clone()]);
+            let mut screen = VtScreen::new(32, 82, 0);
+            let frame = panel(many, "Watch");
+            see(&rows, &mut screen, &frame);
+            assert_eq!(rows.told().borrow().writing.len(), 1);
+            let hint = panel(many, "Type your own answer")
+                .replace(";29H", ";9H")
+                .replace(";33H", ";13H");
+            see(&rows, &mut screen, &hint);
+            checks.borrow_and_update();
+            screen.feed(frame.as_bytes());
+            rows.opencode(&screen);
+            assert!(checks.has_changed().unwrap());
+            assert!(
+                rows.told().borrow().writing.is_empty(),
+                "old ID claimed the paste"
+            );
+            // The local server rejected the old ID. Even if a fresh
+            // broker starts before withdrawal, it cannot bless that ID.
+            let rejected = *checks.borrow_and_update();
+            drop(checks);
+            let mut fresh = rows.opencode_checks();
+            rows.opencode(&screen);
+            assert!(!fresh.has_changed().unwrap());
+            rows.ask(vec![]);
+            old.id = format!("native-{:032x}", 2);
+            old.seen = vapor_proto::below::opencode_version(2, many);
+            rows.ask(vec![old]);
+            rows.opencode(&screen);
+            assert!(fresh.has_changed().unwrap());
+            rows.opencode_confirm(rejected);
+            rows.opencode(&screen);
+            assert!(rows.told().borrow().writing.is_empty());
+            rows.opencode_confirm(*fresh.borrow_and_update());
             rows.opencode(&screen);
             assert_eq!(rows.told().borrow().writing.len(), 1);
+            screen.feed(panel(many, "Watch again").as_bytes());
+            rows.opencode(&screen);
+            assert!(!fresh.has_changed().unwrap(), "one check per edit");
+            drop(fresh);
+            rows.opencode(&screen);
+            assert!(rows.told().borrow().writing.is_empty());
         }
     }
 
@@ -470,7 +602,7 @@ mod tests {
     fn opencode_can_repeat_the_same_words_without_a_focused_hint_draw() {
         for (many, delayed) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut n = field(many);
-            let rows = asking(vec![n.clone()]);
+            let (rows, _checks) = asking(vec![n.clone()]);
             let mut screen = VtScreen::new(32, 82, 0);
             let frame = panel(many, "Watch");
             see(&rows, &mut screen, &frame);
@@ -497,7 +629,7 @@ mod tests {
             if delayed {
                 assert!(rows.told().borrow().writing.is_empty());
                 rows.ask(vec![n]);
-                rows.opencode(&screen);
+                see(&rows, &mut screen, "");
             }
             let after = rows.told().borrow().writing.clone();
             assert_eq!(after.len(), 1, "many={many}, delayed={delayed}");
@@ -509,7 +641,7 @@ mod tests {
     fn opencode_custom_answer_is_available_only_for_the_matching_live_form() {
         for many in [true, false] {
             let need = field(many);
-            let rows = asking(vec![need.clone()]);
+            let (rows, _checks) = asking(vec![need.clone()]);
             let mut screen = VtScreen::new(32, 82, 0);
             let frame = panel(many, "Watch");
             see(&rows, &mut screen, &frame);
@@ -552,7 +684,7 @@ mod tests {
             next.id = format!("native-{:032x}", 2);
             next.seen = vapor_proto::below::opencode_version(2, many);
             rows.ask(vec![next]);
-            rows.opencode(&screen);
+            see(&rows, &mut screen, "");
             assert!(rows.told().borrow().writing.is_empty());
             // A status update outside Questions is not a new editor.
             let (row, col) = screen.cursor();

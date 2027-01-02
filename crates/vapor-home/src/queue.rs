@@ -2576,8 +2576,14 @@ impl Part for Queue {
         }
         let chooses = self.can_choose(&shown, cx);
         if let Some(pending) = self.opening(&shown) {
+            // A plain arrow can leave before typing starts. Once there
+            // are edits, move within those words. Esc cancels the read.
+            let cursor = matches!(key.code, Code::Home | Code::End)
+                || matches!(key.code, Code::Left | Code::Right | Code::Up | Code::Down)
+                    && (!pending.edits.is_empty() || key.shift || key.alt || key.ctrl);
             if key.letter().is_some()
                 || edit_key(key)
+                || cursor
                 || key.code == Code::Enter && (key.alt || key.shift)
             {
                 return pending.push(DraftEdit::Key(key));

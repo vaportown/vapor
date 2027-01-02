@@ -6697,6 +6697,36 @@ fn a_native_write_in_replays_edits_typed_while_opening() {
     }
 }
 
+// [queue.first] After editing starts, a cursor key cannot put
+// another option under Enter while the client returns the draft.
+#[test]
+fn moving_in_pending_text_cannot_answer_a_neighboring_choice() {
+    for cols in [40, 120] {
+        for original in ["Go N", "North"] {
+            let question = unfinished();
+            let mut screen = at_the_queue((cols, 26), feed([question.clone()]));
+            let number = tap_edit_draft(&mut screen, 3_000);
+            if original == "Go N" {
+                screen.input(Input::Paste("rth".into()), 3_050);
+                for i in 0..3 {
+                    screen.input(pressed(Code::Left), 3_100 + i);
+                }
+                screen.input(Input::Paste("o".into()), 3_200);
+            } else {
+                screen.input(pressed(Code::Home), 3_100);
+                screen.input(Input::Paste("Go ".into()), 3_200);
+            }
+            screen.input(pressed(Code::Enter), 3_300);
+            screen.settle(4_000);
+            assert!(asked(&mut screen).is_empty());
+            screen.daemon(FromDaemon::Reply(number, answer_draft(original)), 4_100);
+            assert!(in_queue(screen.frame(), "Go North").is_some());
+            screen.input(pressed(Code::Enter), 5_000);
+            assert_eq!(asked(&mut screen), vec![said(&question, "Go North")]);
+        }
+    }
+}
+
 // [queue.changed] A resize holds back Enter while the highlighted
 // action moves. Editing the loaded answer in that interval must never
 // put those keystrokes into a new session.
