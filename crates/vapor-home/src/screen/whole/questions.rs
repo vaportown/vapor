@@ -300,24 +300,97 @@ fn opened_preview() -> (Screen, u64) {
     (screen, sent.expect("visible editor"))
 }
 
+// [queue.changed] The notification can survive withdrawal of its form.
+// Its temporary route to the session takes the same place in the list.
+pub(in crate::screen) fn withdrawn() -> Need {
+    Need {
+        kind: NeedKind::CheckSession,
+        reply: Reply::Pane,
+        seen: "12345".into(),
+        text: "Open the session to continue".into(),
+        ..queued()
+    }
+}
+
+#[test]
+fn a_withdrawn_form_and_its_notification_have_one_place() {
+    for leave in [false, true] {
+        let (mut screen, _) = opened_preview();
+        let other = sample::busy().needs.remove(1);
+        screen.daemon(all(requests([withdrawn(), other.clone()])), 800);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("NEEDS YOU · 2") && shown.contains("Opening question"),
+            "{shown}"
+        );
+        if leave {
+            screen.input(Input::Key(Key::plain(Code::Down)), 1_000);
+            screen.frame();
+            screen.input(Input::Key(Key::plain(Code::Down)), 1_500);
+            assert!(text(&mut screen).contains("Postgres"));
+        }
+        screen.daemon(all(requests([other, editor()])), 2_000);
+        let shown = text(&mut screen);
+        assert_eq!(shown.contains("Postgres"), leave, "{shown}");
+        assert_eq!(shown.contains("Tablet"), !leave, "{shown}");
+        assert!(actions(&mut screen).is_empty());
+    }
+}
+
+// [queue.next] A tap in the space below the preview must not start
+// writing in the next request's field.
+#[test]
+fn the_question_being_opened_has_no_input_from_a_neighbor() {
+    let (mut screen, _) = opened_preview();
+    let other = sample::busy().needs.remove(2);
+    assert_eq!(other.reply, Reply::Text);
+    screen.daemon(all(requests([other])), 800);
+    assert!(text(&mut screen).contains("Opening question"));
+    let cx = screen.cx(Which::Queue);
+    let queue = &mut screen.parts[Which::Queue as usize];
+    assert!(!queue.has_input(&screen.home, &cx));
+    assert!(!queue.focus_input(&screen.home, &cx));
+    assert!(actions(&mut screen).is_empty());
+}
+
 // [queue.person-answers] [queue.changed] Waiting can end in a timeout.
 // Enter meant for the missing editor cannot answer the next question.
 #[test]
 fn a_lost_editor_cannot_leave_an_answer_selected_on_its_neighbor() {
-    let (mut screen, _) = opened_preview();
-    let other = sample::busy().needs.remove(1);
-    screen.daemon(all(requests([other.clone()])), 800);
-    screen.frame();
-    screen.input(Input::Key(Key::plain(Code::Down)), 1_000);
-    assert_eq!(screen.focus, Which::Queue);
-    screen.input(Input::Key(Key::plain(Code::Enter)), 1_500);
-    assert!(actions(&mut screen).is_empty());
-    screen.clock(sample::NOW + 12, 0);
-    screen.daemon(all(requests([other])), 12_000);
-    let shown = text(&mut screen);
-    assert!(shown.contains("Postgres"), "{shown}");
-    screen.input(Input::Key(Key::plain(Code::Enter)), 13_000);
-    assert!(actions(&mut screen).is_empty(), "{shown}");
+    for (gap, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut screen, number) = opened_preview();
+        let other = sample::busy().needs.remove(1);
+        if gap {
+            screen.daemon(all(requests([other.clone()])), 800);
+        }
+        screen.frame();
+        screen.input(Input::Key(Key::plain(Code::Down)), 1_000);
+        assert_eq!(screen.focus, Which::Queue);
+        screen.input(Input::Key(Key::plain(Code::Enter)), 1_500);
+        assert!(actions(&mut screen).is_empty());
+        if refused {
+            screen.daemon(
+                FromDaemon::Reply(
+                    number,
+                    HomeReply::Refused {
+                        why: Refusal::Failed,
+                        say: "No confirmation".into(),
+                    },
+                ),
+                2_000,
+            );
+        } else {
+            screen.clock(sample::NOW + 12, 0);
+        }
+        screen.daemon(all(requests([other])), 12_000);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Postgres"), "{shown}");
+        screen.input(Input::Key(Key::plain(Code::Enter)), 13_000);
+        assert!(
+            actions(&mut screen).is_empty(),
+            "gap={gap} refused={refused}\n{shown}"
+        );
+    }
 }
 
 // [queue.changed] A question forwarded from a different client is

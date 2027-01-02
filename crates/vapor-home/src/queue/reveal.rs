@@ -47,6 +47,16 @@ impl Revealing {
     fn matches(&self, n: &Need) -> bool {
         self.preview.id == n.id && self.preview.seen == n.seen
     }
+
+    // On withdrawal the daemon can publish the underlying notification
+    // once before it has another form. The retained preview fills its row.
+    pub(super) fn replaces(&self, n: &Need) -> bool {
+        self.preview.id == n.id
+            && self.preview.session == n.session
+            && n.kind == NeedKind::CheckSession
+            && n.reply == Reply::Pane
+            && !suspended_form(n)
+    }
 }
 
 // [queue.person-answers] An answer can also say "Show question".
@@ -189,10 +199,6 @@ impl Queue {
             self.stand(index, home, cx);
             self.neutral = self.at.clone();
             self.writing = false;
-        } else {
-            // On a timeout or refusal this item will come forward
-            // without an explicit move. Enter must not choose for it.
-            self.neutral = items.get(self.current(items)).map(|n| version(n));
         }
         true
     }

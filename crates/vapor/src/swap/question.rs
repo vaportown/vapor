@@ -164,6 +164,14 @@ impl Questions {
                         labels: labels.clone(),
                     }
                 }
+                Control::Choices { labels, .. }
+                    if !labels.is_empty() && notes_row(panel, labels.len()).is_some() =>
+                {
+                    Input::Menu {
+                        answers: labels.len() - 1,
+                        labels: labels.clone(),
+                    }
+                }
                 Control::Choices { labels, .. } | Control::Draft { labels, .. } => {
                     Input::Choices(labels.clone())
                 }
@@ -671,6 +679,26 @@ fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<u
     None
 }
 
+// [queue.next] Codex opens the notes field only on its own write-in
+// row. A choice called “None of the above” alone is a named answer.
+fn notes_row(panel: &Question, n: usize) -> Option<usize> {
+    if panel.kind != Kind::Request {
+        return None;
+    }
+    let row = format!("{n}. ");
+    let index = panel.body.lines().position(|s| s.starts_with(&row))?;
+    let hint = "None of the above Optionally, add details in notes (tab)";
+    panel
+        .body
+        .lines()
+        .skip(index)
+        .flat_map(str::split_whitespace)
+        .skip(1)
+        .take(hint.split_whitespace().count())
+        .eq(hint.split_whitespace())
+        .then_some(index)
+}
+
 impl Offered {
     fn expanding(&self) -> bool {
         self.panel.control == Control::Recover(Recovery::Expand) || self.panel.wrapped_write_in()
@@ -776,28 +804,10 @@ impl Offered {
             &current.control,
             self.answer.as_ref().map(|a| &a.value),
         ) {
-            let row = format!("{n}. ");
-            let through = |q: &Question| q.body.lines().position(|s| s.starts_with(&row));
-            let other_hint = |panel: &Question| {
-                through(panel).is_some_and(|i| {
-                    panel
-                        .body
-                        .lines()
-                        .skip(i)
-                        .flat_map(str::split_whitespace)
-                        .skip(1)
-                        .take(10)
-                        .eq("None of the above Optionally, add details in notes (tab)"
-                            .split_whitespace())
-                })
-            };
-            return old.kind == Kind::Request
-                && n == selected
+            return n == selected
                 && *n == labels.len()
-                && other_hint(old)
-                && other_hint(current)
-                && through(old).is_some_and(|i| {
-                    through(current) == Some(i)
+                && notes_row(old, *n).is_some_and(|i| {
+                    notes_row(current, *n) == Some(i)
                         && old
                             .body
                             .lines()
@@ -1436,6 +1446,11 @@ mod tests {
             "2. None of the above  Optionally, add details in notes (tab)",
         );
         let live = offer(&text, Value::Choice(2));
+        let form = Questions::form(1, (24, 80), &live.panel).unwrap();
+        assert!(matches!(&form.input, Input::Menu { labels, answers: 1 } if labels.len() == 2));
+        let ordinary = offer(&Q.replace("Phone", "None of the above"), Value::Choice(2));
+        let form = Questions::form(1, (24, 80), &ordinary.panel).unwrap();
+        assert!(matches!(&form.input, Input::Choices(labels) if labels.len() == 2));
         let notes = text
             .replace(
                 "tab to add notes | enter to submit answer | esc to interrupt",

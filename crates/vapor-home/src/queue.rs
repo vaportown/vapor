@@ -1146,7 +1146,10 @@ impl Queue {
     }
 
     fn items<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Need> {
-        let hidden = |need: &Need| self.is_sent(need, false, cx);
+        let opening = self.revealing(cx);
+        let hidden = |need: &Need| {
+            self.is_sent(need, false, cx) || opening.is_some_and(|r| r.replaces(need))
+        };
         let mut items: Vec<_> = home.needs.iter().filter(|need| !hidden(need)).collect();
         // Those that nobody put off have no place there, and that comes first.
         items.sort_by_key(|need| self.later.iter().position(|v| is(need, v)));
@@ -1166,8 +1169,8 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
-        self.revealing = None;
         let items = self.items(home, cx);
+        self.revealing = None;
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
         self.at = item.map(|need| version(need));
@@ -1177,6 +1180,18 @@ impl Queue {
         self.open &= item.is_some();
         (self.on, self.page, self.unheard) = (None, None, None);
         self.voice.clear_microphone_denied();
+    }
+
+    // [queue.changed] A timeout or refusal can precede the first
+    // update that removes a preview. The person has not chosen a
+    // default on its replacement, even if the whole list changed.
+    fn replace_selection(&mut self, index: usize, home: &Home, cx: &Cx) {
+        let neutral = self.at.is_some() && self.at == self.neutral;
+        self.stand(index, home, cx);
+        if neutral {
+            self.neutral = self.at.clone();
+        }
+        self.writing = false;
     }
 
     fn ticks(&self, need: &Need) -> &[usize] {
@@ -1271,7 +1286,11 @@ impl Queue {
                 }
             }
         }
-        let free = !needs_choice && !self.neutral.as_ref().is_some_and(|v| is(need, v));
+        let free = !needs_choice
+            && !self
+                .neutral
+                .as_ref()
+                .is_some_and(|v| is(need, v) || self.at.as_ref() == Some(v));
         // [queue.first] Enter on a draft opens it. Never substitute the
         // first suggested answer for a write-in that the person began.
         let first = if free
@@ -1335,6 +1354,9 @@ impl Queue {
 
     /// The current open item when it shows an inline text field.
     fn input_index(&self, home: &Home, cx: &Cx) -> Option<usize> {
+        if self.between_forms(home, cx) {
+            return None;
+        }
         let cx = &under(cx);
         let items = self.items(home, cx);
         let index = self.current(&items);
@@ -2394,7 +2416,9 @@ impl Part for Queue {
             self.open &= !close;
             return if close { Did::Done } else { Did::Pass };
         }
-        if !self.is_at(need) {
+        if self.at.is_some() && !self.is_at(need) {
+            self.replace_selection(index, home, cx);
+        } else if self.at.is_none() {
             self.stand(index, home, cx);
         }
         if key.code == Code::Esc && self.reading.take().is_some() {
@@ -2733,6 +2757,9 @@ impl Part for Queue {
             field.paste(text);
             return Did::Done;
         }
+        if self.between_forms(home, cx) {
+            return Did::Pass;
+        }
         let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
@@ -3018,9 +3045,7 @@ impl Part for Queue {
             self.index = index;
             self.from.clone_from(&items[index].from);
         } else if self.at.is_some() {
-            self.stand(selected.unwrap_or(self.index), home, cx);
-            // What the person types was not meant for this item.
-            self.writing = false;
+            self.replace_selection(selected.unwrap_or(self.index), home, cx);
         } else {
             self.open &= !items.is_empty();
         }

@@ -57,6 +57,7 @@ enum Intent {
         frame: u64,
         rows: Vec<String>,
         reader: Option<String>,
+        request: Option<usize>,
     },
     Request {
         frame: u64,
@@ -402,6 +403,10 @@ struct Overview {
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
     requests: Vec<pages::RequestChoice>,
+    /// Ask for the index only after navigation. Including it in the
+    /// frame also refreshes a selection that did not change the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reveal: Option<usize>,
     workers: Vec<pages::WorkerChoice>,
     worker: Option<pages::Worker>,
     mission: Option<String>,
@@ -699,18 +704,31 @@ impl Screen {
             } else {
                 Vec::new()
             };
+        let queued = requests.iter().position(|item| {
+            item.selected
+                && home.needs.iter().any(|n| {
+                    queue::is(n, &item.version) && queue::reveal_button(n, self.now).is_some()
+                })
+        });
+        let reveal = queued.filter(|&i| {
+            connected
+                && review.is_none()
+                && draft.text.is_empty()
+                && state.reveal.as_ref() == Some(&requests[i].version)
+        });
         let layout = presentation::layout([
             state.style[6] > 0,
             review.is_some(),
             draft.reply.is_some(),
             conversation.enter,
             !workers.is_empty(),
-            requests.len() > 1,
+            requests.len() > 1 || queued.is_some(),
             !balances.is_empty(),
         ])?;
         Some(Overview {
             layout,
             requests,
+            reveal,
             workers,
             worker,
             mission: mission.map(|m| m.id.clone()),
@@ -888,9 +906,7 @@ impl State {
         {
             return Err("destination");
         }
-        if !matches!(intent, Intent::Presented { .. }) {
-            self.reveal = None;
-        }
+        let presented = matches!(intent, Intent::Presented { .. });
         let selecting = matches!(
             intent,
             Intent::Browse { page: 3, .. } | Intent::Request { .. } | Intent::Follow { .. }
@@ -1095,9 +1111,11 @@ impl State {
                 frame,
                 rows,
                 reader,
+                request,
             } => {
                 let view = self.check_frame(screen, frame)?;
                 if rows.len() > 512
+                    || (request.is_some() && request != view.reveal)
                     || (view.review.is_some() && !rows.is_empty())
                     || (!rows.is_empty()
                         && !view
@@ -1108,18 +1126,10 @@ impl State {
                 {
                     return Err("viewport");
                 }
-                // [queue.first] A background update, covered terminal,
-                // or replaced request cannot start an editor.
-                let selected = view.controls.page == 3
-                    && view.connected
-                    && view.review.is_none()
-                    && view.draft.text.is_empty()
-                    && view
-                        .requests
-                        .iter()
-                        .any(|item| item.selected && Some(&item.version) == self.reveal.as_ref());
-                if let Some(version) = self.reveal.take()
-                    && selected
+                // [queue.first] A covered reader or an older host can
+                // report the session viewport without showing a request.
+                if request.is_some()
+                    && let Some(version) = self.reveal.take()
                 {
                     screen.open_question(&version);
                 }
@@ -1257,6 +1267,9 @@ impl State {
                 self.acknowledged = false;
             }
         }
+        if !presented {
+            self.reveal = None;
+        }
         if selecting && self.page == 3 && screen.connected() && !screen.missed {
             let cx = screen.cx(Which::Queue);
             let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
@@ -1313,6 +1326,9 @@ impl State {
         } else {
             None
         };
+        if next.as_ref().is_none_or(|v| v.reveal.is_none()) {
+            self.reveal = None;
+        }
         if self.view != next || self.frame == 0 {
             if self.view.as_ref().map(|v| &v.draft) != next.as_ref().map(|v| &v.draft) {
                 self.revision += 1;
@@ -1913,6 +1929,7 @@ mod tests {
             frame,
             rows: Vec::new(),
             reader: Some(id.into()),
+            request: None,
         };
         assert!(
             state
@@ -2787,6 +2804,7 @@ mod tests {
             frame,
             rows,
             reader: Some(id.clone()),
+            request: None,
         };
         assert!(state.handle(&mut screen, presented(frame, vec![])).is_err());
         assert!(
@@ -2890,6 +2908,7 @@ mod tests {
             frame,
             rows: Vec::new(),
             reader: Some(id.clone()),
+            request: None,
         };
         state
             .handle(

@@ -407,6 +407,33 @@ final class DesktopOverviewTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: response)
     }
 
+    // [queue.first] The compact reader and a menu can both have no visible sessions.
+    func testOnlyTheSelectedRequestCanAppearInTheReadersReceipt() throws {
+        var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("")) as? [String: Any])
+        var view = try XCTUnwrap(message["overview"] as? [String: Any])
+        var controls = try XCTUnwrap(view["controls"] as? [String: Any])
+        controls["page"] = 3
+        view["controls"] = controls
+        view["requests"] = [["label": "Build", "selected": true] as [String: Any]]
+        let model = DesktopModel()
+        var sent: [Data] = []
+        model.send = { sent.append($0) }
+        for index in [1, 0] {
+            view["reveal"] = index
+            message["overview"] = view
+            model.receive(try JSONSerialization.data(withJSONObject: message))
+            XCTAssertEqual(model.packet != nil, index == 0)
+        }
+        let current = try XCTUnwrap(model.packet)
+        model.presented(frame: current.frame, rows: [], reader: nil)
+        model.presented(frame: current.frame, rows: [], reader: nil, request: current.overview?.reveal)
+        let receipts = try sent.map { data in
+            let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try XCTUnwrap(envelope["intent"] as? [String: Any])
+        }
+        XCTAssertEqual(receipts.map { $0["request"] as? Int }, [nil, 0])
+    }
+
     // [screen.widths] [screen.select]
     func testPromptGrowsWithWrappedTextAndReturnsSpaceToTheReader() throws {
         _ = NSApplication.shared
