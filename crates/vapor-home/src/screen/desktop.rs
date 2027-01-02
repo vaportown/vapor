@@ -574,6 +574,7 @@ struct State {
     frame: u64,
     revision: u64,
     last_ack: u64,
+    pending_navigation: Option<Intent>,
     error: Option<&'static str>,
     changed: bool,
     view: Option<Overview>,
@@ -1037,8 +1038,11 @@ impl State {
             .items
             .iter()
             .enumerate()
-            .filter_map(|(i, n)| queue::is(n, version).then_some(i));
+            .filter_map(|(i, n)| (n.id == version.0).then_some(i));
         let at = matches.next().ok_or("missing_request")?;
+        if !queue::is(inbox.items[at], version) {
+            return Err("missing_request");
+        }
         if matches.next().is_some() || !queue.desktop_request(&screen.home, &cx, at) {
             return Err("stale");
         }
@@ -1523,7 +1527,17 @@ impl State {
             let _ = self.handle(screen, request.intent);
         } else if request.id > self.last_ack {
             self.last_ack = request.id;
-            self.error = self.handle(screen, request.intent).err();
+            // A daemon update can arrive in this same turn before the
+            // acknowledgement. Resolve reader targets against the view we
+            // are about to publish. A superseding intent retires the click.
+            self.pending_navigation = None;
+            self.error = match request.intent {
+                nav @ (Intent::Notice { .. } | Intent::Request { .. } | Intent::Follow { .. }) => {
+                    self.pending_navigation = Some(nav);
+                    None
+                }
+                intent => self.handle(screen, intent).err(),
+            };
             self.changed = true;
         }
     }
@@ -1541,6 +1555,9 @@ impl State {
             self.error = Some("busy");
             self.changed = true;
             screen.leave_surface();
+        }
+        if let Some(intent) = self.pending_navigation.take() {
+            self.error = self.handle(screen, intent).err();
         }
         let next = if self.requested && screen.can_switch() {
             let projection = screen.desktop_overview(self);
@@ -3480,6 +3497,63 @@ mod tests {
         state.update(&mut screen);
         assert!(state.view.as_ref().unwrap().destinations.is_empty());
         no_writes(&mut screen);
+    }
+
+    // [queue.changed] A feed can replace, expire or remove a banner
+    // target in the turn between receiving its click and painting the ACK.
+    #[test]
+    fn a_banner_acknowledges_only_the_still_live_occurrence() {
+        for change in 0..5 {
+            let (mut screen, mut state) = open();
+            let mut wanted = screen.home.needs[1].clone();
+            wanted.id = "wanted".into();
+            wanted.seen = "first".into();
+            wanted.until = None;
+            let mut other = wanted.clone();
+            other.id = "other".into();
+            screen.home.needs = vec![other, wanted];
+            state.update(&mut screen);
+            screen.effects();
+            let frame = state.frame;
+            let click = Request {
+                v: VERSION,
+                epoch: state.epoch.clone(),
+                id: state.last_ack + 1,
+                intent: Intent::Notice {
+                    frame,
+                    need: "wanted".into(),
+                    seen: "first".into(),
+                },
+            };
+            state.apply(&mut screen, click);
+            assert_ne!(state.page, 3);
+            match change {
+                0 => {
+                    screen.home.needs[1].seen = "replacement".into();
+                    screen.home.needs[1].text = "A new prompt".into();
+                }
+                1 => {
+                    screen.home.needs.pop();
+                }
+                2 => screen.home.needs[1].until = Some(screen.cx(Which::Queue).now),
+                3 => screen.home.needs[0].id = "wanted".into(),
+                _ => {}
+            }
+            let bytes = state.update(&mut screen).unwrap();
+            let packet: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let view = state.view.as_ref().unwrap();
+            assert_eq!(packet["ack"], state.last_ack);
+            if change < 4 {
+                assert!(state.error.is_some());
+                assert_ne!(view.controls.page, 3);
+            } else {
+                assert!(state.error.is_none());
+                assert_eq!(view.controls.page, 3);
+                assert!(view.requests[1].selected && !view.requests[0].selected);
+            }
+            assert!(view.review.is_none());
+            no_writes(&mut screen);
+        }
     }
 
     // [queue.changed] [screen.guard] Banners only select the advertised version.

@@ -363,7 +363,8 @@ final class DesktopModel {
 
         var changesEditor: Bool {
             if case .terminal = self { return true }
-            return ["compose", "review", "choose", "preview", "cancel"].contains(operation ?? "")
+            // A reader link can start a review and replace the editor.
+            return ["compose", "review", "follow", "choose", "preview", "cancel"].contains(operation ?? "")
         }
 
         var edits: Bool {

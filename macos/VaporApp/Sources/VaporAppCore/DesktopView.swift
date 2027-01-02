@@ -1666,8 +1666,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if let note = buttons?.status, !note.isEmpty { info.stringValue = note }
         if let panel = view.review {
             action.title = panel.confirm
-            info.stringValue = writing ? draft.model : (replying ? "Review your message" :
-                (panel.question ? "Review your answer" : "Review your prompt"))
+            // Home already names the exact review, including settings.
+            let heading = view.reader.first.flatMap { $0.role == 0 ? $0.text : nil }
+            info.stringValue = writing ? draft.model : (heading ?? "Review")
             if panel.written == true && panel.options.isEmpty {
                 answers.title = "Edit answer…"
             } else if panel.multiple == true {

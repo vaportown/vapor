@@ -736,6 +736,36 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(model.packet?.overview?.draft.text, "draft")
     }
 
+    // [screen.guard] [settings.now]
+    func testOpeningASettingFreezesTheDraftUntilHomeResponds() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        var response = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("draft")) as? [String: Any])
+        var settings = try XCTUnwrap(response["overview"] as? [String: Any])
+        settings["controls"] = ["page": 6, "action": 0, "terminal": "resume",
+                                "choices": [["page": 6, "label": "Settings"]]] as [String: Any]
+        settings["reader"] = [["role": 1, "gap": 6, "text": "Continue incomplete turns"]]
+        settings["actions"] = [["paragraph": 0, "label": "Review turning off…"]]
+        response["overview"] = settings
+        model.receive(try JSONSerialization.data(withJSONObject: response))
+        XCTAssertTrue(view.editor.isEditable)
+        model.request(["op": "resize", "width": 1164, "zoom": 100, "compact": false])
+        XCTAssertTrue(model.follow(epoch: "host", frame: 1, index: 0))
+        XCTAssertFalse(view.editor.isEditable)
+        model.receive(try packet("draft", ack: 1))
+        XCTAssertFalse(view.editor.isEditable)
+        view.editor.insertPlainText("!")
+        model.edit("draft!", typing: true)
+        XCTAssertFalse(model.unsaved)
+        model.receive(try packet("draft", ack: 2, error: "stale"))
+        XCTAssertTrue(view.editor.isEditable)
+        XCTAssertFalse(model.refused)
+        XCTAssertEqual(view.editor.string, "draft")
+    }
+
     // [screen.guard] [screen.select]
     func testReviewFreezesTypingBeforeItsAcknowledgementAndPreservesVisibilityEdges() throws {
         _ = NSApplication.shared

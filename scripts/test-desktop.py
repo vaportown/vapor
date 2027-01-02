@@ -956,7 +956,12 @@ def native(binary, role="history"):
         index = next(i for i, action in enumerate(home.view["actions"])
                      if "Continue incomplete turns" in home.view["reader"][action["paragraph"]]["text"])
         assert home.reader_buttons[index].get_label() == "Review turning off…"
+        assert home.editor.get_editable()
         home.reader_buttons[index].emit("clicked")
+        # No GLib turn or reply from Home between the click and typing.
+        assert home.switching() and not home.editor.get_editable()
+        assert not home.editor.get_buffer().insert_interactive_at_cursor("!", -1, home.editor.get_editable())
+        assert host["text_of"](home.editor.get_buffer()) == snippet
 
     def cancel_setting(app):
         home = app.home

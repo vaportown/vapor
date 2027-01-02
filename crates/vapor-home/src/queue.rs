@@ -1948,7 +1948,10 @@ impl Part for Queue {
     #[cfg(feature = "desktop")]
     fn desktop_request(&mut self, home: &Home, cx: &Cx, index: usize) -> bool {
         let inbox = self.desktop_inbox(home, cx);
-        if !inbox.can_select || index >= inbox.items.len() {
+        if !inbox.can_select
+            || index >= inbox.items.len()
+            || inbox.items[index].until.is_some_and(|end| end <= cx.now)
+        {
             return false;
         }
         // Moving the highlight never taps a response or opens a form.

@@ -197,6 +197,9 @@ pub struct Preference {
     pub key: Setting,
     pub item: Item,
     pub explanation: Vec<String>,
+    // Preserve even a fixed value's underlying disclosure, which can
+    // change independently of the reason displayed on its own row.
+    related: Option<vapor_proto::settings::Row>,
 }
 
 #[cfg(feature = "desktop")]
@@ -234,28 +237,56 @@ impl List {
         if self.switches != SWITCHES {
             say(self.switches);
         }
-        let related = match key {
-            Setting::SwitchLogins => Some(Setting::OtherClients),
-            Setting::SummarizeSessions => Some(Setting::LocalSummaries),
-            _ => None,
-        };
-        if let Some(other) = related
-            && let Some(child) = settings.row(other)
-        {
-            let value = if child.on { "On" } else { "Off" };
-            say(&format!(
-                "{} stays {value}. It applies only when {} is on.",
-                other.label(),
-                key.label()
-            ));
-            if child.on {
-                say(other.says());
+        let pair = [
+            (Setting::SwitchLogins, Setting::OtherClients),
+            (Setting::SummarizeSessions, Setting::LocalSummaries),
+        ]
+        .into_iter()
+        .find(|&(parent, child)| key == parent || key == child);
+        let mut related = None;
+        if let Some((parent, child)) = pair {
+            let other = if key == child { parent } else { child };
+            let mut matches = settings.rows.iter().filter(|row| row.setting == other);
+            related = matches.next().cloned();
+            if matches.next().is_some() {
+                return None;
+            }
+            if key == child {
+                let source = related.as_ref().filter(|row| row.on)?;
+                say(&format!("{} stays on.", parent.label()));
+                let notice = source.says();
+                if notice.trim().is_empty() {
+                    return None;
+                }
+                if key == Setting::LocalSummaries {
+                    say("Current summary policy");
+                    say(notice);
+                    say(if item.on {
+                        "Turning this off skips local Ollama. The remote readers above can still receive session text."
+                    } else {
+                        "Using local Ollama first still allows the remote readers above to receive session text."
+                    });
+                } else {
+                    say(notice);
+                }
+            } else if let Some(child_row) = &related {
+                let value = if child_row.on { "On" } else { "Off" };
+                say(&format!(
+                    "{} stays {value}. It applies only when {} is on.",
+                    child.label(),
+                    parent.label()
+                ));
+                if child_row.on {
+                    say(child.says());
+                    say(child_row.says());
+                }
             }
         }
         Some(Preference {
             key,
             item: item.clone(),
             explanation,
+            related,
         })
     }
 }
@@ -429,9 +460,9 @@ impl List {
             let row = settings.row(setting)?;
             let on_now = on(setting)?;
             let idle = (setting == Setting::OtherClients
-                && on(Setting::SwitchLogins) == Some(false))
+                && on(Setting::SwitchLogins) != Some(true))
                 || (setting == Setting::LocalSummaries
-                    && on(Setting::SummarizeSessions) == Some(false));
+                    && on(Setting::SummarizeSessions) != Some(true));
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
                 // Whoever presses Enter at once has to know where that ends.

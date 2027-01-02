@@ -196,3 +196,81 @@ fn a_new_notice_or_dependency_requires_another_review() {
         no_writes(&mut screen);
     }
 }
+
+// [settings.now] Local processing can change who sees text. Never
+// retain permission to change it after any part of the related row changes.
+#[test]
+fn a_child_follows_the_exact_enabled_parent_disclosure() {
+    for (parent, child) in [
+        (Setting::SummarizeSessions, Setting::LocalSummaries),
+        (Setting::SwitchLogins, Setting::OtherClients),
+    ] {
+        for change in 0..6 {
+            let mut source = row(parent, true);
+            let notice = if parent == Setting::SummarizeSessions {
+                "Session text tries local Ollama first, then Claude, at most 50 cents a day."
+            } else {
+                parent.says()
+            };
+            source.note = Some(notice.into());
+            let (mut screen, mut state) = settings(vec![source.clone(), row(child, true)]);
+            let index = state
+                .view
+                .as_ref()
+                .unwrap()
+                .actions
+                .iter()
+                .position(
+                    |link| matches!(&link.to, reader::Target::Preference(p) if p.key == child),
+                )
+                .unwrap();
+            state
+                .handle(
+                    &mut screen,
+                    Intent::Follow {
+                        frame: state.frame,
+                        index,
+                    },
+                )
+                .unwrap();
+            state.update(&mut screen);
+            let view = state.view.as_ref().unwrap();
+            assert!(view.reader.iter().any(|line| line.text == notice));
+            let review = view.review.as_ref().unwrap().key.clone();
+            read_all(&mut screen, &mut state, &review);
+            let frame = state.frame;
+            let rows = &mut screen.home.settings.rows;
+            match change {
+                0 => {
+                    rows.remove(0);
+                }
+                1 => rows[0].on = false,
+                2 => rows.push(source),
+                3 => {
+                    rows[0].note = Some(Setting::SummarizeWithClaudeCodexAntigravity.says().into())
+                }
+                4 => rows[0].fixed = Some("Managed".into()),
+                _ => {
+                    state.confirm(&mut screen, frame, &review).unwrap();
+                    let HomeRequest::Set {
+                        to, confirm: false, ..
+                    } = &screen.asked[&screen.asked_so_far].request
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(to, &[(child, false)].into());
+                    continue;
+                }
+            }
+            assert!(state.confirm(&mut screen, frame, &review).is_err());
+            state.update(&mut screen);
+            assert!(state.review.is_none());
+            if change < 3 {
+                assert!(!state.view.as_ref().unwrap().actions.iter().any(
+                    |link| matches!(&link.to, reader::Target::Preference(p) if p.key == child)
+                ));
+            }
+            no_writes(&mut screen);
+        }
+    }
+}

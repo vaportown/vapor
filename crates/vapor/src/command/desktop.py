@@ -902,7 +902,8 @@ class Overview:
             self.fit_prompt()
         return True
 
-    SWITCH = ("compose", "review", "terminal", "choose", "preview", "cancel")
+    # A reader link can start a review and replace the editor.
+    SWITCH = ("compose", "review", "follow", "terminal", "choose", "preview", "cancel")
 
     @staticmethod
     def destination_key(view):
