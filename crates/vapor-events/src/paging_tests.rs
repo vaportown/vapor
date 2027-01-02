@@ -58,6 +58,22 @@ fn a_gap_never_wraps_or_overlaps_a_retained_event() {
 }
 
 #[test]
+fn a_received_page_makes_progress_without_skipping_visible_events() {
+    for after in [0, 42, u64::MAX - 3] {
+        let first = after + 1;
+        let second = after + 2;
+        let head = after + 3;
+        assert!(page(&[first], None, head, head).check(after, 1).is_err());
+        assert!(page(&[], None, after, head).check(after, 1).is_err());
+        assert!(page(&[first], None, first, head).check(after, 1).is_ok());
+        // A listener may remove the last event or even the entire page.
+        assert!(page(&[first], None, second, head).check(after, 2).is_ok());
+        assert!(page(&[], None, second, head).check(after, 2).is_ok());
+        assert!(page(&[], None, head, head).check(head, 2).is_ok());
+    }
+}
+
+#[test]
 fn filtered_reads_skip_empty_regions_and_stop_at_a_full_page() {
     let gap = Some(Gap { from: 3, to: 6 });
     for (rows, expected) in [(&[][..], 12), (&[7][..], 12), (&[7, 9][..], 9)] {

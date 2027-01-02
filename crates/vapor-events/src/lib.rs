@@ -289,7 +289,12 @@ fn reference_cursor(
     let last = positions.last().copied().unwrap_or(start);
     let end = head.max(after);
     if let Some(next) = claimed {
-        (last..=end).contains(&next).then_some(next)
+        // Post-query redaction can shorten a page. Keep its progress
+        // through hidden events without permitting a stall or a full
+        // page that skips positions after the last visible event.
+        let upper = if positions.len() == limit { last } else { end };
+        (next >= last && next <= upper && next <= end && (after >= head || next > after))
+            .then_some(next)
     } else if last > end {
         None
     } else {

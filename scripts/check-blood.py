@@ -14,6 +14,10 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("replay a skipped event after a full page", "events.blood",
+     "if rows.len() == limit && cursor[0] != last", "if rows.len() > limit && cursor[0] != last"),
+    ("replay a stalled page after host filtering", "events.blood",
+     "if after < head && cursor[0] == after", "if after < head && cursor[0] < after"),
     ("replay a retained row inside an event gap", "events.blood",
      "if row <= last || row > head", "if row < last || row > head"),
     ("[field.project] replay one stale target in a valid batch", "reservations.blood",

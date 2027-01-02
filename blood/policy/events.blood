@@ -29,6 +29,10 @@ pub fn event_page(mode: u8, bounds: [u64], rows: [u64], mut cursor: [u64]) -> u8
     let end = if head > after { head } else { after }
     if (mode & 2u8) != 0 {
         if cursor[0] < last || cursor[0] > end { return 0 }
+        // A listener can withhold host-only events after the SQL read.
+        // Only a short page can have such a hidden suffix.
+        if rows.len() == limit && cursor[0] != last { return 0 }
+        if after < head && cursor[0] == after { return 0 }
     } else {
         // SQL has visited all remaining positions when a filtered
         // page is short, including when it found no matching event.
