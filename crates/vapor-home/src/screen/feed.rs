@@ -130,7 +130,7 @@ impl Screen {
             && room >= 12
             && self.focus == Which::Prompt
             && !self.board
-            && self.home.needs.is_empty()
+            && self.home.needs.iter().all(|n| n.waiting_for_info())
             && !self.parts[Which::Sessions as usize].open())
         .then_some(usize::from(room))
     }

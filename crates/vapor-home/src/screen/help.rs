@@ -100,6 +100,7 @@ const PARTS: [(Which, &[Does]); 5] = [
         Which::Sessions,
         &[
             ("/", "/", "find a session"),
+            ("F6", "F6", "read replies"),
             ("→", "→", "chapters or next"),
             ("↵", "Enter", "read and reply"),
             ("^P", "Ctrl+P", "links in the reader"),
@@ -259,6 +260,43 @@ impl Screen {
                     let width = main.width.saturating_sub(2).into();
                     let lines = Line::flow("update", Tone::Changed, &words, width);
                     keys.board.splice(0..0, lines);
+                }
+                // [queue.first] Keep counts on demand, off the working screen.
+                let counts = self.rex_needs.counts;
+                if counts.baseline > 0 || counts.sent > 0 {
+                    keys.board.push(Line::blank());
+                    let mut metric = |words: String| {
+                        keys.board.extend(Line::flow(
+                            "attention",
+                            Tone::Dim,
+                            &words,
+                            main.width.saturating_sub(2).into(),
+                        ));
+                    };
+                    metric(format!(
+                        "Rex alerts in this window · {} sent · {} without filtering · {} grouped",
+                        counts.sent, counts.baseline, counts.grouped
+                    ));
+                    let away = self.rex_needs.away;
+                    if away.baseline > 0 || away.sent > 0 {
+                        metric(format!(
+                            "While away · {} sent · {} without filtering",
+                            away.sent, away.baseline
+                        ));
+                    }
+                    if let Some([(g, grouped), (s, separate)]) =
+                        self.rex_needs.waits.summary(self.ms)
+                    {
+                        metric(format!(
+                            "Open at 1 min · {g}/{grouped} grouped questions · {s}/{separate} other routine questions"
+                        ));
+                    }
+                    let [grouped, other] = self.rex_needs.waits.lost;
+                    if grouped > 0 || other > 0 {
+                        metric(format!(
+                            "Timing lost during feed gaps · {grouped} grouped · {other} other"
+                        ));
+                    }
                 }
                 keys.place_in(main, high, &mut help.keys)
             }

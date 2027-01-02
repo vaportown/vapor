@@ -30,6 +30,50 @@ fn cards(screen: &mut Screen) -> Vec<String> {
     ids
 }
 
+// [queue.person-answers] Waiting for evidence should not displace the activity feed.
+#[test]
+fn waiting_for_the_agent_leaves_updates_in_view() {
+    let mut home = day();
+    let mut need = sample::busy()
+        .needs
+        .into_iter()
+        .find(|n| n.reply == Reply::Text)
+        .unwrap();
+    need.reply = Reply::Pane;
+    need.decision = Some(vapor_proto::home::Decision {
+        comparison: true,
+        original: None,
+        requested: true,
+    });
+    assert!(need.waiting_for_info());
+    let mut screen = opened(home.clone(), true, 240, 43);
+    let before = cards(&mut screen);
+    assert!(!before.is_empty());
+    home.needs.push(need);
+    change(
+        &mut screen,
+        HomeChange {
+            needs: Some(home.needs.clone()),
+            ..Default::default()
+        },
+        1_000,
+    );
+    assert_eq!(cards(&mut screen), before);
+    let revised = &mut home.needs[0];
+    revised.seen = "revised".into();
+    revised.decision.as_mut().unwrap().requested = false;
+    revised.reply = Reply::Text;
+    change(
+        &mut screen,
+        HomeChange {
+            needs: Some(home.needs),
+            ..Default::default()
+        },
+        2_000,
+    );
+    assert!(!screen.side.feed.showing());
+}
+
 fn position(screen: &mut Screen, region: Region, id: &str) -> (u16, u16) {
     let row = screen
         .frame()

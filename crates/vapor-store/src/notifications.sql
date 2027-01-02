@@ -77,3 +77,24 @@ CREATE TABLE IF NOT EXISTS _vapor_notification_answer_inputs (
 CREATE TRIGGER IF NOT EXISTS vapor_forget_notification_input AFTER DELETE ON notification_commands BEGIN
     DELETE FROM _vapor_notification_answer_inputs WHERE request_id=OLD.request_id;
 END;
+
+-- [queue.person-answers] The record, event and command receipt never carry images or the
+-- person's request for more evidence. Only an open decision needs those bytes.
+CREATE TABLE IF NOT EXISTS _vapor_notification_decisions (
+    notification TEXT PRIMARY KEY,
+    revision BLOB NOT NULL,
+    before_png BLOB,
+    after_png BLOB,
+    requested TEXT,
+    requested_from INTEGER
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS vapor_close_decision AFTER UPDATE OF state ON notifications
+WHEN NEW.state='resolved' AND OLD.signal IN ('decision','comparison') BEGIN
+    UPDATE _vapor_notification_decisions
+       SET before_png=NULL, after_png=NULL, requested=NULL, requested_from=NULL
+     WHERE notification=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS vapor_forget_decision AFTER UPDATE OF title ON notifications
+WHEN NEW.title='' AND OLD.signal IN ('decision','comparison') BEGIN
+    DELETE FROM _vapor_notification_decisions WHERE notification=NEW.id;
+END;

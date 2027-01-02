@@ -101,6 +101,7 @@ pub(crate) fn question(id: &str, labels: &[&str]) -> Need {
         opens: false,
     };
     Need {
+        decision: None,
         id: id.into(),
         kind: NeedKind::Question,
         from: "Tidy the shared folder".into(),

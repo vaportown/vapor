@@ -190,6 +190,7 @@ impl Canvas {
             }
             canvas.select(row, &papers.selection);
         }
+        pictures::Preview::align(&mut canvas.pictures);
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
                 canvas.grid.thumb(*x, y, line);
@@ -335,6 +336,38 @@ impl Canvas {
                     let look = paper.look(slice.label_tone());
                     put(x, &Safe::new(&words), look);
                 }
+            }
+            (What::Preview(preview), art) => {
+                if art.is_none() || spot.width == 0 {
+                    return;
+                }
+                // [queue.show-all] A short pane may show only part of the panel.
+                // Fit the whole image inside its contiguous visible rows, never
+                // over the next label, the prompt, or the footer.
+                for above in self.pictures.iter_mut().rev() {
+                    if above.x == spot.x
+                        && let Picture::Preview {
+                            preview: image,
+                            cells,
+                            rows,
+                        } = &mut above.picture
+                        && *image == *preview
+                        && *cells == spot.width
+                        && above.y.checked_add(*rows) == Some(y)
+                    {
+                        *rows = rows.saturating_add(1);
+                        return;
+                    }
+                }
+                self.pictures.push(Shown {
+                    x: spot.x,
+                    y,
+                    picture: Picture::Preview {
+                        preview: preview.clone(),
+                        cells: spot.width,
+                        rows: 1,
+                    },
+                });
             }
             (What::Mark(mark), art) => {
                 let look = look(match mark {

@@ -27,6 +27,9 @@ impl QuestionStatus {
 pub(crate) fn codex_question(need: &Need) -> bool {
     (need.kind == NeedKind::Question || suspended_form(need))
         && need.client == Some(Client::Codex)
+        // A product decision can also get a question-pane version while
+        // the person edits an answer. It cannot replace a Codex preview.
+        && need.decision.is_none()
         && need.seen.starts_with("question-")
         && !need.care
         && !need.unchecked

@@ -27,6 +27,7 @@ impl Idle {
         }
         let fresh = new.iter().find(|n| {
             n.session.is_some()
+                && !n.waiting_for_info()
                 && matches!(n.kind, NeedKind::Question | NeedKind::Permission)
                 && n.reply != Reply::Pane
                 && !old.iter().any(|prev| prev.id == n.id)
@@ -61,6 +62,7 @@ impl Screen {
             && !self.missed
             && self.held.is_empty()
             && self.help.is_none()
+            && self.inbox.is_none()
             && !self.replies.open()
             && self.links.is_none()
             && self.paste_notice.is_none()
@@ -80,11 +82,9 @@ impl Screen {
                 .parts
                 .iter()
                 .any(|part| part.is_busy() || part.has_draft())
-            && self
-                .home
-                .needs
-                .iter()
-                .any(|n| n.id == id && n.seen == seen && n.reply != Reply::Pane)
+            && self.home.needs.iter().any(|n| {
+                n.id == id && n.seen == seen && n.reply != Reply::Pane && !n.waiting_for_info()
+            })
     }
 
     pub(super) fn try_show_need(&mut self) {

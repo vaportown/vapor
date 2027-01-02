@@ -1138,3 +1138,26 @@ fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
         .is_none()
     );
 }
+
+// [queue.person-answers] The agent owes evidence. Neither previewing it nor asking
+// for it is the person's answer. Opening a reply is a private read, too.
+#[test]
+fn decisions_and_replies_never_count_as_answers_or_report_their_contents() {
+    for request in [
+        HomeRequest::Replies {
+            action: wire::replies::Action::List { after: None },
+        },
+        HomeRequest::Compare {
+            need: "n".into(),
+            seen: "v".into(),
+        },
+        HomeRequest::RequestInfo {
+            need: "n".into(),
+            seen: "v".into(),
+            text: wire::AnswerDraft("private".into()),
+        },
+    ] {
+        assert!(home_observation(&request, &HomeReply::Done).is_none());
+        assert!(!format!("{request:?}").contains("private"));
+    }
+}
