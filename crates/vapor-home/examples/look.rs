@@ -37,6 +37,8 @@ use vapor_home::theme::{Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
+#[path = "look/review.rs"]
+mod review;
 use vapor_proto::home::{
     Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
     LoginState, MomentKind, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
@@ -51,7 +53,7 @@ const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|grok|awake|unlocked|low]
-     [--state careful|queue|needs|mission-report|mission-result|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
+     [--state careful|queue|needs|decision|replies|mission-report|mission-result|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -169,6 +171,11 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("no-rex", "no-rex", "", "", ""),
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
+        ("replies", "replies", "", "", ""),
+        ("reply", "replies", "", "down enter", ""),
+        ("decision", "decision", "", "", ""),
+        ("comparison", "decision", "", "enter", ""),
+        ("request-info", "decision", "", "right enter", ""),
         ("queue-open", "busy", "NEEDS YOU", "", ""),
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
@@ -602,6 +609,8 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "decision" => (review::decision(), ""),
+            "replies" => (sample::busy(), ""),
             "team" => (team(), ""),
             "activity" => (activity(), ""),
             "fuel" => (fuel(), ""),
@@ -758,7 +767,11 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
-        if matches!(self.state.as_str(), "defaults" | "update") {
+        let review = matches!(self.state.as_str(), "replies" | "decision");
+        if review {
+            screen.show_pictures(!self.plain && (!self.color || self.overlay.is_some()));
+        }
+        if review || matches!(self.state.as_str(), "defaults" | "update") {
             // Nobody is asked because of what an earlier screen has saved.
             screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
         }
@@ -772,15 +785,22 @@ impl Shot {
         let mut give = |screen: &mut Screen, input| {
             screen.input(input, ms);
             screen.frame();
+            if review {
+                review::respond(screen, ms);
+            }
             ms += 1_000;
             ms
         };
+        if self.state == "replies" {
+            give(&mut screen, Input::Key(Key::plain(Code::F6)));
+        }
         let text = self.text.as_deref().unwrap_or(text);
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
         let queue = [
             "queue",
+            "decision",
             "needs",
             "mission-result",
             "dialog",
@@ -1483,6 +1503,7 @@ fn key(name: &str) -> Result<Key, String> {
         "delete" => Code::Delete,
         "space" => Code::Char(' '),
         "f2" => Code::F2,
+        "f6" => Code::F6,
         _ => {
             let mut letters = last.chars();
             match (letters.next(), letters.next()) {
@@ -1558,10 +1579,14 @@ fn overlay(canvas: &Canvas, shot: &Shot) -> String {
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" preserveAspectRatio="none">"#
     );
     for shown in &canvas.pictures {
-        let x = u32::from(shown.x) * u32::from(w);
-        let y = u32::from(shown.y) * u32::from(h);
+        let ((x, y), (cols, rows)) = shown.placement((w, h));
+        let x = u32::from(x) * u32::from(w);
+        let y = u32::from(y) * u32::from(h);
         let picture = shown.picture.draw((w, h));
-        let (wide, high) = picture.size;
+        let (wide, high) = (
+            u32::from(cols) * u32::from(w),
+            u32::from(rows) * u32::from(h),
+        );
         let _ = writeln!(
             out,
             r#"<image x="{x}" y="{y}" width="{wide}" height="{high}" href="data:image/png;base64,{}"/>"#,
@@ -1575,13 +1600,14 @@ fn overlay(canvas: &Canvas, shot: &Shot) -> String {
 fn pictures(out: &mut String, canvas: &Canvas) {
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
     for shown in &canvas.pictures {
-        let (x, y) = place(shown.x, shown.y);
+        let ((x, y), (cols, rows)) = shown.placement((34, 72));
+        let (x, y) = place(x, y);
         let _ = writeln!(
             out,
             "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" \
              preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
-            f32::from(shown.picture.cells()) * CELL.0,
-            CELL.1,
+            f32::from(cols) * CELL.0,
+            f32::from(rows) * CELL.1,
             png(&shown.picture),
         );
     }

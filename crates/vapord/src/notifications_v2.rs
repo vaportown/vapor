@@ -9,6 +9,7 @@
 //! | --- | --- | --- | --- |
 //! | `GET` list, read, wait for an answer | Yes | What its session asked | What its session asked |
 //! | `POST /v2/notifications` (open) | Yes | Yes, for its own session | No |
+//! | `POST /v2/notifications/decision` | Yes | Yes, for its own session | No |
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //! | `POST /v2/question/below`, and its `act` | No | No | Yes, for its own session |
@@ -26,6 +27,8 @@
 //! session's own name and nothing else, for a session that has no token of its own (for
 //! example, after a late first report). A session's programs run as the same user as the
 //! person's, so these rules are one layer, not confinement.
+
+mod decision;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -63,7 +66,7 @@ use crate::tokens::Writer;
 const TICK: Duration = Duration::from_secs(15);
 /// The most due records one tick handles.
 const DUE_BATCH: usize = 256;
-/// The largest body a notification route reads.
+/// The largest body an ordinary notification route reads.
 const MAX_BODY: usize = 64 * 1024;
 /// The longest a reader may wait for an answer in one request, in seconds.
 const MAX_WAIT_SECS: u64 = 60;
@@ -370,6 +373,37 @@ pub(crate) fn person_step(
     take_step(state, db, w, row, step, Some(vapor_notify::TERMINAL))
 }
 
+/// [queue.person-answers] Only the person's Home action can request more evidence.
+pub(crate) fn person_request_info(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    seen: Timestamp,
+    text: &str,
+) -> Result<Result<(), Refusal>, String> {
+    let w = write(state, None, PERSON, Trust::Internal);
+    // Hold the task read lock through the write. An exit either prevents
+    // the request or withdraws the waiting decision in sync_session_needs.
+    let session = row.content.refs.session.as_deref();
+    let delivery = session.and_then(|id| {
+        state
+            .admit_delivery(id, None)
+            .filter(|tasks| tasks.by_id(id).is_some_and(|t| t.session_id.is_some()))
+    });
+    if session.is_some() && delivery.is_none() {
+        return Ok(Err(Refusal::Invalid(
+            "The asking session can't receive your question. Choose an option or write a reply."
+                .into(),
+        )));
+    }
+    let result = db.request_decision_info(w, &row.id, seen, text)?;
+    drop(delivery);
+    if matches!(result, Ok(true)) {
+        wake_readers(state, db);
+    }
+    Ok(result.map(|_| ()))
+}
+
 const CHECKING_RESULT: &str = "Vapor is checking this mission's result. Try again shortly.";
 
 /// Records a step, and passes an answer on to what waits for it.
@@ -482,7 +516,9 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     changed += withdraw_ended(state, &db)?;
     // Let the waiting command read the answer first, including when it
     // reconnects after an update. A stopped command leaves no reader.
-    let pending = db.pending_ask_answers(at.millis().saturating_sub(2_000))?;
+    let through = at.millis().saturating_sub(2_000);
+    let pending = db.pending_ask_answers(through)?;
+    let requests = db.pending_decision_requests(through)?;
     let waiting = db.asks_waiting_after_reset()?;
     let readers = state.notifications().ask_readers();
     for id in waiting {
@@ -496,6 +532,13 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     for row in pending {
         if !readers.contains(&row.id) {
             state.queue_ask_answer(&row).map_err(|e| e.to_string())?;
+        }
+    }
+    for (id, session) in requests {
+        if !readers.contains(&id) {
+            state
+                .queue_decision_request(&session, &id)
+                .map_err(|e| e.to_string())?;
         }
     }
     if changed > 0 {
@@ -645,6 +688,13 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/notifications/{id}", get(show))
         .route("/notifications/{id}/{verb}", get(wait).post(change))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        // [queue.show-all] Two 2 MiB images encoded in base64, plus the question.
+        .route(
+            "/notifications/decision",
+            post(open)
+                .layer::<_, std::convert::Infallible>(Extension(decision::Upload))
+                .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         .merge(
             Router::new()
                 .route("/permission-menu/timed", post(needs::report))
@@ -858,16 +908,22 @@ struct AskReader {
 }
 
 impl AskReader {
-    fn received(self) {
+    fn received(self, requested: bool) {
         // The clock skips this question until the receipt is stored or
         // this reader drops. A failed write leaves delivery pending.
         let result = self
             .state
             .vapor_store()
             .map_err(|e| e.to_string())
-            .and_then(|db| db.finish_ask_answer(&self.id));
+            .and_then(|db| {
+                if requested {
+                    db.finish_decision_request(&self.id)
+                } else {
+                    db.finish_ask_answer(&self.id)
+                }
+            });
         if let Err(e) = result {
-            eprintln!("vapord: could not record delivery of an answer: {e}");
+            eprintln!("vapord: could not record delivery to the asker: {e}");
         }
     }
 }
@@ -958,14 +1014,7 @@ async fn read_record(
                         known => known?,
                     },
                 };
-                let takes = is_session
-                    && get
-                    && (wait > 0 || (show && row.life.resolution.is_some()))
-                    && session.is_some_and(|session| {
-                        row.key.starts_with(&format!("session/{session}/ask/"))
-                            || row.key == format!("session/{session}/waiting/{id}")
-                    });
-                let value = if show {
+                let mut value = if show {
                     row.to_json()
                 } else {
                     json!({
@@ -975,6 +1024,21 @@ async fn read_record(
                         "updated": row.life.updated,
                     })
                 };
+                if row.decision().is_some_and(|d| d.requested)
+                    && let Some((version, text)) = db.decision_request(&id).map_err(unavailable)?
+                {
+                    value["info_requested"] = json!(true);
+                    value["requested_from"] = json!(version);
+                    value["text"] = json!(text);
+                }
+                let settled = row.life.resolution.is_some() || value["info_requested"] == true;
+                let takes = is_session
+                    && get
+                    && (wait > 0 || (show && settled))
+                    && session.is_some_and(|session| {
+                        row.key.starts_with(&format!("session/{session}/ask/"))
+                            || row.key == format!("session/{session}/waiting/{id}")
+                    });
                 Ok((is_session, takes, value))
             })
             .await
@@ -998,11 +1062,17 @@ async fn read_record(
                 id: id.clone(),
             });
         }
-        if show || value["state"] == "resolved" || state.event_log().is_closing() {
-            if let Some(waiter) = waiter {
-                return crate::inbox::ask_answer_response(value, move || waiter.received());
+        let requested = value["info_requested"] == true;
+        if show || requested || value["state"] == "resolved" || state.event_log().is_closing() {
+            let reply = if let Some(waiter) = waiter {
+                crate::inbox::ask_answer_response(value, move || waiter.received(requested))
+            } else {
+                Json(value).into_response()
+            };
+            if requested {
+                return ([(axum::http::header::CACHE_CONTROL, "no-store")], reply).into_response();
             }
-            return Json(value).into_response();
+            return reply;
         }
         let change = async {
             tokio::select! {
@@ -1082,6 +1152,7 @@ struct OpenBody {
     detail: Option<String>,
     request: Option<Request>,
     group: Option<String>,
+    decision: Option<vapor_notify::record::Decision<vapor_proto::home::Comparison>>,
     /// Under a wrapper that gives its session no token: the session that asks.
     session: Option<String>,
 }
@@ -1096,13 +1167,26 @@ async fn open(
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
     peer: Option<Extension<ConnectInfo<Peer>>>,
+    upload: Option<Extension<decision::Upload>>,
     bytes: Bytes,
 ) -> Response {
     if let Err(refused) = on_this_host(rule) {
         return refused.into_response();
     }
     on_pool(state, move |state, db| {
-        let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id)?;
+        let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id).map_err(|err| {
+            if upload.is_some() {
+                bad_request("Give the decision and both PNGs, or omit the comparison.")
+            } else {
+                err
+            }
+        })?;
+        if b.decision.is_some() != upload.is_some()
+            || (upload.is_some() && (b.key.is_none() || b.kind.is_some() || b.need.is_some()
+                || b.urgency.is_some() || b.request.is_some() || b.detail.is_some() || b.group.is_some()))
+        {
+            return Err(bad_request("Give a keyed decision without other notification actions."));
+        }
         let named = match &writer {
             Writer::Session { session } => Some(session.as_str()),
             Writer::Person => {
@@ -1162,7 +1246,7 @@ async fn open(
             ),
             None => (format!("ask/{suffix}"), PERSON.to_owned(), "person"),
         };
-        let content = Content {
+        let mut content = Content {
             need,
             origin: Origin {
                 how: How::Declared,
@@ -1179,6 +1263,7 @@ async fn open(
                 ..Refs::default()
             },
         };
+        let decision = b.decision.map(|d| decision::prepare(&mut content,d)).transpose()?;
         let id = fresh_id().map_err(unavailable)?;
         let trust = if session.is_some() {
             Trust::Declared
@@ -1187,16 +1272,23 @@ async fn open(
         };
         let w = write(state, Some(&b.request_id), &writer_id, trust);
         let named_question = session.as_deref().filter(|_| content.counts());
-        let opened = state.admit_question(named_question, || db.open_notification(w, &id, &key, content))
+        let opened = state.admit_question(named_question, || match decision {
+            Some(d) => db.open_decision(w, &id, &key, content, d.revision, d.images),
+            None => db.open_notification(w, &id, &key, content),
+        })
             .map_err(|err| match err {
                 crate::state::TaskControlError::Conflict(message) => refuse(StatusCode::CONFLICT, message),
                 _ => unavailable("Cannot verify the session's archive state."),
             })?.map_err(unavailable)?;
-        wake_readers(state, db);
-        if opened.is_ok()
-            && let Some(task) = named_question
-        {
-            state.approval_controls().wake_question(task);
+        // A lost response can replay the exact receipt of an earlier open.
+        // Only the new id belongs to this write.
+        if upload.is_none() || opened.as_ref().is_ok_and(|r| r["notification"]["id"] == id) {
+            wake_readers(state, db);
+            if opened.is_ok()
+                && let Some(task) = named_question
+            {
+                state.approval_controls().wake_question(task);
+            }
         }
         opened.map_err(refusal)
     })
@@ -1346,6 +1438,8 @@ pub(crate) async fn change(
 
 #[cfg(test)]
 mod tests {
+    mod decision;
+
     use super::*;
     use vapor_core::RoutingPolicy;
     use vapor_proto::{
@@ -2031,41 +2125,46 @@ mod tests {
         assert_eq!(reply.expect("the stop ends it")["state"], "open");
     }
 
+    async fn mission_worker() -> (DaemonState, String, String) {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{Author, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let new = NewMission {
+            key: "news".into(),
+            title: "News".into(),
+            brief: "Write the news.".into(),
+            folder: "/work".into(),
+            by: Author::Person,
+            auto_stop: None,
+        };
+        let (mission, _) = db.create_mission(&new, 0).unwrap();
+        let mut worker = state.get_task(&record).unwrap();
+        worker.origin = vapor_proto::TaskOrigin::Dispatch;
+        worker
+            .facets
+            .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        db.upsert_task(&worker).unwrap();
+        state.reload_tasks();
+        (state, record, mission.id)
+    }
+
     // [queue.answer-once]
     #[tokio::test]
     async fn dismissing_a_workers_question_wakes_its_manager_even_after_the_worker_exits() {
-        use vapor_proto::home::Role;
-        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
-        use vapor_store::missions::NewMission;
+        use vapor_proto::missions::{Author, EntryKind};
 
         for ended in [false, true] {
-            let (state, record) = adopted("s1").await;
+            let (state, record, mission) = mission_worker().await;
             let db = state.vapor_store().unwrap();
-            let new = NewMission {
-                key: "news".into(),
-                title: "News".into(),
-                brief: "Write the news.".into(),
-                folder: "/work".into(),
-                by: Author::Person,
-                auto_stop: None,
-            };
-            let (mission, _) = db.create_mission(&new, 0).unwrap();
-            let mut worker = state.get_task(&record).unwrap();
-            worker.origin = vapor_proto::TaskOrigin::Dispatch;
-            worker
-                .facets
-                .insert(FACET.into(), facet(&mission.id, Role::Worker));
-            db.upsert_task(&worker).unwrap();
-            state.reload_tasks();
             let row = post_ask(
                 &state,
                 json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
             )
             .await;
-            assert_eq!(
-                row.content.refs.mission.as_deref(),
-                Some(mission.id.as_str())
-            );
+            assert_eq!(row.content.refs.mission.as_deref(), Some(mission.as_str()));
             if ended {
                 end_session(&state, "s1");
             }
@@ -2078,7 +2177,7 @@ mod tests {
             let _ = take_wake();
             reply_to(&state, &row, None);
             assert!(take_wake());
-            let mut unread = db.managed_mission(&mission.id).unwrap().unwrap().unread;
+            let mut unread = db.managed_mission(&mission).unwrap().unwrap().unread;
             unread.retain(|e| e.kind == EntryKind::Answer);
             assert_eq!(unread.len(), 1);
             assert_eq!(unread[0].author, Author::Person);

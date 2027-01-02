@@ -25,8 +25,8 @@ use vapor_proto::{
 };
 use vapor_store::landings::NewLanding;
 
-const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
-const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
+pub(in crate::home) const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
+pub(in crate::home) const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
 
 /// A daemon with files of its own, and a login for each of two clients.
 pub(crate) struct Bed {
@@ -56,11 +56,11 @@ impl Bed {
         bed
     }
 
-    fn put(&self, task: TaskRecord) {
+    pub(in crate::home) fn put(&self, task: TaskRecord) {
         self.state.hold_tasks().upsert(task);
     }
 
-    fn append(&self, path: &str, row: &Value) {
+    pub(in crate::home) fn append(&self, path: &str, row: &Value) {
         let path = self.home.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = std::fs::File::options()
@@ -70,7 +70,7 @@ impl Bed {
         writeln!(file.unwrap(), "{row}").unwrap();
     }
 
-    fn asks(&self, talk: &str, text: &str) {
+    pub(in crate::home) fn asks(&self, talk: &str, text: &str) {
         let row = json!({"type": "user", "message": {"role": "user", "content": text}});
         self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
     }
@@ -116,7 +116,7 @@ impl Bed {
     }
 
     /// Every file under the home folder.
-    fn files(&self) -> Vec<PathBuf> {
+    pub(in crate::home) fn files(&self) -> Vec<PathBuf> {
         let (mut folders, mut files) = (vec![self.home.path().to_owned()], Vec::new());
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).unwrap() {
@@ -144,7 +144,7 @@ pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
 }
 
 /// A session whose wrapper has named its conversation.
-fn talks(session: &str, client: &str, talk: &str) -> TaskRecord {
+pub(in crate::home) fn talks(session: &str, client: &str, talk: &str) -> TaskRecord {
     let mut task = task(session);
     task.provider = serde_json::from_value(json!(client)).unwrap();
     let native = json!({"provider": client, "id": talk, "account_id": format!("{client}:1")});
@@ -1780,7 +1780,7 @@ async fn session_column_returns_the_whole_unchanged_answer_after_a_quick_switch_
 // in separate parts, including partial output from an interrupted turn.
 const OPEN: &str = "ses_12345678901234567890123456";
 
-fn opencode_task() -> TaskRecord {
+pub(in crate::home) fn opencode_task() -> TaskRecord {
     let mut row = talks("open", "claude", OPEN);
     row.account_id = Some(AccountId("opencode".into()));
     row.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("opencode");
@@ -1792,7 +1792,7 @@ fn opencode_task() -> TaskRecord {
     row
 }
 
-fn open_history(bed: &Bed, profile: &str) -> rusqlite::Connection {
+pub(in crate::home) fn open_history(bed: &Bed, profile: &str) -> rusqlite::Connection {
     let root = bed.home.path().join(".local/share/vapor-opencode");
     vapor_os::private_file::create_dir(&root, true).unwrap();
     let dir = root.join("managed").join(profile).join("data/opencode");
@@ -1817,7 +1817,7 @@ fn open_history(bed: &Bed, profile: &str) -> rusqlite::Connection {
     db
 }
 
-fn open_line(db: &rusqlite::Connection, seq: i64, kind: &str, data: Value) {
+pub(in crate::home) fn open_line(db: &rusqlite::Connection, seq: i64, kind: &str, data: Value) {
     db.execute(
         "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?5,?6)",
         rusqlite::params![
@@ -1832,7 +1832,13 @@ fn open_line(db: &rusqlite::Connection, seq: i64, kind: &str, data: Value) {
     .unwrap();
 }
 
-fn open_part(db: &rusqlite::Connection, seq: i64, ordinal: i64, kind: &str, words: &str) {
+pub(in crate::home) fn open_part(
+    db: &rusqlite::Connection,
+    seq: i64,
+    ordinal: i64,
+    kind: &str,
+    words: &str,
+) {
     db.execute(
         "INSERT INTO session_part VALUES (?1,?2,?3,?4,?5)",
         rusqlite::params![

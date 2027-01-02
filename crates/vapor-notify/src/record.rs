@@ -216,6 +216,58 @@ pub struct Answer {
     pub options: Vec<String>,
 }
 
+/// [queue.person-answers] A product question has one proposed answer and a
+/// consequence. Its caller may supply evidence, never actions or permissions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decision<T> {
+    pub choices: Vec<String>,
+    pub recommend: String,
+    pub consequence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<T>,
+}
+
+impl<T> Decision<T> {
+    /// The same validation and ordinary mailbox choices on both sides.
+    pub fn request(&self) -> Result<Request, String> {
+        // Refuse an oversized upload before making another copy of its options.
+        if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&self.choices.len()) {
+            return Err(format!("Give {MIN_OPTIONS} to {MAX_OPTIONS} choices."));
+        }
+        if !self.choices.contains(&self.recommend) {
+            return Err("--recommend must match a --choice.".into());
+        }
+        line(&self.consequence, 500, "the consequence")?;
+        if self.choices.iter().any(|s| s.trim() != s) {
+            return Err("Remove spaces at the start or end of a choice.".into());
+        }
+        let request = Request {
+            answer: Some(Answer {
+                kind: AnswerKind::Choice,
+                options: self.choices.clone(),
+            }),
+            actions: [
+                ("choose", "Choose"),
+                ("reply", "Reply"),
+                ("dismiss", "Dismiss"),
+                ("open", "Open session"),
+            ]
+            .into_iter()
+            .map(|(id, label)| RequestAction {
+                id: id.into(),
+                label: label.into(),
+                surfaces: Vec::new(),
+            })
+            .collect(),
+            answer_path: AnswerPath::Mailbox,
+            expires: None,
+        };
+        request.check()?;
+        Ok(request)
+    }
+}
+
 /// One action a request offers, and the surfaces that may give it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestAction {

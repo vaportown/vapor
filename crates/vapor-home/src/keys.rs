@@ -191,6 +191,25 @@ impl Parser {
         self.paste.is_some()
     }
 
+    /// [screen.letters] A partial opening marker can span both sides of a
+    /// timeout. Keep its destination only while the next bytes fit the marker.
+    pub(crate) fn continues_paste(&self, next: &[u8]) -> bool {
+        if self.pasting() {
+            return true;
+        }
+        let seen = self
+            .late
+            .as_ref()
+            .map_or(&[][..], |late| late.seen.as_slice());
+        if seen.is_empty() && self.part.is_empty() {
+            return false;
+        }
+        PASTE_START
+            .strip_prefix(seen)
+            .and_then(|rest| rest.strip_prefix(self.part.as_slice()))
+            .is_some_and(|rest| rest.starts_with(next) || next.starts_with(rest))
+    }
+
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {

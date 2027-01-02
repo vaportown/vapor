@@ -120,7 +120,7 @@ fn project(state: &DaemonState, id: Option<&str>) -> Option<(Value, Option<Ident
                 "id": s.id, "title": s.title, "client": s.client.name(), "model": s.family,
                 "effort": s.effort, "branch": s.branch, "status": status,
                 "started": s.started, "updated": s.updated, "summary": s.summary,
-                "review": needs.iter().any(|n| n.session.as_deref() == Some(s.id.as_str()) && n.kind.waits_for_person())
+                "review": needs.iter().any(|n| n.session.as_deref() == Some(s.id.as_str()) && n.kind.waits_for_person() && !n.waiting_for_info())
             })
         })
         .collect();

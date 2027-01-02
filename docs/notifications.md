@@ -2,6 +2,45 @@
 
 An agent can ask you something with `vapor ask` and wait for your answer. You can answer in the pane where it works, under **Needs you** in Vapor, or from another terminal. Vapor takes the first answer and closes the question everywhere.
 
+## Compare alternatives in Home
+
+In terminal Home, open a decision under **Needs you**. Read the recommendation and what choosing it changes. For a decision with pictures, choose **Compare** to see both at the same scale in a Rex pane with graphics enabled. Use ← and → to inspect each image, Enter for both, and Esc for the choices. You can read the text and ask a question without graphics.
+
+Choose **Request info**, write your question, and press Enter. The agent gets your words and the decision stays open. Revised evidence brings it back for an answer. Waiting leaves the choice undecided. A product choice grants no permission to run a command.
+
+An agent can ask for a decision with a stable key.
+
+```sh
+vapor ask --decision --key card-order 'What goes first on a narrow card?' \
+  --choice Project --choice Outcome --recommend Outcome \
+  --consequence 'The result stays visible when the project name is long.' \
+  --body 'I will keep the current order while you decide.'
+```
+
+Give two to eight choices and recommend one by its label. To attach a pair of local PNG files, add `--before old.png --after new.png`. Each file must fit 2 MiB before and after re-encoding, 2,097,152 pixels, and 4,096 pixels on each side. The host keeps the pair until the decision closes. Exporting the same pixels at the same dimensions keeps the decision’s revision.
+
+On exit 6, read `text` in the JSON response with `info_requested` set to true. Answer the question by revising the body or pictures, then ask with the same key. An identical retry returns the recorded result. Use a different key for a separate decision. From another terminal, read `vapor notification show ID` and include its `updated` value with `--seen` when answering.
+
+If the asking command timed out or disconnected, Vapor can remind the asking session at an empty prompt when the person answers or asks for evidence. The reminder includes the decision ID. Check the key, revision, and resolution in `vapor notification show ID`. Confirm that `info_requested` is true before revising the decision. An agent outside a session can use the same command or retry the original decision.
+
+A Mission can receive your choice after the worker that asked has exited. Only that worker can revise its decision. If it exits while you wait for evidence, Vapor withdraws the decision without choosing an option.
+
+## Check how often Home signals Rex
+
+Press ? on a row or in an empty prompt. After the first alert, the bottom of the keys page shows how many **Needs you** alerts Home sent in this window, how many it would have sent for the same updates without filtering, and how many it grouped. **While away** counts alerts after the terminal reports a loss of focus and before you return. Closing Home discards the counts. They measure status messages to Rex. They cannot tell whether you noticed a message or switched tasks.
+
+Home signals the first question immediately. An ordinary follow-up from the same session can share that alert while the first question stays on the list. Both the time between the two requests and the time between their arrivals in Home must be under 400 ms. Each follow-up uses the first question as its starting point. Both questions stay in **Needs you**. Client forms, permissions, changed questions, decisions, sign-ins, errors, and requests with deadlines keep their alerts. A decision waiting for the agent to supply evidence stays quiet.
+
+Watch for questions that wait longer. **Open at 1 min** compares grouped questions with other routine questions. For example, **1/5 grouped questions** means one of five stayed in the queue for at least a minute after Home first saw it. Home counts a question once it leaves, changes revision, or reaches a minute. The comparison appears once both groups have observations. If a feed gap interrupts an observation, **Timing lost** counts it separately. A question can leave without an answer, and the two groups may differ in difficulty.
+
+To compare grouping intervals against the same arrivals, run the replay from the source tree.
+
+```sh
+cargo test --locked -p vapor-home --lib alert_tradeoff -- --nocapture
+```
+
+The replay discards intervals that miss an independent alert, then prefers fewer extra alerts and the shortest tied interval. It checks the selected interval on separate cases with simultaneous sessions, a disconnect, a correction, and a request for evidence.
+
 ## Answer in the session that asks
 
 Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, Antigravity, and [Grok Build](logins.md#use-grok-build) in Rex, in another terminal, or over SSH. OpenCode can show Vapor questions below its client in Rex.

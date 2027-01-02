@@ -16,6 +16,9 @@ use vapor_proto::home::{
     Answer, Client, HomeEvent, MomentKind, Outlook, Recent, Refusal, SessionState,
 };
 
+#[path = "queue/decision_tests.rs"]
+mod decisions;
+
 const NOW: Secs = 1_797_962_400;
 /// The space between the margins of a pane with 80 columns, and with 40.
 const WIDE: u16 = 76;
@@ -60,6 +63,7 @@ fn answers(answers: &[(&str, &str)]) -> Vec<Answer> {
 
 fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
     Need {
+        decision: None,
         id: id.into(),
         kind: NeedKind::Question,
         from: from.into(),
@@ -169,6 +173,7 @@ fn drawn(lines: Vec<Line>) -> String {
             Piece::Text { text, .. } => text.clone(),
             Piece::Bar { .. }
             | Piece::Curve(_)
+            | Piece::Preview { .. }
             | Piece::Mark(_)
             | Piece::Switch { .. }
             | Piece::Keycap(_) => String::new(),
@@ -4807,6 +4812,7 @@ fn says(what: &What) -> String {
         What::Words(text, _) => text.as_str().trim().to_owned(),
         What::Bar { .. }
         | What::Curve(_)
+        | What::Preview(_)
         | What::Mark(_)
         | What::Switch { .. }
         | What::Keycap(_) => String::new(),
@@ -5005,6 +5011,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
             What::Bar { .. }
             | What::Curve(_)
+            | What::Preview(_)
             | What::Mark(_)
             | What::Switch { .. }
             | What::Keycap(_) => false,

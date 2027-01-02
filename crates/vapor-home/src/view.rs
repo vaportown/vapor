@@ -148,6 +148,12 @@ pub enum Piece {
     },
     /// One row of a curve, which `curve.rs` makes.
     Curve(Slice),
+    /// One visible row of a decision image. A tap opens that side on its own.
+    Preview {
+        preview: crate::pictures::Preview,
+        cells: u16,
+        tap: Tap,
+    },
     /// The mark of a product. Without pictures, Vapor's own is a sign, and the cells of a
     /// client's stay empty.
     Mark(Mark),
@@ -213,7 +219,7 @@ impl Piece {
     pub fn width(&self) -> usize {
         match self {
             Self::Text { text, .. } => text.width(),
-            Self::Bar { cells, .. } => usize::from(*cells),
+            Self::Bar { cells, .. } | Self::Preview { cells, .. } => usize::from(*cells),
             Self::Curve(slice) => usize::from(slice.cells),
             Self::Mark(mark) => usize::from(mark.cells()),
             Self::Switch { .. } => 4,
@@ -380,6 +386,7 @@ impl Line {
                     Piece::Text { text, .. } => text.clone(),
                     Piece::Bar { left, .. } => format!("[{left}%]"),
                     Piece::Curve(slice) => slice.text(),
+                    Piece::Preview { .. } => String::new(),
                     Piece::Mark(Mark::Vapor) => Mark::SIGN.into(),
                     Piece::Mark(Mark::Client(client)) => format!("({})", client.name()),
                     Piece::Switch { on: true, .. } => "[─●]".into(),
@@ -1052,6 +1059,11 @@ pub trait Part {
         Did::Pass
     }
 
+    /// [screen.guard] A private paste can finish only on this request and revision.
+    fn private_paste_target(&self) -> Option<&(String, String)> {
+        None
+    }
+
     /// A break in transmission can fall inside a word.
     fn paste_fragment(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
         self.paste(text, home, cx)
@@ -1113,6 +1125,11 @@ pub trait Part {
 
     /// An unfinished draft or picker must keep the highlight.
     fn has_draft(&self) -> bool {
+        false
+    }
+
+    /// [screen.restart] A restart would lose these words even if Home saves this part.
+    fn has_unsaved_draft(&self) -> bool {
         false
     }
 

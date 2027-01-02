@@ -109,9 +109,9 @@ these settings. HTTPS checks try HTTPS_PROXY, then ALL_PROXY. A lowercase
 value takes precedence over the corresponding uppercase one. An HTTP proxy
 for HTTPS traffic belongs in HTTPS_PROXY, for example
 `HTTPS_PROXY=http://127.0.0.1:8123`. Check that the proxy permits HTTPS
-tunnels. Run `vapor doctor` to check for unreadable settings or a login
-with a failed refresh and no usage reading. Open **Usage** and refresh the
-login. Vapor can retry the worker when it has a fresh reading.
+tunnels. Run `vapor doctor` to check for unreadable settings and failed
+usage checks. A login can still show an earlier reading after a failed check.
+Open **Usage** and refresh the login. A successful check clears the warning.
 
 **Ask your agent** to compare a direct check with a managed launch using a test
 proxy and synthetic client. Keep real addresses and credentials out of the test.

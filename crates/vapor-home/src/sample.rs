@@ -937,6 +937,7 @@ pub fn mission_result() -> Home {
     let mut home = mission_report();
     let mission = &home.missions[0];
     home.needs.push(Need {
+        decision: None,
         id: "report".into(),
         from: mission.title.clone(),
         kind: NeedKind::MissionResult,
@@ -1003,6 +1004,7 @@ fn needs() -> Vec<Need> {
         .filter_map(|(id, kind, text, reply)| {
             let session = sessions.iter().find(|s| s.id == id)?;
             Some(Need {
+                decision: None,
                 id: format!("need-{id}"),
                 kind,
                 from: session.title.clone(),

@@ -7,6 +7,7 @@
 //! ranks matches across open and closed sessions. Closed history opens separately.
 
 pub(crate) mod projects;
+pub(crate) mod replies;
 mod rows;
 mod wide;
 
@@ -665,7 +666,13 @@ impl Part for Sessions {
                 Token::new(Tone::Dim, "Esc back").or(1, "←").tap("back"),
             ]);
         } else if !self.open {
-            head = head.right(vec![Token::new(Tone::Dim, "/ find").or(1, "").tap("find")]);
+            head = head.right(vec![
+                Token::new(Tone::Dim, "F6 Replies")
+                    .or(2, "Replies")
+                    .or(8, "F6")
+                    .tap("replies"),
+                Token::new(Tone::Dim, "/ find").or(1, "").tap("find"),
+            ]);
         }
         Some(head)
     }

@@ -95,7 +95,7 @@ public final class NotificationCoordinator {
     /// items so launching the app never blasts historical banners.
     @discardableResult
     public func process(
-        needs: [Need],
+        needs allNeeds: [Need],
         hasSnapshot: Bool = true,
         connection: DaemonConnectionState,
         isPopoverVisible: Bool,
@@ -112,6 +112,9 @@ public final class NotificationCoordinator {
             return BadgeState(connection: connection)
         }
 
+        // [queue.person-answers] Retire the original banner and any deferred
+        // alert until the agent brings a new question to the person.
+        let needs = allNeeds.filter { !$0.waitingForInfo }
         var blockingCount = 0
         var failedCount = 0
         for need in needs {
@@ -133,7 +136,7 @@ public final class NotificationCoordinator {
         var fresh: Set<SeenKey> = []
         hasDeferredQuestions = false
         for need in needs {
-            let key = SeenKey(id: need.id, seen: need.seen)
+            let key = SeenKey(id: need.id, seen: need.notificationVersion)
             let previous = lastSeen[need.id]
             // [queue.changed] Withdraw the banner during confirmation or
             // a disconnect. Remember the form or menu in case it returns.
@@ -147,7 +150,7 @@ public final class NotificationCoordinator {
                 seen[need.id] = previous ?? need.seen
                 continue
             }
-            if previous != need.seen {
+            if previous != need.notificationVersion {
                 if seeded && quiet && need.kind == .question {
                     hasDeferredQuestions = true
                     continue
@@ -162,7 +165,7 @@ public final class NotificationCoordinator {
                 }
                 if seeded && !quiet && !repeated { fresh.insert(key) }
             }
-            seen[need.id] = need.seen
+            seen[need.id] = need.notificationVersion
             active.insert(key)
         }
         let replacing = Set(fresh.map(\.id))
@@ -177,7 +180,7 @@ public final class NotificationCoordinator {
         lastSeen = seen
         seeded = true
         for need in needs {
-            let key = SeenKey(id: need.id, seen: need.seen)
+            let key = SeenKey(id: need.id, seen: need.notificationVersion)
             guard fresh.remove(key) != nil else { continue }
             let payload = Self.makePayload(for: need)
             delivered[key] = payload.identifier
@@ -223,7 +226,7 @@ public final class NotificationCoordinator {
             body: need.isBlocking ? "Open Vapor to review the request." : "Open Vapor to read the result.",
             target: need.openTarget,
             isBlocking: need.isBlocking,
-            seen: need.seen
+            seen: need.notificationVersion
         )
     }
 }

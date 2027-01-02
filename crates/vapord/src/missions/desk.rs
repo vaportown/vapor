@@ -1182,16 +1182,7 @@ impl Desk {
                 return no;
             }
             let client = start.family.client();
-            let failed = self.state.usage_trouble().all();
-            if !failed.is_empty()
-                && self.hands.logins().iter().any(|row| {
-                    Some(row.provider) == client.provider()
-                        && row.readiness == vapor_proto::AccountReadiness::Ready
-                        && row.usage.is_none()
-                        && failed.contains_key(&row.id)
-                        && crate::trail::local_enrollment(row, self.state.host_id())
-                })
-            {
+            if self.worker_refresh_failed(client, &self.hands.logins()) {
                 let name = client.product_name();
                 return No::new(
                     Refusal::UsedUp,
@@ -1239,6 +1230,20 @@ impl Desk {
                 pass,
             )
             .map_err(explain)
+    }
+
+    /// Match the model picker's local logins and rules for new work.
+    fn worker_refresh_failed(
+        &self,
+        client: vapor_proto::home::Client,
+        rows: &[vapor_proto::AccountRecord],
+    ) -> bool {
+        let host = self.state.host_id();
+        let local = model_cache::local_catalogs(rows, Some(host), &crate::state::local_hostname());
+        let failed = self.state.usage_trouble().refresh_failures(host);
+        vapor_core::ranking::for_new_work(local)
+            .into_iter()
+            .any(|row| Some(row.provider) == client.provider() && failed(row))
     }
 
     /// A worker goes to a login that is billed per token only by its name. Such a login has room

@@ -3176,6 +3176,26 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     }
 }
 
+// [missions.wait]
+#[test]
+fn a_separate_refresh_failure_cannot_explain_a_shared_workers_limit() {
+    let bed = Bed::new();
+    let mut rows = bed.stand.logins();
+    assert_eq!(rows.len(), 2);
+    rows[1].set_sharing(vapor_proto::Sharing::Separate);
+    let failed = bed.desk.state.usage_trouble();
+    failed.note([(rows[1].id.clone(), "failed".into())].into(), None);
+    assert!(failed.refresh_failures(bed.desk.state.host_id())(&rows[1]));
+    assert!(!bed.desk.worker_refresh_failed(Client::Claude, &rows));
+    // The separate login stands in if it is the only local one.
+    rows[0].host_id = Some(vapor_proto::HostId("fixture-remote".into()));
+    assert!(bed.desk.worker_refresh_failed(Client::Claude, &rows));
+    assert!(!bed.desk.worker_refresh_failed(Client::Codex, &rows));
+    rows[0].host_id = None;
+    rows[1].set_sharing(vapor_proto::Sharing::Kept);
+    assert!(bed.desk.worker_refresh_failed(Client::Claude, &rows));
+}
+
 // [missions.wait] A missing reading still excludes paid use. It must
 // not be reported as spent quota, or leak a provider's diagnostic.
 #[test]

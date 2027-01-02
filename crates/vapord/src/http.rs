@@ -653,10 +653,8 @@ async fn snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
 
 async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
     let mut snapshot = state.local_snapshot().await;
-    let trouble = state.usage_trouble().all();
-    vapor_core::health::mark_failed_usage(&mut snapshot, |row| {
-        trouble.contains_key(&row.id) && crate::trail::local_enrollment(row, state.host_id())
-    });
+    let failed = state.usage_trouble().refresh_failures(state.host_id());
+    vapor_core::health::mark_failed_usage(&mut snapshot, failed);
     Json(snapshot)
 }
 
@@ -1642,7 +1640,7 @@ mod tests {
                 host_id: None,
                 pinned_host: None,
                 facets: Default::default(),
-                usage: None,
+                usage: Some(Default::default()),
                 active_sessions: 0,
                 active_frontier_sessions: 0,
                 supports_images: true,

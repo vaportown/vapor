@@ -8,19 +8,18 @@ use vapor_proto::{
     HarnessHealthSummary, PoolSnapshot, ProviderKind,
 };
 
-/// For the doctor's live snapshot only. A missing meter alone could
-/// mean a new or unmetered login. Keep account IDs and raw errors out
-/// of the diagnostic, and never write it into the saved pool.
+/// Mark providers with a failed local refresh in the doctor's live snapshot.
+/// Neither presence nor absence of a cached reading tells us whether the
+/// latest attempt succeeded. Keep account IDs and raw errors out of metadata.
 pub fn mark_failed_usage(snapshot: &mut PoolSnapshot, failed: impl Fn(&AccountRecord) -> bool) {
     for provider in ProviderKind::ALL {
         let key = failed_usage_key(provider);
         snapshot.metadata.remove(&key);
-        if snapshot.accounts.iter().any(|a| {
-            a.provider == provider
-                && a.readiness == vapor_proto::AccountReadiness::Ready
-                && a.usage.is_none()
-                && failed(a)
-        }) {
+        if snapshot
+            .accounts
+            .iter()
+            .any(|a| a.provider == provider && failed(a))
+        {
             snapshot.metadata.insert(key, "1".into());
         }
     }
@@ -242,21 +241,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_refresh_follows_only_ready_unmetered_logins_and_clears_on_recovery() {
+    fn a_failed_refresh_marks_only_the_provider_and_clears_on_recovery() {
         let mut other = sample_harness("codex:unavailable");
         other.provider = ProviderKind::Codex;
-        let mut signed_out = sample_harness("claude:signed-out");
-        signed_out.readiness = AccountReadiness::SignedOut;
-        let mut metered = sample_harness("claude:metered");
-        metered.usage = Some(Default::default());
+        other.usage = Some(Default::default());
         let mut pool = PoolSnapshot {
-            generated_at_secs: 20,
-            accounts: vec![sample_harness("claude:new"), signed_out, metered, other],
-            leases: vec![],
+            accounts: vec![sample_harness("claude:new"), other],
             metadata: [("keep".into(), "value".into())].into(),
+            ..PoolSnapshot::default()
         };
         let original = pool.clone();
-        mark_failed_usage(&mut pool, |row| row.id.0 != "claude:new");
+        mark_failed_usage(&mut pool, |row| row.id.0 == "codex:unavailable");
         for provider in ProviderKind::ALL {
             assert_eq!(
                 usage_failed(&pool, provider),
@@ -265,12 +260,6 @@ mod tests {
         }
         assert_eq!(pool.metadata.len(), 2);
         assert_eq!(pool.metadata["usage_refresh_failed.codex"], "1");
-
-        // Even a lingering failure marker cannot override a fresh reading.
-        pool.accounts[3].usage = Some(Default::default());
-        mark_failed_usage(&mut pool, |row| row.id.0 != "claude:new");
-        assert_eq!(pool.metadata, original.metadata);
-        pool.accounts[3].usage = None;
         mark_failed_usage(&mut pool, |_| true);
         assert!(usage_failed(&pool, ProviderKind::Claude));
         assert!(usage_failed(&pool, ProviderKind::Codex));

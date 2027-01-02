@@ -151,6 +151,43 @@ impl Trouble {
         known.extend(found);
     }
 
+    // The last usage request can fail while an older reading remains.
+    // Use the same evidence for local diagnostics and a waiting worker.
+    pub(crate) fn refresh_failures(
+        &self,
+        host: &vapor_proto::HostId,
+    ) -> impl Fn(&AccountRecord) -> bool {
+        use vapor_proto::AccountReadiness;
+        let failures = self.all();
+        move |row| {
+            let Some(why) = failures.get(&row.id) else {
+                return false;
+            };
+            if !crate::trail::local_enrollment(row, host) {
+                return false;
+            }
+            match &row.readiness {
+                AccountReadiness::Ready => true,
+                // A failed private meter check can leave the previous
+                // unverified state in place until both identity checks pass.
+                AccountReadiness::Limited { .. }
+                    if row.provider == ProviderKind::Antigravity && row.has_agy_profile() =>
+                {
+                    row.readiness == unverified_agy()
+                }
+                // Grok suspends routing while it cannot verify a subscription.
+                // A real limit, sign-out or billing restriction takes precedence.
+                AccountReadiness::Limited {
+                    reason,
+                    resets_at_secs: None,
+                } if row.provider == ProviderKind::Grok => {
+                    reason == vapor_providers::grok::UNVERIFIED && why == reason
+                }
+                _ => false,
+            }
+        }
+    }
+
     pub(crate) fn all(&self) -> BTreeMap<AccountId, String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1911,6 +1948,57 @@ esac
         }
     }
 
+    // [usage.actions]
+    #[test]
+    fn a_failed_refresh_survives_a_cached_meter_but_never_impersonates_a_limit() {
+        use vapor_providers::grok;
+        let host = HostId("test-installation".into());
+        let trouble = Trouble::default();
+        for provider in ProviderKind::ALL {
+            let mut row = sample_account("login", "Login", provider);
+            let failed = |row: &AccountRecord| trouble.refresh_failures(&host)(row);
+            assert!(!failed(&row));
+            trouble.note([(row.id.clone(), "failed".into())].into(), None);
+            assert!(failed(&row));
+            row.usage = Some(UsageSnapshot::default());
+            assert!(failed(&row));
+            row.host_id = Some(HostId("fixture-remote".into()));
+            assert!(!failed(&row));
+            row.host_id = None;
+            for readiness in [
+                AccountReadiness::SignedOut,
+                AccountReadiness::Held {
+                    reason: "paused".into(),
+                },
+                vapor_providers::onboarding::signed_out_of_codex(),
+                AccountReadiness::Limited {
+                    reason: grok::UNVERIFIED.into(),
+                    resets_at_secs: Some(100),
+                },
+            ] {
+                row.readiness = readiness;
+                assert!(!failed(&row));
+            }
+            row.usage = None;
+            row.readiness = AccountReadiness::Limited {
+                reason: grok::UNVERIFIED.into(),
+                resets_at_secs: None,
+            };
+            assert!(!failed(&row));
+            trouble.note([(row.id.clone(), grok::UNVERIFIED.into())].into(), None);
+            assert_eq!(failed(&row), provider == ProviderKind::Grok);
+            row.readiness = AccountReadiness::Limited {
+                reason: grok::PAYGO.into(),
+                resets_at_secs: None,
+            };
+            trouble.note([(row.id.clone(), grok::PAYGO.into())].into(), None);
+            assert!(!failed(&row));
+            trouble.note(BTreeMap::new(), None);
+            row.readiness = AccountReadiness::Ready;
+            assert!(!failed(&row));
+        }
+    }
+
     // Pin the test fixture's CODEX_HOME to the temporary home directory.
     fn codex_account(home: &Path, name: &str) -> AccountRecord {
         AccountRecord {
@@ -2442,6 +2530,7 @@ case "$*" in
   '--no-server login --status') echo "Signed in as $(cat "$HOME/address")" ;;
   '--no-server usage --json')
     echo usage >> "$HOME/calls"
+    if test -e "$HOME/no-meter"; then exit 2; fi
     if test -e "$HOME/change"; then echo other@example.org > "$HOME/address"; fi
     echo '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}' ;;
   *) exit 1 ;;
@@ -2489,15 +2578,26 @@ esac
         fs::write(profile.join("unsupported"), "").unwrap();
         assert_eq!(probe().await, (unverified_agy(), ready.1));
         assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\n");
+        let warning = async || {
+            let row = state.account(&private.id).await.unwrap();
+            state.usage_trouble().refresh_failures(state.host_id())(&row)
+        };
+        assert!(warning().await);
         fs::remove_file(profile.join("unsupported")).unwrap();
+        fs::write(profile.join("no-meter"), "").unwrap();
+        assert_eq!(probe().await, (unverified_agy(), ready.1));
+        assert!(warning().await);
+        fs::remove_file(profile.join("no-meter")).unwrap();
         fs::write(profile.join("change"), "").unwrap();
         assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
+        assert!(!warning().await);
         fs::remove_file(profile.join("change")).unwrap();
         assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
-        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\nusage\n");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\n".repeat(3));
         fs::write(&address, "private@example.org").unwrap();
         assert_eq!(probe().await, ready);
-        assert_eq!(fs::read_to_string(calls).unwrap(), "usage\nusage\nusage\n");
+        assert!(!warning().await);
+        assert_eq!(fs::read_to_string(calls).unwrap(), "usage\n".repeat(4));
     }
 
     /// Waits for a fixture process to create `path`. It polls on a timer rather than

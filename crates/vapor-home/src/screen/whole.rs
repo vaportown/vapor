@@ -142,6 +142,7 @@ fn here() -> impl Strategy<Value = Here> {
 #[derive(Debug, Clone)]
 enum Act {
     Key(Key),
+    ExpectInbox(bool),
     Tap(u16, u16),
     /// The button goes down here, the pointer comes here with it, and it goes up here.
     Press(u16, u16),
@@ -171,6 +172,7 @@ fn act() -> impl Strategy<Value = Act> {
         3 => Just(Code::Right),
         1 => Just(Code::Left),
         1 => Just(Code::Esc),
+        1 => Just(Code::F6),
         2 => Just(Code::Tab),
         2 => proptest::sample::select(vec![
             Code::Backspace, Code::Delete, Code::Home, Code::End, Code::PageUp, Code::PageDown,
@@ -538,6 +540,29 @@ fn a_taller_session_reader_brings_review_back_to_the_question() {
 #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
 fn a_terminal_shows_the_frame_on_thousands_of_days() {
     walk(1_600, ways());
+}
+
+// [screen.rows] [screen.guard] The Replies reader owns focus until Esc, even
+// when fetching the list fails and there are no replies to highlight.
+#[test]
+fn a_tap_opens_replies_above_the_prompt_and_esc_returns_to_it() {
+    let day = Day {
+        home: 0,
+        words: vec![(3, 6), (1, 17), (0, 1)],
+        counts: [0, 2, 2, 0],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Tap(58, 16),
+        Act::ExpectInbox(true),
+        Act::Resize(20, 8),
+        Act::Resize(8, 3),
+        Act::Resize(1, 1),
+        Act::Key(Key::plain(Code::Esc)),
+        Act::ExpectInbox(false),
+        Act::Resize(80, 24),
+    ];
+    walk(1, Just((no_clients(Startup::Manual), day, acts, false)));
 }
 
 /// It once kept a row about a session that the new day no longer had.
@@ -1079,7 +1104,15 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
         for act in std::iter::once(Act::Day(first)).chain(acts) {
             so_far.insert(0, act.clone());
             match act {
-                Act::Key(key) => screen.input(Input::Key(key), ms),
+                Act::Key(key) => {
+                    let back = key == Key::plain(Code::Esc) && screen.links.is_none()
+                        && screen.inbox.as_ref().is_some_and(|i| i.detail.is_none() && !i.stopped);
+                    screen.input(Input::Key(key), ms);
+                    if back {
+                        prop_assert!(screen.inbox.is_none(), "Esc leaves Replies: {:?}", so_far);
+                    }
+                }
+                Act::ExpectInbox(open) => prop_assert_eq!(screen.inbox.is_some(), open),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
                 Act::Press(col, row) => screen.input(Input::Press { col, row }, ms),
                 Act::Drag(col, row) => screen.input(Input::Drag { col, row }, ms),
@@ -1114,6 +1147,13 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
+            // Replies takes the keys and covers the saved focus. A selected
+            // exchange has its own highlight. An empty page has a way back.
+            let reader = screen.inbox.as_ref().filter(|_| screen.links.is_none());
+            let in_replies = reader.is_some();
+            if let Some(reader) = reader {
+                inbox::check_focus(reader, &kept, rows)?;
+            }
             // The mission reader owns the highlight while open. Scrolling can
             // hide its action. A passive preview must never excuse a lost mark.
             let freely = if screen.mission_detail() {
@@ -1140,7 +1180,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                 }
                 prop_assert!(row.selected.iter().all(|part| part.end <= row.margins.end()));
             }
-            if cols >= 20 && rows >= 8 && !freely {
+            if cols >= 20 && rows >= 8 && !freely && !in_replies {
                 let main = frame.main().map(|i| frame.rows[i].which);
                 prop_assert_eq!(main, Some(focus),
                     "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
@@ -3918,6 +3958,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod columns;
+mod inbox;
 mod links;
 pub(super) mod questions;
 mod reading;

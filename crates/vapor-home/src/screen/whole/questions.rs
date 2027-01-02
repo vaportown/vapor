@@ -313,6 +313,49 @@ pub(in crate::screen) fn withdrawn() -> Need {
     }
 }
 
+// [queue.changed] An answer draft in the same session also has a
+// question-pane version, but only the Codex editor can replace the preview.
+#[test]
+fn a_decision_with_a_pane_draft_cannot_take_a_codex_editors_place() {
+    let mut decision = sample::busy().needs.remove(1);
+    decision.session = queued().session;
+    decision.client = Some(Client::Codex);
+    decision.decision = Some(vapor_proto::home::Decision {
+        comparison: false,
+        requested: false,
+        original: Some(decision.seen.clone()),
+    });
+    decision.seen = vapor_proto::below::pane_version(9, &decision);
+    let Reply::One { answers } = &mut decision.reply else {
+        unreachable!()
+    };
+    let write = answers.last_mut().unwrap();
+    write.id = vapor_proto::home::EDIT_DRAFT.into();
+    write.label = "Edit draft…".into();
+    for gap in [true, false] {
+        let (mut screen, _) = opened_preview();
+        if gap {
+            screen.daemon(all(requests([withdrawn(), decision.clone()])), 800);
+            let shown = text(&mut screen);
+            assert!(shown.contains("Opening question"), "{shown}");
+        }
+        screen.daemon(all(requests([editor(), decision.clone()])), 2_000);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Tablet"), "{gap} {shown}");
+        assert!(actions(&mut screen).is_empty());
+        let pick = tap_words(screen.frame(), "Tablet").unwrap();
+        screen.input(pick, 3_000);
+        assert_eq!(
+            actions(&mut screen),
+            [HomeRequest::Answer {
+                need: editor().id,
+                seen: editor().seen,
+                given: Given::One("pick-1".into()),
+            }]
+        );
+    }
+}
+
 #[test]
 fn a_withdrawn_form_and_its_notification_have_one_place() {
     for leave in [false, true] {

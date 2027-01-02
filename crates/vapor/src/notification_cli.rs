@@ -6,6 +6,7 @@
 //!
 //! The daemon checks every request and answers in JSON; the CLI builds one request,
 //! prints the answer, and leaves the checking to the daemon.
+mod decision;
 mod permission;
 
 use crate::VaporClient;
@@ -31,12 +32,16 @@ stays open and still counts. snooze puts it after everything else until the time
 The first answer wins. If another client answers first, look for
 already_resolved_elsewhere and the recorded answer in resolution. --seen refuses an
 answer if the open record changed after the version you read.
+For a decision, include --seen with the updated value from show.
 A session's own token cannot answer. Answers print as JSON.";
 
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 
   vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
             [--wait <seconds> | --no-wait] [--key <key>] [--expires-at <UTC timestamp>]
+  vapor ask --decision --key <id> <question> --choice <option> --choice <option>
+            --recommend <option> --consequence <text> [--body <text>] [--wait <seconds>]
+            [--before <old.png> --after <new.png>]
   vapor ask --permission \"Write fixture.txt?\" [--wait <seconds>]
 
 The question waits in Vapor's list of what needs the person. With no --choice they
@@ -49,9 +54,25 @@ person answered, 3 when the question expired, 4 when it was withdrawn or replace
 when the person dismissed it, and 2 when the wait ran out first. --no-wait prints the
 record at once. --expires-at takes a UTC time like 2030-03-15T12:00:00.000Z and
 persists after the asking session exits.
-Repeating an open question with the same --key shares its answer. Changing the
-question replaces it. The earlier caller exits 4 with resolution.reason set to
-superseded. Once answered, the same key asks anew. Keys belong to the asking session.
+An ordinary question shares its answer with repeats of the same open --key.
+Changing the question replaces it. The earlier caller exits 4 with resolution.reason
+set to superseded. After an answer, the same key asks a new ordinary question.
+Keys belong to the asking session.
+
+Use --decision for a product choice. Give 2 to 8 choices and set --recommend
+to one of them. In --consequence, say what choosing it changes in one line of
+up to 500 characters. Waiting never selects it. Use --wait for a positive
+number of seconds or leave it out to wait for the person.
+For a comparison, pass two local PNGs. Each can have up to 2,097,152 pixels
+and 4,096 pixels on either side. Each must fit 2 MiB before and after conversion
+to RGBA. Vapor stores up to 64 MiB of comparisons on this host and removes
+each pair when its decision closes.
+If the person asks for evidence, the command exits 6 with info_requested and
+text. The decision stays open. Revise the question, body, choices, or evidence
+and ask again with the same key. Repeating the same decision recovers its result.
+If the wait ends first, Vapor reminds the asking session at an empty prompt.
+Read the request with `vapor notification show <id>`.
+Use a new key for a new decision. A decision grants no permission.
 
 Use --permission inside a session outside a mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
@@ -62,7 +83,7 @@ changes an approval setting.";
 const USE: &str = "Run `vapor notification --help` for the commands.";
 
 /// One request to the daemon: the path and, for a write, its body.
-#[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Plan {
     Help(&'static str),
     Read(String),
@@ -262,6 +283,9 @@ fn notification(args: &[String], own: Option<&str>) -> Result<Plan, String> {
 fn ask(args: &[String]) -> Result<Plan, String> {
     if args.is_empty() || help_asked(args) {
         return Ok(Plan::Help(ASK_HELP));
+    }
+    if args.iter().any(|a| a == "--decision") {
+        return decision::plan(args);
     }
     let (words, flags) = split(args, &["--many", "--no-wait", "--forum"])?;
     let question = words.join(" ");
@@ -527,6 +551,11 @@ where
             if current < opened {
                 return Err("The daemon returned an older version of the question.".into());
             }
+            if decision::requested(&value)
+                && (current == opened || value["requested_from"] == json!(opened))
+            {
+                return Ok(value);
+            }
             if current != opened {
                 return Ok(json!({
                     "id": id, "updated": opened, "state": "resolved",
@@ -564,15 +593,23 @@ async fn execute(plan: Plan) -> Result<i32, String> {
         }
         Plan::Ask(body, wait) => {
             let body = with_session(body);
-            let opened = send(&client, "/v2/notifications", &body).await?;
+            let path = if body.get("decision").is_some() {
+                "/v2/notifications/decision"
+            } else {
+                "/v2/notifications"
+            };
+            let opened = send(&client, path, &body).await?;
             let record = &opened["notification"];
             if wait == Some(0) {
                 println!("{}", pretty(record));
                 return Ok(0);
             }
             let id = record["id"].as_str().ok_or("The daemon named no record.")?;
-            let (asked, updated) = (body["request_id"].as_str(), Some(version(record)?));
-            let settled = wait_for_question(&client, id, asked, updated, wait).await?;
+            let asked = body["request_id"].as_str().map(str::to_owned);
+            drop(body); // Release both imported pictures before the long poll.
+            let settled =
+                wait_for_question(&client, id, asked.as_deref(), Some(version(record)?), wait)
+                    .await?;
             println!("{}", pretty(&settled));
             Ok(ask_exit(&settled))
         }
@@ -581,8 +618,12 @@ async fn execute(plan: Plan) -> Result<i32, String> {
 }
 
 /// The exit code of a settled `vapor ask`: 0 answered, 3 expired, 4 withdrawn,
-/// replaced, or cleared, 5 dismissed, and 2 when the wait ran out first.
+/// replaced, or cleared, 5 dismissed, 6 more information requested, and
+/// 2 when the wait ran out first.
 fn ask_exit(settled: &Value) -> i32 {
+    if decision::requested(settled) {
+        return 6;
+    }
     if settled["state"] != "resolved" {
         return 2;
     }
@@ -616,6 +657,8 @@ pub async fn run_ask(args: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    mod decision;
+
     use super::*;
 
     fn args(text: &str) -> Vec<String> {

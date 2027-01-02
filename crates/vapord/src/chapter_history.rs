@@ -5,6 +5,7 @@
 
 #[path = "chapter_completion.rs"]
 mod completion;
+pub(crate) use completion::permitted_on_disk;
 #[path = "chapter_excerpt.rs"]
 mod excerpt;
 #[path = "chapter_timeline.rs"]

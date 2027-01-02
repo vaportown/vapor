@@ -33,6 +33,16 @@ Select the closed sessions row at the end of the list to browse past sessions. P
 
 Vapor shortens your first request on this machine while the client works. The client can supply a title too. With **Summarize sessions** on, the first available chapter title replaces that draft. Follow-ups update the summary and keep the session title until a new chapter starts. A name you give the pane in Rex stays.
 
+## Read replies across sessions
+
+Press F6 in terminal Home or choose **Replies** beside **Sessions**. If an earlier check failed and a later one passed in the same session, both replies appear with the requests that produced them. An incoming question stays in **Needs you**.
+
+- Press ↑ or ↓ to select a request and Enter to open the answer. Esc returns to the list. In an open answer, press S to visit its session when available.
+- Press M to mark one reply read or unread. Opening the list leaves every mark alone. Opening an answer marks that revision read when it appears. These marks belong to Home on this machine. Reading in another client leaves them alone.
+- Press U to switch between unread and all replies on this page. Use → for older replies, ← for newer ones, and R to refresh from the newest. Incoming messages leave your selection in place.
+
+Replies reads up to 128 completed exchanges from each of 32 recent personal conversations on this host, 24 replies per page. This can include closed sessions. Missions and sessions on a named connection stay out. A partial history notice means some records were out of reach or outside these limits. If a record changes or disappears before you open it, refresh the list. Vapor stores the read mark separately from the client’s transcript.
+
 ## Read a local record
 
 ```sh

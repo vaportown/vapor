@@ -637,7 +637,7 @@ mod tests {
         for client in ProviderKind::ALL {
             let mut row = login("example-private-id", AccountReadiness::Ready);
             row.provider = client;
-            row.usage = None;
+            row.usage = Some(Default::default());
             let mut pool = PoolSnapshot {
                 generated_at_secs: 20,
                 accounts: vec![row],

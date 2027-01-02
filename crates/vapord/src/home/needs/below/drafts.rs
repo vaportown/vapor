@@ -59,6 +59,9 @@ impl Edit {
             }
             wire::Reply::Pane => return,
         }
+        if let Some(decision) = &mut need.decision {
+            decision.original = Some(need.seen.clone());
+        }
         need.seen.clone_from(&self.seen);
     }
 

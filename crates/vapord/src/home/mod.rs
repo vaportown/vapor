@@ -23,6 +23,7 @@ pub(crate) mod pane;
 pub(crate) mod projects;
 mod recent;
 pub(crate) mod reclaim;
+mod replies;
 pub(crate) mod sessions;
 mod snapshot;
 pub(crate) mod usage;
@@ -183,12 +184,32 @@ async fn act(
     }
     if matches!(
         &request,
-        HomeRequest::ReadAnswer { .. } | HomeRequest::Input { .. }
+        HomeRequest::ReadAnswer { .. }
+            | HomeRequest::Input { .. }
+            | HomeRequest::Replies { .. }
+            | HomeRequest::Compare { .. }
+            | HomeRequest::RequestInfo { .. }
     ) {
-        if peer.is_none() {
+        if peer.is_none()
+            || matches!(peer, Some(crate::http::Peer::Unknown))
+                && matches!(
+                    &request,
+                    HomeRequest::Replies { .. }
+                        | HomeRequest::Compare { .. }
+                        | HomeRequest::RequestInfo { .. }
+                )
+        {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
         let result = match request {
+            HomeRequest::Replies { action } => reply(&state, replies::act(&state, action).await),
+            HomeRequest::Compare { need, seen } => {
+                reply(&state, needs::compare(&state, need, seen).await)
+            }
+            HomeRequest::RequestInfo { need, seen, text } => reply(
+                &state,
+                needs::request_info(&state, need, seen, text.0).await,
+            ),
             HomeRequest::ReadAnswer { need, seen } => {
                 reply(&state, needs::read_answer(&state, need, seen).await)
             }
@@ -249,6 +270,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
     let result = match request {
         // These actions also require the originating connection, checked in act.
         HomeRequest::Input { .. }
+        | HomeRequest::Replies { .. }
+        | HomeRequest::Compare { .. }
+        | HomeRequest::RequestInfo { .. }
         | HomeRequest::ReadAnswer { .. }
         | HomeRequest::StartOpenRouter { .. }
         | HomeRequest::ChangeDefault {
