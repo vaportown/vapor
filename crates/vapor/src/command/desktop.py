@@ -1399,8 +1399,11 @@ class Overview:
             self.finish_edit()
             self.enqueue({"op": "cancel", "key": panel["key"]})
 
+    def resizing(self):
+        return any(i and i["op"] == "resize" for i in [self.waiting, *self.queue])
+
     def preview_answer(self):
-        if not self.view or self.unsaved() or self.switching() or self.covered():
+        if not self.view or self.unsaved() or self.switching() or self.resizing() or self.covered():
             return
         panel = self.view.get("review")
         text = text_of(self.editor.get_buffer())
@@ -2192,7 +2195,7 @@ class Overview:
             controls = view.get("controls", {})
             action = controls.get("action", 2 if view.get("launch") else 1)
             can_review = buttons["send"] or buttons["queue"] if replying else action != 0
-            preview = writing and bool(draft["text"].strip()) and not self.unsaved()
+            preview = writing and bool(draft["text"].strip()) and not self.unsaved() and not self.resizing()
             self.review.set_sensitive(self.refused or (available and enabled and (preview or (not panel and can_review))))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
                      4: "Open in terminal"}.get(action, "Review prompt…")

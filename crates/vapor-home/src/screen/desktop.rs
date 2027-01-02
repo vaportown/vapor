@@ -1100,7 +1100,15 @@ impl State {
             Intent::Visible { active } => {
                 if self.visible != active {
                     if !active {
-                        self.review = None;
+                        // An unfinished answer is a draft. App switching
+                        // revokes disclosure, never the field or its focus.
+                        if let Some(review) = self.review.as_mut().filter(|r| r.writing()) {
+                            review.unshow();
+                            self.frame += 1;
+                            self.changed = true;
+                        } else {
+                            self.review = None;
+                        }
                     }
                     self.visible = active;
                     screen.leave_surface();
@@ -3316,7 +3324,7 @@ mod tests {
         present(&mut screen, &mut state, visible(0, 50), pause, 50);
         present(&mut screen, &mut state, visible(51, 100), pause, 50);
         present(&mut screen, &mut state, visible(49, 100), pause, 100);
-        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.choose(&mut screen, state.frame, &key, 0).unwrap();
         state.update(&mut screen);
         present(&mut screen, &mut state, visible(49, 100), pause, 0);
         present(&mut screen, &mut state, visible(0, 90), pause, 90);
@@ -3367,18 +3375,18 @@ mod tests {
     #[test]
     fn reselecting_the_same_answer_preserves_the_current_receipt() {
         let (mut screen, mut state, key) = prepared(review::Kind::Question);
-        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.choose(&mut screen, state.frame, &key, 0).unwrap();
         state.update(&mut screen);
         let frame = state.frame;
         state
             .exposed(&screen, frame, &key, Some(visible(0, 100)))
             .unwrap();
         screen.ms += 1;
-        state.choose(&screen, frame, &key, 0).unwrap();
+        state.choose(&mut screen, frame, &key, 0).unwrap();
         screen.ms += presentation::HOLD_MS;
         state.update(&mut screen);
         assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
-        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
         assert!(!state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
         no_writes(&mut screen);
@@ -3478,8 +3486,8 @@ mod tests {
         screen.room = 0;
         read_all(&mut screen, &mut state, &key);
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
-        assert!(state.choose(&screen, state.frame, &key, 4).is_err());
-        state.choose(&screen, state.frame, &key, 1).unwrap();
+        assert!(state.choose(&mut screen, state.frame, &key, 4).is_err());
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
         read_all(&mut screen, &mut state, &key);
@@ -3498,7 +3506,7 @@ mod tests {
     fn a_replaced_withdrawn_or_newly_sensitive_question_loses_its_answer() {
         for case in 0..7 {
             let (mut screen, mut state, key) = prepared(review::Kind::Question);
-            state.choose(&screen, state.frame, &key, 0).unwrap();
+            state.choose(&mut screen, state.frame, &key, 0).unwrap();
             state.update(&mut screen);
             read_all(&mut screen, &mut state, &key);
             match case {

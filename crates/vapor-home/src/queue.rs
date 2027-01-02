@@ -2059,10 +2059,12 @@ impl Part for Queue {
         if answer.stage != AnswerStage::Select {
             self.on = Some(Choice::Write);
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_ticks(&mut self, need: &Need, picks: u16) {
         if matches!(need.reply, Reply::Several { .. }) {
-            let selected: Vec<_> = (0..16)
-                .filter(|i| answer.selected & (1 << i) != 0)
-                .collect();
+            let selected: Vec<_> = (0..16).filter(|i| picks & (1 << i) != 0).collect();
             if selected.is_empty() {
                 self.ticked.remove(&version(need));
             } else {

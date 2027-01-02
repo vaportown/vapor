@@ -830,6 +830,9 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
+    fn desktop_ticks(&mut self, _need: &vapor_proto::home::Need, _picks: u16) {}
+
+    #[cfg(feature = "desktop")]
     fn resume_answer(
         &mut self,
         _home: &Home,

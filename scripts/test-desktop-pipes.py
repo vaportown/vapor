@@ -121,6 +121,13 @@ class Window:
         view = self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                         insert=text, typing=False)
         assert view["review"]["writing"] and not view["review"]["ready"]
+        frame = self.packet["frame"]
+        hidden = self.ask("visible", active=False)
+        assert hidden["draft"]["text"] == text and not hidden["review"]["ready"]
+        self.ask("preview", frame=self.packet["frame"], key=key, error="stale")
+        restored = self.ask("visible", active=True)
+        assert restored["draft"]["text"] == text and restored["review"]["writing"]
+        self.ask("preview", frame=frame, key=key, error="stale")
         self.ask("confirm", frame=self.packet["frame"], key=key, error="not_ready")
         prior = key
         restored = self.ask("cancel", key=key)
@@ -128,7 +135,7 @@ class Window:
         key = offer()
         assert prior != key
         if kind == "other":
-            choose(1)
+            assert self.packet["overview"]["review"]["selected"] == [1]
             choose(3)
         assert self.packet["overview"]["draft"]["text"] == text
         self.ask("preview", frame=self.packet["frame"], key=prior, error="changed")
@@ -180,6 +187,9 @@ class Window:
         self.ask("visible", active=False)
         self.ask("visible", active=True)
         self.ask("confirm", key=retired, frame=self.packet["frame"], error="not_ready")
+        if kind == "writing":
+            assert self.packet["overview"]["review"]["writing"]
+            self.ask("cancel", key=retired)
         key = offer()
         assert key != retired
         if answering:

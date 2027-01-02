@@ -315,6 +315,10 @@ final class DesktopModel {
         waiting?.changesEditor == true || queue.contains(where: \.changesEditor)
     }
 
+    var resizing: Bool {
+        waiting?.operation == "resize" || queue.contains { $0.operation == "resize" }
+    }
+
     var pendingSearch: Bool {
         func changesResults(_ action: Action) -> Bool {
             action.operation == "search" || action.operation == "filter"
@@ -526,7 +530,7 @@ final class DesktopModel {
     }
 
     func choose(_ index: Int) {
-        guard let packet, let panel = packet.overview?.review, !switching, !refused, !panel.editing,
+        guard let packet, let panel = packet.overview?.review, !switching, !resizing, !refused, !panel.editing,
               panel.options.indices.contains(index) || (panel.options.isEmpty && panel.written == true && index == 0)
         else { return }
         request(["op": "choose", "key": panel.key, "frame": packet.frame, "index": index])
@@ -534,7 +538,7 @@ final class DesktopModel {
 
     func previewAnswer(_ text: String) {
         guard let packet, let view = packet.overview, let panel = view.review,
-              panel.editing, canRefreshEditor, !switching, view.draft.answer == panel.key,
+              panel.editing, canRefreshEditor, !switching, !resizing, view.draft.answer == panel.key,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               view.draft.text.utf8.elementsEqual(text.utf8) else { return }
         request(["op": "preview", "key": panel.key, "frame": packet.frame])

@@ -324,13 +324,19 @@ final class DesktopOverviewTests: XCTestCase {
         model.receive(try packet("Café", ack: 1, revision: 3, frame: 3, review: panel, answer: "first"))
         model.previewAnswer("Cafe\u{301}")
         XCTAssertEqual(sent.count, 1)
+        model.request(["op": "resize", "width": 510, "zoom": 100, "compact": false])
+        XCTAssertTrue(model.resizing)
+        model.previewAnswer("Café")
+        model.receive(try packet("Café", ack: 2, revision: 3, frame: 4, review: panel, answer: "first"))
+        XCTAssertFalse(model.resizing)
+        XCTAssertEqual(sent.count, 2)
         model.previewAnswer("Café")
         model.edit("Never insert this in the prompt", typing: true)
         model.confirmReview()
         model.previewAnswer("Café")
-        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["replace", "preview"])
+        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["replace", "resize", "preview"])
         XCTAssertEqual(sent.last?["key"] as? String, "first")
-        XCTAssertEqual(sent.last?["frame"] as? Int, 3)
+        XCTAssertEqual(sent.last?["frame"] as? Int, 4)
     }
 
     // [queue.changed] [screen.guard] [screen.select]

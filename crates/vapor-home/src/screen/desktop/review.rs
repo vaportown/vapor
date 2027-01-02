@@ -182,7 +182,10 @@ impl Review {
         let Offer::Answer(need) = &self.offer else {
             return true;
         };
-        self.given == desktop_given(need, self.answer, self.words(screen))
+        (!desktop_form(need).is_some_and(|form| form.multiple)
+            || screen.parts[Which::Queue as usize].desktop_selected(need)
+                == Some(self.answer.selected))
+            && self.given == desktop_given(need, self.answer, self.words(screen))
     }
 
     fn words<'a>(&self, screen: &'a Screen) -> &'a str {
@@ -486,11 +489,11 @@ impl State {
     }
 
     pub(super) fn expire(&mut self, screen: &Screen) {
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| !self.current(screen) || !review.still_current(screen))
-        {
+        if self.review.as_ref().is_some_and(|review| {
+            let editing_away =
+                !self.visible && self.requested && self.view.is_some() && review.writing();
+            (!editing_away && !self.current(screen)) || !review.still_current(screen)
+        }) {
             self.review = None;
             self.error = Some("changed");
             self.changed = true;
@@ -526,7 +529,7 @@ impl State {
 
     pub(super) fn choose(
         &mut self,
-        screen: &Screen,
+        screen: &mut Screen,
         frame: u64,
         key: &str,
         index: usize,
@@ -541,7 +544,15 @@ impl State {
         } else {
             AnswerAction::Select(index)
         };
-        review.change(screen, op)
+        review.change(screen, op)?;
+        // The checks belong to the same versioned draft as the words.
+        // A review may disappear before there is a terminal handoff.
+        if form.multiple
+            && let Offer::Answer(need) = &review.offer
+        {
+            screen.parts[Which::Queue as usize].desktop_ticks(need, review.answer.selected);
+        }
+        Ok(())
     }
 
     pub(super) fn preview_answer(

@@ -861,6 +861,10 @@ final class DesktopTests: XCTestCase {
                 model.history(redo: true)
                 try wait("restore the answer") { desktop.editor.string == words && model.canRefreshEditor }
                 window.setContentSize(NSSize(width: 510, height: 402))
+                window.contentView?.layoutSubtreeIfNeeded()
+                try wait("the answer field at the narrower width") {
+                    model.packet?.overview?.style[6] == 0 && !model.resizing
+                }
                 try checkpoint(role + "-field")
                 XCTAssertFalse(desktop.editor.isHiddenOrHasHiddenAncestor)
                 XCTAssertGreaterThan(desktop.editor.visibleRect.height, 10)

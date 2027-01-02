@@ -1481,7 +1481,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             } else {
                 answers.title = panel.picked.map { "\($0 + 1). \(panel.options[$0])" } ?? "Choose an answer…"
             }
-            answers.isEnabled = !model.refused && !model.switching
+            answers.isEnabled = !model.refused && !model.switching && !model.resizing
             answers.toolTip = answers.title
             answers.setAccessibilityLabel(answers.title)
         } else {
@@ -1503,7 +1503,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let available = !model.refused && !model.switching
         let canReview = replying ? (buttons?.send == true || buttons?.queue == true) : view.controls?.action != 0
         if writing {
-            action.isEnabled = model.refused || (available && draft.editable && view.connected && model.canRefreshEditor
+            action.isEnabled = model.refused || (available && !model.resizing && draft.editable && view.connected && model.canRefreshEditor
                 && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } else {
             action.isEnabled = reviewing == nil && (model.refused || (available && draft.editable && view.connected && canReview))

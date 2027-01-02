@@ -143,10 +143,10 @@ fn multiple_choices_toggle_and_are_submitted_in_display_order() {
     let (mut screen, mut state, key) = start(Reply::Several {
         answers: options(false),
     });
-    assert!(state.choose(&screen, state.frame, &key, 3).is_err());
+    assert!(state.choose(&mut screen, state.frame, &key, 3).is_err());
     assert!(
         state
-            .choose(&screen, state.frame, &key, usize::MAX)
+            .choose(&mut screen, state.frame, &key, usize::MAX)
             .is_err()
     );
     for (at, expected) in [
@@ -156,9 +156,9 @@ fn multiple_choices_toggle_and_are_submitted_in_display_order() {
         (1, vec![0, 2]),
     ] {
         let frame = state.frame;
-        state.choose(&screen, frame, &key, at).unwrap();
+        state.choose(&mut screen, frame, &key, at).unwrap();
         state.update(&mut screen);
-        assert!(state.choose(&screen, frame, &key, at).is_err());
+        assert!(state.choose(&mut screen, frame, &key, at).is_err());
         let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
         assert!(panel.multiple && !panel.ready && panel.picked.is_none());
         assert_eq!(panel.selected, expected);
@@ -183,9 +183,9 @@ fn other_opens_the_editor_and_the_review_names_every_chosen_option() {
         } else {
             Reply::One { answers }
         });
-        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
-        state.choose(&screen, state.frame, &key, 3).unwrap();
+        state.choose(&mut screen, state.frame, &key, 3).unwrap();
         state.update(&mut screen);
         assert!(
             state
@@ -248,7 +248,7 @@ fn cancel_reopens_the_same_draft_but_a_new_question_cannot_take_it() {
     state.preview_answer(&screen, state.frame, &second).unwrap();
     state.update(&mut screen);
     read_all(&mut screen, &mut state, &second);
-    state.choose(&screen, state.frame, &second, 0).unwrap();
+    state.choose(&mut screen, state.frame, &second, 0).unwrap();
     state.update(&mut screen);
     assert_eq!(state.view.as_ref().unwrap().draft.text, WORDS);
     screen.home.needs[0].seen.push('x');
@@ -312,7 +312,9 @@ fn the_same_checks_words_and_reversed_selection_follow_a_terminal_round_trip() {
         answers: options(true),
     });
     for choice in [2, 0, 3] {
-        state.choose(&screen, state.frame, &key, choice).unwrap();
+        state
+            .choose(&mut screen, state.frame, &key, choice)
+            .unwrap();
         state.update(&mut screen);
     }
     replace(&mut screen, &mut state, 0, 0, WORDS);
@@ -354,7 +356,7 @@ fn the_same_checks_words_and_reversed_selection_follow_a_terminal_round_trip() {
     let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
     assert_eq!(panel.selected, [0, 2]);
     assert!(!panel.ready);
-    state.choose(&screen, state.frame, &next, 3).unwrap();
+    state.choose(&mut screen, state.frame, &next, 3).unwrap();
     state.update(&mut screen);
     let draft = &state.view.as_ref().unwrap().draft;
     assert_eq!(draft.text, WORDS);
@@ -374,4 +376,69 @@ fn returning_from_a_terminal_list_does_not_leave_a_read_only_prompt() {
         assert_eq!(screen.desktop_draft().text, PROMPT);
         assert_eq!(screen.focus, part);
     }
+}
+
+// [screen.select] [queue.changed] [screen.guard]
+#[test]
+fn switching_apps_retains_the_whole_answer_but_no_authority_to_send() {
+    let (mut screen, mut state, key) = start(Reply::Several {
+        answers: options(true),
+    });
+    for choice in [0, 1, 2, 1, 3] {
+        state
+            .choose(&mut screen, state.frame, &key, choice)
+            .unwrap();
+        state.update(&mut screen);
+    }
+    replace(&mut screen, &mut state, 0, 0, WORDS);
+    let prior = state.frame;
+    state
+        .handle(&mut screen, Intent::Visible { active: false })
+        .unwrap();
+    state.update(&mut screen);
+    assert!(state.preview_answer(&screen, state.frame, &key).is_err());
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    state
+        .handle(&mut screen, Intent::Visible { active: true })
+        .unwrap();
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.review.as_ref().unwrap().writing);
+    assert_eq!(view.review.as_ref().unwrap().selected, [0, 2]);
+    assert_eq!(view.draft.text, WORDS);
+    assert!(state.preview_answer(&screen, prior, &key).is_err());
+    state.preview_answer(&screen, state.frame, &key).unwrap();
+    state.update(&mut screen);
+    read_all(&mut screen, &mut state, &key);
+    for active in [false, true] {
+        state
+            .handle(&mut screen, Intent::Visible { active })
+            .unwrap();
+        state.update(&mut screen);
+    }
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    let fresh = begin(&mut screen, &mut state);
+    assert_ne!(fresh, key);
+    let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
+    assert!(!panel.ready && !panel.writing);
+    assert_eq!(panel.selected, [0, 2]);
+    state.choose(&mut screen, state.frame, &fresh, 3).unwrap();
+    state.update(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().draft.text, WORDS);
+    // A new version never inherits the checked choices or editor.
+    state
+        .handle(&mut screen, Intent::Visible { active: false })
+        .unwrap();
+    screen.home.needs[0].seen.push('x');
+    state.update(&mut screen);
+    state
+        .handle(&mut screen, Intent::Visible { active: true })
+        .unwrap();
+    state.update(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().draft.text, PROMPT);
+    assert_eq!(
+        screen.parts[Which::Queue as usize].desktop_selected(&screen.home.needs[0]),
+        Some(0)
+    );
+    no_writes(&mut screen);
 }
