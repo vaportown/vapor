@@ -72,6 +72,8 @@ impl Session {
             instance: INSTANCE.into(),
             have,
             shows: shows.into_iter().map(str::to_owned).collect(),
+            writing: Vec::new(),
+            draft: None,
         }
     }
 
@@ -437,7 +439,8 @@ async fn the_same_questions_have_the_same_version_in_the_next_daemon() {
 
     let next = state.restarted().with_home_dir(dir.to_path_buf());
     next.reload_tasks();
-    let needs = list(&next, &one.id).unwrap();
+    let (needs, editor) = list(&next, &one.id).unwrap();
+    assert!(editor.is_none());
     assert_eq!(version(&needs), before.version);
     assert_eq!(needs, before.needs);
 
@@ -954,4 +957,230 @@ async fn the_edit_of_a_mission_waits_below_the_chat_that_proposed_it() {
     let db = state.vapor_store().unwrap();
     let mission = db.mission_record(&id).unwrap().unwrap();
     assert_eq!(mission.title, "Documentation");
+}
+
+// [queue.first] [queue.changed] A draft below a client belongs to one live question.
+// Only the person's screen should see the extra control, never the asking session.
+#[tokio::test]
+async fn a_write_in_below_a_client_can_reopen_in_needs_you() {
+    let state = state();
+    let one = Session::new(&state, "s1").await;
+    let other = Session::new(&state, "s2").await;
+    let id = one.vapor_ask("Which branch?").await;
+    let original = one.read(None, None).await;
+    let need = &original.needs[0];
+    let mut report = json!(one.says(None, Some(&id)));
+    report["writing"] = json!([{"need": id, "seen": need.seen, "revision": 7}]);
+    let held = one.send(READ, &report).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Asks>(&held).unwrap(), original);
+    let offered = queue(&state).remove(0);
+    assert!(
+        matches!(&offered.reply, wire::Reply::One { answers }
+            if answers.last().is_some_and(|a| a.id == wire::EDIT_DRAFT)),
+        "{offered:?}"
+    );
+    assert_ne!(offered.seen, need.seen);
+    let read = HomeRequest::ReadAnswer {
+        need: id.clone(),
+        seen: offered.seen.clone(),
+    };
+    assert_eq!(one.act(read.clone()).await, Err(StatusCode::FORBIDDEN));
+    assert_eq!(other.act(read).await, Err(StatusCode::FORBIDDEN));
+    assert!(row(&state, &id).life.resolution.is_none());
+    one.read(None, Some(&id)).await;
+    assert_eq!(queue(&state), original.needs);
+    assert!(matches!(
+        carry_out(&state, answers(&offered, text("Old."))).await,
+        HomeReply::Refused { .. }
+    ));
+    assert!(row(&state, &id).life.resolution.is_none());
+}
+
+// [queue.person-answers] [queue.answer-once] Exercise the wrapper poll and
+// an active question hook all the way to the single tool receipt.
+#[tokio::test]
+async fn a_pane_draft_crosses_the_private_poll_only_for_an_open_editor() {
+    let state = state();
+    let one = Session::new(&state, "s1").await;
+    let person = async {
+        let original = until(&state, |ns| !ns.is_empty()).await.remove(0);
+        let mut poll = one.says(None, Some(&original.id));
+        poll.writing.push(vapor_proto::below::Writing {
+            need: original.id.clone(),
+            seen: original.seen.clone(),
+            revision: 1,
+        });
+        let start = one.send(READ, &poll).await.unwrap();
+        let shown: Asks = serde_json::from_slice(&start).unwrap();
+        assert!(shown.fetch.is_none());
+        assert_eq!(shown.needs, [original]);
+        let q = queue(&state).remove(0);
+        let wire::Reply::One { answers: choices } = &q.reply else {
+            panic!()
+        };
+        assert_eq!(
+            choices.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(),
+            ["Test", "Build", "Edit draft…"]
+        );
+        let read = super::super::read_answer(&state, q.id.clone(), q.seen.clone());
+        let round_trip = async {
+            poll.have = Some(shown.version);
+            let bytes = one.send(READ, &poll).await.unwrap();
+            let fetch = serde_json::from_slice::<Asks>(&bytes)
+                .unwrap()
+                .fetch
+                .unwrap();
+            assert_eq!(&fetch.writing, &poll.writing[0]);
+            poll.have = None;
+            poll.draft = Some(vapor_proto::below::Draft {
+                request: fetch.request,
+                text: wire::AnswerDraft("Use East".into()),
+                picks: Vec::new(),
+            });
+            let bytes = one.send(READ, &poll).await.unwrap();
+            assert!(!String::from_utf8(bytes).unwrap().contains("Use East"));
+            assert!(
+                !serde_json::to_string(&queue(&state))
+                    .unwrap()
+                    .contains("Use East")
+            );
+        };
+        let (reply, ()) = tokio::join!(read, round_trip);
+        assert_eq!(
+            reply.unwrap(),
+            HomeReply::PaneDraft {
+                text: wire::AnswerDraft("Use East".into()),
+                picks: vec![]
+            }
+        );
+        assert_eq!(queue(&state), std::slice::from_ref(&q));
+        let send = answers(&q, text("Use East and West"));
+        assert_eq!(carry_out(&state, send.clone()).await, HomeReply::Done);
+        assert!(matches!(
+            carry_out(&state, send).await,
+            HomeReply::Refused { .. }
+        ));
+        one.read(None, None).await;
+        assert!(
+            super::super::read_answer(&state, q.id, q.seen)
+                .await
+                .is_err()
+        );
+    };
+    let ((status, heard), ()) = tokio::join!(one.client_asks("Which job?"), person);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(heard, br#"["Use East and West"]"#);
+}
+
+// [queue.answer-once] A previous hook or broker accepts only the named
+// options. Do not mark a combined answer done if it would discard it.
+#[tokio::test]
+async fn a_native_write_in_requires_a_reader_that_accepts_text_with_checks() {
+    use super::super::{OTHER, answer, wire};
+    use vapor_notify::question::{ASK, OPENCODE, Selection};
+
+    for (broker, custom) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = state();
+        let session = Session::on(
+            &state,
+            "many",
+            if broker { "opencode" } else { "claude:work" },
+            None,
+        )
+        .await;
+        let field = json!({"prompt":"Which sizes?","labels":["Small","Large"],"many":true});
+        let (token, base, body) = if broker {
+            (
+                session.token,
+                OPENCODE,
+                json!({"field":{"field":field,"staged":true}}),
+            )
+        } else {
+            (session.agent, ASK, field)
+        };
+        let path = if custom {
+            format!("{base}?with_text=1")
+        } else {
+            base.into()
+        };
+        let call = post(&state, wrapper(), &token, &path, &body);
+        let person = async {
+            let item = until(&state, |ns| !ns.is_empty()).await.remove(0);
+            let wire::Reply::Several { answers } = &item.reply else {
+                panic!("missing checkboxes")
+            };
+            assert_eq!(answers.last().unwrap().id == OTHER, custom);
+            let edit = |picks: Vec<usize>, text: &str| Given::WithText {
+                picks,
+                text: text.into(),
+            };
+            let send = |given| answer(&state, item.id.clone(), item.seen.clone(), given);
+            for bad in [
+                edit(vec![2], "Medium"),
+                edit(vec![0, 0], "Medium"),
+                edit(vec![0], "Small"),
+                edit(vec![0], " "),
+            ] {
+                assert!(send(bad).await.is_err());
+            }
+            let combined = edit(vec![1], "One,\nplus two");
+            assert_eq!(send(combined).await.is_ok(), custom);
+            if !custom {
+                assert!(send(Given::Several(vec!["1".into()])).await.is_ok());
+            }
+        };
+        let ((status, body), ()) = tokio::join!(call, person);
+        assert_eq!(status, StatusCode::OK);
+        let values = if broker {
+            serde_json::from_slice::<Selection>(&body).unwrap().values
+        } else {
+            serde_json::from_slice::<Vec<String>>(&body).unwrap()
+        };
+        if custom {
+            assert_eq!(values, ["Large", "One,\nplus two"]);
+        } else {
+            assert_eq!(values, ["Large"]);
+        }
+    }
+}
+
+// [queue.changed] Marking a draft must keep a staged OpenCode field
+// with its review, and stale copies cannot take a newer field's place.
+#[tokio::test(start_paused = true)]
+async fn a_pane_draft_keeps_the_review_and_rejects_ambiguous_revisions() {
+    use vapor_proto::below::{Writing, is_part_of_form, native_version};
+    let state = state();
+    let one = Session::new(&state, "s1").await;
+    one.vapor_ask("Which branch?").await;
+    let mut field = one.read(None, None).await.needs.remove(0);
+    field.client = Some(wire::Client::OpenCode);
+    field.id = "native-stage".into();
+    field.seen = native_version(17, true);
+    let below = &state.notifications().menus.below;
+    let held = below.hold(&one.id, Vec::new(), INSTANCE.into());
+    let revision = |revision| Writing {
+        need: field.id.clone(),
+        seen: field.seen.clone(),
+        revision,
+    };
+    let offer = |edits: &[Writing]| {
+        held.drafts(&state, std::slice::from_ref(&field), edits, None);
+        let mut q = field.clone();
+        below.offer(std::slice::from_mut(&mut q));
+        q
+    };
+    let shown = offer(&[revision(1)]);
+    assert_ne!(shown.seen, field.seen);
+    assert!(is_part_of_form(&shown));
+    assert_eq!(
+        below.original(&field.id, shown.seen.clone()).unwrap(),
+        field.seen
+    );
+    assert_eq!(offer(&[revision(1), revision(2)]), field);
+    assert!(below.original(&field.id, shown.seen.clone()).is_err());
+    let next = offer(&[revision(2)]);
+    assert_ne!(shown.seen, next.seen);
+    drop(held);
+    advance(GAP).await;
+    assert!(below.original(&field.id, next.seen).is_err());
 }

@@ -175,12 +175,9 @@ fn only_the_lowest_title_in_its_column_begins_the_question() {
 #[test]
 fn other_forms_of_the_question_offer_nothing() {
     let several = QUESTION.replace("  Ask · Parser", "  Ask  Parser   Inputs   Submit");
+    assert!(read(&several.replace(WIDE, NARROW)).unwrap().control == Control::Preview);
     for (form, text) in [
-        ("several questions", several.clone()),
-        (
-            "several in a narrow terminal",
-            several.replace(WIDE, NARROW),
-        ),
+        ("tabs without the switch key on a wide screen", several),
         (
             "several with their own keys",
             QUESTION.replace(
@@ -189,7 +186,7 @@ fn other_forms_of_the_question_offer_nothing() {
             ),
         ),
         (
-            "checkboxes",
+            "checkboxes without the submit row",
             QUESTION
                 .replace(". Old", ". [ ] Old")
                 .replace(". New", ". [✔] New")
@@ -273,7 +270,7 @@ fn a_label_that_can_go_on_shows_its_first_row() {
 
 // [queue.unsure] Nobody could tell which of two buttons with the same words is which.
 #[test]
-fn choices_that_look_alike_offer_nothing() {
+fn choices_that_look_alike_keep_the_prompt_without_buttons() {
     let alike = "\
 ────────────────────────────────────
   Ask · Parser
@@ -286,7 +283,14 @@ fn choices_that_look_alike_offer_nothing() {
     3. Type something else
 
   enter to select · esc to cancel";
-    assert!(live(alike, 36).is_none());
+    for form in [
+        alike.to_owned(),
+        alike.replace("2. Keep the", "2. Keep  the"),
+    ] {
+        let panel = live(&form, 36).unwrap();
+        assert!(panel.control == Control::Preview);
+        assert_eq!(panel.original, "Which parser should stay?");
+    }
     let apart = alike.replace("2. Keep the old", "2. Keep the new");
     assert_eq!(
         choices(&live(&apart, 36).unwrap()).0,

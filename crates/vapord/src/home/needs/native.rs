@@ -6,10 +6,16 @@
 
 use super::*;
 use crate::{events_v2::HostRule, tokens::Writer};
-use axum::{Extension, Json, extract::State, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::State,
+    http::{StatusCode, Uri},
+};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
-use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS};
+use vapor_notify::question::{
+    DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS, WITH_TEXT,
+};
 use vapor_proto::{AccountId, HostId, SessionId};
 use vapor_store::locks::Mutex;
 
@@ -56,6 +62,19 @@ impl Pending {
                     && !s.chars().any(|c| c.is_control() && c != '\n') =>
             {
                 Some(vec![s])
+            }
+            Given::WithText { picks, text }
+                if self.need.kind == NeedKind::Question
+                    && matches!(&self.need.reply, wire::Reply::Several { answers }
+                        if answers.last().is_some_and(|a| a.id == OTHER))
+                    && vapor_notify::question::valid_picks(&picks, names.len()) =>
+            {
+                let mut values = picks
+                    .into_iter()
+                    .map(|i| names[i].clone())
+                    .collect::<Vec<_>>();
+                values.push(text);
+                self.field.accepts(&values).then_some(values)
             }
             Given::One(id) if !self.field.many => names
                 .get(id.parse::<usize>().ok()?)
@@ -236,6 +255,7 @@ pub(crate) async fn ask(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
+    uri: Uri,
     Json(field): Json<Field>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     if !matches!(rule, HostRule::Loopback(_) | HostRule::Socket) {
@@ -244,9 +264,16 @@ pub(crate) async fn ask(
     let Writer::Session { session } = writer else {
         return Err(StatusCode::FORBIDDEN);
     };
-    present(state, session, Some(field), None, false)
-        .await
-        .map(|Json(s)| Json(s.values))
+    present(
+        state,
+        session,
+        Some(field),
+        None,
+        false,
+        uri.query() == Some(WITH_TEXT),
+    )
+    .await
+    .map(|Json(s)| Json(s.values))
 }
 
 /// Only the wrapper of the pinned OpenCode process can present the one-time
@@ -256,6 +283,7 @@ pub(crate) async fn opencode(
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
     peer: Option<Extension<axum::extract::ConnectInfo<crate::http::Peer>>>,
+    uri: Uri,
     Json(request): Json<OpenCode>,
 ) -> Result<Json<Selection>, StatusCode> {
     if !matches!(rule, HostRule::Loopback(_) | HostRule::Socket) {
@@ -272,9 +300,17 @@ pub(crate) async fn opencode(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .ok_or(StatusCode::FORBIDDEN)?;
     match request {
-        OpenCode::PermitQuestion => present(state, session, None, Some(pid), true).await,
+        OpenCode::PermitQuestion => present(state, session, None, Some(pid), true, false).await,
         OpenCode::Field { field, staged } => {
-            present(state, session, Some(field), Some(pid), !staged).await
+            present(
+                state,
+                session,
+                Some(field),
+                Some(pid),
+                !staged,
+                uri.query() == Some(WITH_TEXT),
+            )
+            .await
         }
         OpenCode::Receipt { id, accepted } => {
             let owner = state
@@ -303,6 +339,7 @@ async fn present(
     field: Option<Field>,
     wrapper: Option<u32>,
     confirm: bool,
+    with_text: bool,
 ) -> Result<Json<Selection>, StatusCode> {
     let permission = field.is_none();
     let field = field.unwrap_or_else(|| Field {
@@ -341,19 +378,24 @@ async fn present(
             .enumerate()
             .map(|(i, s)| say(&i.to_string(), s))
             .collect();
+        if !permission && (!field.many || with_text) {
+            answers.push(say(OTHER, "Write an answer…"));
+        }
         if field.many {
             wire::Reply::Several { answers }
         } else {
-            if !permission {
-                answers.push(say(OTHER, "Write an answer…"));
-            }
             wire::Reply::One { answers }
         }
     };
     let since = DaemonState::now_secs();
     let need = Need {
         id: id.clone(),
-        seen: format!("question-{nonce:032x}"),
+        // An OpenCode field awaiting a later review has no receipt of its own.
+        seen: if wrapper.is_some() && !permission {
+            vapor_proto::below::opencode_version(nonce, !confirm)
+        } else {
+            vapor_proto::below::native_version(nonce, false)
+        },
         kind: if permission {
             NeedKind::Permission
         } else {

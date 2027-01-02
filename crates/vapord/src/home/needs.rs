@@ -110,6 +110,7 @@ impl Menus {
         self.questions.forget(session);
         self.native.forget(session);
         self.held.forget(session);
+        self.below.forget(session);
     }
 }
 
@@ -182,6 +183,7 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         .menus
         .native
         .append(state, None, &mut needs);
+    state.notifications().menus.below.offer(&mut needs);
     needs
 }
 
@@ -616,11 +618,12 @@ fn reply(content: &Content) -> wire::Reply {
 }
 
 /// The reverse of [`reply`]. The record checks that it offers this.
-fn given(request: &Request, given: Given) -> vapor_notify::Given {
+fn given(request: &Request, given: Given) -> Result<vapor_notify::Given, No> {
     let options = request.answer.as_ref().map(|answer| &answer.options);
     let option = |id: &str| options?.get(id.parse::<usize>().ok()?);
     let (action, value, text) = match given {
         Given::Text(text) => ("reply".into(), None, Some(text.trim().into())),
+        Given::WithText { .. } => return Err(changed()),
         Given::Several(ids) => {
             let picked: Vec<_> = ids.iter().map(|id| option(id)).collect();
             ("choose_many".into(), Some(json!(picked)), None)
@@ -630,11 +633,11 @@ fn given(request: &Request, given: Given) -> vapor_notify::Given {
             None => (id, None, None),
         },
     };
-    vapor_notify::Given {
+    Ok(vapor_notify::Given {
         action,
         value,
         text,
-    }
+    })
 }
 
 /// Refuses when `seen` no longer names what is waiting. The caller has checked that no session
@@ -645,7 +648,8 @@ pub(crate) async fn answer(
     seen: String,
     answer: Given,
 ) -> Reply {
-    if let Given::Text(text) = &answer
+    let seen = state.notifications().menus.below.original(&need, seen)?;
+    if let Some(text) = answer.written()
         && !(1..=record::MAX_TEXT).contains(&text.trim().chars().count())
     {
         return Err(No::new(
@@ -678,7 +682,7 @@ pub(crate) async fn answer(
         let step = move |_: &VaporStore, row: &NotificationRow| {
             let request = row.content.request.as_ref().ok_or_else(changed)?;
             Ok(Step::Answer {
-                given: given(request, answer),
+                given: given(request, answer)?,
                 seen: Some(Timestamp::from_millis(seen.parse().map_err(|_| changed())?)),
             })
         };

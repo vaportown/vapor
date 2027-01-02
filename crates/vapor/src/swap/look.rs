@@ -55,7 +55,7 @@ enum Look {
     },
     /// The client draws for [`SIZE`].
     Large { until: Instant, undrawn: Undrawn },
-    /// The person requested a larger view from Needs you. Keep it only
+    /// A larger view for a question in Needs you. Keep it only
     /// while the question is open and the terminal is untouched.
     Question {
         until: Instant,
@@ -175,13 +175,17 @@ pub(super) struct Occasion<'a> {
 }
 
 /// Only offer a resize when at least one dimension can grow.
-pub(super) fn question_size((rows, cols): (usize, usize)) -> Option<TermSize> {
-    if (rows >= 80 && cols >= 200) || rows > 500 || cols > 500 {
+pub(super) fn question_size(size: (usize, usize)) -> Option<TermSize> {
+    question_size_for(size, 200)
+}
+
+pub(super) fn question_size_for((rows, cols): (usize, usize), width: u16) -> Option<TermSize> {
+    if (rows >= 80 && cols >= usize::from(width)) || rows > 500 || cols > 500 {
         return None;
     }
     Some(TermSize {
         rows: (rows as u16).max(80),
-        cols: (cols as u16).max(200),
+        cols: (cols as u16).max(width),
     })
 }
 
@@ -302,11 +306,31 @@ impl LivePty {
     // [queue.unsure] A clipped question may have no safe key. Use the
     // same private redraw and pointer fence as a long permission menu.
     pub(super) fn expand_question(&mut self, local: MenuSelection<'_>) -> bool {
-        let Some(size) = question_size((self.screen.rows(), self.screen.cols())) else {
+        self.expand_for(local, 200)
+    }
+
+    pub(super) fn expand_for(&mut self, local: MenuSelection<'_>, width: u16) -> bool {
+        let Some(mut size) = question_size_for((self.screen.rows(), self.screen.cols()), width)
+        else {
             return false;
         };
-        if self.provider != ProviderKind::Codex
-            || self.looks.on()
+        match self.provider {
+            ProviderKind::Codex => {}
+            ProviderKind::Grok => {
+                // Grok pins the write-in below a scrolling menu. Its
+                // option count grows with the height. Preserve wraps.
+                size.rows = 200.max(self.screen.rows() as u16);
+                size.cols = self.screen.cols() as u16;
+            }
+            ProviderKind::Antigravity => {
+                // A write-in holds up to 4000 bytes. Ask for one line,
+                // so the three-row editor cannot hide either end.
+                size.rows = self.screen.rows() as u16;
+                size.cols = 4096;
+            }
+            _ => return false,
+        }
+        if self.looks.on()
             || self.redraw_restore.is_some()
             || !self.output_current()
             || !local.router.input.hold_pointer(local.generation)

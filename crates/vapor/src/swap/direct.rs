@@ -3,8 +3,8 @@
 
 //! OpenCode and named connections prepare their own commands and own
 //! their child processes. In Rex they share the same terminal rows and
-//! input routing as the switching clients. Nothing here interprets a
-//! client's output as a prompt, switches it, or sends it automatic input.
+//! input routing as the switching clients. A broker can read an edit to
+//! its own form. This relay never sends automatic input.
 
 use super::{
     HostInputQueue, REDRAW_NUDGE_GAP, RawModeGuard, TermSize, VtScreen,
@@ -37,8 +37,18 @@ impl std::fmt::Debug for Child {
 }
 
 impl Child {
-    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
-        if crate::rex::is_inside_rex()
+    pub(crate) fn spawn(command: Command) -> io::Result<Self> {
+        Self::start(command, false)
+    }
+
+    pub(crate) fn opencode(command: Command) -> io::Result<Self> {
+        let forms = command.get_args().any(|arg| arg == "--server");
+        Self::start(command, forms)
+    }
+
+    fn start(mut command: Command, broker: bool) -> io::Result<Self> {
+        let rex = crate::rex::is_inside_rex();
+        if (rex || broker)
             && host_tty::stdio_is_interactive()
             && let Some(size) = host_tty::current_size()
             && size.rows > 0
@@ -52,7 +62,10 @@ impl Child {
         {
             let rows = Rows::default();
             rows.resize(size.cols, size.rows);
-            let mut dock = Docked::new(output, rows.clone());
+            // Outside Rex the broker reads the live editor without
+            // reserving any rows or intercepting the person's keys.
+            let display = if rex { rows.clone() } else { Rows::default() };
+            let mut dock = Docked::new(output, display.clone());
             dock.size = Some(Arc::new(host_tty::current_size));
             let screen = VtScreen::new(size.rows.into(), size.cols.into(), 0);
             let mut poll = tokio::time::interval(Duration::from_millis(12));
@@ -60,7 +73,7 @@ impl Child {
             // Finish fallible preparation before starting a command that
             // might submit a prompt. Only a running client owns the keyboard.
             let process = launch(command)?;
-            let input = HostInputQueue::read_from(rows.clone(), move |send| reader.run(send));
+            let input = HostInputQueue::read_from(display, move |send| reader.run(send));
             let relay = Relay {
                 terminal,
                 window: Window {
@@ -70,6 +83,7 @@ impl Child {
                 screen,
                 dock,
                 rows,
+                broker,
                 input,
                 gate,
                 pending: Vec::new(),
@@ -158,6 +172,7 @@ struct Relay {
     screen: VtScreen,
     dock: Docked<host_tty::Output>,
     rows: Rows,
+    broker: bool,
     input: HostInputQueue,
     gate: HandoffGate,
     pending: Vec<u8>,
@@ -182,6 +197,9 @@ impl Relay {
             }
         } else {
             self.dock.flush()?;
+        }
+        if self.broker {
+            self.rows.opencode(&self.screen);
         }
         // Bound both directions. A large paste or a stream of output
         // must leave the broker a turn and the other side a chance to drain.

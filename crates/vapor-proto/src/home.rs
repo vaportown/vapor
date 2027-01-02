@@ -2175,7 +2175,23 @@ impl Home {
 pub enum Given {
     One(String),
     Several(Vec<String>),
+    /// A client accepts checked labels and a write-in as separate values.
+    WithText {
+        picks: Vec<usize>,
+        text: String,
+    },
     Text(String),
+}
+
+impl Given {
+    /// The write-in submitted with this answer, if any.
+    #[must_use]
+    pub fn written(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) | Self::WithText { text, .. } => Some(text),
+            Self::One(_) | Self::Several(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2459,6 +2475,11 @@ impl std::fmt::Debug for AnswerDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
+    /// A copy requested from the private question editor in the session.
+    PaneDraft {
+        text: AnswerDraft,
+        picks: Vec<usize>,
+    },
     AnswerDraft {
         text: AnswerDraft,
         /// Rows and columns available for the client's echo.
