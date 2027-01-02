@@ -744,6 +744,11 @@ final class DesktopTests: XCTestCase {
         try followScreen(role: "defaults")
     }
 
+    // [sessions.open] [screen.guard]
+    func testNativeQueueCanWithdrawWithoutSendingAgain() throws {
+        try followScreen(role: "queue")
+    }
+
     // [screen.select] [screen.widths]
     func testNativeReaderKeepsTheSourceThroughZoomAndCopy() throws {
         try followScreen(role: "article")
@@ -771,6 +776,7 @@ final class DesktopTests: XCTestCase {
         set -eu
         cd "$(dirname "$0")"
         export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(role) VAPOR_HOME_TEST_SAVED="$PWD/saved"
+        if [ "$VAPOR_HOME_TEST_ROLE" = queue ]; then export VAPOR_HOME_TEST_RECEIPT=withdraw; fi
         exec "$VAPOR_MAC_TEST_NATIVE_TERMINAL" --exact the_program_in_the_terminal --nocapture
         """#
         try Data(source.utf8).write(to: program)
@@ -834,6 +840,68 @@ final class DesktopTests: XCTestCase {
         // No test window becomes key on the developer's desktop. Report the simulated focus
         // separately from the native controls under test.
         model.request(["op": "visible", "active": true])
+        if role == "queue" {
+            let text = "Reply for the café"
+            let packet = try XCTUnwrap(model.packet)
+            XCTAssertTrue(model.readSession(epoch: packet.epoch, frame: packet.frame, id: "s0"))
+            try wait("find session") { model.packet?.overview?.conversation?.enter == true && model.readyForNotice }
+            XCTAssertTrue(model.compose(replying: true, text: "", selection: NSRange(location: 0, length: 0)))
+            try wait("edit the reply") {
+                model.packet?.overview?.draft.reply == "s0" && desktop.editor.isEditable && !model.switching
+            }
+            pasteboard.setString(text, forType: .string)
+            desktop.editor.paste(nil)
+            try wait("prepare a queued reply") { model.packet?.overview?.conversation?.queue == true && model.readyForNotice }
+            func confirm(_ expected: String) throws {
+                try wait("open the review") {
+                    model.packet?.overview?.review?.confirm == expected && model.readyForNotice
+                }
+                window.contentView?.layoutSubtreeIfNeeded()
+                let span = try XCTUnwrap(desktop.reviewArea)
+                XCTAssertEqual(span.top, 0)
+                XCTAssertEqual(span.bottom, span.height)
+                model.exposeReview(span)
+                try wait("read the displayed review") {
+                    model.packet?.overview?.review?.ready == true && model.readyForNotice
+                }
+                model.confirmReview()
+            }
+            desktop.review()
+            try confirm("Queue reply")
+            try wait("wait for the queue receipt") { model.canCheckReply }
+            XCTAssertEqual(desktop.editor.string, text)
+            XCTAssertFalse(desktop.editor.isEditable)
+            XCTAssertFalse(model.checkReply(text: "different", reviewChange: true))
+            XCTAssertTrue(model.checkReply(text: text, reviewChange: false))
+            XCTAssertFalse(model.checkReply(text: text, reviewChange: true))
+            try wait("check without submitting") { model.canCheckReply }
+            window.setContentSize(NSSize(width: 480, height: 510))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try wait("reply on a narrow screen") {
+                model.packet?.overview?.style[6] == 0 && !model.resizing && model.canCheckReply
+            }
+            try checkpoint("queued")
+            let buttons = desktop.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+            let withdraw = try XCTUnwrap(buttons.first { $0.title == "Withdraw…" })
+            let check = try XCTUnwrap(buttons.first { $0.title == "Check status" })
+            XCTAssertTrue(withdraw.isEnabled && check.isEnabled)
+            XCTAssertFalse(withdraw.frame.intersects(check.frame))
+            window.setContentSize(NSSize(width: 1164, height: 726))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try wait("wide reply") { (model.packet?.overview?.style[6] ?? 0) > 0 && model.canCheckReply }
+            withdraw.performClick(nil)
+            try wait("withdrawal is a separate decision") { model.packet?.overview?.review?.resolution == true }
+            XCTAssertEqual(desktop.reader.accessibilityLabel(), "Review pending reply")
+            try checkpoint("withdraw-reply")
+            try confirm("Withdraw reply")
+            try wait("withdrawal restores the draft") {
+                model.packet?.overview?.conversation?.status.contains("Draft kept") == true && desktop.editor.isEditable
+            }
+            XCTAssertEqual(desktop.editor.string, text)
+            let records = try String(contentsOf: folder.appendingPathComponent("saved.effects"), encoding: .utf8)
+            XCTAssertEqual(records.split(separator: "\n").filter { $0 != "check" }, ["queue", "withdraw"])
+            return
+        }
         if role == "defaults" {
             try wait("layout of defaults") { !model.resizing && !model.switching && model.packet?.overview?.review?.defaults == true }
             let packet = try XCTUnwrap(model.packet)

@@ -37,6 +37,7 @@ pub mod quota_history;
 pub mod ranking;
 pub mod recording;
 pub mod replacement;
+pub mod reply_watch;
 pub mod rotation;
 pub mod script;
 pub mod secrets;

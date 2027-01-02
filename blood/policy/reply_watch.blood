@@ -1,0 +1,45 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// A single reply, after the daemon accepted its key. Status reads
+/// and withdrawal always refer to that key. No branch resends text.
+namespace vaporpolicy
+
+/// State: 1 sending, 2 queued, 3 queue read lost, 4 confirming,
+/// 5 unconfirmed. Timing: 0 after idle, 1 queued, 2 steering.
+/// Event: 0 inspect, 1 queue receipt, 2 claimed, 3 no receipt.
+/// The host orders receipts and owns final outcomes. A stale read
+/// never reaches this decision.
+///
+/// Bits 0..2 are the next state, bit 3 keeps the original clock,
+/// bit 4 permits asking to withdraw the queued text, and bits 5
+/// and 6 mean check in 500ms and 2s respectively.
+@budget(max_heap_allocs: 0)
+@export("vapor_reply_watch_v1")
+pub fn reply_watch(state: u8, timing: u8, event: u8, elapsed: u64) -> u8 {
+    if state < 1 || state > 5 || timing > 2 || event > 3 { return 0 }
+    let next = state
+    let keep = state == 3 || state == 4
+    if event == 1 && timing != 2 {
+        next = 2
+        keep = false
+    } else if event != 0 && state != 5 {
+        // A missing response is not evidence of a claim. A claim starts
+        // a separate clock for the terminal echo and submission.
+        let queued = event == 3 && (state == 2 || state == 3)
+        next = if queued { 3u8 } else { 4u8 }
+        keep = next == state
+        if keep && elapsed >= 75000 {
+            next = 5
+            keep = false
+        }
+    }
+    let result = next
+    if keep { result |= 8u8 }
+    if timing != 2 && (next == 2 || next == 3) { result |= 16u8 }
+    if next != 5 {
+        let slow = (next == 2 && timing == 1) || next == 3 || (next == 4 && keep && elapsed >= 3000)
+        result |= if slow { 64u8 } else { 32u8 }
+    }
+    result
+}

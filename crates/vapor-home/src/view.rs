@@ -1260,6 +1260,11 @@ pub fn age(now: Secs, since: Secs) -> String {
     }
 }
 
+/// Printable ASCII has no controls and takes one cell per byte.
+pub(crate) fn plain_cells(text: &str) -> bool {
+    text.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
 /// The grid places one grapheme at a time. A font may join two of them,
 /// as in Arabic lam and alef, but each still has its own cells.
 pub(crate) fn letters(text: &str) -> impl Iterator<Item = (&str, usize)> {
@@ -1310,6 +1315,9 @@ pub fn cut(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
+    if text.len() <= width && plain_cells(text) {
+        return text.to_owned();
+    }
     // Remember the last break that leaves a cell for the ellipsis. A word
     // that fits exactly gets to use that cell too.
     let mut end = 0;
@@ -1341,8 +1349,17 @@ pub fn flow(text: &str, width: usize, hang: usize) -> Vec<(String, Join)> {
     let hang = hang.min(width.saturating_sub(2));
     let mut rows = Vec::new();
     for paragraph in text.lines() {
-        let paragraph = paragraph.replace('\t', "    ");
-        let mut rest = paragraph.as_str();
+        if paragraph.len() <= width && plain_cells(paragraph) {
+            rows.push((paragraph.trim_end().to_owned(), Join::Line));
+            continue;
+        }
+        let expanded;
+        let mut rest = if paragraph.contains('\t') {
+            expanded = paragraph.replace('\t', "    ");
+            expanded.as_str()
+        } else {
+            paragraph
+        };
         let mut row = String::new();
         let mut join = Join::Line;
         let mut used = 0;
@@ -1358,7 +1375,18 @@ pub fn flow(text: &str, width: usize, hang: usize) -> Vec<(String, Join)> {
                 continue;
             }
             let cells = run.width();
-            if words && cells <= width - hang && used + gap.width() + cells > width {
+            // The word and its gap have already been measured separately.
+            // They only need individual graphemes to split across rows.
+            let total = used + gap.width() + cells;
+            if total <= width {
+                row.push_str(gap);
+                row.push_str(run);
+                used = total;
+                words = true;
+                gap = "";
+                continue;
+            }
+            if words && cells <= width - hang {
                 rows.push((std::mem::replace(&mut row, " ".repeat(hang)), join));
                 join = Join::Space;
                 used = hang;
@@ -1431,6 +1459,26 @@ mod tests {
         assert_eq!(head(40), "◎ Sessions · 5 working · 1 done");
         assert_eq!(head(30), "◎ Sessions · 5 working");
         assert_eq!(head(20), "◎ Sessions · 5");
+    }
+
+    // [screen.select] Copying joins a soft break differently from a newline.
+    #[test]
+    fn complete_runs_keep_indent_and_the_break_before_the_next_word() {
+        let text = "  go  \r\n      \n\tok  new\n鍵 e\u{301}  👩‍🚀";
+        let rows = flow(text, 6, 2);
+        assert_eq!(
+            rows,
+            [
+                ("  go".into(), Join::Line),
+                (String::new(), Join::Line),
+                ("    ok".into(), Join::Line),
+                ("  new".into(), Join::Space),
+                ("鍵 e\u{301}".into(), Join::Line),
+                ("  👩‍🚀".into(), Join::Space),
+            ]
+        );
+        assert_eq!(flow(" abc  ", 6, 0), flow(" abc  ", 5, 0));
+        assert_eq!(cut(" abc  ", 6), " abc  ");
     }
 
     #[test]

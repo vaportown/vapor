@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn vapor_recent_v1(flags: u8) -> u8;
     fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
     -> u8;
+    fn vapor_reply_watch_v1(state: u8, timing: u8, event: u8, elapsed: u64) -> u8;
     fn vapor_setup_v1(facts: u16, choices: u8) -> u8;
     fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
@@ -363,6 +364,17 @@ pub fn login_menu(
             .take(n)
             .map(|id| CHOICES[usize::from(id - 1)]),
     )
+}
+
+pub(crate) fn reply_watch(state: u8, timing: u8, event: u8, elapsed: u64) -> Option<u8> {
+    // SAFETY: Four scalar observations. No host storage or input text.
+    let (bits, trap) = unsafe {
+        (
+            vapor_reply_watch_v1(state, timing, event, elapsed),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && bits != 0).then_some(bits)
 }
 
 pub(crate) fn setup(facts: u16, choices: u8) -> Option<u8> {
