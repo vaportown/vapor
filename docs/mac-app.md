@@ -70,6 +70,8 @@ Select part of a reply, command, or path in the reader and press Option+Command+
 
 A wide window shows shortcuts to **Overview**, **Needs you**, **Missions**, and **Usage**. When reading a session, switch between **Latest answer** and **Activity** in the same spot.
 
+Press Command+[ to go **Back** or Command+] to go **Forward**. You can also use **View** or **Go to**. Return to a session, request, mission or worker without losing your prompt. Vapor remembers the first visible line where possible. If a session no longer matches the filter or a request has changed, Vapor skips that stop. History clears when you leave the overview for the terminal or the connection resets.
+
 Press Command+K to open **Go to** at any window width. Choose a section, including **Settings** and **Keyboard shortcuts**, or type part of a title or folder to open a session from the current results. Clear the session search and status filter to return to the full list.
 
 Type part of a name to narrow a list of sections, workers, models, or answers. Use the arrow keys to move the highlight. Return picks the highlighted row. A checkmark shows your current choice. Esc closes the list. Your session search stays in place.

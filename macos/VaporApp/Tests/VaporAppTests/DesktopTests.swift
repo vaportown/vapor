@@ -470,6 +470,16 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(find.target)
         XCTAssertEqual(find.keyEquivalent, "f")
         XCTAssertEqual(find.action, #selector(DesktopView.findSessions(_:)))
+        let back = try XCTUnwrap(view.item(withTitle: "Back"))
+        XCTAssertNil(back.target)
+        XCTAssertEqual(back.keyEquivalent, "[")
+        XCTAssertEqual(back.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(back.action, #selector(DesktopView.visitPrevious(_:)))
+        let forward = try XCTUnwrap(view.item(withTitle: "Forward"))
+        XCTAssertNil(forward.target)
+        XCTAssertEqual(forward.keyEquivalent, "]")
+        XCTAssertEqual(forward.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(forward.action, #selector(DesktopView.visitNext(_:)))
         let pin = try XCTUnwrap(view.item(withTitle: "Open Reference Copy"))
         XCTAssertNil(pin.target)
         XCTAssertEqual(pin.keyEquivalent, "p")
@@ -1297,11 +1307,26 @@ final class DesktopTests: XCTestCase {
         try wait("settings") { model.packet?.overview?.controls?.page == 6 }
         XCTAssertTrue(model.packet?.overview?.links?.isEmpty == true)
         try checkpoint("settings")
+        let settingsStop = try XCTUnwrap(model.packet?.overview?.visits?.current)
+        try wait("go back available") { model.canTravel(forward: false) }
+        XCTAssertTrue(desktop.performKeyEquivalent(with: try key("[", code: 0x21, in: desktop)))
+        try wait("return to the first request") {
+            model.packet?.overview?.controls?.page == 3 &&
+                model.packet?.overview?.currentRequest == 0 && model.canTravel(forward: true)
+        }
+        XCTAssertEqual(desktop.editor.string, phrase)
+        XCTAssertTrue(desktop.performKeyEquivalent(with: try key("]", code: 0x1E, in: desktop)))
+        try wait("return to the same settings page") {
+            model.packet?.overview?.controls?.page == 6 &&
+                model.packet?.overview?.visits?.current == settingsStop && model.canTravel(forward: false)
+        }
+        XCTAssertFalse(model.travel(forward: true))
         try follow("Review turning off…", after: "Continue incomplete turns")
         try wait("review one change") { model.packet?.overview?.review?.confirm == "Turn off" }
         XCTAssertTrue(desktop.reader.string.contains("Continue incomplete turns"))
         XCTAssertTrue(desktop.reader.string.contains("After saving · Off"))
         try checkpoint("setting-review")
+        XCTAssertFalse(model.travel(forward: false))
         model.cancelReview()
         try wait("cancel the change") { model.packet?.overview?.review == nil }
         XCTAssertEqual(model.packet?.overview?.controls?.page, 6)

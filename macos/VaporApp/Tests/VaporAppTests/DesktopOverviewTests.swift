@@ -1331,6 +1331,52 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(view.editor.string, "Draft")
     }
 
+    // [sessions.open] [screen.select]
+    func testReturningAfterResizeKeepsTheVisibleLineButNeverRestoresAnOldSelection() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.frame = NSRect(x: 0, y: 0, width: 1150, height: 650)
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        view.model.onConnect = nil
+        let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        let document = (1...230).map { "Section \($0) · 👩🏽‍💻 café" }.joined(separator: "\n")
+        let reader = view.reader
+        func display(_ frame: Int, _ visit: Int, epoch: String = "host", large: Bool = false) throws {
+            var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Draft", frame: frame, epoch: epoch)) as? [String: Any])
+            var page = try XCTUnwrap(message["overview"] as? [String: Any])
+            page["visits"] = ["current": visit, "back": visit == 2 ? 1 : 2]
+            page["reader"] = [["role": 1, "gap": 6, "text": visit == 1 ? document : "Another page"]]
+            if large { page["style"] = [27, 19, 18, 15, 16, 5, 315, 36] }
+            message["overview"] = page
+            view.model.receive(try JSONSerialization.data(withJSONObject: message))
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.model.packet?.overview?.visits?.current, UInt64(visit))
+        }
+        try display(1, 1)
+        let scroll = try XCTUnwrap(reader.enclosingScrollView)
+        let range = (document as NSString).range(of: "Section 86")
+        reader.setSelectedRange(range)
+        reader.restore(.init(character: range.location, inset: 2))
+        let saved = try XCTUnwrap(reader.readingPosition())
+        XCTAssertGreaterThan(saved.character, 0)
+        let y = scroll.contentView.bounds.minY
+        try display(2, 2)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0)
+        XCTAssertEqual(reader.selectedRange().length, 0)
+        window.setContentSize(NSSize(width: 980, height: 500))
+        view.layoutSubtreeIfNeeded()
+        try display(3, 1, large: true)
+        let restored = try XCTUnwrap(reader.readingPosition())
+        XCTAssertEqual(restored.character, saved.character)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, y)
+        XCTAssertEqual(reader.selectedRange().length, 0)
+        XCTAssertEqual(view.editor.string, "Draft")
+        try display(4, 2)
+        try display(1, 1, epoch: "new")
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0)
+    }
+
     // [screen.select]
     func testCopyingAnEntireReaderBlockKeepsItsSpacingAndRejectsAnOldMenu() throws {
         _ = NSApplication.shared

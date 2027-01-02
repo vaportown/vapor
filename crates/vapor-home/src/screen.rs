@@ -324,6 +324,8 @@ pub struct Screen {
     desktop_delivery: Option<desktop::delivery::Ticket>,
     #[cfg(feature = "desktop")]
     desktop_pin: Option<desktop::Pin>,
+    #[cfg(feature = "desktop")]
+    desktop_visits: desktop::visits::Book,
     effects: Vec<Effect>,
 
     tab: Option<Which>,
@@ -446,6 +448,8 @@ impl Screen {
             desktop_delivery: None,
             #[cfg(feature = "desktop")]
             desktop_pin: None,
+            #[cfg(feature = "desktop")]
+            desktop_visits: Default::default(),
             effects: Vec::new(),
             tab: None,
             folds: [false; 6],
@@ -3249,6 +3253,7 @@ impl Screen {
         #[cfg(feature = "desktop")]
         {
             self.desktop_pin = None;
+            self.desktop_visits = Default::default();
             if let Some(ticket) = &mut self.desktop_delivery {
                 ticket.interrupt();
             }
@@ -3292,6 +3297,7 @@ impl Screen {
                 #[cfg(feature = "desktop")]
                 {
                     self.desktop_pin = None;
+                    self.desktop_visits = Default::default();
                 }
                 // The feed has stopped trying. Clear even a notice still waiting
                 // for the person to stop typing.

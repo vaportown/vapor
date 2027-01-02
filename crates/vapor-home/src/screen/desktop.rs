@@ -9,6 +9,7 @@ pub(super) mod delivery;
 mod pages;
 mod reader;
 mod review;
+pub(super) mod visits;
 use super::{InView, Screen, Since, Which};
 use crate::find::{Excerpt, Marked};
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
@@ -86,6 +87,10 @@ enum Intent {
     Worker {
         frame: u64,
         index: usize,
+    },
+    Travel {
+        frame: u64,
+        forward: bool,
     },
     Browse {
         frame: u64,
@@ -492,6 +497,7 @@ struct Reference {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    visits: visits::Buttons,
     reference: Option<Reference>,
     pinnable: bool,
     layout: presentation::Layout,
@@ -588,14 +594,33 @@ impl Opening {
         Self::present(screen, &self.version) && Self::selected(screen, &self.version)
     }
 
+    // A preview may retain an old version when the feed is changing.
+    // Buttons and clicks must agree on the exact selectable row.
+    fn position(
+        inbox: &crate::view::DesktopInbox<'_>,
+        version: &(String, String),
+        now: vapor_proto::home::Secs,
+    ) -> Result<usize, &'static str> {
+        let mut matches = inbox
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, need)| need.id == version.0);
+        let (at, need) = matches.next().ok_or("missing_request")?;
+        if !queue::is(need, version) {
+            return Err("missing_request");
+        }
+        if !inbox.can_select || need.until.is_some_and(|end| end <= now) || matches.next().is_some()
+        {
+            return Err("stale");
+        }
+        Ok(at)
+    }
+
     fn selected(screen: &Screen, version: &(String, String)) -> bool {
         let cx = screen.cx(Which::Queue);
         let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
-        inbox.can_select
-            && inbox.items.get(inbox.selected).is_some_and(|need| {
-                queue::is(need, version) && need.until.is_none_or(|until| until > cx.now)
-            })
-            && inbox.items.iter().filter(|n| n.id == version.0).count() == 1
+        Self::position(&inbox, version, cx.now) == Ok(inbox.selected)
     }
 }
 
@@ -929,7 +954,8 @@ impl Screen {
         } else {
             (doc.links, Vec::new())
         };
-        Some(Overview {
+        let mut view = Overview {
+            visits: Default::default(),
             reference,
             pinnable,
             delivery,
@@ -961,7 +987,9 @@ impl Screen {
             total,
             selected,
             reader,
-        })
+        };
+        view.visits = self.desktop_visits.offer(self, &view);
+        Some(view)
     }
 
     fn watch_desktop(&mut self, mut rows: Vec<String>, reader: Option<String>) {
@@ -1109,16 +1137,8 @@ impl State {
         let cx = screen.cx(Which::Queue);
         let queue = &mut screen.parts[Which::Queue as usize];
         let inbox = queue.desktop_inbox(&screen.home, &cx);
-        let mut matches = inbox
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| (n.id == version.0).then_some(i));
-        let at = matches.next().ok_or("missing_request")?;
-        if !queue::is(inbox.items[at], version) {
-            return Err("missing_request");
-        }
-        if matches.next().is_some() || !queue.desktop_request(&screen.home, &cx, at) {
+        let at = Opening::position(&inbox, version, cx.now)?;
+        if !queue.desktop_request(&screen.home, &cx, at) {
             return Err("stale");
         }
         self.worker = None;
@@ -1129,7 +1149,7 @@ impl State {
         Ok(())
     }
 
-    fn handle(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
+    fn perform(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
         if self.review.is_some()
             && !(self.review.as_ref().is_some_and(review::Review::writing)
                 && matches!(
@@ -1155,6 +1175,7 @@ impl State {
             && matches!(
                 intent,
                 Intent::Browse { .. }
+                    | Intent::Travel { .. }
                     | Intent::Request { .. }
                     | Intent::Notice { .. }
                     | Intent::Follow { .. }
@@ -1314,6 +1335,7 @@ impl State {
                 }
                 self.worker = Some(view.workers.get(index).ok_or("missing")?.worker.clone());
             }
+            Intent::Travel { frame, forward } => self.travel(screen, frame, forward)?,
             Intent::Browse { frame, page } => {
                 let view = self.check_frame(screen, frame)?;
                 if !view.controls.choices.iter().any(|item| item.page == page) {
@@ -1694,7 +1716,10 @@ impl State {
             // are about to publish. A superseding intent retires the click.
             let displaced = self.pending_navigation.take().is_some();
             self.error = match request.intent {
-                nav @ (Intent::Notice { .. } | Intent::Request { .. } | Intent::Follow { .. }) => {
+                nav @ (Intent::Notice { .. }
+                | Intent::Request { .. }
+                | Intent::Follow { .. }
+                | Intent::Travel { .. }) => {
                     self.pending_question = None;
                     self.pending_navigation = Some(nav);
                     None
@@ -1770,6 +1795,7 @@ impl State {
             }
         }
         let next = if can_present {
+            screen.desktop_visits.begin(self.frame + 1);
             let projection = screen.desktop_overview(self);
             if projection.is_none() {
                 self.requested = false;
@@ -1782,6 +1808,9 @@ impl State {
         } else {
             None
         };
+        if next.is_none() {
+            screen.desktop_visits = Default::default();
+        }
         if next.as_ref().is_none_or(|v| v.reference.is_none()) {
             screen.desktop_pin = None;
         }
@@ -1938,6 +1967,7 @@ mod tests {
     mod receipts;
     mod recovery;
     mod reference;
+    mod visits;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);

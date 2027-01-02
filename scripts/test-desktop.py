@@ -30,10 +30,6 @@ Desktop = host["Desktop"]
 LONG = 150_000 * "€"
 
 
-class AwaitPaint(Exception):
-    """The window is mapped but GTK hasn't drawn its contents yet."""
-
-
 def journey(command, steps):
     app = Desktop(command)
     # A timeout should identify the last acknowledged transition. Record
@@ -82,16 +78,14 @@ def journey(command, steps):
                     ready[0] = GLib.get_monotonic_time() + 1000 * steps[0][2]
                 if GLib.get_monotonic_time() < ready[0]:
                     return True
-                ready[0] = 0
-            try:
-                step(app)
-            except AwaitPaint as waiting:
-                # Checkpoints precede input. Retry on a later poll, under
-                # the same journey timeout, without sending the input twice.
-                recent.append(("paint", str(waiting)))
-                app.window.queue_draw()
+            # A mapped window can still be waiting for its first paint.
+            # Recheck the current step without consuming it or acting twice.
+            capture = getattr(step, "checkpoint", None)
+            if capture and not native_checkpoint(app, capture):
                 return True
+            ready[0] = 0
             steps.pop(0)
+            step(app)
             if not steps:
                 result.append("done")
                 return False
@@ -105,6 +99,8 @@ def journey(command, steps):
     def fail():
         result.append("No response from the window")
         left = f"{len(steps)} steps left, next {steps[0][0]}" if steps else "no steps left"
+        if steps and (name := getattr(steps[0][1], "checkpoint", None)):
+            left += f", waiting for {name}"
         print(f"{result[-1]}, {left}:\n{last[0][-220:]}", file=sys.stderr, flush=True)
         home = app.home
         if home.view and home.root:
@@ -532,11 +528,18 @@ def check_inline_alignment(reader, anchors):
         assert action.height > 0 and words.height > 0 and abs(center - other) <= 4, (center, other)
 
 
+def before_action(name):
+    def remember(action):
+        action.checkpoint = name
+        return action
+    return remember
+
+
 def native_checkpoint(app, name):
     """Render the synthetic test window alone. Nothing reads a display or the clipboard."""
     folder = os.environ.get("VAPOR_GTK_TEST_SNAPSHOTS")
     if not folder:
-        return
+        return True
     window = app.window
     assert window.get_mapped() and app.home.visible
     width, height = window.get_width(), window.get_height()
@@ -546,11 +549,78 @@ def native_checkpoint(app, name):
     gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
     node = snapshot.to_node()
     if node is None:
-        raise AwaitPaint(name)
+        window.queue_draw()
+        return False
     texture = window.get_renderer().render_texture(node, None)
     data = texture.save_to_png_bytes().get_data()
     with (Path(folder) / (name + ".png")).open("xb") as out:
         out.write(data)
+    return True
+
+
+def check_visit_scroll():
+    """[screen.select] Reflow on another page and return to the same words."""
+    import time
+    Gtk = host["Gtk"]
+    window = Gtk.Window()
+    home = host["Overview"](SimpleNamespace(window=window, stack=Gtk.Stack()))
+    home.schedule_report = lambda *_: None
+    home.build()
+    home.reading.remove(home.transcript)
+    window.set_child(home.transcript)
+
+    def wait(until):
+        deadline = time.monotonic() + 4
+        while not until():
+            assert time.monotonic() < deadline, "reader did not settle"
+            GLib.MainContext.default().iteration(False)
+            time.sleep(.002)
+
+    def show(visit):
+        home.view = {
+            "visits": {"current": visit}, "controls": {"page": 0 if visit == 1 else 5},
+            "selected": None, "style": [21, 15, 16, 13, 14],
+            "reader": [{"role": 1, "text": f"Item {i} · " + "wider words in this example " * 4, "gap": 6}
+                       for i in range(100 if visit == 1 else 1)],
+        }
+        home.render_reader()
+
+    try:
+        window.set_default_size(670, 333)
+        show(1)
+        window.present()
+        scroll = home.transcript.get_vadjustment()
+        wait(lambda: home.reader.get_width() >= 650 and scroll.get_upper() > 3000)
+        scroll.set_value(1350)
+        _, anchor = home.reader.get_iter_at_location(home.reader.get_left_margin(), home.reader.get_visible_rect().y + 1)
+        offset = anchor.get_offset()
+        inset = scroll.get_value() - home.reader.get_iter_location(anchor).y
+        assert offset > 500
+        show(2)
+        window.set_default_size(355, 333)
+        wait(lambda: 300 < home.reader.get_width() < 401 and scroll.get_value() == 0)
+        show(1)
+        start = home.reader.get_buffer().get_iter_at_offset(offset)
+        wait(lambda: scroll.get_value() > 1500 and
+             abs(scroll.get_value() - home.reader.get_iter_location(start).y - inset) < 3)
+        # Cancelling Find can update navigation during teardown. Do not
+        # re-enable the toolbar over the terminal using the retired view.
+        home.app.overview = Gtk.Button()
+        home.app.terminal = Gtk.TextView()
+        home.app.stack.add_named(home.app.terminal, "terminal")
+        home.visit_bar = Gtk.Box()
+        home.packet = {"epoch": "a", "frame": 3}
+        home.view.update(connected=True, draft={"editable": True}, visits={"current": 1, "back": 2})
+        home.sync_visits()
+        assert home.visit_bar.get_first_child().get_sensitive()
+        home.reader_find.bar.set_visible(True)
+        home.reader_find.field.get_delegate().emit("preedit-changed", "あ")
+        home.disconnect()
+        assert not home.visit_bar.get_visible() and home.visit_source is None
+    finally:
+        Gtk.StyleContext.remove_provider_for_display(window.get_display(), home.style)
+        window.destroy()
+        home.close()
 
 
 def native(binary, role="history"):
@@ -778,8 +848,8 @@ def native(binary, role="history"):
                 and home.width == app.window.get_width() > 0 and home.editor.get_width() > 0
                 and not home.waiting and not home.queue)
 
+    @before_action("overview")
     def paste_text(app):
-        native_checkpoint(app, "overview")
         home = app.home
         for name in ("find", "list", "reader", "editor"):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
@@ -847,11 +917,11 @@ def native(binary, role="history"):
         assert minimum <= 550, minimum
         app.window.set_default_size(550, 460)
 
+    @before_action("compact-list")
     def widen(app):
         home = app.home
         layout = home.editor.create_pango_layout(snippet)
         assert layout.get_unknown_glyphs_count() == 0, "Check CJK and emoji font coverage in the draft"
-        native_checkpoint(app, "compact-list")
         assert app.window.get_width() <= 550
         assert home.filter.get_label() == "Filter"
         assert "Claude" in home.info.get_text(), home.info.get_text()
@@ -1025,16 +1095,48 @@ def native(binary, role="history"):
         button.emit("clicked")
         assert any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
 
+    @before_action("usage-review")
     def cancel_usage(app):
-        native_checkpoint(app, "usage-review")
         home = app.home
         assert home.view["review"]["confirm"] == "Read again"
         assert "local clients" in host["text_of"](home.reader.get_buffer())
         assert home.view["draft"]["text"] == snippet
         home.cancel_review()
 
+    previous_buttons = []
+
+    def settings_back(app):
+        home = app.home
+        assert home.visit_bar.get_visible()
+        previous_buttons.append((home.visit_bar.get_first_child(), home.view["visits"]["current"]))
+        back = previous_buttons[0][0]
+        assert back.get_sensitive()
+        for entry in (home.reader_find.field.get_delegate(), home.find.get_delegate(), home.editor):
+            entry.emit("preedit-changed", "あ")
+            assert not back.get_sensitive()
+            assert not home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+            home.refresh()
+            assert not back.get_sensitive()
+            entry.emit("preedit-changed", "")
+            home.finish_edit()
+            assert back.get_sensitive() and not home.waiting and not home.queue
+        assert home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+        assert not back.get_sensitive()
+
+    def request_forward(app):
+        home = app.home
+        assert home.view["requests"][0]["selected"] and not home.view.get("review")
+        assert home.view["draft"]["text"] == snippet
+        previous_buttons[0][0].emit("clicked")
+        assert not home.waiting and not home.queue
+        button = home.visit_bar.get_last_child()
+        assert button.get_sensitive()
+        button.emit("clicked")
+
     def review_setting(app):
         home = app.home
+        assert home.view["visits"]["current"] == previous_buttons[0][1]
+        assert not home.travel(True)
         assert not home.view["links"]
         index = next(i for i, action in enumerate(home.view["actions"])
                      if "Continue incomplete turns" in home.view["reader"][action["paragraph"]]["text"])
@@ -1046,9 +1148,10 @@ def native(binary, role="history"):
         assert not home.editor.get_buffer().insert_interactive_at_cursor("!", -1, home.editor.get_editable())
         assert host["text_of"](home.editor.get_buffer()) == snippet
 
+    @before_action("setting-review")
     def cancel_setting(app):
-        native_checkpoint(app, "setting-review")
         home = app.home
+        assert not home.travel(False)
         assert home.view["review"]["confirm"] == "Turn off"
         assert "After saving · Off" in host["text_of"](home.reader.get_buffer())
         assert home.view["draft"]["text"] == snippet
@@ -1066,6 +1169,7 @@ def native(binary, role="history"):
         assert home.find.get_text() == "flaky"
         picker.field.emit("activate")
 
+    @before_action("missions")
     def open_mission_detail(app):
         home = app.home
         text = host["text_of"](home.reader.get_buffer())
@@ -1073,7 +1177,6 @@ def native(binary, role="history"):
         assert any("Answer new issues" in line and "4 P1 unassigned" in line
                    for line in text.splitlines())
         assert text.index("4 P1 unassigned") < text.index("Six answered today")
-        native_checkpoint(app, "missions")
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
         details = next(button for button in home.reader_buttons if button.get_label() == "Details")
         assert details.get_parent() == home.reader and details.get_focusable()
@@ -1430,11 +1533,11 @@ def native(binary, role="history"):
             assert home.shortcut(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
             assert not home.editor.get_editable()
 
+        @before_action(role + "-review")
         def check(app):
             home = app.home
             if role == "several":
                 check_inline_alignment(home.reader, home.reader_anchors)
-            native_checkpoint(app, role + "-review")
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
             assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1], "permission": [1]}[role]
@@ -1710,7 +1813,9 @@ def native(binary, role="history"):
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), select_heading),
             (lambda app, _: app.home.view["requests"][0]["selected"] and not app.home.covered(),
              lambda app: app.home.browse(None, app.home.packet["frame"], 6)),
-            (lambda app, _: app.home.view["controls"]["page"] == 6, review_setting),
+            (lambda app, _: app.home.view["controls"]["page"] == 6 and app.home.can_travel(False), settings_back),
+            (lambda app, _: app.home.view["controls"]["page"] == 3 and app.home.can_travel(True), request_forward),
+            (lambda app, _: app.home.view["controls"]["page"] == 6 and app.home.can_travel(False), review_setting),
             (lambda app, _: app.home.view["review"], cancel_setting),
             (lambda app, _: not app.home.view["review"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_mission_detail),
@@ -1749,6 +1854,7 @@ if __name__ == "__main__":
         os.environ["HOME"] = home
         check_request_receipts()
         if sys.argv[1:2] == ["--native"]:
+            check_visit_scroll()
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
             for role in ("review", "writing", "several", "other", "article", "permission", "defaults"):

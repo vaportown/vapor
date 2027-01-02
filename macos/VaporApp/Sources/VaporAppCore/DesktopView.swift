@@ -333,6 +333,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var answering: String?
     private var exposure: (UInt64, ReviewArea?)?
     private let back = DesktopButton(title: "Sessions", target: nil, action: nil)
+    private let previousPage = DesktopActionButton(title: "", target: nil, action: nil)
+    private let nextPage = DesktopActionButton(title: "", target: nil, action: nil)
     private let destination = DesktopButton(title: "Model…", target: nil, action: nil)
     private let section = DesktopButton(title: "Go to…", target: nil, action: nil)
     private var rows: [DesktopPacket.Row] = []
@@ -346,6 +348,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private(set) var reference: DesktopReference?
     private var referenceSource: (frame: UInt64, session: String)?
     private var previousReader: String?
+    private var readerVisit: UInt64 = 0
+    private var savedPositions: [UInt64: (identity: Int, position: DesktopReader.Position)] = [:]
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
     private var receipt: (UInt64, [String], String?, Int?)?
@@ -540,6 +544,24 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             button.action = selector
             button.setAccessibilityLabel(label)
             button.toolTip = label
+        }
+        for (button, forward) in [(previousPage, false), (nextPage, true)] {
+            let name = forward ? "Forward" : "Back"
+            button.image = NSImage(systemSymbolName: forward ? "chevron.forward" : "chevron.backward",
+                                   accessibilityDescription: name)
+            button.imagePosition = .imageOnly
+            button.setAccessibilityLabel(name)
+            button.toolTip = forward ? "Forward (⌘])" : "Back (⌘[)"
+            button.target = self
+            button.action = forward ? #selector(visitNext(_:)) : #selector(visitPrevious(_:))
+            button.current = { [weak self, weak button] in
+                guard let self, let button, !button.isHidden, button.isEnabled, palette.isHidden,
+                      let window, let packet = model.packet,
+                      let key = packet.overview?.visits?.target(forward: forward) else { return nil }
+                let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+                return .init(epoch: packet.epoch, frame: packet.frame, key: String(key), label: name, bounds: rect, area: nil)
+            }
+            addSubview(button)
         }
         for button in [showStart, dismissResult] {
             button.current = { [weak self, weak button] in
@@ -833,6 +855,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             if model.browse(frame: source.frame, page: page) { showReader() }
         case .reference:
             pinReader(nil)
+        case let .travel(forward):
+            travel(forward: forward)
         case let .session(id):
             if model.readSession(epoch: source.epoch, frame: source.frame, id: id) { showReader() }
         case let .request(index):
@@ -938,6 +962,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                           selected: !returning && controls.page == entry.page, target: .section(entry.page))
         }
         var choices = pages + requestChoices(packet) + workerChoices(packet)
+        for forward in [false, true] where model.canTravel(forward: forward) {
+            choices.append(Choice(title: forward ? "Forward" : "Back", group: forward ? "Reading · ⌘]" : "Reading · ⌘[",
+                                  selected: false, target: .travel(forward: forward)))
+        }
         if canPinReader {
             choices.append(Choice(title: reference == nil ? "Open Reference Copy" : "Replace Reference Copy",
                                   group: "Read only · ⇧⌘P", selected: false, target: .reference))
@@ -1101,6 +1129,19 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     @objc func changeDensity(_ sender: Any?) { toggleDensity() }
     @objc func showTerminal(_ sender: Any?) { terminal() }
 
+    private func travel(forward: Bool) {
+        guard !isHidden, !hasComposition, palette.isHidden, model.travel(forward: forward) else { return }
+        showReader()
+    }
+
+    @objc func visitPrevious(_ sender: Any?) {
+        if previousPage.stillCurrent { travel(forward: false) }
+    }
+
+    @objc func visitNext(_ sender: Any?) {
+        if nextPage.stillCurrent { travel(forward: true) }
+    }
+
     private func changePage(_ page: Int) {
         guard !hasComposition, palette.isHidden, model.canChooseSession, let packet = model.packet,
               model.browse(frame: packet.frame, page: page) else { return }
@@ -1141,6 +1182,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(changeDensity(_:)): menuItem.state = compact ? .on : .off
         case #selector(showTerminal(_:)): return !model.refused
         case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
+        case #selector(visitPrevious(_:)): return model.canTravel(forward: false)
+        case #selector(visitNext(_:)): return model.canTravel(forward: true)
         case #selector(pinReader(_:)):
             menuItem.title = reference == nil ? "Open Reference Copy" : "Replace Reference Copy"
             return canPinReader
@@ -1189,6 +1232,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             return super.performKeyEquivalent(with: event)
         }
         switch event.charactersIgnoringModifiers?.lowercased() {
+        case "[", "]":
+            let forward = event.charactersIgnoringModifiers == "]"
+            guard flags == [.command], model.canTravel(forward: forward) else {
+                return super.performKeyEquivalent(with: event)
+            }
+            if !event.isARepeat { travel(forward: forward) }
         case "p" where flags.contains(.shift): pinReader(nil)
         case "f" where flags.contains(.shift): findInReader(nil)
         case "g" where !findBar.isHidden: findBar.move(backwards: flags.contains(.shift))
@@ -1300,6 +1349,19 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             toolbar.frame = NSRect(x: floor(last - size.width), y: floor((header - size.height) / 2),
                                    width: size.width, height: size.height)
             if split { status.frame.size.width = max(0, toolbar.frame.minX - status.frame.minX - 8) }
+        }
+        // Keep the primary page shortcuts and the status readable. On a
+        // narrow window both directions stay in View and Go to.
+        let edge = toolbar.isHidden ? last : toolbar.frame.minX - 6
+        let room = (split || !back.isHidden) && edge - first >= 70
+        let visits = model.packet?.overview?.visits
+        let hidden = !room || reviewing || replying || visits == nil
+        previousPage.isHidden = hidden
+        nextPage.isHidden = hidden
+        if !hidden {
+            previousPage.frame = NSRect(x: floor(edge) - 68, y: 7, width: 33, height: 28)
+            nextPage.frame = NSRect(x: floor(edge) - 34, y: 7, width: 33, height: 28)
+            if split { status.frame.size.width = max(0, previousPage.frame.minX - status.frame.minX - 8) }
         }
         sidebar.frame = NSRect(x: 0, y: top, width: split ? side - 7 : w,
                                height: max(1, h-top-(split ? 0 : footer)))
@@ -1504,6 +1566,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         referenceSource = nil
         findBar.close()
         previousReader = nil
+        readerVisit = 0
+        savedPositions.removeAll()
         readerEpoch = nil
     }
 
@@ -1666,6 +1730,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         status.font = .systemFont(ofSize: min(style[3], 16), weight: .medium)
         toolbar.update(packet)
         toolbar.isEnabled = model.canChooseSession && view.connected
+        previousPage.isEnabled = model.canTravel(forward: false)
+        nextPage.isEnabled = model.canTravel(forward: true)
         info.font = .systemFont(ofSize: min(style[3], 16))
         let route = [draft.model, draft.folder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         info.stringValue = view.connected ? route : "Offline · \(route)"
@@ -1853,8 +1919,17 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             body.addAttribute(.paragraphStyle, value: tail, range: last)
         }
         let identity = view.review.map { $0.key + ($0.editing ? "/write" : "/read") } ?? "\(view.controls?.page ?? 0)/\(view.mission ?? "")/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
-        let changed = previousReader != identity
+        let visit = view.visits?.current ?? 0
+        let changed = previousReader != identity || readerVisit != visit
+        let returning = changed && visit != 0 ? savedPositions.removeValue(forKey: visit) : nil
+        if changed, readerVisit != 0, let previousReader, let position = reader.readingPosition() {
+            if savedPositions.count >= 32, let oldest = savedPositions.keys.min() {
+                savedPositions[oldest] = nil
+            }
+            savedPositions[readerVisit] = (previousReader.hashValue, position)
+        }
         previousReader = identity
+        readerVisit = visit
         if !changed, reader.attributedString().isEqual(to: body) { return }
         let old = reader.string as NSString
         let selection = reader.selectedRange()
@@ -1878,5 +1953,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         reader.display(body, blocks: blocks)
         reader.setSelectedRange(range)
         transcript.contentView.scroll(to: changed ? .zero : offset)
+        if let returning, returning.identity == identity.hashValue {
+            reader.restore(returning.position)
+        }
     }
 }

@@ -500,6 +500,15 @@ class Window:
         worker = follow(detail, "Read session")
         assert worker["worker"] == {"mission": "m0", "session": "m0-w0"}
         assert worker["draft"] == resized["draft"] and worker["selected"] == item["id"]
+        old = self.packet["frame"]
+        previous = self.ask("travel", frame=old, forward=False)
+        assert previous["mission"] == "m0" and not previous["worker"]
+        assert previous["visits"]["current"] == detail["visits"]["current"]
+        self.ask("travel", frame=old, forward=True, error="stale")
+        returned = self.ask("travel", frame=self.packet["frame"], forward=True)
+        assert returned["worker"] == worker["worker"] and returned["reader"] == worker["reader"]
+        assert returned["visits"]["current"] == worker["visits"]["current"]
+        assert returned["draft"] == resized["draft"] and not returned["review"]
         assert follow(worker, "Mission")["reader"] == detail["reader"]
         assert follow(detail, "All missions")["reader"] == missions["reader"]
         menu = self.packet["frame"]
