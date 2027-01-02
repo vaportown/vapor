@@ -39,8 +39,9 @@ USAGE:
       the copy, Vapor leaves the answer to you.
       Grok Build 2 uses grok-5-beta when your login lists it, otherwise grok-4.7.
       Use --model to require that release. Both take low, medium, or high effort.
-      Use xhigh on 4.7 or max on 5 Beta if your plan allows it. Turn off
-      pay-as-you-go in Grok billing. Answer permission requests in its terminal.
+      Use xhigh on 4.7 or max on 5 Beta if your plan allows it. Grok requires
+      room on your plan and additional usage off or capped at $1 a month or less.
+      Answer permission requests in its terminal.
       With --approvals auto, the client, a fixed rule, or a model can approve
       a request once. With --approvals review, you decide with the judge's
       advice. With --approvals off, you decide alone. Both review and off
@@ -163,6 +164,10 @@ USAGE:
       --label changes its label.
   vapor harness import
   vapor harness status
+      Show the last saved reading for each login.
+  vapor harness refresh <claude|codex|agy|grok> [--json]
+      Read usage for this client's local logins. A reading can show a blocked
+      login. Exit 1 if a login has no new reading or the client has no logins.
   vapor harness health [--provider <claude|codex|agy|grok>] [--json]
       Compare recent errors, response times, and seven days of fuel use by login.
   vapor harness resets [--harness <harness-id>] [--since <days>] [--json]

@@ -525,6 +525,67 @@ fn monitor_reads_authenticate_with_local_token_or_session_token_without_auth_env
     }
 }
 
+// [usage.actions] A session gets a new reading through its own credential.
+// Keep a previous value and the service's private login data out of the reply.
+#[test]
+fn refresh_identifies_a_partial_pass_and_keeps_login_details_private() {
+    let home = tempfile::tempdir().unwrap();
+    let server = stand_in::serve(|asked| {
+        if asked.what != "POST /v1/harnesses/refresh"
+            || asked.auth.as_deref() != Some("Bearer fixture-session")
+            || asked.body != br#""grok""#
+        {
+            asked.answer(403, "unexpected request");
+            return;
+        }
+        let row = |id: &str| {
+            json!({
+                "account": {
+                    "id":id, "provider":"grok", "label":"private", "config_dir":"private",
+                    "readiness":"ready", "active_sessions":0, "active_frontier_sessions":0,
+                    "supports_images":true, "facets":{"private":true}
+                }
+            })
+        };
+        let mut read = row("grok:a");
+        read["account"]["usage"] = json!({
+            "observed_at_secs":17, "weekly":{"used":1500,"window_secs":604800},
+            "groups":[], "earned_reset_available":false
+        });
+        read["details"] = json!({"model":"grok-4.7",
+            "additional_usage":{"mode":"limited","usedCents":5,"limitCents":100}});
+        asked.answer(200, &json!([read, row(FOLDER)]).to_string());
+    });
+    let run = |options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(["harness", "refresh", "grok"])
+            .args(options)
+            .env_clear()
+            .env("DO_NOT_TRACK", "1")
+            .env("HOME", home.path())
+            .env("VAPOR_DAEMON_URL", format!("http://{server}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture-local")
+            .env("VAPOR_SESSION_CREDENTIAL", "fixture-session")
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("private"));
+        text
+    };
+    let printed = run(&[]);
+    assert_eq!(printed.lines().count(), 2);
+    assert!(printed.contains("85% left") && printed.contains("$0.05 of $1.00"));
+    assert!(!printed.contains(['\u{202e}', '\u{1b}']));
+    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["logins"][0]["fresh"], true);
+    assert_eq!(report["logins"][1]["fresh"], false);
+    assert_eq!(report["logins"][1]["state"], "unverified");
+    assert!(report["logins"][1]["usage"].is_null());
+}
+
 // [work.request]
 #[test]
 fn work_uses_the_callers_credential_and_only_expands_the_record_on_request() {

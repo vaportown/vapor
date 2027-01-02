@@ -237,6 +237,8 @@ pub(crate) fn payer(status: &Value) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ProbeScope<'a> {
     pub collect_identity: bool,
+    /// An explicit request cannot use a reading saved before the call.
+    pub refresh: bool,
     /// Limit native calls without changing which profiles share a login
     /// or how many Antigravity slots are enrolled.
     pub rotation: Option<&'a BTreeSet<AccountId>>,
@@ -247,6 +249,7 @@ pub(crate) struct ProbeScope<'a> {
 pub(crate) struct Observation {
     pub account: AccountRecord,
     pub catalog: Option<ObservedCatalog>,
+    pub model_usage: Option<vapor_proto::ModelUsage>,
     pub identity: Option<Identity>,
     /// Local continuity can survive a missing Trail payer. It never authorizes spending.
     pub subscription: Option<String>,
@@ -268,6 +271,7 @@ pub(crate) struct Observation {
 impl Observation {
     fn without_meter(account: AccountRecord) -> Self {
         Self {
+            model_usage: None,
             catalog: (account.provider == ProviderKind::Grok)
                 .then(|| ObservedCatalog::new(&account, vec![])),
             account,
@@ -332,11 +336,12 @@ pub(crate) async fn probe_observations(
     let trouble: Arc<Mutex<BTreeMap<AccountId, String>>> = Arc::default();
     let ProbeScope {
         collect_identity,
+        refresh,
         rotation,
         payers,
         plans,
     } = scope;
-    let capacity = Arc::new(if rotation.is_none() {
+    let capacity = Arc::new(if rotation.is_none() && !refresh {
         load_vapor_usage_json(home_dir)
     } else {
         None
@@ -388,7 +393,7 @@ pub(crate) async fn probe_observations(
         let id = account.id.clone();
         let last_payer = payers.and_then(|payers| payers.known().get(&id).cloned());
         let last_plan = plans.and_then(|plans| plans.stamp(&id));
-        let released = payers.is_some_and(|payers| payers.released().contains(&id));
+        let direct = refresh || payers.is_some_and(|payers| payers.released().contains(&id));
         let failed = move |why: &str| {
             let mut trouble = trouble.lock().unwrap_or_else(|e| e.into_inner());
             trouble.insert(id.clone(), why.to_owned());
@@ -398,6 +403,7 @@ pub(crate) async fn probe_observations(
             let mut fallback = fallback.as_ref().as_ref();
             let mut readiness_changed = false;
             let mut catalog = None;
+            let mut model_usage = None;
             let mut allows_usage = false;
             let mut summary_windows = None;
             let mut codex_included = false;
@@ -461,6 +467,10 @@ pub(crate) async fn probe_observations(
                         }
                         Ok(reading) => {
                             catalog = Some(ObservedCatalog::new(&account, reading.models()));
+                            model_usage = Some(vapor_proto::ModelUsage {
+                                model: reading.release.id().into(),
+                                additional_usage: reading.additional_usage,
+                            });
                             let key = grok::binding(&account)?.to_owned();
                             let identity = Identity::from_key(key, Some(&reading.plan));
                             login = identity.as_ref().and_then(|seat| {
@@ -472,9 +482,9 @@ pub(crate) async fn probe_observations(
                                 )
                             });
                             // A verified meter can be displayed even when this
-                            // login would charge for overages. Keep it out of
+                            // login exceeds the billing cap. Keep it out of
                             // selection, reset detection, and forecast training.
-                            if let Some(reason) = reading.blocked {
+                            if let Some(reason) = reading.blocked() {
                                 failed(reason);
                                 account.readiness = AccountReadiness::Limited {
                                     reason: reason.into(),
@@ -540,7 +550,7 @@ pub(crate) async fn probe_observations(
                     same_payer = signed_in.is_some() && signed_in == last_payer;
                     // The legacy file names no payer. For a client we can ask, use it only
                     // while the account that supplied the previous meter is still signed in.
-                    if released
+                    if direct
                         || (!same_payer
                             && (scope.is_some() || default_claude || last_payer.is_some()))
                     {
@@ -550,7 +560,7 @@ pub(crate) async fn probe_observations(
                         let reading = match &before {
                             Some(status) if signed_in.is_some() => {
                                 read_claude(
-                                    &bin, &folder, &account, status, now_secs, until, released,
+                                    &bin, &folder, &account, status, now_secs, until, direct,
                                 )
                                 .await
                             }
@@ -792,6 +802,7 @@ pub(crate) async fn probe_observations(
                 Observation {
                     account,
                     catalog,
+                    model_usage,
                     identity: identity.filter(|_| !carried),
                     // A carried limit can have the old meter's clock. This reading goes
                     // on with a series of its plan. A new plan waits for a whole reading.
@@ -841,11 +852,11 @@ async fn read_claude(
     status: &Value,
     now_secs: u64,
     until: Instant,
-    released: bool,
+    direct: bool,
 ) -> Result<ClaudeUsageReport, String> {
-    // A cached meter may predate the hold. Require a successful request
-    // from this profile, with the same payer before and after it.
-    if released || vapor_providers::interrupted::account_held(account) {
+    // A cached meter can predate a hold or the request to read again.
+    // Require a successful answer from this profile in either case.
+    if direct || vapor_providers::interrupted::account_held(account) {
         let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
         return timeout_at(until, answer)
             .await
@@ -1647,9 +1658,12 @@ esac
         write("models", listed);
         let who = grok::whoami(&bin, dir, LOGIN_WITHIN).unwrap().unwrap();
         let row = import::signed_in(ProviderKind::Grok, Some(dir), &who.email, Some(&who.key));
-        let bins = Programs::installed()
-            .with(ProviderKind::Grok, bin.to_str().unwrap())
-            .with(ProviderKind::Codex, bin.to_str().unwrap());
+        let programs = || {
+            Programs::installed()
+                .with(ProviderKind::Grok, bin.to_str().unwrap())
+                .with(ProviderKind::Codex, bin.to_str().unwrap())
+        };
+        let bins = programs();
         let read = async |account: AccountRecord| {
             let mut pass = probe_observations(
                 std::slice::from_ref(&account),
@@ -1730,6 +1744,71 @@ esac
         assert!(
             matches!(denied.readiness, AccountReadiness::Limited { reason, .. } if reason.contains("pay-as-you-go"))
         );
+        // [usage.actions] Read again clears the old hold and publishes the
+        // offer on the same pass. Raising the total cap removes it again.
+        let capped = |limit| {
+            weekly.replace(
+                r#""disabled""#,
+                &format!(r#""limited","usedCents":0,"limitCents":{limit}"#),
+            )
+        };
+        write("models", four);
+        write("usage", &capped(100));
+        let refresh = async || {
+            state
+                .refresh_usage(ProviderKind::Grok, programs())
+                .await
+                .unwrap()
+                .remove(0)
+        };
+        // A pause can end on the very pass that checks the new cap.
+        // Reading a second time shouldn't be necessary.
+        state
+            .ledger()
+            .write()
+            .await
+            .set_account_readiness(
+                &row.id,
+                vapor_core::ranking::hold_readiness("pause".into(), Some(1)),
+            )
+            .unwrap();
+        let accepted = refresh().await;
+        assert!(
+            accepted.account.usage.is_some(),
+            "the first read after a pause"
+        );
+        assert_eq!(accepted.details.unwrap().model, "grok-4.7");
+        assert_eq!(
+            accepted
+                .account
+                .usage
+                .as_ref()
+                .unwrap()
+                .weekly
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(4250)
+        );
+        assert!(grok::binding(&accepted.account).is_none());
+        let restored = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(restored.readiness, AccountReadiness::Ready);
+        assert_eq!(offer().unwrap().release, "grok-4.7");
+        assert!(!state.usage_trouble().all().contains_key(&row.id));
+        write("usage", &capped(101));
+        let refused = refresh().await;
+        assert!(refused.account.usage.is_some());
+        assert!(matches!(
+            refused.account.readiness,
+            AccountReadiness::Limited { .. }
+        ));
+        assert!(offer().is_none());
+        assert!(state.usage_trouble().all().contains_key(&row.id));
+        write("usage", "{");
+        let failed = refresh().await;
+        assert!(failed.account.usage.is_none());
+        assert!(failed.details.is_none());
+        write("models", listed);
         // A restored Grok subscription never enters the comparison of Codex seats.
         for name in ["a", "b"] {
             state
@@ -2559,6 +2638,27 @@ fi
             known.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
             BasisPoints::ZERO
         );
+        // [usage.actions] The automatic pass can use that recent file.
+        // An explicit read needs an answer to this request, even when
+        // the saved and cached timestamps agree.
+        let explicit = DaemonState::new(Default::default(), None, None);
+        explicit.upsert_account(known.clone()).await.unwrap();
+        let refresh = || async {
+            let rows = explicit
+                .refresh_usage(ProviderKind::Claude, Programs::installed())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.into_iter().next().unwrap().account.usage
+        };
+        fs::write(profile.join("usage"), "bad response").unwrap();
+        assert!(refresh().await.is_none(), "returned a cached allowance");
+        fs::remove_file(profile.join("usage")).unwrap();
+        assert_eq!(
+            refresh().await.unwrap().weekly.unwrap().used,
+            BasisPoints(7100)
+        );
+
         // An unnamed payer is no evidence of either a sign-out or an account change.
         let cache = home.join(".config/vapor");
         fs::create_dir_all(&cache).unwrap();
@@ -4424,7 +4524,11 @@ while IFS= read -r line; do
     *'"method":"account/read"'*)
         reply='"result":{"account":{"type":"chatgpt","email":"switched@example.test","planType":"promax"}}' ;;
     *'"method":"account/rateLimits/read"'*)
-        reply='"result":{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1899999999}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
+        if [ -f "$CODEX_HOME/limits" ]; then
+            reply='"result":'$(cat "$CODEX_HOME/limits")
+        else
+            reply='"result":{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1899999999}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}'
+        fi ;;
     *) printf '{"id":%s}\n' "$id"; continue ;;
     esac
     printf '{"id":%s,%s}\n' "$id" "$reply"
@@ -4530,6 +4634,66 @@ done
             if bin == "missing-codex" {
                 let cached = snap.accounts[0].usage.as_ref().unwrap();
                 assert_eq!(cached.five_hour.as_ref().unwrap().used, BasisPoints(500));
+            }
+        }
+
+        // [usage.actions] After a full week, an empty response, an expired
+        // week, or a short window alone must leave the login closed.
+        // A current week can report zero left or restore room.
+        let week = |used, reset| {
+            serde_json::json!({"rateLimits":{"primary":{
+                "usedPercent":used, "windowDurationMins":10080, "resetsAt":reset
+            }}})
+        };
+        let full = BasisPoints::FULL;
+        let mut limited = None;
+        for (answer, expected) in [
+            (week(100, now + 86_400), Some(full)),
+            (serde_json::json!({}), None),
+            (week(47, 1), None),
+            (
+                serde_json::json!({"rateLimits":{"primary":{
+                    "usedPercent":20, "windowDurationMins":300, "resetsAt":now + 600
+                }}}),
+                None,
+            ),
+            (week(47, now + 86_400), Some(BasisPoints(4_700))),
+        ] {
+            let answer = answer.to_string();
+            fs::write(codex_dir.join("limits"), &answer).unwrap();
+            let rows = state
+                .refresh_usage(
+                    ProviderKind::Codex,
+                    programs("missing-agy", "missing-claude", codex_bin.to_str().unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let usage = rows.into_iter().next().unwrap().account.usage;
+            assert_eq!(usage.is_some(), expected.is_some(), "{answer}");
+            assert_eq!(usage.and_then(|u| u.weekly).map(|w| w.used), expected);
+            let stored = state.local_snapshot().await.accounts.remove(0);
+            if expected == Some(full) {
+                assert!(matches!(stored.readiness, AccountReadiness::Limited { .. }));
+                limited = Some((stored.readiness, stored.usage));
+            } else if expected.is_none() {
+                assert_eq!(Some((stored.readiness, stored.usage)), limited, "{answer}");
+                // The next automatic read of the same response must not
+                // undo the protection.
+                let later = state
+                    .probe_local_usage_with_home_and_bins(
+                        &home,
+                        "missing-agy",
+                        "missing-claude",
+                        codex_bin.to_str().unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .accounts
+                    .remove(0);
+                assert_eq!(Some((later.readiness, later.usage)), limited, "{answer}");
+            } else {
+                assert_eq!(stored.readiness, AccountReadiness::Ready);
             }
         }
 

@@ -152,6 +152,14 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     assert_eq!(free["command"], Value::Null);
     assert_eq!(free["clients"]["codex"]["route"], "login");
     assert_eq!(free["clients"]["agy"]["command"], "vapor agy");
+    for client in ProviderKind::ALL {
+        let start = &free["clients"][client.command()];
+        assert_eq!(start["route"], "login");
+        assert_eq!(start["command"], format!("vapor {}", client.command()));
+        assert!(start["subscription"].is_object());
+    }
+    let text = here(&catalog, &child, false, false, &Models::default()).unwrap();
+    assert!(text.contains("vapor grok  Subscription"));
     catalog.projects.insert(root.clone(), "work".into());
     let bound = explain(&catalog, &child);
     assert_eq!(bound["connection"]["id"], "work");
@@ -163,6 +171,9 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     assert_eq!(bound["clients"]["codex"]["subscription"], Value::Null);
     assert_eq!(bound["clients"]["agy"]["subscription"], Value::Null);
     assert_eq!(bound["clients"]["codex"]["command"], Value::Null);
+    assert_eq!(bound["clients"]["grok"]["route"], "blocked");
+    assert_eq!(bound["clients"]["grok"]["subscription"], Value::Null);
+    assert_eq!(bound["clients"]["grok"]["command"], Value::Null);
     assert_eq!(bound["inherited"], true);
     assert_eq!(explain(&catalog, &root)["inherited"], false);
     for person in [false, true] {
@@ -217,6 +228,9 @@ fn no_folder_binding_does_not_imply_a_subscription() {
     assert_eq!(strict["clients"]["codex"]["subscription"], Value::Null);
     assert_eq!(strict["clients"]["codex"]["command"], Value::Null);
     assert_eq!(strict["clients"]["claude"]["route"], "unavailable");
+    assert_eq!(strict["clients"]["grok"]["route"], "unavailable");
+    assert_eq!(strict["clients"]["grok"]["subscription"], Value::Null);
+    assert_eq!(strict["clients"]["grok"]["command"], Value::Null);
     assert!(
         preview(&catalog, Some("work"), false, true)
             .unwrap()
@@ -306,6 +320,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
 // [usage.actions]
 #[test]
 fn forget_names_the_client_even_if_the_connection_was_removed() {
+    assert!(command("forget grok").is_err());
     for (name, client) in [
         ("codex", ProviderKind::Codex),
         ("claude", ProviderKind::Claude),

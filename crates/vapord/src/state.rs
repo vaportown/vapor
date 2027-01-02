@@ -2546,6 +2546,11 @@ impl DaemonState {
         crate::signins::present(profiles, codex, rows, revisions, self.host_id(), now);
     }
 
+    fn local_login(&self, row: &AccountRecord) -> bool {
+        crate::trail::local_enrollment(row, self.host_id())
+            && !vapor_providers::onboarding::is_retired_managed_codex(row)
+    }
+
     /// This machine's logins, with the names their clients gave. Async code reads them too,
     /// where waiting for a lock would panic, so it tries for a moment.
     pub(crate) fn logins_now(&self, now: u64) -> Option<Vec<AccountRecord>> {
@@ -2556,11 +2561,10 @@ impl DaemonState {
                 && let Ok(profiles) = runtime.local_logins.try_read()
                 && let Ok(codex) = runtime.native_codex_displays.try_read()
             {
-                let mine = |row: &AccountRecord| {
-                    crate::trail::local_enrollment(row, self.host_id())
-                        && !vapor_providers::onboarding::is_retired_managed_codex(row)
-                };
-                let mut rows: Vec<_> = ledger.accounts_at(now).filter(mine).collect();
+                let mut rows: Vec<_> = ledger
+                    .accounts_at(now)
+                    .filter(|row| self.local_login(row))
+                    .collect();
                 let revisions = ledger.account_revisions();
                 self.present_logins(&mut rows, &revisions, now, &antigravity, &profiles, &codex);
                 return Some(rows);
@@ -3641,14 +3645,15 @@ impl DaemonState {
     ) -> io::Result<PoolSnapshot> {
         let mut guard = self.inner.probe_lock.lock().await;
         *guard = None;
-        self.probe_locked(home_dir, programs, None).await
+        self.probe_locked(home_dir, programs, readings::Request::All)
+            .await
     }
 
     async fn probe_locked(
         &self,
         home_dir: &Path,
         programs: &crate::probe::Programs,
-        rotation: Option<&rotation_probe::Candidates>,
+        request: readings::Request<'_>,
     ) -> io::Result<PoolSnapshot> {
         self.subscription_access()?;
         self.expire_limits().await?;
@@ -3670,6 +3675,26 @@ impl DaemonState {
                 ledger.account_revisions(),
                 generation,
             )
+        };
+        let (rotation, mut readings) = match request {
+            readings::Request::All => (None, None),
+            readings::Request::Rotation(chosen) => (Some(chosen), None),
+            readings::Request::Refresh {
+                provider,
+                selected,
+                fresh,
+            } => {
+                selected.extend(
+                    accounts
+                        .iter()
+                        .filter(|row| row.provider == provider && self.local_login(row))
+                        .filter_map(|row| Some((row.id.clone(), *revisions.get(&row.id)?))),
+                );
+                if selected.is_empty() {
+                    return Ok(self.snapshot().await);
+                }
+                (Some(&*selected), Some(fresh))
+            }
         };
         // A held or replaced profile must not inherit a native command
         // selected before we acquired the lock or spawned the pass.
@@ -3703,6 +3728,7 @@ impl DaemonState {
             programs,
             crate::probe::ProbeScope {
                 collect_identity: true,
+                refresh: readings.is_some(),
                 rotation,
                 payers: Some(self.usage_payers()),
                 plans: Some(&self.usage_notes().plans),
@@ -3778,6 +3804,7 @@ impl DaemonState {
                 for crate::probe::Observation {
                     mut account,
                     catalog,
+                    model_usage,
                     identity,
                     subscription,
                     codex_plan,
@@ -3802,6 +3829,10 @@ impl DaemonState {
                     let Some(current) = ledger.get_account(&account.id) else {
                         continue;
                     };
+                    if readings::incomplete(current, &account, Self::now_secs(), readings.is_some())
+                    {
+                        continue;
+                    }
                     let previous_usage = current.usage.clone();
                     // A claim can read a login after this pass did. A clock that was ahead must
                     // not keep every later reading out.
@@ -3985,6 +4016,13 @@ impl DaemonState {
                     }
                     if let Some(row) = updated {
                         let version = ledger.account_revision(&row.id).expect("enrolled account");
+                        if native_reading
+                            && fresh
+                            && let Some(readings) = readings.as_deref_mut()
+                            && let Some(usage) = &row.usage
+                        {
+                            readings.insert(row.id.clone(), (version, usage.clone(), model_usage));
+                        }
                         if native {
                             native_codex.push((row.id.clone(), version));
                         }

@@ -156,6 +156,7 @@ const HARNESS: &[(&str, &str)] = &[
     ("add", "harness add"),
     ("import", "harness import"),
     ("status", "harness status"),
+    ("refresh", "harness refresh"),
     ("unhold", "harness unhold"),
     ("rm", "harness rm"),
     ("remove", "harness rm"),

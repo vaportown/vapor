@@ -122,16 +122,16 @@ impl DaemonState {
                     guard
                 }
             };
-            *guard = Some(ids);
             // The daemon owns the pass. A timeout or disconnect must not
             // drop a partial update, nor keep the wrapper waiting for it.
             let state = self.clone();
             let _ = spawn_background(async move {
+                let selected = guard.insert(ids);
                 state
                     .probe_locked(
                         &state.effective_home_dir(),
                         &crate::probe::Programs::installed(),
-                        guard.as_ref(),
+                        readings::Request::Rotation(selected),
                     )
                     .await
             })
@@ -625,7 +625,7 @@ mod tests {
             .probe_locked(
                 home.path(),
                 &crate::probe::programs(bin, bin, bin),
-                Some(&selected),
+                readings::Request::Rotation(&selected),
             )
             .await
             .unwrap();
@@ -636,7 +636,7 @@ mod tests {
             .probe_locked(
                 home.path(),
                 &crate::probe::programs(bin, bin, bin),
-                Some(&current),
+                readings::Request::Rotation(&current),
             )
             .await
             .unwrap();
@@ -670,7 +670,7 @@ mod tests {
             .probe_locked(
                 home.path(),
                 &crate::probe::programs(bin, bin, bin),
-                Some(&state.rotation_candidates(&req).await),
+                readings::Request::Rotation(&state.rotation_candidates(&req).await),
             )
             .await
             .unwrap();
