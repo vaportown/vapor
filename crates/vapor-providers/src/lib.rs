@@ -52,6 +52,7 @@ mod native_output;
 pub mod onboarding;
 pub mod opencode;
 pub mod primer;
+pub mod proxy;
 mod questions;
 pub mod recent;
 pub mod reset_eligibility;

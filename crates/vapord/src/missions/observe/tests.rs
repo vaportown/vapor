@@ -574,3 +574,59 @@ async fn a_get_sends_no_credentials_and_caps_the_body_without_following_redirect
     over.resize(64 * 1024 + 1, b' ');
     assert!(exchange(&s, "200 OK", &over).await.is_err());
 }
+
+// [missions.reads-only]
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_script_gets_only_the_credential_free_proxy() {
+    const FLAG: &str = "VAPOR_TEST_PROBE_PROXY";
+    let Ok(mode) = std::env::var(FLAG) else {
+        let temp = tempfile::tempdir().unwrap();
+        for (mode, proxy) in [
+            ("expected", "http://local.invalid:8123"),
+            ("private", "http://name:secret@local.invalid:8123"),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", temp.path())
+                .env(FLAG, mode)
+                .env("HTTPS_PROXY", proxy)
+                .env("no_proxy", "localhost,example.com")
+                .env("OTHER_PRIVATE_VALUE", "unrelated")
+                .args([
+                    "--exact",
+                    "missions::observe::tests::approved_script_gets_only_the_credential_free_proxy",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+        }
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = br#"test -z "$HOME$OTHER_PRIVATE_VALUE$VAPOR_TEST_PROBE_PROXY" &&
+        test "$HTTPS_PROXY" = http://local.invalid:8123 &&
+        test "$no_proxy" = localhost,example.com &&
+        echo ready"#;
+    fs::write(dir.path().join("check.sh"), bytes).unwrap();
+    let mut s = source(Kind::Command, "check.sh");
+    s.sha256 = digest(bytes);
+    s.test = Test::Eq;
+    s.value = "ready".into();
+    let reading = crate::blocking::run(move || local::observe(dir.path(), &s))
+        .await
+        .unwrap();
+    if mode == "expected" {
+        let reading = reading.unwrap();
+        assert_eq!(reading.matched, Some(true));
+        assert!(!format!("{reading:?}").contains("local.invalid"));
+    } else {
+        let reason = reading.unwrap_err();
+        assert!(reason.contains("proxy"));
+        assert!(!reason.contains("secret"));
+    }
+}

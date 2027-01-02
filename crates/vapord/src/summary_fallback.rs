@@ -156,6 +156,10 @@ impl Job<'_> {
                 // rejected price look like a wait for a free login.
                 Err(reason) if retryable(reason) => {
                     deferred.push(family.provider());
+                    let reason = match (family, reason) {
+                        (ModelFamily::Helium, "price") => "helium-price",
+                        _ => reason,
+                    };
                     blocked = deferral(blocked, reason);
                     continue;
                 }
@@ -363,7 +367,16 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn retryable(reason: &str) -> bool {
     matches!(
         reason,
-        "capacity" | "credits" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+        "capacity"
+            | "credits"
+            | "model"
+            | "meter"
+            | "price"
+            | "helium-price"
+            | "agy-plan"
+            | "agy-profile"
+            | "agy-extensions"
+            | automatic::QUOTE_UNAVAILABLE
     )
 }
 
@@ -373,11 +386,15 @@ fn retryable(reason: &str) -> bool {
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
+        ("helium-price", _) | (_, "helium-price") => "helium-price",
         ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
         ("meter", _) | (_, "meter") => "meter",
         ("credits", _) | (_, "credits") => "credits",
+        ("agy-extensions", _) | (_, "agy-extensions") => "agy-extensions",
+        ("agy-profile", _) | (_, "agy-profile") => "agy-profile",
+        ("agy-plan", _) | (_, "agy-plan") => "agy-plan",
         (_, "capacity") => "capacity",
         _ => previous,
     }
@@ -385,11 +402,12 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
 
 // Why no login of one client can write. The order of the skipped logins doesn't matter.
 pub(super) fn why_blocked(blocked: &'static str, skips: &[Skip]) -> &'static str {
-    if skips.contains(&Skip::Credits) {
-        deferral(blocked, "credits")
-    } else {
-        blocked
-    }
+    skips.iter().fold(blocked, |reason, skip| match skip {
+        Skip::Credits => deferral(reason, "credits"),
+        Skip::AgyProfile => deferral(reason, "agy-profile"),
+        Skip::AgyExtensions => deferral(reason, "agy-extensions"),
+        Skip::Other => reason,
+    })
 }
 
 pub(super) fn capacity_may_return(
@@ -490,15 +508,26 @@ fn personal_agy_plan(plan: Option<&str>) -> bool {
     matches!(plan, Some("Google AI Pro" | "Google AI Ultra"))
 }
 
-pub(super) fn can_meter(account: &AccountRecord, meter: &crate::trail::Capacity) -> bool {
-    let plan = meter.identity.plan.as_deref();
-    !meter.identity.key.is_empty()
-        && plan.is_some_and(|s| !s.is_empty())
-        && (account.provider != ProviderKind::Antigravity || personal_agy_plan(plan))
-        && account.usage.as_ref().is_some_and(|usage| {
-            usage.observed_at_secs == meter.at
-                && healthy(account.provider, usage, DaemonState::now_secs())
+pub(super) fn check_meter(
+    account: &AccountRecord,
+    meter: &crate::trail::Capacity,
+    now: u64,
+) -> Result<(), &'static str> {
+    if meter.identity.key.is_empty()
+        || !account.usage.as_ref().is_some_and(|usage| {
+            usage.observed_at_secs == meter.at && healthy(account.provider, usage, now)
         })
+    {
+        return Err("meter");
+    }
+    let plan = meter.identity.plan.as_deref();
+    if account.provider == ProviderKind::Antigravity && !personal_agy_plan(plan) {
+        return Err("agy-plan");
+    }
+    if plan.is_none_or(str::is_empty) {
+        return Err("meter");
+    }
+    Ok(())
 }
 
 // Small automatic calls can use a complete native quota reading while a
@@ -613,6 +642,36 @@ fn gemini_buckets<'a>(
     Some(group)
 }
 
+// Only a verified shared owner can use setup's implicit folder. Do
+// not change the enrollment or redirect an explicit or private profile.
+pub(super) fn shared_profile(home: &Path, account: &AccountRecord) -> Option<PathBuf> {
+    if !home.is_absolute()
+        || account.provider != ProviderKind::Antigravity
+        || account.has_agy_profile()
+    {
+        return None;
+    }
+    let home = home.canonicalize().ok()?;
+    let parent = home.join(".gemini");
+    let native = parent.join("antigravity-cli");
+    for path in [&parent, &native] {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_dir() || !vapor_os::private_file::trusted_config(&meta, false) {
+            return None;
+        }
+    }
+    if let Some(path) = account.config_dir.as_deref() {
+        let path = Path::new(path);
+        if !path.is_absolute()
+            || !path.symlink_metadata().ok()?.is_dir()
+            || path.canonicalize().ok()? != native
+        {
+            return None;
+        }
+    }
+    Some(native)
+}
+
 pub(super) async fn confirm(
     account: &AccountRecord,
     route: &ModelRoute,
@@ -642,15 +701,12 @@ pub(super) async fn confirm(
             let home = PathBuf::from(std::env::var_os("HOME")?)
                 .canonicalize()
                 .ok()?;
-            let profile = Path::new(account.config_dir.as_deref()?)
-                .canonicalize()
-                .ok()?;
-            if profile != home.join(".gemini/antigravity-cli").canonicalize().ok()? {
-                return None;
-            }
+            let profile = shared_profile(&home, account)?;
+            let stamp = crate::agy_login::SignInStamp::read(&home);
             let mut cmd = tokio::process::Command::new(bin);
             cmd.current_dir(&home)
                 .env_clear()
+                .envs(vapor_providers::proxy::client().ok()?)
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -658,10 +714,24 @@ pub(super) async fn confirm(
                 .args(["usage", "--json"]);
             let bytes = revisions::pipe(cmd, None, 256 * 1024).await?;
             let raw = std::str::from_utf8(&bytes).ok()?;
-            (
-                vapor_providers::antigravity::parse_agy_usage_json(raw, now).ok()?,
-                crate::trail::agy_identity(raw)?,
-            )
+            let (usage, report) =
+                vapor_providers::antigravity::parse_agy_usage_report(raw, now).ok()?;
+            let identity = if crate::agy_login::anonymous_usage(&report) {
+                // An earlier display label is never enough to send text.
+                // Ask for a new authenticated quota frame with no prompt.
+                stamp?;
+                crate::agy_login::observe_meter(bin, &home)
+                    .await?
+                    .meter_identity(&usage)?
+            } else {
+                crate::trail::agy_identity(&report)?
+            };
+            if stamp != crate::agy_login::SignInStamp::read(&home)
+                || profile != shared_profile(&home, account)?
+            {
+                return None;
+            }
+            (usage, identity)
         }
         ProviderKind::Claude | ProviderKind::Grok => return None,
     };
@@ -862,6 +932,15 @@ mod tests {
 
     #[test]
     fn one_missing_price_keeps_both_helper_orders_retryable() {
+        assert!(retryable("helium-price"));
+        assert!(matches!(
+            summary_failure("helium-price"),
+            Some(SummaryResult::HeliumPrice)
+        ));
+        for other in ["price", "capacity", "model", "credits", "login", "agy-plan"] {
+            assert_eq!(deferral(other, "helium-price"), "helium-price");
+            assert_eq!(deferral("helium-price", other), "helium-price");
+        }
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
 
         for other in [QUOTE_EXCEEDED, "capacity", "model"] {
@@ -874,6 +953,29 @@ mod tests {
         }
         for prior in ["unqualified", "capacity", "model", QUOTE_EXCEEDED] {
             assert_eq!(deferral(prior, QUOTE_EXCEEDED), QUOTE_EXCEEDED);
+        }
+    }
+
+    #[test]
+    fn antigravity_diagnostics_keep_the_turn_retryable_and_respect_missing_costs() {
+        for (skip, reason) in [
+            (Skip::AgyProfile, "agy-profile"),
+            (Skip::AgyExtensions, "agy-extensions"),
+        ] {
+            for skips in [[skip, Skip::Other], [Skip::Other, skip]] {
+                assert_eq!(why_blocked("capacity", &skips), reason);
+                assert_eq!(why_blocked("meter", &skips), "meter");
+            }
+        }
+        for reason in ["agy-profile", "agy-extensions", "agy-plan"] {
+            assert_eq!(deferral("price", reason), "price");
+            assert_eq!(
+                deferral(reason, automatic::QUOTE_UNAVAILABLE),
+                automatic::QUOTE_UNAVAILABLE
+            );
+            assert_eq!(deferral("capacity", reason), reason);
+            assert!(retryable(reason));
+            assert!(summary_failure(reason).is_some());
         }
     }
 
@@ -1190,6 +1292,70 @@ mod tests {
             a,
             json!({"has_reference_price":true,"fit":"unknown","conflicting_observations":0,"buckets":meters}),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_shared_profile_only_fills_an_omitted_native_folder() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let native = home.join(".gemini/antigravity-cli");
+        let (mut row, _) = fixture(ProviderKind::Antigravity, true);
+        row.config_dir = None;
+        assert!(shared_profile(&home, &row).is_none());
+        std::fs::create_dir_all(&native).unwrap();
+        assert_eq!(shared_profile(&home, &row).as_ref(), Some(&native));
+        assert_eq!(row.config_dir, None);
+        row.config_dir = Some(native.to_string_lossy().into_owned());
+        assert_eq!(shared_profile(&home, &row).as_ref(), Some(&native));
+        row.config_dir = Some(home.to_string_lossy().into_owned());
+        assert!(shared_profile(&home, &row).is_none());
+        row.config_dir = Some(String::new());
+        assert!(shared_profile(&home, &row).is_none());
+        row.config_dir = None;
+        row.provider = ProviderKind::Codex;
+        assert!(shared_profile(&home, &row).is_none());
+        row.provider = ProviderKind::Antigravity;
+        let alias = home.join("other");
+        std::fs::rename(&native, &alias).unwrap();
+        symlink(&alias, &native).unwrap();
+        assert!(shared_profile(&home, &row).is_none());
+    }
+
+    #[test]
+    fn a_plan_diagnostic_requires_the_same_current_native_usage_and_login() {
+        let (a, _) = fixture(ProviderKind::Antigravity, true);
+        let mut receipt = crate::trail::Capacity {
+            identity: crate::trail::Identity {
+                key: "account".into(),
+                plan: None,
+            },
+            at: NOW,
+            revision: 1,
+            windows: None,
+            idle: vec![],
+        };
+        for plan in [
+            None,
+            Some("Workspace"),
+            Some("Google AI Pro"),
+            Some("Google AI Ultra"),
+        ] {
+            receipt.identity.plan = plan.map(str::to_owned);
+            let expected = if personal_agy_plan(plan) {
+                Ok(())
+            } else {
+                Err("agy-plan")
+            };
+            assert_eq!(check_meter(&a, &receipt, NOW), expected);
+            assert_eq!(check_meter(&a, &receipt, NOW + 301), Err("meter"));
+            receipt.at -= 1;
+            assert_eq!(check_meter(&a, &receipt, NOW), Err("meter"));
+            receipt.at += 1;
+        }
+        receipt.identity.key.clear();
+        assert_eq!(check_meter(&a, &receipt, NOW), Err("meter"));
     }
 
     #[test]

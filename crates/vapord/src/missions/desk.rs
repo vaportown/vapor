@@ -1190,6 +1190,23 @@ impl Desk {
             );
             return Err(No::new(Refusal::UsedUp, why));
         }
+        // Missing limits also keep a subscription out of the worker
+        // order. A failed native refresh is not evidence of exhaustion.
+        // Never copy a client's error into the mission log.
+        let explain = |no: No| {
+            if no.0 != Refusal::UsedUp || extra.is_some() {
+                return no;
+            }
+            let client = start.family.client();
+            if self.worker_refresh_failed(client, &self.hands.logins()) {
+                let name = client.product_name();
+                return No::new(
+                    Refusal::UsedUp,
+                    format!("Vapor couldn't refresh usage for {name}. Check the login in Usage."),
+                );
+            }
+            no
+        };
         let (login, pass) = if let Some(clock) = extra {
             let grant = self.confirm_extra(mission, worker, &start, &rows, clock);
             let pass = grant.ok_or_else(|| No::new(Refusal::UsedUp, "Spare usage changed."))?;
@@ -1201,7 +1218,7 @@ impl Desk {
             );
             (Some(pass.login.0.clone()), Some(pass))
         } else {
-            (self.named_login(&rows, &start)?, None)
+            (self.named_login(&rows, &start).map_err(explain)?, None)
         };
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         let (folder, mission_folder) = match copy {
@@ -1211,22 +1228,38 @@ impl Desk {
             ),
             None => (mission.folder.clone(), None),
         };
-        self.hands.begin(
-            NewSession {
-                openrouter_model: None,
-                key: worker.key.clone(),
-                prompt,
-                title: Some(format!("{}: {title}", worker.name)),
-                family: start.family,
-                effort: start.effort,
-                ultra: start.ultra == Some(true),
-                folder,
-                mission_folder,
-                login,
-                mission: Some((mission.id.clone(), Role::Worker)),
-            },
-            pass,
-        )
+        self.hands
+            .begin(
+                NewSession {
+                    openrouter_model: None,
+                    key: worker.key.clone(),
+                    prompt,
+                    title: Some(format!("{}: {title}", worker.name)),
+                    family: start.family,
+                    effort: start.effort,
+                    ultra: start.ultra == Some(true),
+                    folder,
+                    mission_folder,
+                    login,
+                    mission: Some((mission.id.clone(), Role::Worker)),
+                },
+                pass,
+            )
+            .map_err(explain)
+    }
+
+    /// Match the model picker's local logins and rules for new work.
+    fn worker_refresh_failed(
+        &self,
+        client: vapor_proto::home::Client,
+        rows: &[vapor_proto::AccountRecord],
+    ) -> bool {
+        let host = self.state.host_id();
+        let local = model_cache::local_catalogs(rows, Some(host), &crate::state::local_hostname());
+        let failed = self.state.usage_trouble().refresh_failures(host);
+        vapor_core::ranking::for_new_work(local)
+            .into_iter()
+            .any(|row| Some(row.provider) == client.provider() && failed(row))
     }
 
     /// A worker goes to a login that is billed per token only by its name. Such a login has room

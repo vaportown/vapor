@@ -1450,6 +1450,7 @@ mod tests {
             model_usage: None,
             native: true,
             identity: None,
+            anonymous_agy: false,
             subscription: None,
             codex_plan: None,
             renewed: false,

@@ -59,44 +59,73 @@ pub(super) fn qualified(account: &AccountRecord, route: &ModelRoute, cap: u64, n
         })
 }
 
+// Some CLI releases create both plugin directories at first launch.
+// An empty, owner-controlled directory loads nothing. Refuse hooks,
+// manifests, links, unreadable paths, and even hidden entries.
+fn no_extensions(home: &Path) -> bool {
+    use std::io::ErrorKind::NotFound;
+    use vapor_os::private_file::{entries_below, trusted_config};
+    let gemini = home.join(".gemini");
+    for folder in [".gemini", ".gemini/config", ".gemini/antigravity-cli"] {
+        match home.join(folder).symlink_metadata() {
+            Ok(meta) if meta.is_dir() && trusted_config(&meta, false) => {}
+            Err(e) if e.kind() == NotFound => {}
+            _ => return false,
+        }
+    }
+    for name in ["config/hooks.json", "config/plugins.json"] {
+        if !matches!(gemini.join(name).symlink_metadata(), Err(e) if e.kind() == NotFound) {
+            return false;
+        }
+    }
+    for name in ["config/plugins", "antigravity-cli/plugins"] {
+        match gemini.join(name).symlink_metadata() {
+            Err(e) if e.kind() == NotFound => {}
+            Ok(meta)
+                if meta.is_dir()
+                    && trusted_config(&meta, false)
+                    && entries_below(home, &Path::new(".gemini").join(name), 0).is_ok() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl Helper {
     pub(super) fn prepare(
         account: &AccountRecord,
         route: &ModelRoute,
         cap: u64,
         home: &Path,
-    ) -> Option<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        if !qualified(account, route, cap, now) || !home.is_absolute() {
-            return None;
+    ) -> Result<Self, super::Skip> {
+        use super::Skip;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Skip::Other)?
+            .as_secs();
+        if !qualified(account, route, cap, now) {
+            return Err(Skip::Other);
         }
-        let home = home.canonicalize().ok()?;
+        if !home.is_absolute() {
+            return Err(Skip::AgyProfile);
+        }
+        let home = home.canonicalize().map_err(|_| Skip::AgyProfile)?;
         let native = home.join(".gemini/antigravity-cli");
-        if native
-            != Path::new(account.config_dir.as_deref()?)
-                .canonicalize()
-                .ok()?
+        let configured = Path::new(account.config_dir.as_deref().ok_or(Skip::AgyProfile)?);
+        if !configured.is_absolute()
+            || native != configured.canonicalize().map_err(|_| Skip::AgyProfile)?
             || !native.is_dir()
         {
-            return None;
+            return Err(Skip::AgyProfile);
         }
-        // A global hook or plugin can receive a prompt even from a tool-free agent.
-        for name in [
-            "config/hooks.json",
-            "config/plugins",
-            "config/plugins.json",
-            "antigravity-cli/plugins",
-        ] {
-            if !matches!(home.join(".gemini").join(name).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
-            {
-                return None;
-            }
+        if !no_extensions(&home) {
+            return Err(Skip::AgyExtensions);
         }
         let mut spec = crate::adapter_for(account.provider)
             .build_spawn_spec(account, "", None, &[])
-            .ok()?;
-        route.bind_spawn(&mut spec).ok()?;
-        Self::new(&home, &route.program, &route.model)
+            .map_err(|_| Skip::Other)?;
+        route.bind_spawn(&mut spec).map_err(|_| Skip::Other)?;
+        Self::new(&home, &route.program, &route.model).ok_or(Skip::Other)
     }
 
     pub(super) fn new(home: &Path, program: &Path, model: &str) -> Option<Self> {
@@ -107,6 +136,7 @@ impl Helper {
         let work = folder.path().canonicalize().ok()?.join("work");
         let name = format!("summary-{:016x}", rand::random::<u64>());
         let mut command = command(home, program);
+        command.envs(crate::proxy::client().ok()?);
         super::agent(
             &mut command,
             &work,
@@ -140,6 +170,9 @@ impl Helper {
         let started = forget::started(&self.command, &self.name)?;
         let mut conversation = None;
         let start = Instant::now();
+        if !no_extensions(&self.home) {
+            return None;
+        }
         let (mut child, mut handshake) = Handshake::spawn(&mut self.command).ok()?;
         drop(self.command);
         let outcome = (|| {
@@ -161,7 +194,8 @@ impl Helper {
                 &self.name,
                 &self.model,
             )?);
-            if !startup.buffer().is_empty()
+            if !no_extensions(&self.home)
+                || !startup.buffer().is_empty()
                 || !handshake.quiet()
                 || wait_readable(child.stdout.as_ref()?, Duration::ZERO).ok()?
             {
@@ -177,6 +211,7 @@ impl Helper {
             // invalidates this same process. Never send on a replacement.
             if !crate::digest::authorize_input(authorize, || {
                 start.elapsed() < DEADLINE
+                    && no_extensions(&self.home)
                     && matches!(child.try_wait(), Ok(None))
                     && handshake.quiet()
                     && child.stdout.as_ref().is_some_and(|pipe| {
@@ -274,5 +309,48 @@ impl Read for Output<'_> {
             .checked_sub(n)
             .ok_or(io::ErrorKind::InvalidData)?;
         Ok(n)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod extension_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // [sessions.chapters]
+    #[test]
+    fn only_empty_directories_can_stand_in_for_absent_plugins() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let home = tmp.path();
+        let base = home.join(".gemini");
+        assert!(no_extensions(home));
+        for folder in ["config", "antigravity-cli"] {
+            let parent = base.join(folder);
+            fs::create_dir_all(&parent).unwrap();
+            let dir = parent.join("plugins");
+            fs::create_dir(&dir).unwrap();
+            assert!(no_extensions(home));
+            let hidden = dir.join(".config");
+            fs::write(&hidden, []).unwrap();
+            assert!(!no_extensions(home));
+            fs::remove_file(hidden).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o660)).unwrap();
+            assert!(!no_extensions(home));
+            fs::remove_dir(&dir).unwrap();
+            symlink("missing", &dir).unwrap();
+            assert!(!no_extensions(home));
+            fs::remove_file(&dir).unwrap();
+            let elsewhere = home.join("empty");
+            fs::create_dir_all(&elsewhere).unwrap();
+            symlink(&elsewhere, &dir).unwrap();
+            assert!(!no_extensions(home));
+            fs::remove_file(&dir).unwrap();
+            fs::remove_dir(&parent).unwrap();
+            symlink(&elsewhere, &parent).unwrap();
+            assert!(!no_extensions(home));
+            fs::remove_file(&parent).unwrap();
+        }
+        assert!(no_extensions(home));
     }
 }

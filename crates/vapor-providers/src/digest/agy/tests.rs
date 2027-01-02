@@ -533,6 +533,7 @@ IFS= read -r kind < "$HOME/mode"
 model="$7"
 tools='[]'
 case "$kind" in
+    plugin) touch "$HOME/.gemini/config/plugins/loaded" ;;
     malformed) tools=null ;;
     model) model=gemini-4-hydrogen-high ;;
     hydrogen) model=gemini-4-hydrogen-low ;;
@@ -631,9 +632,41 @@ fn check_dispatch(home: &Path) {
     assert!(!eligible(&stale, &route, 100));
     let plugins = profile.join("plugins");
     fs::create_dir(&plugins).unwrap();
+    let wrong = home.join("elsewhere");
+    fs::create_dir(&wrong).unwrap();
+    let mut elsewhere = a.clone();
+    elsewhere.config_dir = Some(wrong.to_str().unwrap().into());
+    let other_route =
+        ModelRoute::test_bound_route(&elsewhere, ModelFamily::Hydrogen, MODEL, program.clone());
+    assert_eq!(
+        crate::digest::eligible(&elsewhere, &other_route, 100),
+        Err(Skip::AgyProfile)
+    );
+    fs::write(plugins.join(".hidden"), "").unwrap();
+    assert_eq!(
+        crate::digest::eligible(&a, &route, 100),
+        Err(Skip::AgyExtensions)
+    );
+    fs::remove_file(plugins.join(".hidden")).unwrap();
+    let config = home.join(".gemini/config");
+    fs::create_dir_all(config.join("plugins")).unwrap();
+    let hooks = config.join("hooks.json");
+    fs::write(&hooks, "{}").unwrap();
     assert!(!eligible(&a, &route, 100));
-    fs::remove_dir(plugins).unwrap();
+    fs::remove_file(hooks).unwrap();
     assert!(!starts.exists());
+    assert!(
+        eligible(&a, &route, 100),
+        "An empty directory loads no plugin"
+    );
+    fs::write(config.join("plugins/plugin"), "").unwrap();
+    assert!(!eligible(&a, &route, 100));
+    fs::remove_file(config.join("plugins/plugin")).unwrap();
+    fs::remove_dir(plugins).unwrap();
+    mode("plugin");
+    assert!(run_authorized(&a, &route, 100, "", &INPUT, || true).is_err());
+    assert!(!sent.exists());
+    fs::remove_file(config.join("plugins/loaded")).unwrap();
     for kind in ["malformed", "model"] {
         mode(kind);
         assert_eq!(crate::digest::eligible(&a, &route, 100), Err(Skip::Other));

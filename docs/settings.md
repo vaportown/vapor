@@ -23,6 +23,10 @@ Accepting that notice also lets Vapor read Codex and Antigravity sessions that b
 
 Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries. To avoid spending paid credits, Vapor skips a Codex login whose credit balance is positive or unclear, even if its plan has room.
 
+If summaries keep waiting, check **Summarize sessions** for the reason. Antigravity needs the default login folder and a current Google AI Pro or Google AI Ultra plan. When the usage report omits the account and plan, Vapor checks the signed-in account and compares both usage windows and reset times to the client’s status line. It checks again before sending any session text. A missing or conflicting reading keeps the turn in the queue.
+
+Empty plugin folders you control are fine. If Vapor cannot rule out plugins or hooks, it skips that login. You can use another eligible client and keep your plugins. If Trail has no price for Gemini Helium, Vapor can try another client you approved. Otherwise the turn waits for a price. Vapor keeps your model choice and spending limit.
+
 ## Pick a default model for each client
 
 Home tries **Codex → Claude → Antigravity → Grok** by default. With Codex available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.

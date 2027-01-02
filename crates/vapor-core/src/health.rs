@@ -5,8 +5,36 @@
 
 use vapor_proto::{
     AccountRecord, BasisPoints, ExclusiveSlotMeta, HarnessHealthEvent, HarnessHealthEventKind,
-    HarnessHealthSummary,
+    HarnessHealthSummary, PoolSnapshot, ProviderKind,
 };
+
+/// Mark providers with a failed local refresh in the doctor's live snapshot.
+/// Neither presence nor absence of a cached reading tells us whether the
+/// latest attempt succeeded. Keep account IDs and raw errors out of metadata.
+pub fn mark_failed_usage(snapshot: &mut PoolSnapshot, failed: impl Fn(&AccountRecord) -> bool) {
+    for provider in ProviderKind::ALL {
+        let key = failed_usage_key(provider);
+        snapshot.metadata.remove(&key);
+        if snapshot
+            .accounts
+            .iter()
+            .any(|a| a.provider == provider && failed(a))
+        {
+            snapshot.metadata.insert(key, "1".into());
+        }
+    }
+}
+
+pub fn usage_failed(snapshot: &PoolSnapshot, provider: ProviderKind) -> bool {
+    snapshot
+        .metadata
+        .get(&failed_usage_key(provider))
+        .is_some_and(|s| s == "1")
+}
+
+fn failed_usage_key(provider: ProviderKind) -> String {
+    format!("usage_refresh_failed.{}", provider.as_str())
+}
 
 /// Short rolling health window length in seconds (5 minutes).
 pub const SHORT_HEALTH_WINDOW_SECS: u64 = 5 * 60;
@@ -210,6 +238,33 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_marks_only_the_provider_and_clears_on_recovery() {
+        let mut other = sample_harness("codex:unavailable");
+        other.provider = ProviderKind::Codex;
+        other.usage = Some(Default::default());
+        let mut pool = PoolSnapshot {
+            accounts: vec![sample_harness("claude:new"), other],
+            metadata: [("keep".into(), "value".into())].into(),
+            ..PoolSnapshot::default()
+        };
+        let original = pool.clone();
+        mark_failed_usage(&mut pool, |row| row.id.0 == "codex:unavailable");
+        for provider in ProviderKind::ALL {
+            assert_eq!(
+                usage_failed(&pool, provider),
+                provider == ProviderKind::Codex
+            );
+        }
+        assert_eq!(pool.metadata.len(), 2);
+        assert_eq!(pool.metadata["usage_refresh_failed.codex"], "1");
+        mark_failed_usage(&mut pool, |_| true);
+        assert!(usage_failed(&pool, ProviderKind::Claude));
+        assert!(usage_failed(&pool, ProviderKind::Codex));
+        mark_failed_usage(&mut pool, |_| false);
+        assert_eq!(pool, original);
     }
 
     #[test]

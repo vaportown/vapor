@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! [missions.reads-only] One public HTTPS GET. Resolve once, connect to the
-//! vetted address directly, and verify TLS against the configured host.
+//! vetted address even through a proxy, and verify TLS against the configured host.
 use super::*;
 use axum::{body::Bytes, http::Uri};
 use http_body_util::{BodyExt, Empty, Limited};
@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
 use std::net::IpAddr;
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::lookup_host;
 
 const UNAVAILABLE: &str = "HTTPS observation unavailable.";
 const JSON: &str = "Expected a JSON value at this pointer.";
@@ -72,12 +72,13 @@ async fn get(s: &Source) -> Reading {
     let uri = endpoint(s)?;
     let host = uri.host().ok_or(INVALID)?;
     let name = ServerName::try_from(host.to_owned()).map_err(|_| INVALID)?;
+    let proxy = crate::https::route(host)?;
     let addr = lookup_host((host, 443))
         .await
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| "HTTPS conditions need local DNS, including through a proxy.")?
         .find(|addr| public(addr.ip()))
         .ok_or("HTTPS requires a public address.")?;
-    let tcp = TcpStream::connect(addr).await.map_err(|_| UNAVAILABLE)?;
+    let tcp = crate::https::connect(Some(addr), proxy).await?;
     let config = vapor_tls::client_config().map_err(|_| UNAVAILABLE)?;
     let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)

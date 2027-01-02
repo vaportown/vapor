@@ -1686,9 +1686,12 @@ fn spawn_standby_with(
     let program = home
         .as_ref()
         .and_then(|_| crate::installation::executable(&spec.program));
+    let proxy = crate::proxy::client()?;
     let new = || {
         let mut command = Command::new(program.as_deref().unwrap_or(Path::new(&spec.program)));
-        command.current_dir(work);
+        command
+            .current_dir(work)
+            .envs(proxy.iter().map(|(name, value)| (*name, value)));
         for key in account_variables() {
             command.env_remove(key);
         }
@@ -2617,7 +2620,7 @@ fn isolated_command(
     } else {
         command.args(args);
     }
-    command.current_dir(&work);
+    command.current_dir(&work).envs(crate::proxy::client()?);
     for key in account_variables() {
         command.env_remove(key);
     }
@@ -6620,6 +6623,10 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
 set -eu
 test "$HOME/agy" = "$0"
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ -f "$HOME/.config/vapor/managed-proxy.json" ]; then
+    test "$HTTPS_PROXY" = "http://proxy.invalid:8123"
+    test "$no_proxy" = "localhost,internal.invalid"
+fi
 if [ "$1" = conversations ]; then
     # Like 1.6.3, write to the wrapper's pipe before removing anything.
     echo "Matched 1 conversation(s) to delete"
@@ -6739,6 +6746,18 @@ IFS= read -r line && cat "$HOME/answer"
         }
         let tmp = agy_reviewer_home();
         let home = tmp.path().canonicalize().unwrap();
+        use vapor_os::private_file::{Create, create_dir, open};
+        let config = home.join(".config/vapor");
+        create_dir(&config, true).unwrap();
+        let file = open(&config.join("managed-proxy.json"), Create::New).unwrap();
+        serde_json::to_writer(
+            file,
+            &serde_json::json!({
+                "HTTPS_PROXY": "http://proxy.invalid:8123",
+                "no_proxy": "localhost,internal.invalid"
+            }),
+        )
+        .unwrap();
         let mut session = Command::new(std::env::current_exe().unwrap());
         session
             .args([

@@ -125,21 +125,64 @@ pub(crate) fn claude_identity(status: &Value, profile: &Path) -> Option<Identity
     Identity::new(ProviderKind::Claude, &seat, claude_plan(status))
 }
 
-pub(crate) fn agy_identity(raw: &str) -> Option<Identity> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    let data = v
-        .pointer("/command/data")
-        .or_else(|| v.get("data"))
-        .unwrap_or(&v);
+pub(crate) fn agy_identity(report: &Value) -> Option<Identity> {
+    let command = &report["command"];
+    if report.get("status").is_some_and(|s| s != "SUCCESS")
+        || command.get("name").is_some_and(|s| s != "usage")
+        || (command.get("data").is_some() && report.get("data").is_some())
+    {
+        return None;
+    }
+    let data = command
+        .get("data")
+        .or_else(|| report.get("data"))
+        .unwrap_or(report);
     let user = data
         .get("accountId")
         .or_else(|| data.pointer("/account/id"))?
         .as_str()?;
-    Identity::new(
-        ProviderKind::Antigravity,
-        user,
-        data.get("plan").and_then(Value::as_str),
-    )
+    let plan = data.get("plan").and_then(Value::as_str);
+    for part in [report, command, data] {
+        for key in ["accountId", "account_id"] {
+            if part.get(key).is_some_and(|v| v.as_str() != Some(user)) {
+                return None;
+            }
+        }
+        if part
+            .get("account")
+            .is_some_and(|a| a.get("id").and_then(Value::as_str) != Some(user))
+            || part.get("status").is_some_and(|s| s != "SUCCESS")
+        {
+            return None;
+        }
+        for key in ["plan", "plan_tier", "planTier"] {
+            if part.get(key).is_some_and(|v| v.as_str() != plan) {
+                return None;
+            }
+        }
+    }
+    Identity::new(ProviderKind::Antigravity, user, plan)
+}
+
+#[test]
+fn an_identified_usage_report_cannot_choose_between_conflicting_receipts() {
+    use serde_json::json;
+    let report = json!({"status":"SUCCESS","command":{"name":"usage","data":{
+        "plan":"Google AI Pro","accountId":"one","account":{"id":"one"}
+    }}});
+    assert!(agy_identity(&report).is_some());
+    for (place, key, value) in [
+        ("", "status", "ERROR"),
+        ("", "account_id", "two"),
+        ("/command", "name", "other"),
+        ("/command", "plan", "Workspace"),
+        ("/command/data", "plan_tier", "Enterprise"),
+        ("/command/data/account", "id", "two"),
+    ] {
+        let mut conflict = report.clone();
+        conflict.pointer_mut(place).unwrap()[key] = json!(value);
+        assert!(agy_identity(&conflict).is_none());
+    }
 }
 
 /// The long window in a Grok reading can cover a month. Keep its Trail

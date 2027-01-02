@@ -4,11 +4,11 @@
 //! A route can lead to a captive portal. A waiting Codex session needs a
 //! separate check against its subscription host before an interruption.
 
-use crate::DaemonState;
+use crate::{DaemonState, https};
+use axum::http::Uri;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout};
 use vapor_proto::network::{Reading, State};
@@ -50,6 +50,7 @@ impl Path {
 }
 
 struct Check {
+    route: Option<Uri>,
     revision: u64,
     at: Instant,
     wall_secs: u64,
@@ -72,7 +73,22 @@ impl Network {
     }
 
     pub(super) async fn codex(&self) -> State {
-        self.check(codex_tls()).await
+        if vapor_os::secrets::TEST_BUILD {
+            // Keep the supplied path, including an offline reading. Tests
+            // never inherit a host proxy or contact the subscription service.
+            return self.check_via(None, std::future::ready(false)).await;
+        }
+        let Ok(route) = https::route(https::CODEX) else {
+            return State::Unknown;
+        };
+        let state = self
+            .check_via(route.clone(), codex_tls(route.clone()))
+            .await;
+        if https::route(https::CODEX) == Ok(route) {
+            state
+        } else {
+            State::Unknown
+        }
     }
 
     #[cfg(test)]
@@ -85,14 +101,22 @@ impl Network {
 
     // A burst of sessions on one host shares one handshake. Neither changes
     // to the route nor a wake from sleep may reuse an earlier success.
+    #[cfg(test)]
     async fn check(&self, verify: impl Future<Output = bool>) -> State {
+        self.check_via(None, verify).await
+    }
+
+    async fn check_via(&self, route: Option<Uri>, verify: impl Future<Output = bool>) -> State {
         let mut last = self.codex.lock().await;
         let path = self.sample();
-        if path.reading.state != State::Online {
+        // A LAN proxy can be reachable without a default internet route.
+        // Its handshake must still prove the remote Codex service answered.
+        if route.is_none() && path.reading.state != State::Online {
             return path.reading.state;
         }
         let wall_secs = path.reading.sampled_at_secs;
         if let Some(check) = last.as_ref()
+            && check.route == route
             && check.revision == path.revision
             && check.at.elapsed() < SHARE
             && wall_secs.abs_diff(check.wall_secs) < SHARE.as_secs()
@@ -101,6 +125,7 @@ impl Network {
         }
         // Cancellation or timeout consumes this attempt too.
         let check = last.insert(Check {
+            route,
             revision: path.revision,
             at: Instant::now(),
             wall_secs,
@@ -167,15 +192,11 @@ fn combine(v4: State, v6: State) -> State {
 }
 
 // Verify the certificate for the fixed host, then close without an HTTP request.
-async fn codex_tls() -> bool {
-    const HOST: &str = "chatgpt.com";
-    if vapor_os::secrets::TEST_BUILD {
-        return false;
-    }
-    let Ok(socket) = TcpStream::connect((HOST, 443)).await else {
+async fn codex_tls(route: Option<Uri>) -> bool {
+    let Ok(socket) = https::connect(None, route).await else {
         return false;
     };
-    let Ok(name) = rustls::pki_types::ServerName::try_from(HOST) else {
+    let Ok(name) = rustls::pki_types::ServerName::try_from(https::CODEX) else {
         return false;
     };
     let Ok(config) = vapor_tls::client_config() else {

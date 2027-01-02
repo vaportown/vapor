@@ -19,25 +19,65 @@ import termios
 import time
 
 # agy can deliver signed-out and partially populated frames during startup.
-# Keep only the two display fields from a single authenticated quota frame.
+# Keep only the login and bounded quota fields from one authenticated frame.
 CALLBACK = """
 import json, os, re, sys, tempfile
 try:
-    frame = json.loads(sys.stdin.buffer.read(65537))
+    data = sys.stdin.buffer.read(65537)
+    if len(data) > 65536:
+        raise ValueError()
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(pairs) != len(result):
+            raise ValueError()
+        return result
+
+    frame = json.loads(data, object_pairs_hook=unique)
+    if frame.get("status", "SUCCESS") != "SUCCESS" or frame.get("error"):
+        raise ValueError()
     email = frame.get('email')
     quota = frame.get('quota')
     if not (isinstance(quota, dict) and quota and isinstance(email, str) and
             len(email) <= 254 and re.fullmatch(r"[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9.-]+", email)):
-        sys.exit(0)
+        raise ValueError()
     plan = frame.get('plan_tier')
     if not isinstance(plan, str) or not re.fullmatch(r"[a-zA-Z0-9 ()_.-]{1,79}", plan):
         plan = None
+    if any(frame.get(key, plan) != plan for key in ("plan", "planTier")):
+        plan = None
+    login = dict(email=email, plan=plan)
+    # Partial frames still identify a login for display. Only complete,
+    # enabled fractional buckets can be compared to the usage command.
+    windows = {}
+    for name, bucket in quota.items():
+        if name not in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+            break
+        if not isinstance(bucket, dict) or bucket.get("disabled", False) is not False:
+            break
+        window = name.rsplit("-", 1)[1]
+        if (bucket.get("window", window) != window or bucket.get("id", name) != name
+                or any(key in bucket for key in ("remainingFraction", "resetTime", "used_fraction"))):
+            break
+        fraction, reset = bucket.get("remaining_fraction"), bucket.get("reset_time")
+        if ("remaining_amount" in bucket or type(fraction) not in (int, float)
+                or not 0 <= fraction <= 1 or not isinstance(reset, str) or not 1 <= len(reset) <= 40):
+            break
+        windows[name] = dict(remaining_fraction=fraction, reset_time=reset)
+    else:
+        if plan and "gemini-5h" in windows and "gemini-weekly" in windows and len(windows) in (2, 4):
+            login["quota"] = windows
     target = sys.argv[1]
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), delete=False, mode='w') as out:
-        json.dump(dict(email=email, plan=plan), out)
+        json.dump(login, out)
     os.replace(out.name, target)
-except (OSError, ValueError, AttributeError):
-    pass
+except (OSError, ValueError, AttributeError, RecursionError):
+    # A failed or signed-out frame invalidates an earlier partial login.
+    # Nothing from it may activate a different account.
+    try:
+        os.unlink(sys.argv[1])
+    except FileNotFoundError:
+        pass
 """
 
 
@@ -78,7 +118,7 @@ def close_session(child, master):
         raise SessionStillRunning() from None
 
 
-def observe(binary):
+def observe(binary, wait_for_meter=False):
     # A new private working directory has no project settings or trusted tools.
     with tempfile.TemporaryDirectory(prefix="vapor-agy-") as directory:
         result = Path(directory) / "login"
@@ -87,6 +127,8 @@ def observe(binary):
         env = {key: os.environ[key] for key in (
             "HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR",
             "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         ) if key in os.environ}
         env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
         master, slave = pty.openpty()
@@ -99,10 +141,14 @@ def observe(binary):
             slave = None
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline and child.poll() is None:
-                if result.exists():
+                try:
                     login = json.loads(result.read_text())
-                    if login["plan"]:
-                        return login
+                except FileNotFoundError:
+                    login = None
+                # Startup may report the plan before both quota windows.
+                # Wait for one full frame without combining different logins.
+                if login and login["plan"] and (not wait_for_meter or "quota" in login):
+                    return login
                 if select.select([master], [], [], 0.1)[0]:
                     try:
                         if not os.read(master, 65536):
@@ -111,8 +157,10 @@ def observe(binary):
                         if error.errno != errno.EIO:
                             raise
                         break
-            if result.exists():
+            try:
                 return json.loads(result.read_text())
+            except FileNotFoundError:
+                return None
         finally:
             if slave is not None:
                 os.close(slave)
@@ -121,7 +169,7 @@ def observe(binary):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(observe(sys.argv[1])))
+        print(json.dumps(observe(sys.argv[1], sys.argv[2:] == ["--meter"])))
     except SessionStillRunning:
         sys.exit(3)
     except (ValueError, OSError):

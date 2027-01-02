@@ -33,8 +33,10 @@ use tokio::time::{Instant, timeout_at};
 use vapor_proto::{
     AccountId, AccountRecord, BasisPoints, PoolSnapshot, ProviderKind, QuotaWindow, UsageSnapshot,
 };
+#[cfg(test)]
+use vapor_providers::antigravity::parse_agy_usage_json;
 use vapor_providers::antigravity::{
-    FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
+    FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_report,
 };
 use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
@@ -149,6 +151,43 @@ impl Trouble {
         known.extend(found);
     }
 
+    // The last usage request can fail while an older reading remains.
+    // Use the same evidence for local diagnostics and a waiting worker.
+    pub(crate) fn refresh_failures(
+        &self,
+        host: &vapor_proto::HostId,
+    ) -> impl Fn(&AccountRecord) -> bool {
+        use vapor_proto::AccountReadiness;
+        let failures = self.all();
+        move |row| {
+            let Some(why) = failures.get(&row.id) else {
+                return false;
+            };
+            if !crate::trail::local_enrollment(row, host) {
+                return false;
+            }
+            match &row.readiness {
+                AccountReadiness::Ready => true,
+                // A failed private meter check can leave the previous
+                // unverified state in place until both identity checks pass.
+                AccountReadiness::Limited { .. }
+                    if row.provider == ProviderKind::Antigravity && row.has_agy_profile() =>
+                {
+                    row.readiness == unverified_agy()
+                }
+                // Grok suspends routing while it cannot verify a subscription.
+                // A real limit, sign-out or billing restriction takes precedence.
+                AccountReadiness::Limited {
+                    reason,
+                    resets_at_secs: None,
+                } if row.provider == ProviderKind::Grok => {
+                    reason == vapor_providers::grok::UNVERIFIED && why == reason
+                }
+                _ => false,
+            }
+        }
+    }
+
     pub(crate) fn all(&self) -> BTreeMap<AccountId, String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -251,6 +290,8 @@ pub(crate) struct Observation {
     pub catalog: Option<ObservedCatalog>,
     pub model_usage: Option<vapor_proto::ModelUsage>,
     pub identity: Option<Identity>,
+    /// A native shared usage response carried quotas and no identity fields.
+    pub anonymous_agy: bool,
     /// Local continuity can survive a missing Trail payer. It never authorizes spending.
     pub subscription: Option<String>,
     pub codex_plan: Option<(String, Option<String>)>,
@@ -276,6 +317,7 @@ impl Observation {
                 .then(|| ObservedCatalog::new(&account, vec![])),
             account,
             identity: None,
+            anonymous_agy: false,
             subscription: None,
             codex_plan: None,
             native: false,
@@ -411,6 +453,7 @@ pub(crate) async fn probe_observations(
             let mut login = None;
             let mut signed_in = None;
             let mut subscription = None;
+            let mut anonymous_agy = false;
             let mut codex_plan = None;
             let stamp_for = |key: &str, plan: Option<&str>| {
                 crate::home::usage::plans::fingerprint(account.provider, key, plan)
@@ -751,7 +794,11 @@ pub(crate) async fn probe_observations(
                 ProviderKind::Antigravity => probe_antigravity_usage(Command::new(&bin), now_secs)
                     .await
                     .map_err(|why| failed(&why))
-                    .ok(),
+                    .ok()
+                    .map(|(usage, identity, anonymous)| {
+                        anonymous_agy = anonymous;
+                        (usage, identity)
+                    }),
             };
             // A cached meter is never evidence for spending a reset credit.
             let native = observed.is_some();
@@ -804,6 +851,7 @@ pub(crate) async fn probe_observations(
                     catalog,
                     model_usage,
                     identity: identity.filter(|_| !carried),
+                    anonymous_agy: native && anonymous_agy,
                     // A carried limit can have the old meter's clock. This reading goes
                     // on with a series of its plan. A new plan waits for a whole reading.
                     subscription: subscription
@@ -1149,14 +1197,17 @@ async fn probe_private_agy(
     let command = verified().await?;
     let answer = probe_antigravity_usage(command.into(), now_secs).await;
     verified().await?;
-    answer.map_err(PrivateError::Meter)
+    answer
+        .map(|(usage, identity, _)| (usage, identity))
+        .map_err(PrivateError::Meter)
 }
 
 async fn probe_antigravity_usage(
     mut cmd: Command,
     now_secs: u64,
-) -> Result<(UsageSnapshot, Option<Identity>), String> {
-    cmd.args(["usage", "--json"])
+) -> Result<(UsageSnapshot, Option<Identity>, bool), String> {
+    cmd.envs(vapor_providers::proxy::client()?)
+        .args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1174,10 +1225,14 @@ async fn probe_antigravity_usage(
         return Err(format!("Antigravity stopped with {}", output.status));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let usage = parse_agy_usage_json(stdout.trim(), now_secs)
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Antigravity showed no limits")?;
+    let (usage, report) = parse_agy_usage_report(stdout.trim(), now_secs)
         .map_err(|_| "Antigravity showed no limits")?;
-    Ok((usage, crate::trail::agy_identity(&stdout)))
+    Ok((
+        usage,
+        crate::trail::agy_identity(&report),
+        crate::agy_login::anonymous_usage(&report),
+    ))
 }
 
 fn load_vapor_usage_json(home_dir: &Path) -> Option<Value> {
@@ -1893,6 +1948,57 @@ esac
         }
     }
 
+    // [usage.actions]
+    #[test]
+    fn a_failed_refresh_survives_a_cached_meter_but_never_impersonates_a_limit() {
+        use vapor_providers::grok;
+        let host = HostId("test-installation".into());
+        let trouble = Trouble::default();
+        for provider in ProviderKind::ALL {
+            let mut row = sample_account("login", "Login", provider);
+            let failed = |row: &AccountRecord| trouble.refresh_failures(&host)(row);
+            assert!(!failed(&row));
+            trouble.note([(row.id.clone(), "failed".into())].into(), None);
+            assert!(failed(&row));
+            row.usage = Some(UsageSnapshot::default());
+            assert!(failed(&row));
+            row.host_id = Some(HostId("fixture-remote".into()));
+            assert!(!failed(&row));
+            row.host_id = None;
+            for readiness in [
+                AccountReadiness::SignedOut,
+                AccountReadiness::Held {
+                    reason: "paused".into(),
+                },
+                vapor_providers::onboarding::signed_out_of_codex(),
+                AccountReadiness::Limited {
+                    reason: grok::UNVERIFIED.into(),
+                    resets_at_secs: Some(100),
+                },
+            ] {
+                row.readiness = readiness;
+                assert!(!failed(&row));
+            }
+            row.usage = None;
+            row.readiness = AccountReadiness::Limited {
+                reason: grok::UNVERIFIED.into(),
+                resets_at_secs: None,
+            };
+            assert!(!failed(&row));
+            trouble.note([(row.id.clone(), grok::UNVERIFIED.into())].into(), None);
+            assert_eq!(failed(&row), provider == ProviderKind::Grok);
+            row.readiness = AccountReadiness::Limited {
+                reason: grok::PAYGO.into(),
+                resets_at_secs: None,
+            };
+            trouble.note([(row.id.clone(), grok::PAYGO.into())].into(), None);
+            assert!(!failed(&row));
+            trouble.note(BTreeMap::new(), None);
+            row.readiness = AccountReadiness::Ready;
+            assert!(!failed(&row));
+        }
+    }
+
     // Pin the test fixture's CODEX_HOME to the temporary home directory.
     fn codex_account(home: &Path, name: &str) -> AccountRecord {
         AccountRecord {
@@ -2223,21 +2329,67 @@ esac
         fs::remove_dir_all(home).unwrap();
     }
 
+    // Start the real probe code twice with a clean service environment.
+    // A shell variable left in the test runner cannot help the second run.
+    #[cfg(unix)]
+    fn managed_probes(name: &str) -> Option<&'static str> {
+        const CHILD: &str = "VAPOR_TEST_USAGE_ROUTE";
+        match std::env::var(CHILD).as_deref() {
+            Ok("direct") => return Some(r#"test -z "$HTTPS_PROXY$no_proxy" || exit 41"#),
+            Ok("restart") => {
+                return Some(
+                    r#"test "$HTTPS_PROXY" = http://proxy.invalid:8123 && test "$no_proxy" = localhost,internal.invalid || exit 42"#,
+                );
+            }
+            _ => {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for mode in ["direct", "restart"] {
+            if mode == "restart" {
+                let dir = home.join(".config/vapor");
+                fs::create_dir_all(&dir).unwrap();
+                use vapor_os::private_file::{Create, open};
+                let file = open(&dir.join("managed-proxy.json"), Create::New).unwrap();
+                serde_json::to_writer(file, &serde_json::json!({
+                    "HTTPS_PROXY":"http://proxy.invalid:8123","no_proxy":"localhost,internal.invalid"
+                })).unwrap();
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home)
+                .env("TMPDIR", home)
+                .env("PATH", "/usr/bin:/bin")
+                .env(CHILD, mode)
+                .args(["--ignored", "--exact", &format!("probe::tests::{name}")])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{mode} {out:?}"
+            );
+        }
+        None
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "after the timed run: starts a mock agy script (scripts/long-tests.sh)"]
     async fn probes_antigravity_via_agy_usage_json() {
+        let Some(route) = managed_probes("probes_antigravity_via_agy_usage_json") else {
+            return;
+        };
         let home = unique_temp_dir("agy-probe");
         let script = home.join("fake-agy");
         vapor_test_support::write_ready_script(
             &script,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]; then
   printf '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":1700005000},{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":1700500000}]}'
   exit 0
 fi
 exit 1
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 
@@ -2378,6 +2530,7 @@ case "$*" in
   '--no-server login --status') echo "Signed in as $(cat "$HOME/address")" ;;
   '--no-server usage --json')
     echo usage >> "$HOME/calls"
+    if test -e "$HOME/no-meter"; then exit 2; fi
     if test -e "$HOME/change"; then echo other@example.org > "$HOME/address"; fi
     echo '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}' ;;
   *) exit 1 ;;
@@ -2425,15 +2578,26 @@ esac
         fs::write(profile.join("unsupported"), "").unwrap();
         assert_eq!(probe().await, (unverified_agy(), ready.1));
         assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\n");
+        let warning = async || {
+            let row = state.account(&private.id).await.unwrap();
+            state.usage_trouble().refresh_failures(state.host_id())(&row)
+        };
+        assert!(warning().await);
         fs::remove_file(profile.join("unsupported")).unwrap();
+        fs::write(profile.join("no-meter"), "").unwrap();
+        assert_eq!(probe().await, (unverified_agy(), ready.1));
+        assert!(warning().await);
+        fs::remove_file(profile.join("no-meter")).unwrap();
         fs::write(profile.join("change"), "").unwrap();
         assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
+        assert!(!warning().await);
         fs::remove_file(profile.join("change")).unwrap();
         assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
-        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\nusage\n");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\n".repeat(3));
         fs::write(&address, "private@example.org").unwrap();
         assert_eq!(probe().await, ready);
-        assert_eq!(fs::read_to_string(calls).unwrap(), "usage\nusage\nusage\n");
+        assert!(!warning().await);
+        assert_eq!(fs::read_to_string(calls).unwrap(), "usage\n".repeat(4));
     }
 
     /// Waits for a fixture process to create `path`. It polls on a timer rather than
@@ -3377,6 +3541,10 @@ done
     #[tokio::test]
     #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]
     async fn probes_native_claude_and_codex_with_json_fallback() {
+        let Some(route) = managed_probes("probes_native_claude_and_codex_with_json_fallback")
+        else {
+            return;
+        };
         let home = unique_temp_dir("native-probe");
         let vapor_cfg = home.join(".config/vapor");
         fs::create_dir_all(&vapor_cfg).unwrap();
@@ -3403,17 +3571,17 @@ done
         let fake_claude = home.join("fake-claude");
         vapor_test_support::write_ready_script(
             &fake_claude,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 [ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 
         let fake_codex = home.join("fake-codex");
         vapor_test_support::write_ready_script(
             &fake_codex,
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 [ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
 while IFS= read -r line; do
   case "$line" in
@@ -3431,7 +3599,7 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"#,
+"#.replacen("#!/bin/sh", &format!("#!/bin/sh\n{route}"), 1),
             0o755,
         );
 

@@ -320,6 +320,7 @@ fn probe(
     if !profile.is_absolute() || !profile.is_dir() {
         return Err("Missing enrolled profile directory".into());
     }
+    let proxy = crate::proxy::client()?;
     let command = || {
         let mut cmd = Command::new(program);
         cmd.current_dir(home);
@@ -339,6 +340,7 @@ fn probe(
                     .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             }
         }
+        cmd.envs(proxy.iter().map(|(key, value)| (*key, value)));
         cmd
     };
     let mut claude_meter = None;

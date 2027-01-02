@@ -461,6 +461,7 @@ pub struct CliLogin {
 impl CliLogin {
     /// Starts `<bin> auth login --claudeai --email <email>` for `profile`.
     pub fn start(bin: &str, profile: &Path, email: &str) -> Result<Self, String> {
+        let proxy = crate::proxy::client()?;
         // The browser helper below is a POSIX shell script. Refuse before creating
         // a folder where no shell can run it.
         let shell = vapor_os::process::posix_shell()
@@ -485,6 +486,7 @@ impl CliLogin {
         // user can already read it in Claude's own files.
         command
             .args(["auth", "login", "--claudeai", "--email", email])
+            .envs(proxy)
             .env("BROWSER", &helper)
             .current_dir(&login.dir)
             .stdin(Stdio::null())

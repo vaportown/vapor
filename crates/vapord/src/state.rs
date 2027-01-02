@@ -3393,7 +3393,12 @@ impl DaemonState {
             return Check::new(accounts, self.host_id(), row, generation, reading.clone());
         }
         drop(cache);
-        let reading = CachedLogin::new(row, observe(bin, home).await, stamp);
+        let login = if stamp.is_some() {
+            crate::agy_login::observe_meter(bin, home).await
+        } else {
+            observe(bin, home).await
+        };
+        let reading = CachedLogin::new(row, login, stamp);
         Check::new(accounts, self.host_id(), row, generation, reading)
     }
 
@@ -3801,11 +3806,13 @@ impl DaemonState {
                     self.note_unmatched_login(c.unmatched_address(), c.reading.stamp);
                 }
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
+                let anonymous_meter = updated.iter().any(|r| r.anonymous_agy);
                 for crate::probe::Observation {
                     mut account,
                     catalog,
                     model_usage,
                     identity,
+                    anonymous_agy: _,
                     subscription,
                     codex_plan,
                     native,
@@ -4058,7 +4065,7 @@ impl DaemonState {
                         if owner != c.previous {
                             outside_sign_in = Some((c.previous, owner));
                         }
-                        cache.reading = Some(c.reading);
+                        cache.reading = Some(c.reading.for_display(anonymous_meter));
                     } else {
                         cache.reading = None;
                     }
@@ -4138,13 +4145,15 @@ impl DaemonState {
         if rotation.is_none() {
             self.maybe_auto_switch_exclusive_slot(now, owner_read).await;
         }
-        crate::home::touch(self);
-
         crate::signins::replace(
             &mut *self.inner.runtime.local_logins.write().await,
             local_logins,
             rotation,
         );
+        // A usage reading can reach the ledger before the verified plan.
+        // Wake Home after the matching login is visible, including on
+        // rotations that return without another refresh.
+        crate::home::touch(self);
         if !needs_seat_comparison {
             let ledger = self.inner.ledger.read().await;
             needs_seat_comparison = ledger.accounts().any(|row| {

@@ -30,7 +30,9 @@ pub(super) fn observe(root: &Path, s: &Source) -> Reading {
     if s.kind == Kind::Command {
         let bytes = verified_script(root, path, &s.sha256).map_err(|_| SCRIPT)?;
         let mut command = program("/bin/sh", root);
-        command.arg("-s");
+        // Only the approved script gets credential-free routes. Git and
+        // the other project reads keep their offline environment.
+        command.envs(vapor_providers::proxy::observer()?).arg("-s");
         let out = run(command, Some(&bytes))?;
         return scalar(s, out.trim_end_matches(['\r', '\n']));
     }

@@ -120,6 +120,8 @@ pub async fn collect_doctor_report() -> DoctorReport {
         let variable = std::env::var("VAPOR_APPROVALS").ok();
         checks.push(permissions(&home, variable.as_deref()));
         checks.extend(settings_problem(&home));
+        #[cfg(unix)]
+        checks.extend(proxy_problem(&home));
     }
     let worst = checks.iter().map(|check| check.status).max();
     DoctorReport {
@@ -314,6 +316,13 @@ fn login_checks(pool: &PoolSnapshot, home: &Path) -> Vec<Check> {
             ));
             continue;
         }
+        if !rows.is_empty() && vapor_core::health::usage_failed(pool, client) {
+            checks.push(Check::warn(
+                "usage",
+                format!("Vapor couldn't refresh usage for {}. Mission workers may have to wait.", client.product_name()),
+                "Open Usage and refresh the login. If this network requires a proxy, check `vapor daemon proxy`.",
+            ));
+        }
         for row in &rows {
             match login_check(row) {
                 Some(check) => checks.push(check),
@@ -380,6 +389,14 @@ fn settings_text(path: &Path) -> std::io::Result<Option<String>> {
         Ok(_) if path.is_file() => std::fs::read_to_string(path).map(Some),
         Ok(_) => Err(std::io::ErrorKind::InvalidInput.into()),
     }
+}
+
+#[cfg(unix)]
+fn proxy_problem(home: &Path) -> Option<Check> {
+    use vapor_providers::proxy::{Action, configure};
+    configure(home, Action::Show)
+        .err()
+        .map(|why| Check::warn("proxy", "Vapor can't read the saved proxy settings.", why))
 }
 
 fn settings_problem(home: &Path) -> Option<Check> {
@@ -577,7 +594,7 @@ mod tests {
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         if client != ProviderKind::Codex {
-            return std::fs::write(bin.join("agy"), "").unwrap();
+            return write_executable(bin.join(client.command()), "", 0o755);
         }
         let own = home.join(".codex/packages/standalone");
         let program = own.join("releases/0.180.0-mac/bin/codex");
@@ -615,6 +632,49 @@ mod tests {
     }
 
     /// Vapor's sessions don't ask about updates, so nothing else would say it.
+    #[test]
+    fn doctor_names_only_a_failed_usage_read_until_it_recovers() {
+        for client in ProviderKind::ALL {
+            let mut row = login("example-private-id", AccountReadiness::Ready);
+            row.provider = client;
+            row.usage = Some(Default::default());
+            let mut pool = PoolSnapshot {
+                generated_at_secs: 20,
+                accounts: vec![row],
+                leases: Vec::new(),
+                metadata: Default::default(),
+            };
+            let folder = tempfile::tempdir().unwrap();
+            install(folder.path(), client);
+            let reading = |pool: &PoolSnapshot| says(&login_checks(pool, folder.path()));
+            assert!(!reading(&pool).contains("refresh usage"));
+            vapor_core::health::mark_failed_usage(&mut pool, |_| true);
+            let diagnostic = reading(&pool);
+            assert!(
+                diagnostic.contains(&format!("refresh usage for {}", client.product_name())),
+                "{diagnostic}"
+            );
+            assert!(diagnostic.contains("vapor daemon proxy"));
+            assert!(!diagnostic.contains("someone@example.com"));
+            assert!(!format!("{:?}", pool.metadata).contains("example-private-id"));
+            vapor_core::health::mark_failed_usage(&mut pool, |_| false);
+            assert!(!reading(&pool).contains("refresh usage"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_warns_about_a_broken_proxy_without_echoing_it() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(proxy_problem(home.path()).is_none());
+        let dir = home.path().join(".config/vapor");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("managed-proxy.json"), "secret.example.invalid").unwrap();
+        let shown = says(&[proxy_problem(home.path()).unwrap()]);
+        assert!(shown.contains("proxy"));
+        assert!(!shown.contains("secret.example.invalid"));
+    }
+
     #[test]
     fn doctor_names_the_command_for_a_codex_that_vapor_does_not_update() {
         let mut row = login("codex:a", AccountReadiness::Ready);

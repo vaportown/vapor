@@ -620,6 +620,47 @@ fn deadline_pause_resume_and_a_late_result_cannot_change_a_wait() {
     assert!(b.manager.watches.rule("inspect").is_some());
 }
 
+// [missions.reads-only]
+#[test]
+fn a_failed_connection_explains_the_wait_and_calls_the_manager_before_recovery() {
+    for kind in [Kind::Http, Kind::Command] {
+        let mut b = watched(kind, Test::Ready, true, on_build());
+        let watches = b.manager.plan.watches.as_mut().unwrap();
+        let source = watches.sources.get_mut("build").unwrap();
+        if kind == Kind::Http {
+            source.target = "https://example.org/check".into();
+        } else {
+            source.target = "check.sh".into();
+            source.sha256 = "a".repeat(64);
+        }
+        source.check().unwrap();
+        for count in 1..=3 {
+            assert!(b.manager.turn.is_none());
+            let mut failed = observation(None, "");
+            failed.summary = "Could not connect through the HTTPS proxy.".into();
+            report(&mut b, MINUTE, failed);
+            let rule = &b.manager.watches.rules["inspect"];
+            assert_eq!(rule.failures, count);
+            assert_eq!(
+                rule.message,
+                "Waiting for build. Could not connect through the HTTPS proxy."
+            );
+        }
+        assert!(b.turn().why.contains("needs diagnosis"));
+        assert!(b.turn().why.contains("HTTPS proxy"));
+        b.answer(b.now + DAY, false, vec![]);
+        let mut ready = observation(Some(false), "v1");
+        ready.summary = "private output".into();
+        report(&mut b, MINUTE, ready);
+        let rule = &b.manager.watches.rules["inspect"];
+        assert_eq!(rule.failures, 0);
+        assert!(!rule.message.contains("proxy") && !rule.message.contains("private output"));
+        report(&mut b, MINUTE, observation(Some(true), "v2"));
+        assert!(b.turn().why.contains("matched"));
+        assert!(b.manager.watches.rule("inspect").is_none());
+    }
+}
+
 #[test]
 fn failures_can_call_for_diagnosis_without_consuming_a_wait() {
     let mut b = watched(Kind::Event, Test::Ready, true, on_build());

@@ -169,6 +169,7 @@ const HARNESS: &[(&str, &str)] = &[
 ];
 const DAEMON: &[(&str, &str)] = &[
     ("install", "daemon install"),
+    ("proxy", "daemon proxy"),
     ("start", "daemon start"),
     ("restart", "daemon restart"),
     ("stop", "daemon stop"),

@@ -110,6 +110,7 @@ impl<'a> OpusAllowance<'a> {
             command
         };
         command
+            .envs(crate::proxy::client().ok()?)
             .current_dir(cwd)
             .arg("models")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")

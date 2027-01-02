@@ -160,7 +160,9 @@ JSON sources default to `"test": "ready"`. Set `"test": "changed"` to compare ve
 
 Set up `http`, `command`, `event`, `session`, `idle`, and `mission` from your own terminal. Keep secrets out of targets, comparisons, evidence, and signals. Review every command and its dependencies first. A creation preview checks the script’s bytes against its digest without running it. Vapor runs the verified script bytes under `/bin/sh` with your user permissions in the project directory. A digest pins the script alone. Use a read-only probe that is safe to repeat, including after a crash.
 
-For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. A Git or command timeout leaves the result unknown. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
+Behind a [proxy](harness-sign-in.md#when-the-service-needs-a-proxy), an HTTPS check still needs local DNS. Vapor asks the proxy to connect to the public address it checked, then verifies the certificate for the original name. A proxy that requires a domain name for the tunnel can refuse this request. A script you approved by digest receives the proxy settings and exclusions. Vapor stops the check if those settings include credentials or fail validation.
+
+For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. If an HTTPS or script failure leaves the condition unknown, `vapor mission show ID` names a failed source and gives the reason. Use `--json` to inspect each observation and its failure count. A Git or command timeout leaves the result unknown. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
 
 ### Get a report after five days
 
