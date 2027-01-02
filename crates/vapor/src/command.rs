@@ -2810,12 +2810,7 @@ async fn run_provider(
                              provider: ProviderKind,
                              native: Option<&str>,
                              runs: crate::swap::Runs| {
-            let options = crate::rex::recovery::launched_options(
-                &saved,
-                original,
-                provider,
-                runs.launch.as_ref(),
-            );
+            let options = crate::rex::recovery::launched_options(&saved, original, provider, &runs);
             let choices = Choices {
                 options: Some(Box::new(options)),
                 left_out: left_out.clone(),
@@ -2919,7 +2914,7 @@ async fn run_provider(
                         account_id,
                         *provider,
                         reopening.as_deref(),
-                        crate::swap::Runs::default(),
+                        crate::swap::Runs::pending(*provider),
                     );
                 }
                 let wait = match event {
@@ -3010,11 +3005,10 @@ async fn run_provider(
         }
         runner = runner.with_launch_callback(
             move |pid, session_id, account_id, provider, native, runs| {
-                // The first registration names the wrapper. A successful Claude
-                // launch also supplies a conversation ID, and every client after
-                // the first runs with another login.
+                // Replace the provisional registration when the launch adds
+                // a conversation, model, or known login policy. [sessions.open]
                 let first = !spawned.swap(true, Ordering::Relaxed);
-                if !first || native.is_some() || runs.launch.is_some() {
+                if !first || native.is_some() || runs != crate::swap::Runs::pending(provider) {
                     register(pid, session_id, account_id, provider, native, runs);
                 }
             },

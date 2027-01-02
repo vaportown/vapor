@@ -92,18 +92,25 @@ pub(super) fn known(
         } else {
             &[]
         };
-        if used.is_some_and(|launch| launch.login_bound)
-            || !vapor_providers::grok::can_switch_clients(args)
-        {
-            // Don't store tool lists, sandbox profiles, or the environment.
-            // Refuse an unattended checkpoint. A person can reopen the
-            // session in plan mode, with automatic actions off. [sessions.open]
-            all = false;
-            only_read(kind, &mut opts);
-            opts.turn_off_approvals();
-        }
+        all &= grok_recovery(
+            &mut opts,
+            used.is_some_and(|launch| launch.login_bound),
+            args,
+        );
     }
     (opts, all)
+}
+
+/// Apply the same limits to a Rex checkpoint and a task opened from Home.
+/// Keep tool lists, sandbox profiles, and the environment out of both.
+/// A false result also rules out unattended recovery. [sessions.open]
+pub(super) fn grok_recovery(opts: &mut Options, login_bound: bool, args: &[String]) -> bool {
+    if !login_bound && vapor_providers::grok::can_switch_clients(args) {
+        return true;
+    }
+    only_read(Grok, opts);
+    opts.turn_off_approvals();
+    false
 }
 
 /// Takes out every word that no start of this client may name, and answers with the names of

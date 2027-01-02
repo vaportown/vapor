@@ -65,12 +65,24 @@ pub(super) fn nothing_else_decides(
     (!options.iter().any(|arg| prints.contains(arg))).then_some(claude_payer::NOTICE)
 }
 
-/// What a registration tells the daemon about a session beside its login. Nothing while nobody
-/// said what it should run.
+/// The model choice can be absent on a direct launch. Its login restrictions
+/// must reach registration even then. [sessions.open]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Runs {
     pub(crate) launch: Option<Launched>,
     pub(crate) choice: Option<Started>,
+    pub(crate) login_bound: bool,
+}
+
+impl Runs {
+    /// The wrapper registers before its client starts. If the client never
+    /// reports back, keep the stricter policy for the selected Grok login.
+    pub(crate) fn pending(provider: ProviderKind) -> Self {
+        Self {
+            login_bound: provider == ProviderKind::Grok,
+            ..Self::default()
+        }
+    }
 }
 
 /// Fast mode always costs credits, and a login that saved it can start on another model than the
@@ -443,8 +455,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// What the client of this login runs, and what the person chose.
     pub(super) fn runs(&self, login: &AccountRecord) -> Runs {
+        let mut runs = Runs {
+            login_bound: self.chosen.borrow().login_bound,
+            ..Runs::default()
+        };
         let Some(wish) = self.at_home() else {
-            return Runs::default();
+            return runs;
         };
         let kind = login.provider;
         let client = model_cache::client(kind);
@@ -457,16 +473,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || less.is_some()
             || wish.word().is_some() && wish.word() != effort
             || own.is_some_and(|own| own != wish.family);
-        let launch = Launched {
+        runs.launch = Some(Launched {
             client,
             model,
             effort,
             changed,
-        };
-        Runs {
-            launch: Some(launch),
-            choice: Some(wish),
-        }
+        });
+        runs.choice = Some(wish);
+        runs
     }
 
     /// Tells the daemon which client the session has now. The process is the wrapper's own: it

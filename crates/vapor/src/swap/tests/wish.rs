@@ -526,6 +526,72 @@ fn login(dir: &Path, kind: ProviderKind, name: &str) -> AccountRecord {
     login
 }
 
+// [sessions.open] The profile can change between starting Grok and
+// reopening its task. Registration must keep the limit without its text.
+#[test]
+fn grok_registration_keeps_profile_restrictions_even_without_a_model_choice() {
+    use crate::approvals::ApprovalMode::{Auto, Off};
+    use crate::rex::recovery;
+    use crate::swap::settings::{Permissions, Reader};
+    use ProviderKind::Grok;
+    use vapor_proto::home::{Effort, Family};
+    use vapor_providers::grok;
+
+    let dir = tempfile::tempdir().unwrap();
+    let login = login(dir.path(), Grok, "one");
+    let profile = Path::new(login.config_dir.as_deref().unwrap());
+    std::fs::create_dir_all(profile).unwrap();
+    let file = profile.join("config.toml");
+    for picked in [false, true] {
+        let mut config = RunnerConfig::new(Grok, dir.path().to_string_lossy());
+        config.approvals.mode = Auto;
+        let permissions = Permissions {
+            fixed: Some(Auto),
+            no_copy: true,
+        };
+        let reader = Reader::start(&config, permissions, false, None, |_| None).unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        if picked {
+            let wish = Started::new(Family::Grok, Some(Effort::High));
+            config.started = Some((dir.path().to_owned(), wish));
+        }
+        let saved = recovery::for_registration(&config);
+        assert_eq!(saved.permissions, "no-copy:fixed-auto");
+        let pending = Runs::pending(Grok);
+        let opening = recovery::launched_options(&saved, Grok, Grok, &pending);
+        assert_eq!(opening.mode.as_deref(), Some("plan"));
+        assert_eq!(opening.permissions, "no-copy:off");
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        assert_ne!(runner.runs(&login), pending);
+        assert_eq!(
+            recovery::launched_options(&saved, Grok, Grok, &runner.runs(&login)).permissions,
+            "no-copy:fixed-auto"
+        );
+        std::fs::write(&file, "[sandbox]\nprofile='read-only'").unwrap();
+        runner.launched(
+            Grok,
+            &["--model", "grok-4.7", "--effort", "high"].map(String::from),
+        );
+        runner.chosen.borrow_mut().login_bound = !grok::can_leave_login(&login, dir.path());
+        std::fs::remove_file(&file).unwrap();
+        assert!(grok::can_leave_login(&login, dir.path()));
+        runner.registers(&login, None);
+        let runs = runner.registered.borrow();
+        assert_eq!(runs.launch.is_some(), picked);
+        let registered = recovery::launched_options(&saved, Grok, Grok, &runs);
+        assert_eq!(registered.mode.as_deref(), Some("plan"));
+        assert_eq!(registered.permissions, "no-copy:off");
+        assert!(!registered.retries && !registered.followup && !registered.launch_questions);
+        let mut reopen = RunnerConfig::new(Grok, "/work");
+        reopen.approvals.mode = Auto;
+        let permissions = recovery::apply(&mut reopen, &registered);
+        assert_eq!(reopen.approvals.mode, Off);
+        assert!(permissions.no_copy && permissions.fixed.is_none());
+        assert!(only_plans(&reopen.extra_args, false));
+    }
+}
+
 // [limit.other-client]
 /// The person's model, level, and Ultra go along to every client, and the way back leads to
 /// the same ones. It makes no difference whether they were typed or picked in the client.
@@ -1051,15 +1117,14 @@ impl Walk {
         use crate::rex::recovery;
         let runs = self.said.lock().unwrap().pop().unwrap();
         let old = &self.runner.config;
+        let saved = recovery::for_registration(old);
+        let mut saved = recovery::launched_options(&saved, old.provider, login.provider, &runs);
         let task = serde_json::from_value(serde_json::json!({
             "id": "one", "prompt": "", "title": "", "provider": login.provider, "cwd": old.cwd,
             "project": "", "rex_session": "", "state": "launching", "headline": "",
             "created_at_secs": 1, "updated_at_secs": 1,
             "facets": {Started::FACET: runs.choice.unwrap().kept_up()},
         }));
-        let saved = recovery::for_registration(old);
-        let launch = runs.launch.as_ref();
-        let mut saved = recovery::launched_options(&saved, old.provider, login.provider, launch);
         let mut config = RunnerConfig::new(login.provider, old.cwd.as_str());
         config.resume = Some(ResumeConversation {
             id: CONVERSATION.into(),
