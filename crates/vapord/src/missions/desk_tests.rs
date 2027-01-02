@@ -376,7 +376,9 @@ fn hire() -> Value {
 fn daemon(home: &Path) -> DaemonState {
     let pool = Some(home.join("pool.json"));
     let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
-    state.with_home_dir(home.into())
+    let state = state.with_home_dir(home.into());
+    state.mission_memory().set_extra_slots(64);
+    state
 }
 
 struct Bed {

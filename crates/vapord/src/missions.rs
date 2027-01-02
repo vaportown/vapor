@@ -51,6 +51,12 @@ pub(crate) struct Spare {
     pub family: vapor_proto::home::Family,
     pub reset: u64,
     pub spacing: u64,
+    pub required: vapor_core::missions::scaling::Debit,
+    pub cost: vapor_core::missions::scaling::Debit,
+    /// Load these from the original quote after the provider probe. Do
+    /// not put other enrollment IDs in a task or read them from one.
+    #[serde(skip)]
+    pub priced_peers: Vec<String>,
     pub until: u64,
     pub brief_revision: u64,
 }
@@ -72,8 +78,17 @@ impl Spare {
     ) -> bool {
         now < self.until
             && self.login == account.id
+            && usage
+                .logins
+                .iter()
+                .find(|l| l.id == self.login.0)
+                .is_some_and(|l| l.covered_by(&self.priced_peers))
             && vapor_core::missions::scaling::capacity(usage, account, self.family, windows, now)
-                .is_some_and(|c| c.expires == self.reset && c.spacing <= self.spacing)
+                .is_some_and(|c| {
+                    c.expires == self.reset
+                        && c.spacing <= self.spacing
+                        && c.covers(self.required, self.cost)
+                })
     }
 }
 
@@ -144,17 +159,20 @@ pub(crate) async fn closed_to(
                 }
                 let usage = crate::home::usage::read(&state);
                 let db = state.vapor_store().ok()?;
-                let managed = db.managed_mission(id).ok()??;
+                let managed = state.mission_memory().extra_with_room(&db, id)?;
                 let m = &managed.mission;
                 let manager = keep::manager(&state, &managed, now).ok()?;
                 let week = state.used().of(id).week;
                 if m.brief_revision != pass.brief_revision
                     || manager.extra_lease(m, week, now, &task.id)? != pass.login.0
+                    || manager.scaling.debit()? != (pass.required, pass.cost)
                     || !db.mission_questions(id).ok()?.is_empty()
                     || unbound(&state, &m.folder).is_err()
                 {
                     return None;
                 }
+                let mut pass = pass;
+                pass.priced_peers = manager.scaling.priced_peers()?.to_vec();
                 Some(WorkerLogins::One(pass, Box::new(usage)))
             };
             current().unwrap_or(WorkerLogins::None)

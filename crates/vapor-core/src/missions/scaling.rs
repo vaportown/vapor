@@ -8,7 +8,7 @@ use super::*;
 
 #[path = "scaling_quota.rs"]
 mod quota;
-pub use quota::{Capacity, Windows, capacity};
+pub use quota::{Capacity, Debit, Windows, capacity};
 use vapor_proto::missions::{Disposition, Findings, ObjectiveSummary, Plan, ScaleBy, Scaling};
 
 /// Require a shared subscription meter. A third-party pool has a
@@ -20,8 +20,6 @@ pub fn supports(model: Family) -> bool {
 
 /// Leave the next ordinary run and a near deadline alone.
 const MARGIN: Secs = 15 * MINUTE;
-/// Make the next choice on new measurements, even if an opening failed.
-pub const COOLDOWN: Secs = 30 * MINUTE;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extra {
@@ -29,17 +27,44 @@ pub struct Extra {
     pub(super) offer: Option<Offer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Grant>,
+    /// Older receipts are accounting records, never permission to open a pane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Grant>,
 }
 
 impl Extra {
     pub(super) fn is_empty(&self) -> bool {
-        self.offer.is_none() && self.last.is_none()
+        self.offer.is_none() && self.last.is_none() && self.earlier.is_empty()
     }
 
-    pub fn still_fits(&self, capacity: Capacity) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|g| g.reset == capacity.expires && capacity.spacing <= g.spacing)
+    pub fn running(&self) -> usize {
+        self.grants().filter(|g| g.finished.is_none()).count()
+    }
+
+    pub(super) fn has_receipts(&self) -> bool {
+        self.last.is_some() || !self.earlier.is_empty()
+    }
+
+    pub fn priced_peers(&self) -> Option<&[String]> {
+        self.last.as_ref().map(|g| g.peers.as_slice())
+    }
+
+    pub fn still_fits(&self, capacity: Capacity, current: &vapor_proto::home::Login) -> bool {
+        self.last.as_ref().is_some_and(|g| {
+            current.id == g.login
+                && current.covered_by(&g.peers)
+                && g.reset == capacity.expires
+                && capacity.spacing <= g.spacing
+                && capacity.covers(g.required, g.cost)
+        })
+    }
+
+    pub fn debit(&self) -> Option<(Debit, Debit)> {
+        self.last.as_ref().map(|g| (g.required, g.cost))
+    }
+
+    fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.last.iter().chain(self.earlier.iter().rev())
     }
 
     pub fn launch_until(&self) -> Option<Secs> {
@@ -52,17 +77,41 @@ impl Extra {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Offer {
+pub struct Assignment {
     pub by: ScaleBy,
     pub model: Family,
     pub effort: Option<Effort>,
+    brief: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    // Keep the first assignment in the original position on disk.
+    #[serde(flatten)]
+    first: Assignment,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Assignment>,
     pub at: Secs,
     until: Secs,
     revision: u64,
     brief_revision: u64,
-    brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     releasing: Option<String>,
+}
+
+impl Offer {
+    fn jobs(&self) -> impl Iterator<Item = &Assignment> {
+        std::iter::once(&self.first).chain(&self.more)
+    }
+}
+
+/// Compare complete briefs, ignoring only incidental whitespace and ASCII
+/// case. Distinct assignments can concern the same issue or baseline.
+fn same_task(a: &str, b: &str) -> bool {
+    let mut words = b.split_whitespace();
+    a.split_whitespace()
+        .all(|s| words.next().is_some_and(|t| s.eq_ignore_ascii_case(t)))
+        && words.next().is_none()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,8 +123,34 @@ struct Grant {
     by: ScaleBy,
     worker: u32,
     login: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peers: Vec<String>,
     spacing: Secs,
     reset: Secs,
+    // A pre-upgrade receipt has no debit. Keep the login reserved until
+    // the worker finishes, and do not open an unpriced pending request.
+    #[serde(default)]
+    required: Debit,
+    #[serde(default)]
+    cost: Debit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished: Option<Secs>,
+}
+
+impl Grant {
+    fn outstanding(&self, now: Secs) -> bool {
+        // A balance as old as the finish cannot authorize another start
+        // after LATE. The pace can still shrink to one slot before reset.
+        let longest = self.reset.saturating_sub(self.at).div_ceil(24);
+        self.finished.is_none_or(|t| {
+            now < t.saturating_add(usage_outlook::LATE) || now < self.at.saturating_add(longest)
+        })
+    }
+
+    fn worker<'a>(&self, workers: &'a [Worker]) -> Option<&'a Worker> {
+        let name = format!("w{}", self.worker);
+        workers.iter().find(|w| w.name == name && w.optional)
+    }
 }
 
 fn active(m: &MissionRecord, plan: Option<&Plan>) -> bool {
@@ -115,23 +190,30 @@ impl Manager {
         if !active(m, Some(&self.plan)) {
             return None;
         }
-        if let Some(g) = &self.scaling.last
-            && self
-                .extra_worker()
+        let offered = self
+            .scaling
+            .offer
+            .as_ref()
+            .filter(|o| o.revision == m.revision && o.brief_revision == m.brief_revision);
+        let count = offered.map_or(0, |o| o.jobs().count() as u32);
+        let mut grants = self.scaling.grants().filter(|g| {
+            g.worker(&self.workers)
                 .is_some_and(|w| stop::worker_busy(w, None))
-        {
+        });
+        if let Some(g) = grants.next() {
             return Some(Scaling::Working {
                 by: g.by,
                 worker: g.worker,
+                running: 1 + grants.count() as u32,
+                offered: count,
+                until: offered.map(|o| o.until),
             });
         }
-        if let Some(o) = &self.scaling.offer
-            && o.revision == m.revision
-            && o.brief_revision == m.brief_revision
-        {
+        if let Some(o) = offered {
             return Some(Scaling::Offered {
-                by: o.by,
+                by: o.first.by,
                 until: o.until,
+                count,
             });
         }
         possible(
@@ -160,8 +242,7 @@ impl Manager {
             || self.pace.waiting
             || self.watches.waits_quietly()
             || self.fuel_held(m.limit, week, now)
-            || ((m.limit.is_some() || self.plan.target.is_some())
-                && week.is_none_or(|w| w.unsure || w.at_least))
+            || !self.extra_fuel(m.limit, week, now)
             || m.check_at.is_none_or(|at| at <= soon)
             || [
                 m.run_at,
@@ -211,8 +292,7 @@ impl Manager {
     }
 
     pub(super) fn extra_worker(&self) -> Option<&Worker> {
-        let name = format!("w{}", self.scaling.last.as_ref()?.worker);
-        self.workers.iter().find(|w| w.name == name && w.optional)
+        self.scaling.last.as_ref()?.worker(&self.workers)
     }
 
     /// Before the first launch, a restart must preserve the admission checks.
@@ -238,14 +318,22 @@ impl Work<'_> {
         if !supports(model) {
             return Err("Extra work needs an included subscription model.".into());
         }
-        if self.step.manager.scaling.offer.is_some() {
-            return Err("Offer one extra assignment per review.".into());
-        }
-        self.step.manager.scaling.offer = Some(Offer {
+        let job = Assignment {
             by,
             model,
             effort,
             brief: brief.into(),
+        };
+        if let Some(offer) = &mut self.step.manager.scaling.offer {
+            if offer.jobs().any(|p| same_task(brief, &p.brief)) {
+                return Err("Each extra assignment needs a different task.".into());
+            }
+            offer.more.push(job);
+            return Ok(());
+        }
+        self.step.manager.scaling.offer = Some(Offer {
+            first: job,
+            more: Vec::new(),
             releasing: None,
             at: self.view.now,
             until: self.view.now.saturating_add(DAY),
@@ -261,36 +349,64 @@ impl Work<'_> {
     pub(super) fn seal_offer(&mut self) {
         let fresh =
             self.view.manager.scaling.offer.as_ref() != self.step.manager.scaling.offer.as_ref();
+        let now = self.view.now;
+        let manager = &mut self.step.manager;
+        for g in manager
+            .scaling
+            .last
+            .iter_mut()
+            .chain(&mut manager.scaling.earlier)
+        {
+            if g.finished.is_none()
+                && !g.worker(&manager.workers).is_some_and(|w| {
+                    stop::worker_busy(w, None)
+                        || matches!(w.stage, Stage::Ended { closing: true, .. })
+                })
+            {
+                g.finished = Some(now);
+            }
+        }
+        manager.scaling.earlier.retain(|g| g.outstanding(now));
+        if self.step.status == Status::Archived
+            && manager
+                .scaling
+                .last
+                .as_ref()
+                .is_some_and(|g| !g.outstanding(now))
+        {
+            manager.scaling.last = None;
+        }
         let step = &mut self.step;
         let Some(o) = &mut step.manager.scaling.offer else {
             return;
         };
         let m = self.view.mission;
         if o.revision != 0 {
+            // Only advance through a local receipt with no new input, or
+            // our own one-line reservation. An outside log entry or edit
+            // already changed the mission revision and cancels the batch.
+            let reserved = step.manager.hired > self.view.manager.hired
+                && step
+                    .manager
+                    .scaling
+                    .last
+                    .as_ref()
+                    .is_some_and(|g| g.worker == step.manager.hired)
+                && matches!(step.lines.as_slice(),[line] if line.author==Author::Vapor
+                    && line.kind==EntryKind::Decision && line.key.is_none());
             if o.revision != m.revision
+                || o.brief_revision != m.brief_revision
                 || o.until <= self.view.now
                 || step.manager.turn.is_some()
                 || step.status != Status::Active
                 || step.done
+                || !step.asks.is_empty()
+                || (!step.lines.is_empty() && !reserved)
             {
                 step.manager.scaling.offer = None;
-            } else if let Some(name) = &o.releasing
-                && step.lines.is_empty()
-                && step.asks.is_empty()
-                && let Some(previous) = self.view.manager.workers.iter().find(|w| &w.name == name)
-                && let Some(next) = step.manager.workers.iter().find(|w| &w.name == name)
-                && matches!(
-                    next.stage,
-                    Stage::Ended {
-                        why: Why::MadeRoom,
-                        ..
-                    }
-                )
-                && previous.stage != next.stage
-            {
-                // The receipt for this one pane advances the revision.
-                // A new entry or an edit still cancels the offer.
-                o.revision = m.revision.saturating_add(1);
+            } else if *step != unchanged(self.view) {
+                step.manager.scaling.offer.as_mut().unwrap().revision =
+                    m.revision.saturating_add(1 + step.lines.len() as u64);
             }
             return;
         }
@@ -307,12 +423,14 @@ impl Work<'_> {
                 .is_none_or(|t| t.read != m.last_line || t.repair || t.reserve)
             || step.read_to != m.last_line
             || step.lines.iter().any(|l| l.key.is_some())
-            || step
-                .manager
-                .workers
-                .iter()
-                .any(|w| w.brief.trim() == o.brief)
-            || m.brief.trim() == o.brief
+            || o.jobs().any(|job| {
+                same_task(&m.brief, &job.brief)
+                    || step
+                        .manager
+                        .workers
+                        .iter()
+                        .any(|w| same_task(&w.brief, &job.brief))
+            })
         {
             step.manager.scaling.offer = None;
             return;
@@ -322,25 +440,43 @@ impl Work<'_> {
     }
 }
 
+/// Count a subscription once even if multiple local IDs refer to it.
+pub struct Charge {
+    pub ids: Vec<String>,
+    pub opening: bool,
+    pub at: Secs,
+    pub finished: Option<Secs>,
+    pub cost: Debit,
+}
+
+impl Manager {
+    /// Pending work counts before the first session exists. Keep a
+    /// finished debit until usage catches up, even across a restart.
+    pub fn reservations(&self, now: Secs) -> impl Iterator<Item = Charge> {
+        self.scaling
+            .grants()
+            .filter(move |g| g.outstanding(now))
+            .map(|g| {
+                let cost = if g.cost == Debit::default() {
+                    Debit::FULL
+                } else {
+                    g.cost
+                };
+                let ids = std::iter::once(&g.login).chain(&g.peers).cloned().collect();
+                Charge {
+                    ids,
+                    opening: g.finished.is_none()
+                        && g.worker(&self.workers)
+                            .is_some_and(|w| self.optional_start(w) && !w.ended()),
+                    at: g.at,
+                    finished: g.finished,
+                    cost,
+                }
+            })
+    }
+}
+
 impl<'a> View<'a> {
-    /// Pending and running work count against global capacity, including
-    /// a start for which Rex has not yet confirmed a session.
-    pub fn in_flight(self) -> Option<&'a str> {
-        let w = self.manager.extra_worker()?;
-        let session = w
-            .observed_session()
-            .and_then(|id| self.seen.sessions.get(id));
-        stop::worker_busy(w, session).then_some(&self.manager.scaling.last.as_ref()?.login)
-    }
-
-    pub fn using_extra(self) -> bool {
-        self.manager
-            .scaling
-            .last_at()
-            .is_some_and(|at| self.now < at.saturating_add(COOLDOWN))
-            || self.in_flight().is_some()
-    }
-
     fn headroom(self, by: ScaleBy, pending: Option<&str>) -> bool {
         let View {
             manager,
@@ -351,6 +487,7 @@ impl<'a> View<'a> {
         } = self;
         if manager.reserved_for_regular_work(m, seen.week, now)
             || seen.turn.is_some()
+            || (pending.is_none() && manager.extra_opening())
             || !seen.rex
             || !matches!(seen.room, Room::Free(_))
             || seen
@@ -397,28 +534,62 @@ impl<'a> View<'a> {
             stop::worker_busy(w, w.observed_session().and_then(|id| seen.sessions.get(id)))
         });
         match by {
-            ScaleBy::Parallel => m.max_workers > 1 && matches!(seen.folder, Folder::Own),
+            ScaleBy::Parallel => {
+                m.max_workers > 1
+                    && matches!(seen.folder, Folder::Own)
+                    && !manager
+                        .scaling
+                        .grants()
+                        .any(|g| g.by == ScaleBy::Earlier && g.finished.is_none())
+            }
             ScaleBy::Earlier => !busy,
         }
     }
 
-    pub fn extra(self) -> Option<&'a Offer> {
-        let o = self.manager.scaling.offer.as_ref()?;
-        (o.revision == self.mission.revision
-            && o.brief_revision == self.mission.brief_revision
-            && o.at <= self.now
-            && self.now < o.until
-            && !self.using_extra()
-            && self.headroom(o.by, None)
-            && may_hire(&self.mission.models, self.seen.usual, o.model))
-        .then_some(o)
+    fn current_offer(self) -> Option<&'a Offer> {
+        self.manager.scaling.offer.as_ref().filter(|o| {
+            o.revision == self.mission.revision
+                && o.brief_revision == self.mission.brief_revision
+                && o.at <= self.now
+                && self.now < o.until
+        })
+    }
+
+    pub fn offered_at(self) -> Option<Secs> {
+        self.current_offer().map(|o| o.at)
+    }
+
+    pub fn assignments(self) -> impl Iterator<Item = (usize, &'a Assignment)> {
+        self.current_offer()
+            .into_iter()
+            .flat_map(|o| o.jobs().enumerate())
+            .filter(move |(_, job)| {
+                self.headroom(job.by, None)
+                    && may_hire(&self.mission.models, self.seen.usual, job.model)
+            })
+    }
+
+    pub fn extra(self) -> Option<&'a Assignment> {
+        self.assignments().next().map(|(_, job)| job)
     }
 
     /// At the cap only a completed, read result can release a slot.
     /// Recheck the full forecast after the pane closes. Never queue a
     /// worker while waiting for a place.
     pub fn scale(self, login: &str, capacity: Capacity) -> Option<Step> {
-        let o = self.extra()?;
+        let index = self.assignments().next()?.0;
+        self.scale_assignment(index, login, &[], capacity)
+    }
+
+    pub fn scale_assignment(
+        self,
+        index: usize,
+        login: &str,
+        peers: &[String],
+        capacity: Capacity,
+    ) -> Option<Step> {
+        let (_, o) = self.assignments().find(|(i, _)| *i == index)?;
+        let until = self.manager.scaling.offer.as_ref()?.until;
         if login.is_empty()
             || capacity.expires <= self.now.saturating_add(MARGIN)
             || self.manager.hired == u32::MAX
@@ -437,13 +608,19 @@ impl<'a> View<'a> {
             let i = work.finished_slot(true)?;
             let name = work.step.manager.workers[i].name.clone();
             let offer = work.step.manager.scaling.offer.as_mut()?;
+            // Closing a finished pane reserves neither usage nor a worker.
+            // Only a grant after the next forecast check starts the clock.
             offer.releasing = Some(name);
-            offer.until = offer.until.min(self.now.saturating_add(OPENING));
             work.end(i, Why::MadeRoom);
             return work.finish();
         }
         let name = work.hire(o.model, o.effort, &o.brief, false);
         work.start_workers();
+        // Settle the opening's own fuel reservation before pinning the
+        // revision. The next scheduler pass must see a stable decision.
+        if work.pace(self.mission.limit) {
+            return None;
+        }
         let manager = &mut work.step.manager;
         let worker = manager.workers.last_mut()?;
         if !matches!(worker.stage, Stage::Opening { asked: false, .. })
@@ -452,15 +629,33 @@ impl<'a> View<'a> {
             return None;
         }
         worker.optional = true;
-        manager.scaling.offer = None;
-        manager.scaling.last = Some(Grant {
+        let extra = &mut manager.scaling;
+        let batch = extra.offer.as_mut()?;
+        if index > 0 {
+            batch.more.remove(index - 1);
+        } else if !batch.more.is_empty() {
+            batch.first = batch.more.remove(0);
+        } else {
+            extra.offer = None;
+        }
+        if let Some(batch) = &mut extra.offer {
+            batch.releasing = None;
+        }
+        if let Some(previous) = extra.last.take() {
+            extra.earlier.push(previous);
+        }
+        extra.last = Some(Grant {
             at: self.now,
-            until: o.until.min(self.now.saturating_add(OPENING)),
+            until: until.min(self.now.saturating_add(OPENING)),
+            required: capacity.required(),
+            cost: capacity.cost,
+            finished: None,
             revision: self.mission.revision.checked_add(2)?,
-            brief_revision: o.brief_revision,
+            brief_revision: self.mission.brief_revision,
             by: o.by,
             worker: manager.hired,
             login: login.into(),
+            peers: peers.to_vec(),
             spacing: capacity.spacing,
             reset: capacity.expires,
         });

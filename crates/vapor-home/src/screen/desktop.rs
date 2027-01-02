@@ -2228,6 +2228,7 @@ mod tests {
         let mission = &mut screen.home.missions[0];
         mission.status = "The failing test passes on Linux.".into();
         mission.summary.scalable = Some(Scaling::Offered {
+            count: 1,
             by: ScaleBy::Earlier,
             until: sample::NOW + 300,
         });
