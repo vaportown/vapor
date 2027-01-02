@@ -180,6 +180,47 @@ const CODEX_AUTO: &str = r#"-c sandbox_mode="workspace-write" --ask-for-approval
 const CODEX_READS: &str =
     r#"-c sandbox_mode="read-only" --ask-for-approval on-request -c approvals_reviewer="user""#;
 
+// [approvals.judge] [sessions.reopen]
+#[test]
+fn antigravity_defaults_to_auto_only_for_new_conversations() {
+    use ProviderKind::Antigravity;
+    for args in [
+        "--continue=false",
+        "-c=0",
+        "--continue -continue=F",
+        "-i --resume=literal",
+        "--prompt-interactive --mode=plan",
+        "--project --continue",
+        "--future-option=--continue",
+        "-- --resume literal",
+    ] {
+        let mut session = Session::default();
+        assert_eq!(
+            session.starts(Antigravity, true, args),
+            format!("--mode auto {args}")
+        );
+        assert!(!session.held.only_reads(), "{args}");
+    }
+    for args in [
+        "--continue",
+        "-continue=true",
+        "-continue=false --continue",
+        "--continue=invalid",
+        "--c",
+        "-r previous",
+        "--resume",
+        "--conversation=previous --continue=false",
+        "-resume previous -i fork",
+        "--mode plan",
+        "--mode",
+        "-mode=accept-edits",
+        "-mode=future",
+        "-dangerously-skip-permissions=0",
+    ] {
+        assert_eq!(Session::default().next(Antigravity, true, args), args);
+    }
+}
+
 /// The person switches with Shift+Tab, and the session goes from one client to the next.
 #[test]
 fn the_mode_that_the_person_picks_inside_a_client_goes_along() {
