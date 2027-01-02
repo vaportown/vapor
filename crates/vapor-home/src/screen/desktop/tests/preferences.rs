@@ -168,7 +168,7 @@ fn a_new_notice_or_dependency_requires_another_review() {
             settings(vec![row(key, false), row(Setting::LocalSummaries, true)]);
         let review = follow(&mut screen, &mut state);
         let view = state.view.as_ref().unwrap();
-        let readers = Setting::SummarizeWithClaudeCodexAntigravity;
+        let readers = Setting::SummarizeIncludingGrok;
         assert!(view.reader.iter().any(|line| line.text == readers.says()));
         read_all(&mut screen, &mut state, &review);
         let frame = state.frame;
