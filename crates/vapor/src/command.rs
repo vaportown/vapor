@@ -2037,7 +2037,7 @@ https://vapor.town/docs/grid#host
             let client = VaporClient::from_env()?;
             println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
             println!(
-                "Enter any verification code on Claude’s page. To return to it, choose Open browser in Needs you."
+                "If Claude emails you, open the link in another browser. Choose “Enter code…” in Needs you, then paste the code in Vapor Browser."
             );
             let resp = client.renew_sign_in(&AccountId(account_id)).await?;
             let now = std::time::SystemTime::now()

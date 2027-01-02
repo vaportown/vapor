@@ -185,6 +185,14 @@ jobs:
           fi
 
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git diff --quiet HEAD^1 HEAD -- \
+            crates/vapor-providers/src/{browser,claude_login}.rs crates/vapord/src/claude_login.rs \
+            crates/vapord/src/home/{needs,needs/steps}.rs crates/vapor-home/src/{queue,screen}.rs \
+            scripts/trial/{browser,client,journeys/usage}.py; then
+            python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \
+              --out "$RUNNER_TEMP/renew" --require usage.renew-sign-in
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git diff --quiet HEAD^1 HEAD -- \
             scripts/trial/journeys/{answers,missions}.py scripts/trial/rex.py 'crates/*/src/*below*' \
             crates/vapor/src/swap/direct.rs crates/vapor-os/src/client_pty.rs crates/vapord/src/home/pane.rs; then
             python3 -B scripts/trial/run.py --bins "dist/vapor-$TAG-$TARGET" \

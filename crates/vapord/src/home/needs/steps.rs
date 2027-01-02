@@ -45,8 +45,9 @@ impl std::fmt::Debug for SignIns {
 }
 
 struct Window {
-    attempt: String,
+    revision: String,
     message: String,
+    code_field: bool,
     until: u64,
     again: bool,
     cancel: bool,
@@ -54,7 +55,7 @@ struct Window {
 
 impl Window {
     fn version(&self, row: &NotificationRow) -> String {
-        format!("{}:{}", row.life.updated.millis(), self.attempt)
+        format!("{}:{}", row.life.updated.millis(), self.revision)
     }
 }
 
@@ -130,13 +131,27 @@ impl SignIn {
         if active.forgotten {
             return;
         }
-        active.window.get_or_insert_with(|| Window {
-            attempt: crate::rex_link::random(),
-            message: page.message,
-            until: DaemonState::now_secs().saturating_add(page.remaining.as_secs()),
-            again: false,
-            cancel: false,
-        });
+        if let Some(window) = &mut active.window {
+            // [queue.changed] A redirect can change the offered action, but
+            // can't extend the login or discard an action already accepted.
+            if window.cancel
+                || (window.message == page.message && window.code_field == page.code_field)
+            {
+                return;
+            }
+            window.revision = crate::rex_link::random();
+            window.message = page.message;
+            window.code_field = page.code_field;
+        } else {
+            active.window = Some(Window {
+                revision: crate::rex_link::random(),
+                message: page.message,
+                code_field: page.code_field,
+                until: DaemonState::now_secs().saturating_add(page.remaining.as_secs()),
+                again: false,
+                cancel: false,
+            });
+        }
         if !Self::has_request(&self.state, &self.key) {
             missing();
         }
@@ -235,8 +250,13 @@ pub(super) fn offer(
         need.seen = active.version(row);
         need.text.clone_from(&active.message);
         need.until = Some(active.until);
+        let open = if active.code_field {
+            "Enter code…"
+        } else {
+            "Open browser"
+        };
         need.reply = wire::Reply::One {
-            answers: vec![opens(OPEN, "Open browser"), say(CANCEL, "Cancel sign-in")],
+            answers: vec![opens(OPEN, open), say(CANCEL, "Cancel sign-in")],
         };
     })
     .is_some()

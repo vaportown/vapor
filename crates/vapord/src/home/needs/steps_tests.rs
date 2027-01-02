@@ -229,6 +229,7 @@ fn daemon() -> DaemonState {
 fn page(message: &str) -> SignInProgress {
     SignInProgress {
         message: message.into(),
+        code_field: false,
         remaining: std::time::Duration::from_secs(300),
     }
 }
@@ -461,6 +462,46 @@ async fn a_sign_in_can_return_only_to_the_google_page_that_asked() {
     assert!(next.cancelled());
     assert_eq!(press(&state, &second, OPEN).await, Err(changed()));
     assert!(!next.again());
+}
+
+// [queue.next] [queue.changed] A different page in the same renewal changes
+// the instructions without restarting the clock or losing a pending action.
+#[tokio::test]
+async fn the_sign_in_instructions_follow_the_page_without_restarting_the_renewal() {
+    let state = daemon();
+    let id = AccountId("claude:work".into());
+    login(&state, &id.0, "claude").await;
+    let waiting = SignIn::begin(&state, format!("{}{}", claude_login::KEY_PREFIX, id.0)).unwrap();
+    waiting.show(page("Sign in."), || {
+        claude_login::notify(&state, &id, "work", DaemonState::now_secs() + 86400, None);
+    });
+    let (initial, _) = only(&state);
+    assert_eq!(press(&state, &initial, OPEN).await, Ok(HomeReply::Done));
+    let field = || SignInProgress {
+        code_field: true,
+        remaining: std::time::Duration::from_secs(30),
+        ..page("Paste the code in Claude’s form.")
+    };
+    waiting.show(field(), || panic!("same renewal"));
+    let (updated, answers) = only(&state);
+    assert_eq!(updated.text, "Paste the code in Claude’s form.");
+    assert_eq!(answers, ["+Enter code…", "Cancel sign-in"]);
+    assert_eq!(updated.id, initial.id);
+    assert_eq!(updated.until, initial.until);
+    assert_ne!(updated.seen, initial.seen);
+    waiting.show(field(), || panic!("same field"));
+    assert_eq!(only(&state).0, updated);
+    assert!(waiting.again());
+    assert_eq!(press(&state, &initial, CANCEL).await, Err(changed()));
+    waiting.show(page("Go back to the form."), || panic!("same renewal"));
+    let (link, answers) = only(&state);
+    assert_eq!(answers, ["+Open browser", "Cancel sign-in"]);
+    assert_eq!(link.until, initial.until);
+    assert_eq!(press(&state, &updated, OPEN).await, Err(changed()));
+    assert_eq!(press(&state, &link, CANCEL).await, Ok(HomeReply::Done));
+    waiting.show(page("Sign in."), || panic!("cancelled"));
+    assert!(waiting.cancelled());
+    assert!(!waiting.again());
 }
 
 // [usage.actions] [queue.next]
