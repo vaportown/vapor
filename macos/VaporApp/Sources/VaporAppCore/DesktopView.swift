@@ -354,6 +354,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let defaults: UserDefaults
     private var attached = false
     private var lastActive: Bool?
+    private var pendingNotice: (payload: NotificationPayload, until: TimeInterval)?
     var onPresentation: ((Bool) -> Void)?
 
     override var isFlipped: Bool { true }
@@ -606,6 +607,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         addSubview(palette)
         model.render = { [weak self] in self?.refresh() }
         model.onConnect = { [weak self] in self?.connected() }
+        model.onNotice = { [weak self] in
+            guard let self, active, !hasComposition, palette.isHidden, model.canChooseSession,
+                  model.canRefreshEditor, window?.attachedSheet == nil else { return }
+            showReader()
+        }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                      NSWindow.didDeminiaturizeNotification] {
@@ -618,16 +624,40 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     func attach(_ active: Bool) {
         attached = active
-        if !active { reference?.window.close() }
+        if !active {
+            pendingNotice = nil
+            reference?.window.close()
+        }
         sendVisibility()
     }
 
     func receive(_ data: Data?) {
-        if let data { model.receive(data, composing: editor.hasMarkedText()) }
-        else { disconnect() }
+        if let data {
+            model.receive(data, composing: editor.hasMarkedText())
+            openPendingNotice()
+        } else { disconnect() }
+    }
+
+    func revealNotice(_ payload: NotificationPayload?) {
+        pendingNotice = payload.map { ($0, ProcessInfo.processInfo.systemUptime + 5) }
+        openPendingNotice()
+    }
+
+    private func openPendingNotice() {
+        guard let notice = pendingNotice else { return }
+        guard attached, notice.until >= ProcessInfo.processInfo.systemUptime, model.preparingWindow,
+              !hasComposition, palette.isHidden, window?.attachedSheet == nil,
+              !defaults.bool(forKey: "VaporShowTerminal") else {
+            pendingNotice = nil
+            return
+        }
+        guard active, model.readyForNotice else { return }
+        pendingNotice = nil
+        model.showNotice(notice.payload)
     }
 
     func disconnect() {
+        pendingNotice = nil
         clearReference()
         palette.dismiss(restore: false)
         resetReader()
@@ -684,7 +714,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         lastActive = active
         receipt = nil
         exposure = nil
-        if !active { palette.dismiss() }
+        if !active {
+            pendingNotice = nil
+            palette.dismiss()
+        }
         if !active, reviewing != nil { action.isEnabled = false }
         model.request(["op": "visible", "active": active])
         if active { reportVisible() }
@@ -1652,7 +1685,9 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if replying && reviewing == nil && !model.refused {
             action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")
         }
-        if packet.error != nil { info.stringValue = "The view changed. Try again." }
+        if packet.error == "missing_request" {
+            info.stringValue = "That request is no longer available. Check Needs you."
+        } else if packet.error != nil { info.stringValue = "The view changed. Try again." }
         if model.refused {
             action.title = "Restore saved draft"
             info.stringValue = "Unsaved. Copy the draft before restoring."

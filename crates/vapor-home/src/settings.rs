@@ -16,6 +16,7 @@ use crate::fit::Token;
 use crate::view::{CellWidth, Cx, Foot, Head, Join, Line, Piece, Tap, Tone, Which, wrap};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::BTreeMap;
+use vapor_core::presentation::switch;
 use vapor_proto::home::{Home, HomeRequest};
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
@@ -141,15 +142,10 @@ impl Chosen {
                 What::Switch(setting) => {
                     // Reopening setup must never reaffirm a summary policy or
                     // replace another screen's changes to untouched switches.
-                    let Some(on) = self
-                        .to
-                        .get(&setting)
-                        .copied()
-                        .or(confirm.then_some(item.on))
-                    else {
-                        continue;
-                    };
-                    to.insert(setting.answer(on, &item.says), on);
+                    let pick = self.to.get(&setting).copied();
+                    if let Some(on) = switch(item.on, item.fixed, item.idle, confirm, pick).save {
+                        to.insert(setting.answer(on, &item.says), on);
+                    }
                 }
             }
         }
@@ -191,6 +187,77 @@ pub struct Item {
     loud: bool,
     /// It has no effect while the one above it is off.
     idle: bool,
+}
+
+/// A single offer from the live Settings list. Keep the exact disclosure
+/// and any related switch in the review, including across feed updates.
+#[cfg(feature = "desktop")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preference {
+    pub key: Setting,
+    pub item: Item,
+    pub explanation: Vec<String>,
+}
+
+#[cfg(feature = "desktop")]
+impl List {
+    pub(crate) fn preference(&self, home: &Home, key: Setting) -> Option<Preference> {
+        let settings = &home.settings;
+        let mut rows = settings.rows.iter().filter(|row| row.setting == key);
+        let row = rows.next()?;
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.what == What::Switch(key))?;
+        // A reply can beat the feed. Never offer the opposite of an
+        // outdated value, even if it happens to have the same label.
+        if !settings.confirmed
+            || rows.next().is_some()
+            || item.on != row.on
+            || !switch(item.on, item.fixed, item.idle, false, None).review
+        {
+            return None;
+        }
+        let mut explanation = Vec::new();
+        let mut say = |line: &str| {
+            if !line.is_empty() && !explanation.iter().any(|s| s == line) {
+                explanation.push(line.to_owned());
+            }
+        };
+        // Keep the exact sentence Chosen::ask uses to resolve consent.
+        // A legacy summary notice must never name a different set of readers.
+        if key != Setting::SummarizeSessions && !key.says().starts_with(&item.says) {
+            say(key.says());
+        }
+        say(&item.says);
+        say(&item.more);
+        if self.switches != SWITCHES {
+            say(self.switches);
+        }
+        let related = match key {
+            Setting::SwitchLogins => Some(Setting::OtherClients),
+            Setting::SummarizeSessions => Some(Setting::LocalSummaries),
+            _ => None,
+        };
+        if let Some(other) = related
+            && let Some(child) = settings.row(other)
+        {
+            let value = if child.on { "On" } else { "Off" };
+            say(&format!(
+                "{} stays {value}. It applies only when {} is on.",
+                other.label(),
+                key.label()
+            ));
+            if child.on {
+                say(other.says());
+            }
+        }
+        Some(Preference {
+            key,
+            item: item.clone(),
+            explanation,
+        })
+    }
 }
 
 /// The list as the person sees it.
@@ -355,8 +422,8 @@ impl List {
         }
         let on = |setting: Setting| {
             let row = settings.row(setting)?;
-            let mine = chosen.to.get(&setting).filter(|_| row.fixed.is_none());
-            Some(*mine.unwrap_or(&row.on))
+            let mine = chosen.to.get(&setting).copied();
+            Some(switch(row.on, row.fixed.is_some(), false, false, mine).on)
         };
         items.extend(which.iter().filter_map(|&setting| {
             let row = settings.row(setting)?;

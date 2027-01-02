@@ -10,6 +10,63 @@ pub use crate::blood::{
     navigation, paint, path_tail, read_to, reference, replace, row_cues, sections, style,
 };
 
+/// A display value, the value to save, and whether one change can be
+/// reviewed. Omission keeps an untouched setting out of an ordinary save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switch {
+    pub on: bool,
+    pub save: Option<bool>,
+    pub review: bool,
+}
+
+pub fn switch(on: bool, fixed: bool, idle: bool, setup: bool, pick: Option<bool>) -> Switch {
+    #[cfg(feature = "blood")]
+    {
+        let flags =
+            u8::from(on) | u8::from(fixed) << 1 | u8::from(idle) << 2 | u8::from(setup) << 3;
+        let choice = pick.map_or(0, |value| u8::from(value) + 1);
+        if let Some(bits) = crate::blood::switch(flags, choice) {
+            let shown = bits & 1 != 0;
+            return Switch {
+                on: shown,
+                save: (bits & 2 != 0).then_some(shown),
+                review: bits & 4 != 0,
+            };
+        }
+    }
+    // A compiler fault must not silently omit a setup answer. Keep the
+    // existing source behavior for all switches in that case.
+    source_switch(on, fixed, idle, setup, pick)
+}
+
+fn source_switch(on: bool, fixed: bool, idle: bool, setup: bool, pick: Option<bool>) -> Switch {
+    Switch {
+        on: if fixed { on } else { pick.unwrap_or(on) },
+        save: if fixed {
+            None
+        } else {
+            pick.or(setup.then_some(on))
+        },
+        review: !fixed && !idle && !setup && pick.is_none(),
+    }
+}
+
+#[cfg(all(test, feature = "blood"))]
+#[test]
+fn every_switch_plan_matches_the_terminal() {
+    for flags in 0..16u8 {
+        let [on, fixed, idle, setup] = std::array::from_fn(|i| flags & (1 << i) != 0);
+        for pick in [None, Some(false), Some(true)] {
+            let code = pick.map_or(0, |v| u8::from(v) + 1);
+            assert!(crate::blood::switch(flags, code).is_some());
+            assert_eq!(
+                switch(on, fixed, idle, setup, pick),
+                source_switch(on, fixed, idle, setup, pick)
+            );
+        }
+    }
+}
+
 pub const HOLD_MS: u64 = 400;
 
 /// An invalid result leaves the control unavailable.

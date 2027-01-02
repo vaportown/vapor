@@ -5,6 +5,7 @@
 //! Neither a label nor an index supplied by the host is an operation.
 use super::super::detail::Message;
 use super::{Draft, Screen, State, Which};
+use crate::settings::Preference;
 use crate::{
     cursor::Field,
     queue::{desktop_form, desktop_given},
@@ -15,6 +16,7 @@ use vapor_core::presentation::{
 };
 use vapor_proto::home::{Choice, Given, LoginState, Need, Reply, Target};
 use vapor_proto::session_input::Timing;
+use vapor_proto::settings::Setting;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +25,9 @@ pub(super) enum Kind {
     Question,
     Reply,
     Steer,
+    // Only a frame-bound link can supply a setting.
+    #[serde(skip)]
+    Preference(Setting),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,12 +41,14 @@ enum Offer {
     },
     Answer(Box<Need>),
     Message(Box<Message>),
+    Preference(Box<Preference>),
 }
 
 impl Offer {
     fn kind(&self) -> Kind {
         match self {
             Offer::Launch { .. } => Kind::Prompt,
+            Offer::Preference(preference) => Kind::Preference(preference.key),
             Offer::Answer(_) => Kind::Question,
             Offer::Message(message) if message.timing == Timing::Steer => Kind::Steer,
             Offer::Message(_) => Kind::Reply,
@@ -105,6 +112,13 @@ pub(super) struct Panel {
 }
 
 impl Screen {
+    pub(super) fn preference(&self, key: Setting, draft: &Draft) -> Option<Box<Preference>> {
+        match self.desktop_offer(Kind::Preference(key), draft)? {
+            Offer::Preference(offer) => Some(offer),
+            _ => None,
+        }
+    }
+
     fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
         if !self.connected()
             || self.missed
@@ -166,6 +180,10 @@ impl Screen {
                     release: model.release.clone(),
                     prompt: draft.text.trim_end().trim_start_matches('\n').into(),
                 })
+            }
+            Kind::Preference(key) => {
+                let offer = self.parts[Which::Usage as usize].desktop_preference(home, key)?;
+                Some(Offer::Preference(Box::new(offer)))
             }
             Kind::Question => {
                 let need = self.parts[Which::Queue as usize]
@@ -347,6 +365,25 @@ impl Review {
         let multiple =
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let confirm = match &self.offer {
+            Offer::Preference(offer) => {
+                line(0, "Review setting".into());
+                line(2, offer.key.label().into());
+                let (before, after, action) = if offer.item.on {
+                    ("On", "Off", "Turn off")
+                } else {
+                    ("Off", "On", "Turn on")
+                };
+                line(3, format!("Current · {before}"));
+                line(3, format!("After saving · {after}"));
+                for detail in &offer.explanation {
+                    line(1, detail.clone());
+                }
+                line(
+                    4,
+                    "This change takes effect immediately, including in open sessions.".into(),
+                );
+                action
+            }
             Offer::Launch {
                 title,
                 release,
@@ -620,6 +657,13 @@ impl State {
         }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
+            Offer::Preference(offer) => {
+                let part = Which::Usage;
+                (
+                    part,
+                    screen.parts[part as usize].desktop_save(&screen.home, &offer),
+                )
+            }
             Offer::Message(message) => {
                 let shown = review.displayed.ok_or("not_ready")?;
                 if !screen.desktop_send(&message, shown) {

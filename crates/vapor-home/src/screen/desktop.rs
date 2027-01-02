@@ -73,6 +73,11 @@ enum Intent {
         frame: u64,
         index: usize,
     },
+    Notice {
+        frame: u64,
+        need: String,
+        seen: String,
+    },
     Follow {
         frame: u64,
         index: usize,
@@ -509,6 +514,10 @@ struct Overview {
     total: usize,
     reader: Vec<presentation::Paragraph>,
     links: Vec<reader::Link>,
+    // Desktop v1 accepts links only on the overview, session and mission
+    // pages. An older app can still display the whole page without these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<reader::Link>,
     destinations: Vec<crate::prompt::destinations::Destination>,
     launch: bool,
     question: bool,
@@ -517,6 +526,14 @@ struct Overview {
 }
 
 impl Overview {
+    fn reader_actions(&self) -> &[reader::Link] {
+        if matches!(self.controls.page, 3 | 6) {
+            &self.actions
+        } else {
+            &self.links
+        }
+    }
+
     fn reading(&self) -> Option<&str> {
         if self.review.is_some() {
             None
@@ -725,10 +742,7 @@ impl Screen {
         } else if let Some(active) = selected_session {
             self.session_document(active, None, controls.page == 2, connected, previous)?
         } else if controls.page >= 3 {
-            reader::Document {
-                rows: self.desktop_page(controls.page, connected, &mut requests)?,
-                ..Default::default()
-            }
+            self.desktop_page(controls.page, connected, &mut requests)?
         } else {
             let needs: Vec<_> = home
                 .needs
@@ -785,7 +799,7 @@ impl Screen {
             .paragraphs_with_items(|paragraph, item| {
                 use presentation::ReaderItem;
                 match item {
-                    ReaderItem::Passage(_) => {}
+                    ReaderItem::Passage(_) | ReaderItem::Heading(_) => {}
                     ReaderItem::Mission(at) => doc.mission_link(paragraph, mission_lines[at].0),
                     ReaderItem::Request(at) => doc.request_link(paragraph, &home.needs[at]),
                 }
@@ -846,6 +860,11 @@ impl Screen {
             title: s.title.clone(),
             status: pages::session_status(s),
         });
+        let (links, actions) = if matches!(controls.page, 3 | 6) {
+            (Vec::new(), doc.links)
+        } else {
+            (doc.links, Vec::new())
+        };
         Some(Overview {
             reference,
             pinnable,
@@ -855,7 +874,8 @@ impl Screen {
             workers,
             worker,
             mission: mission.map(|m| m.id.clone()),
-            links: doc.links,
+            links,
+            actions,
             balances,
             destinations,
             controls,
@@ -1003,6 +1023,33 @@ impl State {
         Ok(())
     }
 
+    // [queue.changed] A notification and a reader link have the same
+    // destination. Re-resolve the exact version in the current queue.
+    fn show_request(
+        &mut self,
+        screen: &mut Screen,
+        version: &(String, String),
+    ) -> Result<(), &'static str> {
+        let cx = screen.cx(Which::Queue);
+        let queue = &mut screen.parts[Which::Queue as usize];
+        let inbox = queue.desktop_inbox(&screen.home, &cx);
+        let mut matches = inbox
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| queue::is(n, version).then_some(i));
+        let at = matches.next().ok_or("missing_request")?;
+        if matches.next().is_some() || !queue.desktop_request(&screen.home, &cx, at) {
+            return Err("stale");
+        }
+        self.worker = None;
+        self.mission = None;
+        self.page = 3;
+        screen.last_key = screen.ms;
+        screen.stale = true;
+        Ok(())
+    }
+
     fn handle(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
         if self.review.is_some()
             && !(self.review.as_ref().is_some_and(review::Review::writing)
@@ -1030,6 +1077,7 @@ impl State {
                 intent,
                 Intent::Browse { .. }
                     | Intent::Request { .. }
+                    | Intent::Notice { .. }
                     | Intent::Follow { .. }
                     | Intent::Worker { .. }
                     | Intent::Pick { .. }
@@ -1083,6 +1131,18 @@ impl State {
                 screen.last_key = screen.ms;
                 screen.stale = true;
             }
+            // A banner is a request to read. Nothing supplied by the OS
+            // selects a response, starts a review, or opens a client.
+            Intent::Notice { frame, need, seen } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.connected || need.is_empty() || seen.is_empty() {
+                    return Err("stale");
+                }
+                if !view.controls.choices.iter().any(|item| item.page == 3) {
+                    return Err("missing_request");
+                }
+                self.show_request(screen, &(need, seen))?;
+            }
             // [queue.changed] Navigation only. Check the displayed frame
             // including the private revision, then resolve the queue order.
             Intent::Follow { frame, index } => {
@@ -1091,28 +1151,21 @@ impl State {
                 if !view.connected {
                     return Err("stale");
                 }
-                let link = view.links.get(index).ok_or("missing")?;
+                let link = view.reader_actions().get(index).ok_or("missing")?;
                 match &link.to {
                     Target::Request(version) => {
                         if !view.controls.choices.iter().any(|item| item.page == 3) {
                             return Err("section");
                         }
-                        let cx = screen.cx(Which::Queue);
-                        let queue = &mut screen.parts[Which::Queue as usize];
-                        let inbox = queue.desktop_inbox(&screen.home, &cx);
-                        let at = inbox
-                            .items
-                            .iter()
-                            .position(|n| queue::is(n, version))
-                            .ok_or("stale")?;
-                        if !queue.desktop_request(&screen.home, &cx, at) {
-                            return Err("stale");
+                        let version = version.clone();
+                        self.show_request(screen, &version)?;
+                    }
+                    Target::Preference(offer) => {
+                        if view.controls.page != 6 {
+                            return Err("section");
                         }
-                        self.worker = None;
-                        self.mission = None;
-                        self.page = 3;
-                        screen.last_key = screen.ms;
-                        screen.stale = true;
+                        let kind = review::Kind::Preference(offer.key);
+                        self.review_offer(screen, frame, self.revision, kind)?;
                     }
                     Target::ToggleLog => self.show_log = !self.show_log,
                     Target::Missions => self.mission = None,
@@ -1646,6 +1699,7 @@ mod tests {
 
     mod answers;
     mod conversation;
+    mod preferences;
     mod receipts;
     mod reference;
 
@@ -1708,6 +1762,7 @@ mod tests {
             screen
                 .desktop_page(section, connected, &mut Vec::new())
                 .unwrap()
+                .rows
         };
         paragraphs
             .into_iter()
@@ -3427,6 +3482,59 @@ mod tests {
         no_writes(&mut screen);
     }
 
+    // [queue.changed] [screen.guard] Banners only select the advertised version.
+    #[test]
+    fn a_banner_follows_the_request_across_reordering_and_cannot_answer_it() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Keep this prompt");
+        let mut target = screen.home.needs[1].clone();
+        target.id = "wanted".into();
+        target.seen = "first".into();
+        target.text = "Only this one".into();
+        let emit = |frame, seen: &str| Intent::Notice {
+            frame,
+            need: "wanted".into(),
+            seen: seen.into(),
+        };
+        let mut other = target.clone();
+        other.id = "another".into();
+        other.text = "Different item".into();
+        screen.home.needs = vec![target, other];
+        state.update(&mut screen);
+        let stale = state.frame;
+        screen.home.needs.swap(0, 1);
+        screen.home.needs[1].seen = "replacement".into();
+        state.update(&mut screen);
+        screen.effects();
+        assert!(state.handle(&mut screen, emit(stale, "first")).is_err());
+        assert!(
+            state
+                .handle(&mut screen, emit(state.frame, "first"))
+                .is_err()
+        );
+        assert_ne!(state.page, 3);
+        state
+            .handle(&mut screen, emit(state.frame, "replacement"))
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.controls.page, 3);
+        assert!(view.requests[1].selected && !view.requests[0].selected);
+        assert_eq!(view.draft.text, "Keep this prompt");
+        assert!(view.review.is_none());
+        assert!(view.reader.iter().any(|p| p.text.contains("Only this one")));
+        no_writes(&mut screen);
+
+        screen.home.needs.remove(1);
+        state.update(&mut screen);
+        assert!(
+            state
+                .handle(&mut screen, emit(state.frame, "replacement"))
+                .is_err()
+        );
+        no_writes(&mut screen);
+    }
+
     // [queue.changed] [screen.guard] Picking a request changes only the terminal's highlight.
     #[test]
     fn a_replaced_question_cannot_inherit_a_request_selection() {
@@ -3460,17 +3568,29 @@ mod tests {
         assert_eq!(view.requests.len(), 2);
         assert!(view.requests[0].selected);
         assert!(!view.requests[1].selected);
+        assert!(view.links.is_empty());
+        assert_eq!(view.actions.len(), 1);
+        assert!(
+            matches!(&view.actions[0].to, reader::Target::Request(version) if crate::queue::is(&other, version))
+        );
+        let follow = |frame| Intent::Follow { index: 0, frame };
         assert!(state.handle(&mut screen, select(state.frame, 2)).is_err());
         let frame = state.frame;
         screen.home.needs[1].seen.push('x');
+        assert!(state.handle(&mut screen, follow(frame)).is_err());
         assert!(state.handle(&mut screen, select(frame, 1)).is_err());
         state.update(&mut screen);
         assert_ne!(frame, state.frame);
         assert!(state.handle(&mut screen, select(frame, 1)).is_err());
-        state.handle(&mut screen, select(state.frame, 1)).unwrap();
+        state.handle(&mut screen, follow(state.frame)).unwrap();
         state.update(&mut screen);
         let view = state.view.as_ref().unwrap();
         assert!(view.requests[1].selected);
+        assert!(view.links.is_empty());
+        assert_eq!(view.actions.len(), 1);
+        assert!(
+            matches!(&view.actions[0].to, reader::Target::Request(version) if crate::queue::is(&screen.home.needs[0], version))
+        );
         assert!(view.reader.iter().any(|p| p.text.contains(&other.text)));
         assert_eq!(view.draft.text, "Leave my prompt alone");
         assert!(view.review.is_none());
@@ -3590,7 +3710,9 @@ mod tests {
         let (mut screen, mut state) = open();
         screen.effects();
         match kind {
-            review::Kind::Reply | review::Kind::Steer => unreachable!(),
+            review::Kind::Reply | review::Kind::Steer | review::Kind::Preference(_) => {
+                unreachable!()
+            }
             review::Kind::Prompt => {
                 for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
                     model.cost = Some(Cost::for_family(model.family));

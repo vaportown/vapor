@@ -63,14 +63,22 @@ struct DesktopPacket: Decodable {
         let worker: Worker?
         let mission: String?
         let links: [ReaderLink]?
+        let actions: [ReaderLink]?
+
+        var pageActions: [ReaderLink] {
+            actions ?? links ?? []
+        }
 
         var readerActions: [ReaderLink] {
             if let review { return review.choices ?? [] }
-            return links ?? []
+            return pageActions
         }
 
         var validLinks: Bool {
-            if review != nil && links?.isEmpty == false { return false }
+            if self.actions != nil {
+                guard links?.isEmpty != false, let page = controls?.page, [3, 6].contains(page) else { return false }
+            }
+            if review != nil && !pageActions.isEmpty { return false }
             let actions = readerActions
             guard !actions.isEmpty else { return true }
             guard connected, draft.reply == nil, Set(actions.map(\.paragraph)).count == actions.count,
@@ -83,7 +91,7 @@ struct DesktopPacket: Decodable {
                         return review.options.indices.contains(choice) && choice != review.picked
                     }
             }
-            return controls.map { [0, 1, 2, 4].contains($0.page) } == true &&
+            return (self.actions != nil || controls.map { [0, 1, 2, 4].contains($0.page) } == true) &&
                 actions.allSatisfy { $0.choice == nil }
         }
 
@@ -369,6 +377,7 @@ final class DesktopModel {
     var send: ((Data) -> Void)?
     var render: (() -> Void)?
     var onConnect: (() -> Void)?
+    var onNotice: (() -> Void)?
     private(set) var packet: DesktopPacket?
     private(set) var refused = false
     private var next: UInt64 = 0
@@ -435,7 +444,10 @@ final class DesktopModel {
             queue.removeAll()
         }
         packet = update
+        var openedNotice = false
         if let action = waiting, update.ack == next {
+            openedNotice = action.operation == "notice" && update.error == nil &&
+                update.overview?.controls?.page == 3 && update.overview?.currentRequest != nil
             waiting = nil
             if action.edits, update.error != nil {
                 refused = true
@@ -452,6 +464,7 @@ final class DesktopModel {
         }
         render?()
         if fresh { onConnect?() }
+        if openedNotice { onNotice?() }
         advance()
     }
 
@@ -539,9 +552,26 @@ final class DesktopModel {
     @discardableResult
     func follow(epoch: String, frame: UInt64, index: Int) -> Bool {
         guard canChooseSession, let packet, packet.epoch == epoch, packet.frame == frame,
-              packet.overview?.links?.indices.contains(index) == true else { return false }
+              packet.overview?.pageActions.indices.contains(index) == true else { return false }
         request(["op": "follow", "frame": frame, "index": index])
         return true
+    }
+
+    // Allow the window's opening handshake to finish. Any action from
+    // the person takes priority over an incoming notification.
+    var preparingWindow: Bool {
+        func passive(_ action: Action) -> Bool {
+            ["visible", "overview", "resize"].contains(action.operation ?? "")
+        }
+        return !refused && waiting.map(passive) != false && queue.allSatisfy(passive)
+    }
+
+    var readyForNotice: Bool { waiting == nil && queue.isEmpty && packet?.overview != nil }
+
+    func showNotice(_ notice: NotificationPayload) {
+        guard canChooseSession, readyForNotice, let packet, packet.overview?.connected == true,
+              !notice.needID.isEmpty, !notice.seen.isEmpty else { return }
+        request(["op": "notice", "frame": packet.frame, "need": notice.needID, "seen": notice.seen])
     }
 
     @discardableResult

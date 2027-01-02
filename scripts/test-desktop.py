@@ -944,6 +944,27 @@ def native(binary, role="history"):
         assert picker.list.get_selected_row().get_index() == 1
         picker.field.emit("activate")
 
+    def select_heading(app):
+        home = app.home
+        assert not home.view["links"] and len(home.view["actions"]) == 3
+        assert home.reader_buttons[0].get_label() == "Select request"
+        home.reader_buttons[0].emit("clicked")
+
+    def review_setting(app):
+        home = app.home
+        assert not home.view["links"]
+        index = next(i for i, action in enumerate(home.view["actions"])
+                     if "Continue incomplete turns" in home.view["reader"][action["paragraph"]]["text"])
+        assert home.reader_buttons[index].get_label() == "Review turning off…"
+        home.reader_buttons[index].emit("clicked")
+
+    def cancel_setting(app):
+        home = app.home
+        assert home.view["review"]["confirm"] == "Turn off"
+        assert "After saving · Off" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet
+        home.cancel_review()
+
     def open_missions(app):
         home = app.home
         assert home.view["selected"] == home.rows[0]["id"]
@@ -1536,7 +1557,12 @@ def native(binary, role="history"):
             (lambda app, _: app.home.view["controls"]["page"] == 0, use_link(5)),
             (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
-            (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
+            (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), select_heading),
+            (lambda app, _: app.home.view["requests"][0]["selected"] and not app.home.covered(),
+             lambda app: app.home.browse(None, app.home.packet["frame"], 6)),
+            (lambda app, _: app.home.view["controls"]["page"] == 6, review_setting),
+            (lambda app, _: app.home.view["review"], cancel_setting),
+            (lambda app, _: not app.home.view["review"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_mission_detail),
             (lambda app, _: app.home.view.get("mission") == "m0", close_mission_detail),
             (lambda app, _: not app.home.view.get("mission"), open_report),

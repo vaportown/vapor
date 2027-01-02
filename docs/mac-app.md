@@ -82,11 +82,21 @@ Press Command+L to focus the prompt. Return inserts a line. The prompt grows as 
 
 With a session selected, press Command+R to write a reply. Command+N takes you back to your new session draft. If the agent is working, **Review queue** lets you send a message for the next turn. **Steer** can change the current turn.
 
+When two sessions have the same title, look under it for the folder or branch. To compare a reply with other work, open **Latest answer** or **Activity** and press Shift+Command+P when available. The second window keeps a read-only copy of the text you opened. Its status follows the original session. Press the shortcut in the main window again to replace the copy.
+
 ## Review a draft or answer
 
-Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. In **Needs you**, choose **Requests** to switch between requests. The selected item comes first. Choose **Review answer** when available. For approvals, choose **Open in terminal**. Picking an answer leaves the final confirmation to you. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
+Choose **Review prompt** or press Shift+Command+Return when a preview is available. Check the destination, login order, and full text. Use **Show unread text** to return to a part you skipped. Esc cancels the review.
+
+In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response. Approvals open in the terminal.
+
+After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
 
 If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
+
+## Review a setting
+
+Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
 
 ## Select and copy text
 
@@ -100,7 +110,7 @@ Open **More options** and choose **Open Vapor in Rex** or press Command+O to bri
 
 ## Notifications
 
-The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. Clicking a banner focuses that session or mission in Rex. Answered or archived items lose their banners.
+The app follows the local service and posts macOS banners for permission prompts, questions, sign-in requests, usage limits, and finished or failed missions. A banner names the type of request. The command, question, and session title stay in Vapor. Click a banner to bring Vapor forward. In the native view, **Needs you** selects the same request if it is still open. A click cannot answer it or switch away from a reply or review. If the request changed or you restarted Vapor, check **Needs you** for the current list.
 
 The first connection updates the badge without announcing earlier requests. Banners stay quiet with the menu bar view open or the window or Rex in front. If a new question arrives then, the app requests a banner when you leave those views, provided the question remains open. Check **Needs you** for the full queue even when macOS silences banners.
 

@@ -4,7 +4,10 @@
 //! Section labels and content come from the same Home snapshot as the
 //! prompt. Browsing cannot open the terminal, acknowledge a request,
 //! or change a setting.
-use super::{Route, Screen, Which};
+use super::{
+    Route, Screen, Which,
+    reader::{Document, Target},
+};
 use serde::Serialize;
 use vapor_core::presentation;
 use vapor_proto::home::{
@@ -172,10 +175,11 @@ impl Screen {
         section: u8,
         connected: bool,
         requests: &mut Vec<RequestChoice>,
-    ) -> Option<Vec<presentation::Paragraph>> {
+    ) -> Option<Document> {
         let home = &self.home;
         let time = |at: Secs| crate::tiles::time(at, self.now, self.utc_offset);
         let mut entries = Vec::<(String, String)>::new();
+        let mut actions = std::collections::BTreeMap::new();
         let summary = match section {
             3 => {
                 let inbox =
@@ -216,7 +220,17 @@ impl Screen {
                     "You're caught up."
                 } else if requests.len() > 1 {
                     entries[..=inbox.selected].rotate_right(1);
-                    "Use Requests to switch. Review the selected request before answering. Open Terminal for approvals."
+                    for (order, choice) in requests.iter().enumerate() {
+                        if !choice.selected {
+                            let at = if order < inbox.selected {
+                                order + 1
+                            } else {
+                                order
+                            };
+                            actions.insert(at, Target::Request(choice.version.clone()));
+                        }
+                    }
+                    "Select a request here or use Requests. Review it before answering. Open Terminal for approvals."
                 } else {
                     "Review each request before you answer. Open Terminal for approvals and other actions."
                 }
@@ -321,7 +335,11 @@ impl Screen {
                         description.join("\n"),
                     ));
                 }
+                let draft = self.desktop_draft();
                 for row in &settings.rows {
+                    if connected && let Some(offer) = self.preference(row.setting, &draft) {
+                        actions.insert(entries.len(), Target::Preference(offer));
+                    }
                     let value = if row.on { "On" } else { "Off" };
                     let mut description = vec![row.says()];
                     description.extend(row.fixed.as_deref());
@@ -340,7 +358,11 @@ impl Screen {
                 };
                 entries.push(("Keep awake".into(), awake.into()));
                 if settings.confirmed {
-                    "Open Terminal to change these settings."
+                    if actions.is_empty() {
+                        "Open Terminal for setup, model choices and more settings."
+                    } else {
+                        "Select a switch to review one change. Open Terminal for setup and model choices."
+                    }
                 } else {
                     "These are suggestions. Review them in Terminal before continuing."
                 }
@@ -377,6 +399,7 @@ impl Screen {
                     ("Insert file paths".into(), "Shift Command O on Mac, Shift Ctrl O on Linux".into()),
                     ("Review a draft".into(), "Shift Command Return on Mac, Shift Ctrl Return on Linux. Sending requires a separate confirmation.".into()),
                     ("Cancel a review".into(), "Escape".into()),
+                    ("Keep a copy beside your work".into(), "Command Shift P on Mac, Ctrl Shift P on Linux. The copy is read-only.".into()),
                 ]);
                 "Open Terminal for the full list of terminal keys."
             }
@@ -386,7 +409,8 @@ impl Screen {
             .iter()
             .map(|(label, text)| (label.as_str(), text.as_str(), false))
             .collect();
-        presentation::Reader {
+        let mut doc = Document::default();
+        doc.rows = presentation::Reader {
             selection: Some([NAMES[usize::from(section)], "", "", summary]),
             passages: &passages,
             connected,
@@ -396,6 +420,13 @@ impl Screen {
             needs: &[],
             missions: &[],
         }
-        .paragraphs()
+        .paragraphs_with_items(|paragraph, source| {
+            if let presentation::ReaderItem::Heading(at) = source
+                && let Some(action) = actions.remove(&at)
+            {
+                doc.page_link(paragraph, action);
+            }
+        })?;
+        Some(doc)
     }
 }
