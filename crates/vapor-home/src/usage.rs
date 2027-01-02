@@ -1980,6 +1980,28 @@ impl Usage {
 }
 
 impl Part for Usage {
+    #[cfg(feature = "desktop")]
+    fn desktop_preference(&self, home: &Home, key: Setting) -> Option<settings::Preference> {
+        if picker::restricted(home)
+            || !self.waits.is_empty()
+            || self.new_sessions.is_some()
+            || self.saved.as_ref().is_some_and(|(_, chosen)| {
+                chosen.to.iter().any(|(&setting, &on)| {
+                    home.settings.row(setting).is_none_or(|row| row.on != on)
+                })
+            })
+        {
+            return None;
+        }
+        self.list(home).preference(home, key)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_save(&mut self, home: &Home, offer: &settings::Preference) -> Option<Did> {
+        let fresh = self.desktop_preference(home, offer.key)?;
+        (fresh == *offer).then(|| self.turn(&fresh.item))
+    }
+
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         if picker::restricted(home) {
             return None;

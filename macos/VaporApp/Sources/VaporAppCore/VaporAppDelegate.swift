@@ -108,8 +108,10 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
     private func finishLaunch() {
         let deliverer: NotificationDelivering
-        if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
-            self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
+        if let macDeliverer = MacUserNotificationDeliverer(onActivateRequest: { [weak self] payload in
+            guard let self else { return }
+            showVaporWindow(nil)
+            statusBarController?.popoverController.desktopView.revealNotice(payload)
         }) {
             macDeliverer.submissions.mayRetry = { [weak self] in
                 guard let self, self.feedIsLive, let bar = self.statusBarController else { return false }

@@ -74,6 +74,27 @@ impl Link for StandIn {
             role => {
                 let home = match role.split_once(' ') {
                     #[cfg(feature = "desktop")]
+                    _ if role == "setting" => {
+                        use vapor_proto::settings::{Row, Setting};
+                        let mut home = sample::busy();
+                        home.settings.confirmed = true;
+                        home.settings.rows = vec![
+                            Row {
+                                setting: Setting::ContinueTurns,
+                                on: true,
+                                note: None,
+                                fixed: None,
+                            },
+                            Row {
+                                setting: Setting::ApprovePermissions,
+                                on: false,
+                                note: None,
+                                fixed: Some("Managed".into()),
+                            },
+                        ];
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
                     _ if matches!(role, "reply" | "queue" | "steer") => {
                         let mut home = sample::busy();
                         home.needs.clear();
@@ -166,7 +187,7 @@ impl Link for StandIn {
         #[cfg(feature = "desktop")]
         if matches!(
             self.role.as_str(),
-            "review" | "reply" | "queue" | "steer" | "writing" | "several" | "other"
+            "review" | "reply" | "queue" | "steer" | "writing" | "several" | "other" | "setting"
         ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
             use vapor_proto::session_approval::Subject;
@@ -218,6 +239,16 @@ impl Link for StandIn {
                         Timing::Steer if input.steer_turn == Some("3".repeat(32)) => "steer",
                         _ => "unexpected",
                     }
+                }
+                HomeRequest::Set {
+                    to,
+                    confirm: false,
+                    quality: None,
+                    local_model: None,
+                } if self.role == "setting"
+                    && to == [(vapor_proto::settings::Setting::ContinueTurns, false)].into() =>
+                {
+                    "setting"
                 }
                 HomeRequest::Start { key, prompt, .. }
                     if !key.is_empty() && prompt == "Collect the notes\nfor the café" =>

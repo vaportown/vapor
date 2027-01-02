@@ -13,6 +13,7 @@ pub(in crate::screen) struct Ticket {
     // Only an existing list row can disclose this session ID to a host.
     start: Option<String>,
     phase: Delivery,
+    setting: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -28,11 +29,12 @@ impl Ticket {
     pub(super) fn new(number: u64, request: &HomeRequest) -> Option<Self> {
         let start = match request {
             HomeRequest::Start { key, .. } => Some(key.clone()),
-            HomeRequest::Answer { .. } => None,
+            HomeRequest::Answer { .. } | HomeRequest::Set { confirm: false, .. } => None,
             _ => return None,
         };
         Some(Self {
             number,
+            setting: matches!(request, HomeRequest::Set { .. }),
             phase: Delivery::Idle.after(start.is_some(), DeliveryEvent::Sent),
             start,
         })
@@ -96,6 +98,10 @@ impl Ticket {
                 "Starting session…",
                 "Waiting for Home to confirm the start.",
             ),
+            (false, Delivery::Waiting) if self.setting => (
+                "Saving setting…",
+                "Waiting for Home to confirm your change.",
+            ),
             (false, Delivery::Waiting) => (
                 "Sending answer…",
                 "Waiting for Home to confirm your answer.",
@@ -108,6 +114,10 @@ impl Ticket {
                 "Session started",
                 "You can open the session or keep working here.",
             ),
+            (false, Delivery::Confirmed) if self.setting => (
+                "Setting saved",
+                "The new value will appear when Settings refreshes.",
+            ),
             (false, Delivery::Confirmed) => (
                 "Answer accepted",
                 "Your new-session prompt is still separate.",
@@ -115,6 +125,10 @@ impl Ticket {
             (true, Delivery::Changed) => (
                 "Start options changed",
                 "Check the model and login before reviewing the prompt again.",
+            ),
+            (false, Delivery::Changed | Delivery::Declined) if self.setting => (
+                "Setting unchanged",
+                "Check the current setting or open Terminal for details.",
             ),
             (false, Delivery::Changed) => (
                 "Question changed or closed",
@@ -131,6 +145,10 @@ impl Ticket {
             (true, _) => (
                 "Start unconfirmed",
                 "Check Sessions before trying again. Vapor will not resend the prompt automatically.",
+            ),
+            (false, _) if self.setting => (
+                "Save unconfirmed",
+                "Check Settings before trying again. Vapor will not repeat this change.",
             ),
             (false, _) => (
                 "Answer unconfirmed",

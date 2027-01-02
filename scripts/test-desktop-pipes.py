@@ -160,7 +160,7 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         answering = kind in ("writing", "other", "several")
         replying = kind in ("reply", "queue", "steer")
-        if replying or answering:
+        if replying or answering or kind == "setting":
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Keep this prompt", typing=False)
         if replying:
@@ -177,10 +177,23 @@ class Window:
         elif kind == "prompt":
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Collect the notes\nfor the café", typing=False)
-        if not replying:
+        if kind == "setting":
+            self.ask("browse", frame=self.packet["frame"], page=6)
+        elif not replying:
             assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
 
         def offer():
+            if kind == "setting":
+                page = self.packet["overview"]
+                assert page["controls"]["page"] == 6 and not page["links"]
+                link, = page["actions"]
+                assert link["label"] == "Review turning off…"
+                assert "Continue incomplete turns" in page["reader"][link["paragraph"]]["text"]
+                view = self.ask("follow", frame=self.packet["frame"], index=0)
+                assert view["review"]["confirm"] == "Turn off" and not view["review"]["ready"]
+                assert view["draft"]["text"] == "Keep this prompt"
+                assert any(p["text"] == "After saving · Off" for p in view["reader"])
+                return view["review"]["key"]
             name = "question" if answering else "reply" if kind == "queue" else kind
             view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind=name)
             assert not view["review"]["ready"] and view["review"]["picked"] is None
@@ -239,9 +252,12 @@ class Window:
                     notice = pending["delivery"]
                 title = {"done": "Answer accepted", "started": "Session started",
                          "failed": "Start unconfirmed", "changed": "Question changed or closed"}
+                if kind == "setting":
+                    title = {"done": "Setting saved", "failed": "Save unconfirmed"}
+                    assert pending["draft"]["text"] == "Keep this prompt"
                 assert notice["title"] == title[self.receipt]
                 assert notice["problem"] == (self.receipt in ("failed", "changed"))
-                if self.receipt == "failed":
+                if self.receipt == "failed" and kind == "prompt":
                     assert pending["draft"]["text"] == "Collect the notes\nfor the café" and pending["launch"]
                 self.ask("dismiss_delivery", frame=confirmed, error="stale")
                 cleared = self.ask("dismiss_delivery", frame=self.packet["frame"])
@@ -324,6 +340,7 @@ class Window:
         assert sum("Needs you" in row["text"] for row in waiting["reader"]) == 1
         frame = self.packet["frame"]
         self.ask("follow", frame=frame, index=1, error="missing")
+        assert self.packet["frame"] == frame, "An invalid link retired the unchanged reader"
         request = self.ask("follow", frame=frame, index=0)
         assert request["controls"]["page"] == 3 and request["review"] is None
         assert "counters" in next(r["label"] for r in request["requests"] if r["selected"])
@@ -368,6 +385,15 @@ class Window:
         assert chosen["review"] is None and chosen["draft"] == resized["draft"]
         assert chosen["selected"] == item["id"] and chosen["query"] == "flaky"
         self.ask("request", frame=menu, index=0, error="stale")
+        # All unselected headings still target the original queue after
+        # the selected request has moved to the top of the reader.
+        assert not chosen["links"] and len(chosen["actions"]) == len(chosen["requests"]) - 1
+        other = chosen["actions"][-1]
+        number = int(chosen["reader"][other["paragraph"]]["text"].split(".", 1)[0])
+        self.ask("follow", frame=menu, index=0, error="stale")
+        selected = self.ask("follow", frame=self.packet["frame"], index=len(chosen["actions"]) - 1)
+        assert selected["requests"][number - 1]["selected"] and not selected["review"]
+        assert selected["draft"] == resized["draft"]
         missions = self.ask("browse", frame=self.packet["frame"], page=4)
         index = next(i for i, w in enumerate(missions["workers"]) if w["label"].startswith("Fix the resize test"))
         assert missions["worker"] is None
@@ -449,7 +475,7 @@ if __name__ == "__main__":
                 window.close()
             print(f"Older host saw the {kind} handoff to the same Home.")
     for kind, result in (("prompt", "started"), ("prompt", "failed"), ("question", "done"),
-                         ("other", "changed"), ("writing", "done")):
+                         ("other", "changed"), ("writing", "done"), ("setting", "done"), ("setting", "failed")):
         with tempfile.TemporaryDirectory() as profile:
             role = "review" if kind in ("prompt", "question") else kind
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, role, result)

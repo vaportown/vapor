@@ -424,6 +424,15 @@ def reader_styles(buffer, sizes):
     }
 
 
+def page_actions(view):
+    links = view.get("links", [])
+    if "actions" not in view:
+        return links
+    if links or view.get("controls", {}).get("page") not in (3, 6):
+        raise ValueError("unexpected page actions")
+    return view["actions"]
+
+
 def reader_block(paragraphs, start, end, links=()):
     """Count GTK's child anchors and paragraph breaks without copying them."""
     linked = {link["paragraph"] for link in links}
@@ -893,7 +902,8 @@ class Overview:
             self.fit_prompt()
         return True
 
-    SWITCH = ("compose", "review", "terminal", "choose", "preview", "cancel")
+    # A reader link can start a review and replace the editor.
+    SWITCH = ("compose", "review", "follow", "terminal", "choose", "preview", "cancel")
 
     @staticmethod
     def destination_key(view):
@@ -1799,8 +1809,8 @@ class Overview:
     # [queue.changed] Only follow links in the view that supplied the button.
     def follow(self, _, epoch, frame, index):
         if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
-                or not self.view["connected"] or self.view.get("controls", {}).get("page") not in (0, 1, 2, 4)
-                or not 0 <= index < len(self.view.get("links", []))):
+                or not self.view["connected"] or self.view.get("controls", {}).get("page") not in (0, 1, 2, 3, 4, 6)
+                or not 0 <= index < len(page_actions(self.view))):
             return
         self.open_reader({"op": "follow", "frame": frame, "index": index})
 
@@ -2269,7 +2279,7 @@ class Overview:
         request = next((i for i, item in enumerate(view.get("requests", [])) if item["selected"]), None)
         selected = ((self.review_key, bool(view["review"].get("writing"))) if self.review_key else
                     (section, view.get("mission"), self.reading_session(), request))
-        links = view.get("links", [])
+        links = page_actions(view)
         if self.review_key:
             panel = view["review"]
             choices = panel.get("choices", [])

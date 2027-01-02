@@ -1,0 +1,21 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+/// Decide what to show, what belongs in a save, and when to offer a
+/// single switch for review. The setting name and disclosure stay in Home.
+/// The pick is 0 for untouched, 1 for off, 2 for on. Flags are the
+/// current value, fixed by policy, inactive, and confirming first run.
+@budget(max_heap_allocs: 0)
+@export("vapor_switch_v1")
+pub fn switch_plan(flags: u8, pick: u8) -> u8 {
+    if flags >= 16 || pick > 2 { return 0 }
+    let value = flags & 1u8
+    if (flags & 2u8) != 0 { return value }
+    let setup = (flags & 8u8) != 0
+    if pick != 0 { value = pick - 1u8 }
+    if setup || pick != 0 { value |= 2u8 }
+    if !setup && (flags & 4u8) == 0 && pick == 0 { value |= 4u8 }
+    value
+}

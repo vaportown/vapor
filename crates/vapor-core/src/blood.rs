@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
     fn vapor_path_tail_v1(
@@ -198,6 +199,17 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+pub(crate) fn switch(flags: u8, pick: u8) -> Option<u8> {
+    // SAFETY: Only two bounded scalars cross this synchronous call.
+    let (bits, trap) = unsafe {
+        (
+            vapor_switch_v1(flags, pick),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && bits < 8).then_some(bits)
 }
 
 /// A reference can keep a live status and can be replaced from the
@@ -926,6 +938,7 @@ impl Paragraph {
 /// is untrusted and several items can have the same title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderItem {
+    Heading(usize),
     Passage(usize),
     Mission(usize),
     Request(usize),
@@ -999,6 +1012,7 @@ impl Reader<'_> {
             let text = self.field(word as u8, at)?;
             if !text.is_empty() {
                 match word as u8 {
+                    5 => item(paragraphs.len(), ReaderItem::Heading(at)),
                     6 => item(paragraphs.len(), ReaderItem::Passage(at)),
                     14 => item(paragraphs.len(), ReaderItem::Mission(at)),
                     17 => item(paragraphs.len(), ReaderItem::Request(at)),

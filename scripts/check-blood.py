@@ -18,6 +18,8 @@ FAULTS = (
      "if rows.len() == limit && cursor[0] != last", "if rows.len() > limit && cursor[0] != last"),
     ("replay a stalled page after host filtering", "events.blood",
      "if after < head && cursor[0] == after", "if after < head && cursor[0] < after"),
+    ("[settings.now] replay a single change without reaffirming its neighbors", "switches.blood",
+     "if setup || pick != 0", "if !setup || pick != 0"),
     ("replay a retained row inside an event gap", "events.blood",
      "if row <= last || row > head", "if row < last || row > head"),
     ("[screen.guard] replay a withdrawn reference during review", "reference.blood",
@@ -53,6 +55,7 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[settings.first-run] only setup includes an untouched switch",
     "vaporpolicy.event cursors follow a retained prefix and a filtered suffix",
     "vaporpolicy.event retention is monotone and bounded even at the last position",
     "vaporpolicy.[screen.guard] only an ordinary reading surface can start a reference",
