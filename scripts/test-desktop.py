@@ -1299,6 +1299,15 @@ def native(binary, role="history"):
             assert picker.expired and picker.get_mapped()
             assert home.review_area() is None and home.exposure == (home.packet["frame"], None)
             assert home.view["review"]["through"] == 0 and not home.review.get_sensitive()
+            # A gap must still win when a later paragraph uses a new role.
+            buf = home.reader.get_buffer()
+            offset = 0
+            for paragraph in home.view["reader"]:
+                offset += len(paragraph["text"])
+                tags = buf.get_iter_at_offset(offset).get_tags()
+                spacing = [tag for tag in tags if tag.props.pixels_below_lines_set]
+                assert max(spacing, key=lambda tag: tag.get_priority()).props.pixels_below_lines == paragraph["gap"]
+                offset += 1
             picker.field.emit("stop-search")
 
         def expire_answers(app):

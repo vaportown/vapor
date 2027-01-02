@@ -629,12 +629,18 @@ impl State {
         let did = did.ok_or("changed")?;
         // Keep this Home and its existing write path. Observe only the
         // matching numbered reply. Closing the window cannot repeat it.
+        if !self.receipts {
+            screen.leave_surface();
+            self.requested = false;
+            self.acknowledged = false;
+        }
         let previous = screen.asked_so_far;
         if part == Which::Prompt {
             screen.move_to(part);
         }
         screen.done(part, did);
-        if screen.asked_so_far != previous
+        if self.receipts
+            && screen.asked_so_far != previous
             && let Some(asked) = screen.asked.get(&screen.asked_so_far)
         {
             screen.desktop_delivery =

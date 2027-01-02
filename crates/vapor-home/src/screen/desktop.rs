@@ -505,6 +505,7 @@ struct Packet<'a> {
 #[derive(Default)]
 struct State {
     epoch: String,
+    receipts: bool,
     requested: bool,
     visible: bool,
     acknowledged: bool,
@@ -1486,6 +1487,11 @@ impl Desktop {
         let mut state = State::default();
         if writer.is_some() {
             state.epoch = crate::prompt::new_key();
+            // Bind the optional receipt display to this validated views
+            // pipe. Older hosts hand off to the terminal after sending.
+            state.receipts = std::env::var_os("VAPOR_DESKTOP_VIEWS").is_some_and(|id| {
+                !id.is_empty() && std::env::var_os("VAPOR_DESKTOP_DELIVERY").as_ref() == Some(&id)
+            });
         }
         Self { writer, state }
     }
@@ -1571,6 +1577,7 @@ mod tests {
         let mut state = State {
             visible: true,
             epoch: "first".into(),
+            receipts: true,
             ..State::default()
         };
         state
@@ -2768,6 +2775,29 @@ mod tests {
         context::decorate(&mut rows, &sessions, true, true);
         assert!(rows.iter().all(|r| r.cues & 1 == 0));
         assert!(rows[..4].iter().all(|r| r.cues & 4 != 0));
+    }
+
+    // [sessions.search] [sessions.open]
+    #[test]
+    fn recovered_mission_chats_keep_distinct_names_in_both_orders() {
+        let (screen, _) = open();
+        let mut first = screen.home.sessions[0].clone();
+        first.id = "m-01234567-chat".into();
+        let mut next = first.clone();
+        next.id.push_str("-2");
+        let list = screen.parts[Which::Sessions as usize]
+            .desktop_sessions(&screen.home)
+            .unwrap();
+        for sessions in [[&first, &next], [&next, &first]] {
+            let mut rows =
+                sessions.map(|s| row(s, &list, &screen.home, &screen.cx(Which::Sessions)));
+            context::decorate(&mut rows, &sessions, false, true);
+            for (row, s) in rows.iter().zip(sessions) {
+                assert!(row.context.as_ref().unwrap().ends_with(&s.id));
+                assert_eq!(row.id, s.id);
+            }
+            assert_ne!(rows[0].context, rows[1].context);
+        }
     }
 
     // [sessions.search] [sessions.open]

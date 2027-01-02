@@ -159,7 +159,7 @@ class HomeChannel:
                 raise
         except OSError:
             self.close()
-            return ["VAPOR_DESKTOP_INTENTS=", "VAPOR_DESKTOP_VIEWS="], [], []
+            return ["VAPOR_DESKTOP_INTENTS=", "VAPOR_DESKTOP_VIEWS=", "VAPOR_DESKTOP_DELIVERY="], [], []
         os.set_blocking(self.reader, False)
         os.set_blocking(self.writer, False)
         self.source = GLib.io_add_watch(
@@ -169,6 +169,8 @@ class HomeChannel:
         for name, fd in (("INTENTS", intents), ("VIEWS", views)):
             stat = os.fstat(fd)
             env.append(f"VAPOR_DESKTOP_{name}={stat.st_dev}:{stat.st_ino}")
+            if name == "VIEWS":
+                env.append(f"VAPOR_DESKTOP_DELIVERY={stat.st_dev}:{stat.st_ino}")
         return env, [intents, views], [60, 61]
 
     def ready(self, *_):
@@ -2109,7 +2111,11 @@ class Overview:
         heading, body, title, small, code = view["style"][:5]
         weight = (600, 400, 600, 500, 400)
         sizes = (heading, body, title, small, code)
-        tags = {}
+        # Later tags win in GTK. Every paragraph gap must outrank every
+        # base role, including roles first used after a previous gap.
+        tags = [buffer.create_tag(None, size_points=text_points(size), weight=weight[role],
+                                  pixels_below_lines=2, **({"family": "monospace"} if role == 4 else {}))
+                for role, size in enumerate(sizes)]
         gaps = {}
         formats = []
         actions = {link["paragraph"]: i for i, link in enumerate(links)}
@@ -2121,10 +2127,6 @@ class Overview:
             role, gap = paragraph["role"], paragraph["gap"]
             if not 0 <= role < len(sizes) or not 0 <= gap <= 32:
                 raise ValueError("unknown paragraph")
-            if role not in tags:
-                extra = dict(family="monospace") if role == 4 else {}
-                tags[role] = buffer.create_tag(None, size_points=text_points(sizes[role]),
-                    weight=weight[role], pixels_below_lines=2, **extra)
             if gap not in gaps:
                 gaps[gap] = buffer.create_tag(None, pixels_below_lines=gap)
             start = buffer.get_char_count()

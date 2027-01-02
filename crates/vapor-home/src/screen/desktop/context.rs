@@ -15,6 +15,7 @@ pub(super) fn decorate(rows: &mut [Row], sessions: &[&Session], searching: bool,
             .title
             .cmp(&sessions[b].title)
             .then_with(|| folder(a).bytes().rev().cmp(folder(b).bytes().rev()))
+            .then_with(|| sessions[a].id.cmp(&sessions[b].id))
     });
     for group in indices.chunk_by(|&a, &b| sessions[a].title == sessions[b].title) {
         if group.len() < 2 {
@@ -32,7 +33,7 @@ pub(super) fn decorate(rows: &mut [Row], sessions: &[&Session], searching: bool,
                 .map(|other| presentation::path_tail(here, other))
                 .min()
                 .unwrap_or_else(|| presentation::path_tail(here, ""));
-            for &index in same {
+            for (at, &index) in same.iter().enumerate() {
                 let s = sessions[index];
                 let mut label = if here.is_empty() {
                     s.folder.clone()
@@ -43,8 +44,18 @@ pub(super) fn decorate(rows: &mut [Row], sessions: &[&Session], searching: bool,
                     if let Some(branch) = s.branch.as_deref().filter(|b| !b.is_empty()) {
                         label = format!("{branch}  ·  {label}");
                     }
-                    let short: String = s.id.chars().take(8).collect();
-                    label = format!("{}  ·  {label}  ·  {short}", s.client.name());
+                    // Original and recovered mission chats share the first
+                    // few characters. Equal prefixes are adjacent in this order.
+                    let collision =
+                        |&i: &usize| s.id.chars().take(8).eq(sessions[i].id.chars().take(8));
+                    let tied = same.get(at + 1).is_some_and(collision)
+                        || at > 0 && collision(&same[at - 1]);
+                    let code = if tied {
+                        s.id.clone()
+                    } else {
+                        s.id.chars().take(8).collect()
+                    };
+                    label = format!("{}  ·  {label}  ·  {code}", s.client.name());
                 }
                 rows[index].context = Some(label);
             }

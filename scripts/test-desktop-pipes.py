@@ -24,7 +24,8 @@ def identity(fd):
 
 
 class Window:
-    def __init__(self, terminal, profile, width, role="history", receipt=""):
+    def __init__(self, terminal, profile, width, role="history", receipt="", feedback=True):
+        self.feedback = feedback
         self.receipt = receipt
         self.effects = Path(profile) / "saved.effects"
         intents, self.writer = os.pipe()
@@ -40,6 +41,7 @@ class Window:
                     "HOME": profile, "TERM": "xterm-256color", "VAPOR_HOME_TEST_ROLE": role,
                     "VAPOR_HOME_TEST_SAVED": profile + "/saved", "VAPOR_HOME_TEST_RECEIPT": receipt,
                     "VAPOR_DESKTOP_INTENTS": identity(60), "VAPOR_DESKTOP_VIEWS": identity(61),
+                    **({"VAPOR_DESKTOP_DELIVERY": identity(61)} if feedback else {}),
                 })
             finally:
                 os._exit(1)
@@ -226,6 +228,8 @@ class Window:
                                 replying=False, anchor=0, caret=0)
             assert restored["draft"]["text"] == "Keep this prompt"
             assert (restored["draft"]["anchor"], restored["draft"]["caret"]) == (5, 9)
+        elif not self.feedback:
+            assert pending is None, "An older host needs Home to show the result in the terminal"
         else:
             assert not pending["review"] and not pending["draft"]["reply"]
             notice = pending["delivery"]
@@ -303,7 +307,10 @@ class Window:
         first = self.packet["frame"]
         for choice in view["filters"][1:]:
             shown = self.ask("filter", frame=self.packet["frame"], section=choice["index"])
-            assert shown["rows"] == [r for r in view["rows"] if r["status"] == choice["label"]]
+            # Filtering to one status removes the gap from the preceding
+            # group. All other attributes and the ranked order must match.
+            expected = [dict(r, cues=r["cues"] & ~1) for r in view["rows"] if r["status"] == choice["label"]]
+            assert shown["rows"] == expected, (shown["rows"], expected)
             assert shown["filter"] == choice["index"] and len(shown["rows"]) == choice["count"]
         self.ask("filter", frame=first, section=0, error="stale")
         assert self.ask("filter", frame=self.packet["frame"], section=0)["rows"] == view["rows"]
@@ -433,6 +440,14 @@ if __name__ == "__main__":
                 finally:
                     window.close()
                 print(f"One {kind} answer at {width} points reached the stand-in.")
+    for kind in ("prompt", "question"):
+        with tempfile.TemporaryDirectory() as profile:
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "review", feedback=False)
+            try:
+                window.review(kind, 480)
+            finally:
+                window.close()
+            print(f"Older host saw the {kind} handoff to the same Home.")
     for kind, result in (("prompt", "started"), ("prompt", "failed"), ("question", "done"),
                          ("other", "changed"), ("writing", "done")):
         with tempfile.TemporaryDirectory() as profile:
