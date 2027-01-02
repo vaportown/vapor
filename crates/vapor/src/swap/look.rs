@@ -191,6 +191,28 @@ pub(super) fn question_size_for((rows, cols): (usize, usize), width: u16) -> Opt
 }
 
 impl LivePty {
+    /// [approvals.judge] During a private setup redraw the client is
+    /// already drawing at the larger size. Keep that one request alive
+    /// and give the client the latest pane size when setup ends.
+    pub(super) fn pane_changed(&mut self, at: Instant, size: TermSize, resized: bool) {
+        if let Some(Look::Folder {
+            setup: true,
+            original,
+            ..
+        }) = &mut self.looks.on
+        {
+            *original = size;
+            return;
+        }
+        self.look_ends(at);
+        if resized {
+            self.redraw_restore = None;
+            self.resize(size);
+        } else {
+            self.force_redraw(size);
+        }
+    }
+
     /// Antigravity can repeat the smaller picture before it paints the new one.
     pub(super) fn folder_stood(&self, at: Instant) -> bool {
         !self.looks.folder() || at.saturating_duration_since(self.last_change) >= STANDS
@@ -293,7 +315,8 @@ impl LivePty {
                 && (repaints || setup)
                 && (!whole
                     || view.folder_question.is_some()
-                    || matches!(view.startup, Some(StartupScreen::Ready(_)))
+                    || view.startup.is_some()
+                    || setup && self.screen_erased()
                     || at.saturating_duration_since(self.last_change) < STANDS)
             {
                 return false;
@@ -304,7 +327,16 @@ impl LivePty {
                 self.looks.on = None;
                 self.looks.awaited = false;
             }
-            self.resize(original);
+            // If the pane grew to exactly the private size the kernel
+            // would omit SIGWINCH. The host needs the hidden rows too.
+            if local.is_some()
+                && self.screen.rows() == usize::from(original.rows)
+                && self.screen.cols() == usize::from(original.cols)
+            {
+                self.force_redraw(original);
+            } else {
+                self.resize(original);
+            }
             return true;
         }
         let setup = view.startup == Some(StartupScreen::Clipped) || self.setup_out_of_view(view);

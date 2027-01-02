@@ -888,10 +888,61 @@ fn setup_requires_an_intact_private_mode_list() {
         assert_eq!(read(&s), None, "{control:?}");
         assert!(!s.cursor_hidden() && !s.cursor_shown());
         s.feed(b"\x1b[?1049;1;25l\x1b[?25$p");
+        if control != "?25l\x1b[?25r" {
+            assert_eq!(read(&s), None, "{control:?}");
+            s.feed(format!("\x1b[2J\x1b[H{receipt}").as_bytes());
+        }
         assert_eq!(read(&s), Some(Ready(SignedIn)));
         s.feed(b"\x1b[?25;1h");
         assert_eq!(read(&s), None);
         assert!(s.cursor_shown());
+    }
+}
+
+// [approvals.judge] The client can draw a receipt on one screen while
+// the other holds a sign-in choice. A restored mode has an unknown value.
+#[test]
+fn setup_requires_fresh_rows_after_writes_to_an_unknown_buffer() {
+    let client = ProviderKind::Codex;
+    let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+    for select in ["?47h", "?1047h", "?1049h"] {
+        let mut s = VtScreen::new(24, 100, 0);
+        s.feed(b"\x1b[?47s\x1b[?47hChoose an account\x1b[?47r");
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
+        s.feed(format!("\x1b[{select}").as_bytes());
+        assert_eq!(read(&s), None, "{select}");
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
+    }
+    let receipt = vapor_vt::samples::CODEX_CHATGPT_RECEIPT;
+    // Either buffer could contain a picker. A damaged first switch
+    // can reach a screen for which the reader has no stored rows yet.
+    for start in [
+        "\x1b[?47h\x1b[24;1HChoose an account\x1b[?47s\x1b[?47l\x1b[?47r",
+        "\x1b[?47r\x1b[24;1HChoose an account",
+        &format!("\x1b[?{}47h\x1b[24;1HChoose an account", "1;".repeat(16)),
+    ] {
+        for mode in [47, 1047, 1049] {
+            let mut s = VtScreen::new(24, 100, 0);
+            s.feed(format!("{start}\x1b[?{mode}h").as_bytes());
+            s.feed(receipt.strip_prefix("\x1b[2J").unwrap().as_bytes());
+            assert_eq!(read(&s), None, "{start:?} {mode}");
+            s.feed(receipt.as_bytes());
+            assert_eq!(read(&s), Some(Ready(SignedIn)));
+            s.feed(b"\x1b[?47l");
+            assert!(!s.redrawn());
+        }
+    }
+    // Selecting primary first makes the next switch unambiguous.
+    // Only 1049 explicitly erases the newly selected alternate screen.
+    for mode in [47, 1047, 1049] {
+        let mut s = VtScreen::new(24, 100, 0);
+        s.feed(b"\x1b[?47r\x1b[24;1HChoose an account\x1b[?47l");
+        s.feed(format!("\x1b[?{mode}h").as_bytes());
+        s.feed(receipt.strip_prefix("\x1b[2J").unwrap().as_bytes());
+        assert_eq!(read(&s), (mode == 1049).then_some(Ready(SignedIn)));
+        s.feed(receipt.as_bytes());
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
     }
 }
 
@@ -917,8 +968,10 @@ fn setup_does_not_use_an_uncertain_alternate_screen() {
         // Hiding the cursor on the other screen cannot confirm this one.
         s.feed(b"\x1b[?25l");
         assert_eq!(read(&s), None, "{change:?}");
-        // Do not discard the buffer. A new screen selection confirms it.
+        // Screen selection alone cannot confirm rows painted on an unknown screen.
         s.feed(b"\x1b[?1049h");
+        assert_eq!(read(&s), None);
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
         assert_eq!(read(&s), Some(Ready(SignedIn)));
 
         let mut s = VtScreen::new(24, 100, 0);
@@ -926,6 +979,8 @@ fn setup_does_not_use_an_uncertain_alternate_screen() {
         s.feed(format!("\x1b[{change}\x1b[?25l").as_bytes());
         assert_eq!(read(&s), None, "primary {change:?}");
         s.feed(b"\x1b[?1049l");
+        assert_eq!(read(&s), None);
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
         assert_eq!(read(&s), Some(Ready(SignedIn)));
     }
     // Claude's theme has no cursor requirement. Its rows need to belong
@@ -938,6 +993,9 @@ fn setup_does_not_use_an_uncertain_alternate_screen() {
     s.feed(b"\x1b[?47r\x1b[?25l");
     assert_eq!(read_startup(client, &s, &client_rows(client, &s)), None);
     s.feed(b"\x1b[?47l");
+    assert_eq!(read_startup(client, &s, &client_rows(client, &s)), None);
+    s.feed(b"\x1b[2J\x1b[H");
+    s.feed(theme.as_bytes());
     assert_eq!(
         read_startup(client, &s, &client_rows(client, &s)),
         Some(Ready(Theme))

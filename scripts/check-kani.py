@@ -69,6 +69,9 @@ EXPECTED = {
         "cursor mode at the last slot", "cursor mode past the last slot",
         "mode number too large",
     ),
+    "screen::kani_proofs::proof_buffer_redraw_invariants": (
+        "redrawn alternate screen", "redrawn primary screen",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),

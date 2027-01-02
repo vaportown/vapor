@@ -4762,21 +4762,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .fit(whole, &active.screen, looks, last_resize_check)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let size = fit.size;
-                    if self.client_resized(whole, fit, &router.input) {
-                        // The host's own resize makes the client redraw; no nudge is owed.
-                        active.redraw_restore = None;
+                    let resized = self.client_resized(whole, fit, &router.input);
+                    if resized || fit.moved {
                         approver.withdraw_offer();
-                        active.look_ends(last_resize_check);
-                        active.resize(size);
-                        if let Some(rep) = pending_pty.as_mut() {
+                        active.pane_changed(last_resize_check, size, resized);
+                        if resized && let Some(rep) = pending_pty.as_mut() {
                             rep.resize(size);
                         }
-                        // A new size invalidates even an identical-looking menu.
-                        view = ScreenView::read(&active);
-                    } else if fit.moved {
-                        approver.withdraw_offer();
-                        active.look_ends(last_resize_check);
-                        active.force_redraw(size);
                         view = ScreenView::read(&active);
                     }
                 }
@@ -16460,13 +16452,67 @@ mod tests {
             client.draw(b"\x1b[2J\x1b[H");
             let blank = ScreenView::read(&client);
             assert!(!client.fit_folder(start, &blank, &folder, true, None));
+            let slow = start + Duration::from_millis(300);
+            assert!(!client.fit_folder(slow, &blank, &folder, true, None));
+            client.draw(format!("\x1b[2J\x1b[H{frame}").as_bytes());
+            let repeated = ScreenView::read(&client);
+            assert!(!client.fit_folder(slow, &repeated, &folder, true, None));
             let late = start + Duration::from_secs(10);
-            assert!(client.fit_folder(late, &blank, &folder, true, None));
+            assert!(client.fit_folder(late, &repeated, &folder, true, None));
             assert_eq!(client.screen.cols(), 40);
             client.draw(format!("\x1b[2J\x1b[H{frame}").as_bytes());
             let again = ScreenView::read(&client);
             assert!(!client.fit_folder(late, &again, &folder, true, None));
             assert!(written.text().is_empty());
+        }
+    }
+
+    // [approvals.judge] Two pane changes can land before the client's
+    // private redraw. Restore only the last size, even if it matches.
+    #[test]
+    fn resizing_the_pane_keeps_one_setup_redraw_and_its_deadline() {
+        let large = TermSize {
+            cols: 200,
+            rows: 80,
+        };
+        for last in [TermSize { cols: 36, rows: 15 }, large] {
+            for typed in [false, true] {
+                let (mut client, _tx, written, pace) = idle_handoff_client();
+                client.provider = ProviderKind::Codex;
+                let router = InputRouter::new(Arc::clone(&client.writer));
+                client.screen = VtScreen::new(1, 2, 0);
+                client.draw(b"\x1b[?25l  ");
+                let start = Instant::now();
+                let folder = FolderAnswerer::new(true, vec![], start, pace);
+                let small = ScreenView::read(&client);
+                let selection = || Some(router.selection());
+                assert!(client.fit_folder(start, &small, &folder, true, selection()));
+                let change = start + Duration::from_secs(5);
+                client.pane_changed(change, TermSize { cols: 31, rows: 14 }, true);
+                client.pane_changed(change, last, true);
+                client.pane_changed(change, last, false);
+                assert_eq!((client.screen.cols(), client.screen.rows()), (200, 80));
+                assert!(client.looks.folder());
+                client.draw(b"\x1b[2J\x1b[H");
+                let blank = ScreenView::read(&client);
+                assert!(!client.fit_folder(change, &blank, &folder, true, selection()));
+                let end = if typed {
+                    router.forward(b"n");
+                    change
+                } else {
+                    start + Duration::from_secs(9)
+                };
+                assert!(client.fit_folder(end, &blank, &folder, true, selection()));
+                assert!(!client.looks.folder());
+                if last == large {
+                    assert_eq!(client.screen.rows(), 79);
+                    client.redraw_restore = Some(start);
+                    assert!(client.regains(last));
+                }
+                assert_eq!(client.screen.cols(), usize::from(last.cols));
+                assert_eq!(client.screen.rows(), usize::from(last.rows));
+                assert_eq!(written.text(), if typed { "n" } else { "" });
+            }
         }
     }
 

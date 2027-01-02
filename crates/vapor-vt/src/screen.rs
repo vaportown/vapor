@@ -144,7 +144,7 @@ struct SavedCursor {
 /// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RowState {
-    /// It can still contain part of a menu from a different size.
+    /// It can contain part of a menu from a different size or buffer.
     stale: bool,
     /// Its text can be another one on a terminal, or for the program that drew it. They can
     /// differ in how wide a character is, and in what is left of one that was cut in half.
@@ -418,10 +418,9 @@ impl VtScreen {
             if !hidden.row_ids.is_empty() {
                 hidden.row_ids.resize(rows, 0);
             }
-            hidden.states.iter_mut().for_each(|row| row.stale = true);
             hidden.undrawn |= new_width;
         }
-        self.states.iter_mut().for_each(|row| row.stale = true);
+        self.require_redraw();
 
         self.cursor_row = self.cursor_row.min(self.rows - 1);
         self.cursor_col = self.cursor_col.min(self.cols - 1);
@@ -454,10 +453,17 @@ impl VtScreen {
         self.resize_epoch != Some(self.screen_epoch)
     }
 
-    /// Whether the child has drawn every row anew since the terminal's size last changed.
+    /// Whether the child has redrawn every row since a resize or an ambiguous buffer switch.
     #[must_use]
     pub fn redrawn(&self) -> bool {
         self.drawn_since_resize() && self.stale_rows() == 0
+    }
+
+    fn require_redraw(&mut self) {
+        self.states.iter_mut().for_each(|row| row.stale = true);
+        if let Some(hidden) = &mut self.hidden {
+            hidden.states.iter_mut().for_each(|row| row.stale = true);
+        }
     }
 
     /// Whether the child draws on the alternate screen, which it draws anew for each size.
@@ -473,7 +479,7 @@ impl VtScreen {
     }
 
     /// How many rows, from the top, reach to the last one that can still contain part of a
-    /// menu from a different size.
+    /// menu from a different size or buffer.
     pub(crate) fn stale_rows(&self) -> usize {
         let last = self.states.iter().rposition(|row| row.stale);
         last.map_or(0, |last| last + 1)
@@ -1045,8 +1051,9 @@ impl VtScreen {
             }
             1048 if on => self.save_cursor(),
             1048 => self.restore_cursor(),
-            // Asking twice for the same screen changes nothing.
-            1049 if on == self.alternate => self.alternate_known = true,
+            // Asking twice for the same screen need not clear it. Never
+            // infer an erase from a switch whose starting screen was unknown.
+            1049 if on == self.alternate || !self.alternate_known => self.show_alternate(on),
             1049 if on => {
                 self.save_cursor();
                 self.show_alternate(true);
@@ -1260,12 +1267,9 @@ impl VtScreen {
     /// Shows the alternate screen or the main one. Both keep their rows and their saved
     /// cursor, and share the rest.
     fn show_alternate(&mut self, on: bool) {
-        self.alternate_known = true;
-        if on == self.alternate {
+        if on == self.alternate && self.alternate_known {
             return;
         }
-        self.alternate = on;
-        self.wrap_pending = false;
         let undrawn = !self.drawn_since_resize();
         let hidden = self.hidden.get_or_insert_with(|| {
             Box::new(HiddenScreen {
@@ -1276,13 +1280,23 @@ impl VtScreen {
                 undrawn: false,
             })
         });
-        std::mem::swap(&mut self.grid, &mut hidden.grid);
-        std::mem::swap(&mut self.states, &mut hidden.states);
-        std::mem::swap(&mut self.row_ids, &mut hidden.row_ids);
-        std::mem::swap(&mut self.saved, &mut hidden.saved);
-        let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
-        self.bump_epoch();
-        self.resize_epoch = undrawn.then_some(self.screen_epoch);
+        if on != self.alternate {
+            self.alternate = on;
+            self.wrap_pending = false;
+            std::mem::swap(&mut self.grid, &mut hidden.grid);
+            std::mem::swap(&mut self.states, &mut hidden.states);
+            std::mem::swap(&mut self.row_ids, &mut hidden.row_ids);
+            std::mem::swap(&mut self.saved, &mut hidden.saved);
+            let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
+            self.bump_epoch();
+            self.resize_epoch = undrawn.then_some(self.screen_epoch);
+        }
+        if !self.alternate_known {
+            // [approvals.judge] Either buffer could contain a picker, even
+            // the one we just allocated. A receipt needs a fresh redraw.
+            self.require_redraw();
+            self.alternate_known = true;
+        }
     }
 
     fn erase_in_display(&mut self, mode: u16) {
@@ -1868,6 +1882,29 @@ mod kani_proofs {
             screen.cursor_hidden(),
             !damaged && count < MAX_CSI_PARAMS && value == Some(25)
         );
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, 2, 2, 1);
+    }
+
+    /// [terminal.safe] After an ambiguous switch, a clear makes only
+    /// the selected buffer usable. Check the two-row grid separately
+    /// from the sixteen entries in a mode list.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_buffer_redraw_invariants() {
+        let mut screen = VtScreen::new(2, 2, 1);
+        let prev_epoch = screen.screen_epoch;
+        screen.forget_menu_modes();
+        let alternate = kani::any();
+        screen.set_private_mode(1049, alternate);
+        assert!(screen.active_buffer_known() && !screen.redrawn());
+        assert_eq!(screen.alternate(), alternate);
+        screen.erase_in_display(2);
+        assert!(screen.redrawn());
+        kani::cover!(alternate, "redrawn alternate screen");
+        kani::cover!(!alternate, "redrawn primary screen");
+        screen.set_private_mode(47, !alternate);
+        assert!(!screen.redrawn());
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, 2, 2, 1);
     }
