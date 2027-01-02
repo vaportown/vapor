@@ -244,6 +244,134 @@ fn the_reader_must_be_uncovered_before_opening_a_question() {
     )));
 }
 
+fn post(state: &mut State, screen: &mut Screen, intent: Intent) {
+    let receipt = matches!(intent, Intent::Presented { .. });
+    state.apply(
+        screen,
+        Request {
+            v: VERSION,
+            epoch: state.epoch.clone(),
+            id: if receipt { 0 } else { state.last_ack + 1 },
+            intent,
+        },
+    );
+}
+
+fn alert(frame: u64) -> Intent {
+    let item = queued();
+    Intent::Notice {
+        frame,
+        need: item.id,
+        seen: item.seen,
+    }
+}
+
+// [queue.changed] [queue.first] The host can write both messages before
+// the daemon next yields. A covered receipt, even a valid one, must not
+// open a question underneath another navigation in the same turn.
+#[test]
+fn only_the_next_visible_selection_can_open_a_question() {
+    for first in [true, false] {
+        for kind in 0..6 {
+            let (mut screen, mut state) = destination(true);
+            let frame = state.frame;
+            let old = presented(&state);
+            let click = match kind {
+                0 => alert(frame),
+                1 => alert(frame - 1),
+                2 => Intent::Request { frame, index: 0 },
+                3 => Intent::Request { frame, index: 1 },
+                4 => Intent::Follow { frame, index: 999 },
+                _ => Intent::Request { frame, index: 999 },
+            };
+            let (a, b) = if first { (old, click) } else { (click, old) };
+            post(&mut state, &mut screen, a);
+            post(&mut state, &mut screen, b);
+            state.update(&mut screen);
+            assert_eq!(state.error.is_some(), matches!(kind, 1 | 4 | 5));
+            assert!(state.frame > frame);
+            assert_eq!(
+                state.view.as_ref().unwrap().reveal,
+                (kind == 2).then_some(0)
+            );
+            no_writes(&mut screen);
+            let current = presented(&state);
+            post(&mut state, &mut screen, current);
+            state.update(&mut screen);
+            if kind == 2 {
+                assert_eq!(screen.effects().into_iter().filter(|e| matches!(e,
+                    Effect::Ask(_, HomeRequest::Answer { given: Given::One(id), .. }) if id == "reveal"
+                )).count(), 1);
+            } else {
+                no_writes(&mut screen);
+            }
+        }
+    }
+}
+
+// [queue.first] A window can cover a question or retire a click before
+// Home consumes either. Neither event can rearm the original shortcut.
+#[test]
+fn a_covered_or_displaced_receipt_never_operates_the_client() {
+    for displaced in [false, true] {
+        let (mut screen, mut state) = destination(true);
+        let frame = state.frame;
+        post(&mut state, &mut screen, receipt(frame, Some(0)));
+        if displaced {
+            post(&mut state, &mut screen, alert(frame));
+            post(&mut state, &mut screen, Intent::Visible { active: true });
+            post(&mut state, &mut screen, receipt(frame, Some(0)));
+        } else {
+            post(&mut state, &mut screen, receipt(frame, None));
+        }
+        state.update(&mut screen);
+        no_writes(&mut screen);
+        assert_eq!(
+            state.view.as_ref().unwrap().reveal,
+            (!displaced).then_some(0)
+        );
+    }
+}
+
+// [queue.next] [queue.changed] A preview lasts briefly after the live
+// queue loses a question. It stays readable but cannot satisfy a banner.
+#[test]
+fn an_opening_preview_is_never_proof_of_a_live_occurrence() {
+    for before in [true, false] {
+        for replacement in [true, false] {
+            let (mut screen, mut state) = destination(true);
+            present_question(&mut screen, &mut state);
+            state.update(&mut screen);
+            if before {
+                let frame = state.frame;
+                post(&mut state, &mut screen, alert(frame));
+                state.update(&mut screen);
+                assert!(state.opening.is_some());
+            }
+            let mut gap = sample::busy();
+            gap.needs = vec![gap.needs.remove(1)];
+            if replacement {
+                gap.needs.insert(0, withdrawn());
+            }
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(gap))), 1_000);
+            state.update(&mut screen);
+            if !before {
+                let frame = state.frame;
+                post(&mut state, &mut screen, alert(frame));
+                state.update(&mut screen);
+            }
+            assert!(state.opening.is_none());
+            assert_eq!(state.error, Some("missing_request"));
+            let view = state.view.as_ref().unwrap();
+            assert_eq!(view.controls.page, 3);
+            let selected = view.requests.iter().find(|r| r.selected).unwrap();
+            assert_eq!(selected.version, crate::queue::version(&queued()));
+            assert!(view.reveal.is_none() && !view.question);
+            no_writes(&mut screen);
+        }
+    }
+}
+
 // [queue.first] [queue.changed] A banner only selects an exact request.
 // Even a pending editor shortcut for the same version must retire.
 #[test]

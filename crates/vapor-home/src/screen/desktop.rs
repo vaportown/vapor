@@ -574,19 +574,27 @@ struct Opening {
 }
 
 impl Opening {
+    // [queue.changed] A closing question may still have a read-only
+    // preview in the list. Only the daemon can say it is live.
+    fn present(screen: &Screen, version: &(String, String)) -> bool {
+        let mut found = screen.home.needs.iter().filter(|n| n.id == version.0);
+        found.next().is_some_and(|n| {
+            queue::is(n, version) && n.until.is_none_or(|end| end > screen.cx(Which::Queue).now)
+        }) && found.next().is_none()
+    }
+
     fn live(&self, screen: &Screen) -> bool {
+        Self::present(screen, &self.version) && Self::selected(screen, &self.version)
+    }
+
+    fn selected(screen: &Screen, version: &(String, String)) -> bool {
         let cx = screen.cx(Which::Queue);
         let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
         inbox.can_select
             && inbox.items.get(inbox.selected).is_some_and(|need| {
-                queue::is(need, &self.version) && need.until.is_none_or(|until| until > cx.now)
+                queue::is(need, version) && need.until.is_none_or(|until| until > cx.now)
             })
-            && inbox
-                .items
-                .iter()
-                .filter(|n| n.id == self.version.0)
-                .count()
-                == 1
+            && inbox.items.iter().filter(|n| n.id == version.0).count() == 1
     }
 }
 
@@ -609,6 +617,7 @@ struct State {
     revision: u64,
     last_ack: u64,
     pending_navigation: Option<Intent>,
+    pending_question: Option<Intent>,
     opening: Option<Opening>,
     error: Option<&'static str>,
     changed: bool,
@@ -1080,6 +1089,9 @@ impl State {
         screen: &mut Screen,
         version: &(String, String),
     ) -> Result<(), &'static str> {
+        if !Opening::present(screen, version) {
+            return Err("missing_request");
+        }
         let cx = screen.cx(Which::Queue);
         let queue = &mut screen.parts[Which::Queue as usize];
         let inbox = queue.desktop_inbox(&screen.home, &cx);
@@ -1628,6 +1640,18 @@ impl State {
             Intent::Presented { .. } | Intent::Exposed { .. }
         );
         if receipt {
+            // A question receipt can operate a client. Defer it until
+            // this turn's navigation and daemon updates have arrived.
+            // A later covered viewport supersedes an uncovered one.
+            if let Intent::Presented { request: shown, .. } = &request.intent {
+                self.pending_question = None;
+                if shown.is_some() {
+                    if self.pending_navigation.is_none() {
+                        self.pending_question = Some(request.intent);
+                    }
+                    return;
+                }
+            }
             let _ = self.handle(screen, request.intent);
         } else if request.id > self.last_ack {
             self.last_ack = request.id;
@@ -1635,13 +1659,21 @@ impl State {
             // A daemon update can arrive in this same turn before the
             // acknowledgement. Resolve reader targets against the view we
             // are about to publish. A superseding intent retires the click.
-            self.pending_navigation = None;
+            let displaced = self.pending_navigation.take().is_some();
             self.error = match request.intent {
                 nav @ (Intent::Notice { .. } | Intent::Request { .. } | Intent::Follow { .. }) => {
+                    self.pending_question = None;
                     self.pending_navigation = Some(nav);
                     None
                 }
-                intent => self.handle(screen, intent).err(),
+                intent => {
+                    let selecting = matches!(intent, Intent::Browse { page: 3, .. });
+                    let error = self.handle(screen, intent).err();
+                    if displaced && (!selecting || error.is_some()) {
+                        self.reveal = None;
+                    }
+                    error
+                }
             };
             self.changed = true;
         }
@@ -1661,11 +1693,16 @@ impl State {
             self.changed = true;
             screen.leave_surface();
         }
-        // A new receipt must be distinguishable even when the request
-        // was already selected before the banner arrived.
-        let clicked = matches!(self.pending_navigation, Some(Intent::Notice { .. }));
+        // Even reselecting the same request needs a fresh receipt.
+        // Validate the click before retiring the old view's shortcut.
+        let clicked = self.pending_navigation.is_some();
         if let Some(intent) = self.pending_navigation.take() {
             self.error = self.handle(screen, intent).err();
+            if self.error.is_some() {
+                self.reveal = None;
+            }
+        } else if let Some(receipt) = self.pending_question.take() {
+            let _ = self.handle(screen, receipt);
         }
         if let Some(opening) = self.opening.take() {
             if self.current(screen) && screen.connected() && !screen.missed && opening.live(screen)
@@ -1677,9 +1714,9 @@ impl State {
                 self.mission = opening.mission;
                 self.show_log = opening.log;
                 if self.page == 3
-                    && !opening
-                        .previous
-                        .is_some_and(|old| self.show_request(screen, &old).is_ok())
+                    && !opening.previous.is_some_and(|old| {
+                        Opening::selected(screen, &old) || self.show_request(screen, &old).is_ok()
+                    })
                 {
                     self.page = 0;
                 }
