@@ -96,6 +96,8 @@ forms in a private file at `~/.config/vapor/managed-proxy.json`. Use HTTP,
 HTTPS, SOCKS5, or SOCKS5H addresses without credentials, paths, or query strings.
 Choose a protocol your client supports. Keep any local bypasses in NO_PROXY.
 If any setting fails validation, the previous copy stays in place.
+Each save confirms the names it wrote. If two terminals change the settings,
+run `vapor daemon proxy` again to see which names are in effect.
 
 The next usage check, sign-in helper, summary, mission, or session opened from
 Home can use the saved settings without a restart. A client that already

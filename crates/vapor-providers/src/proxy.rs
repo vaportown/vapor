@@ -26,6 +26,7 @@ const KEYS: [&str; 8] = [
 ];
 const FILE: &str = ".config/vapor/managed-proxy.json";
 const LIMIT: u64 = 16 * 1024;
+const OPEN_ATTEMPTS: usize = 8;
 const INVALID: &str = "Check the proxy addresses and exclusions. Use HTTP, HTTPS, SOCKS5, or SOCKS5H without credentials, paths, or parameters.";
 const UNREADABLE: &str = "Check ~/.config/vapor/managed-proxy.json. Use a private file and folders you own. Run vapor daemon proxy --clear to remove invalid settings.";
 type Settings = BTreeMap<String, String>;
@@ -103,25 +104,44 @@ fn trusted_parent(home: &Path) -> Result<(), &'static str> {
 }
 
 fn open(home: &Path) -> Result<Option<fs::File>, &'static str> {
+    open_with(home, || {
+        private_file::open_regular_below(home, Path::new(FILE))
+    })
+}
+
+fn open_with(
+    home: &Path,
+    mut load: impl FnMut() -> io::Result<fs::File>,
+) -> Result<Option<fs::File>, &'static str> {
     if !home.is_absolute() {
         return Err(UNREADABLE);
     }
     if matches!(home.join(FILE).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Ok(None);
     }
-    trusted_parent(home)?;
-    match private_file::open_regular_below(home, Path::new(FILE)) {
-        Ok(file)
-            if private_file::owned_private_regular(&file).unwrap_or(false)
-                && file
-                    .metadata()
-                    .is_ok_and(|m| private_file::trusted_config(&m, false)) =>
-        {
-            Ok(Some(file))
+    for _ in 0..OPEN_ATTEMPTS {
+        trusted_parent(home)?;
+        let file = match load() {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(UNREADABLE),
+        };
+        let meta = file.metadata().map_err(|_| UNREADABLE)?;
+        // A save or clear may have unlinked our descriptor between open
+        // and validation. Reopen by name, never consume an unlinked file.
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) == 0 {
+            continue;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        _ => Err(UNREADABLE),
+        if !meta.is_file()
+            || private_file::is_private(&meta) != Some(true)
+            || !private_file::trusted_config(&meta, false)
+        {
+            return Err(UNREADABLE);
+        }
+        return Ok(Some(file));
     }
+    Err("Proxy settings changed repeatedly. Try again.")
 }
 
 fn read(home: &Path) -> Result<Settings, &'static str> {
@@ -235,15 +255,14 @@ fn clear(home: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn describe(home: &Path) -> Result<String, &'static str> {
-    let settings = read(home)?;
+fn describe(settings: Settings) -> String {
     if settings.is_empty() {
-        return Ok("No saved proxy. Clients use the proxy settings they inherit.".into());
+        return "No saved proxy. Clients use the proxy settings they inherit.".into();
     }
-    Ok(format!(
+    format!(
         "Saved for clients without a proxy · {}",
         settings.into_keys().collect::<Vec<_>>().join(", ")
-    ))
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +276,9 @@ pub fn configure(home: &Path, action: Action) -> Result<String, &'static str> {
     if !cfg!(unix) {
         return Err("Managed proxy settings require macOS or Linux.");
     }
-    match action {
+    // A successful edit reports the operation that held the writer lock.
+    // A later edit must not turn our confirmation into an error.
+    let settings = match action {
         Action::Save => {
             let mut settings = Settings::new();
             for key in KEYS {
@@ -266,11 +287,15 @@ pub fn configure(home: &Path, action: Action) -> Result<String, &'static str> {
                 }
             }
             save(home, &settings)?;
+            settings
         }
-        Action::Clear => clear(home)?,
-        Action::Show => {}
-    }
-    describe(home)
+        Action::Clear => {
+            clear(home)?;
+            Settings::new()
+        }
+        Action::Show => read(home)?,
+    };
+    Ok(describe(settings))
 }
 
 #[cfg(all(test, unix))]

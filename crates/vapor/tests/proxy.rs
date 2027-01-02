@@ -42,6 +42,7 @@ fn settings_are_private_opt_in_and_reversible_without_restarting_a_service() {
     assert!(!saved.contains("UNRELATED") && !saved.contains("leave out"));
     let names = show();
     assert!(names.contains("NO_PROXY") && names.contains("https_proxy"));
+    assert_eq!(ok.stdout.as_slice(), names.as_bytes());
     assert!(!names.contains("invalid") && !format!("{ok:?}").contains("invalid"));
 
     for key in [
@@ -77,6 +78,38 @@ fn settings_are_private_opt_in_and_reversible_without_restarting_a_service() {
     for _ in 0..2 {
         let out = proxy(home).arg("--clear").output().unwrap();
         assert!(out.status.success() && !file.exists(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), before);
         assert_eq!(show(), before);
     }
+}
+
+// [usage.actions] Each writer confirms its own edit even if another writer
+// replaces it before the CLI prints its answer.
+#[test]
+fn simultaneous_edits_each_confirm_their_own_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let names = ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "http_proxy"];
+    std::thread::scope(|scope| {
+        for key in names {
+            scope.spawn(move || {
+                let out = proxy(home)
+                    .env(key, "http://service.invalid:8123")
+                    .arg("--save")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let words = String::from_utf8(out.stdout).unwrap();
+                assert!(words.contains(key) && !words.contains("invalid"));
+                assert!(!names.iter().any(|&k| k != key && words.contains(k)));
+            });
+        }
+        let out = proxy(home).arg("--clear").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("No saved proxy")
+        );
+    });
 }

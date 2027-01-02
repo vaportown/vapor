@@ -44,7 +44,7 @@ fn a_managed_restart_and_a_pane_without_a_shell_get_the_same_proxy_and_exclusion
         own,
         [("http_proxy", OsString::from("http://current.invalid"))]
     );
-    let words = describe(home.path()).unwrap();
+    let words = configure(home.path(), Action::Show).unwrap();
     assert!(words.contains("https_proxy"));
     assert!(!words.contains("invalid") && !words.contains("example.org"));
     clear(home.path()).unwrap();
@@ -137,6 +137,69 @@ fn a_linked_config_without_a_saved_route_keeps_the_default_but_refuses_a_write()
     assert!(resolve(home.path(), |_| None).unwrap().is_empty());
     assert!(save(home.path(), &routes()).is_err());
     assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+}
+
+// [usage.actions]
+#[test]
+fn an_edit_between_open_and_validation_rechecks_the_current_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let other = Settings::from([("http_proxy".into(), "https://next.invalid:443".into())]);
+    for clear_instead in [false, true] {
+        save(home, &routes()).unwrap();
+        let mut attempts = 0;
+        let result = open_with(home, || {
+            attempts += 1;
+            let file = private_file::open_regular_below(home, Path::new(FILE))?;
+            if attempts == 1 {
+                if clear_instead {
+                    clear(home).unwrap();
+                } else {
+                    save(home, &other).unwrap();
+                }
+            }
+            Ok(file)
+        })
+        .expect("A concurrent edit is not an unreadable setting");
+        if clear_instead {
+            assert!(result.is_none());
+        } else {
+            let current: Settings = serde_json::from_reader(result.unwrap()).unwrap();
+            assert_eq!(current, other);
+        }
+    }
+}
+
+// [usage.actions]
+#[test]
+fn no_infinite_retries_or_unchecked_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join(FILE);
+    save(home, &routes()).unwrap();
+    let mut attempts = 0;
+    let result = open_with(home, || {
+        attempts += 1;
+        assert!(attempts <= OPEN_ATTEMPTS);
+        let file = private_file::open_regular_below(home, Path::new(FILE))?;
+        save(home, &routes()).unwrap();
+        Ok(file)
+    });
+    assert_eq!(attempts, OPEN_ATTEMPTS);
+    assert!(result.unwrap_err().contains("changed repeatedly"));
+
+    let mut attempts = 0;
+    let result = open_with(home, || {
+        attempts += 1;
+        let file = private_file::open_regular_below(home, Path::new(FILE))?;
+        if attempts == 1 {
+            save(home, &routes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        Ok(file)
+    });
+    assert_eq!(attempts, 2);
+    assert_eq!(result.unwrap_err(), UNREADABLE);
 }
 
 #[test]
