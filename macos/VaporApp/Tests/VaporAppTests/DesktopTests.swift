@@ -1060,8 +1060,10 @@ final class DesktopTests: XCTestCase {
         for row in 0..<desktop.table.numberOfRows {
             let cell = try XCTUnwrap(desktop.table.view(atColumn: 0, row: row, makeIfNecessary: true))
             cell.layoutSubtreeIfNeeded()
-            let labels = cell.subviews.compactMap { $0 as? NSTextField }
-            XCTAssertEqual(labels.count, 2)
+            let item = try XCTUnwrap(model.packet?.overview?.rows[row])
+            let labels = cell.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+            XCTAssertEqual(labels.count, item.extraContext ? 3 : 2)
+            if item.extraContext { XCTAssertEqual(labels.last?.stringValue, item.context) }
             let badge = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSImageView }.first)
             XCTAssertNotNil(badge.image)
             XCTAssertTrue(labels.allSatisfy { $0.frame.minX >= badge.frame.maxX })

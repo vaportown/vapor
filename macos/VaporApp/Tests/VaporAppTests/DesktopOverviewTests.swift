@@ -532,12 +532,19 @@ final class DesktopOverviewTests: XCTestCase {
         let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = view
         var sent = [[String: Any]]()
+        var resizeAck = 0
         model.send = { data in
             if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let intent = message["intent"] as? [String: Any] { sent.append(intent) }
+               let intent = message["intent"] as? [String: Any] {
+                sent.append(intent)
+                if intent["op"] as? String == "resize", let id = message["id"] as? Int { resizeAck = id }
+            }
         }
         func show(_ frame: Int, waiting: Bool) throws {
-            var message = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Keep me", frame: frame)) as? [String: Any])
+            // The first layout can request a resize. Home acknowledges
+            // that exact intent before the result can be dismissed.
+            let data = try packet("Keep me", ack: resizeAck, frame: frame)
+            var message = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             var page = try XCTUnwrap(message["overview"] as? [String: Any])
             page["delivery"] = ["waiting": waiting, "problem": !waiting,
                                 "title": waiting ? "Sending answer…" : "Answer unconfirmed",
@@ -559,6 +566,7 @@ final class DesktopOverviewTests: XCTestCase {
         try show(1, waiting: true)
         model.dismissDelivery(epoch: "host", frame: 1)
         try show(2, waiting: false)
+        XCTAssertFalse(model.resizing)
         model.dismissDelivery(epoch: "old", frame: 2)
         model.dismissDelivery(epoch: "host", frame: 1)
         XCTAssertFalse(sent.contains { $0["op"] as? String == "dismiss_delivery" })
