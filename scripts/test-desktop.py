@@ -1394,7 +1394,15 @@ def native(binary, role="history"):
                      "through": 0, "options": ["Alpha", "Beta"], "picked": None}
             layout = {key: {**mode, "list": False, "reader": True, "editor": False}
                       for key, mode in home.view["layout"].items()}
-            home.receive({**current, "overview": {**home.view, "review": panel, "layout": layout}})
+            # Like Home, replace the page's reader and links together.
+            # Leaving overview links on a question is an invalid frame.
+            reader = [{"role": 1, "gap": 4, "text": value} for value in panel["options"]]
+            panel["choices"] = [{"paragraph": i, "choice": i, "label": f"Choose {i + 1}"}
+                                for i in range(len(reader))]
+            page = {**home.view, "review": panel, "layout": layout, "reader": reader, "links": []}
+            home.receive({**current, "overview": page})
+            inline = home.reader_buttons[0]
+            assert inline.get_label() == "Choose 1"
             home.answers.popup()
             picker = home.answers.get_popover().get_child()
             picker.field.grab_focus()
@@ -1410,6 +1418,8 @@ def native(binary, role="history"):
             assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
             picker.field.emit("stop-search")
             assert not home.picker and home.editor.get_editable() and not effects.exists()
+            inline.emit("clicked")
+            assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
 
         def jump(app):
             home = app.home
