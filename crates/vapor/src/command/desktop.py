@@ -270,8 +270,9 @@ def reader_match(buffer, query, current=None, previous=False):
 class ReaderFind:
     """Find within the visible reader without changing Home or the user's selection."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, composition_changed=None):
         self.reader = reader
+        self.composition_changed = composition_changed
         self.bar = Gtk.Box(spacing=4, visible=False)
         self.field = Gtk.SearchEntry(hexpand=True)
         self.field.set_property("placeholder-text", "Find in reader")
@@ -303,6 +304,8 @@ class ReaderFind:
 
     def preedit(self, _, marked):
         self.composing = bool(marked)
+        if self.composition_changed:
+            self.composition_changed()
 
     def open(self):
         self.bar.set_visible(True)
@@ -318,7 +321,8 @@ class ReaderFind:
         if focus:
             self.reader.grab_focus()
         self.bar.set_visible(False)
-        self.composing = False
+        if self.composing:
+            self.preedit(None, "")
         self.field.set_text("")
         self.invalidate()
 
@@ -769,7 +773,7 @@ class Overview:
         self.list_filter = 0
         self.unfiltered_position = None
         self.previous = ""
-        self.marked = False
+        self.marked = self.find_marked = False
         self.refreshing = self.refused = False
         self.width = 0
         self.zoom = 100
@@ -824,7 +828,8 @@ class Overview:
         return (key and key[2 + int(forward)] and key[2 + int(forward)] != key[1]
                 and self.view["connected"] and self.view["draft"]["editable"]
                 and not self.view.get("review") and not self.replying() and not self.unsaved()
-                and not self.waiting and not self.queue and not self.reader_find.composing)
+                and not self.waiting and not self.queue and not self.reader_find.composing
+                and not self.find_marked)
 
     def travel(self, forward):
         if not self.can_travel(forward):
@@ -1006,6 +1011,7 @@ class Overview:
         if intent["op"] in self.SWITCH and self.root:
             self.editor.set_editable(False)
         self.advance()
+        self.sync_visits()
 
     def advance(self):
         if not self.queue or self.waiting or self.packet is None:
@@ -1141,6 +1147,9 @@ class Overview:
         self.find = Gtk.SearchEntry()
         self.find.set_property("placeholder-text", "Find sessions")
         self.find.set_hexpand(True)
+        delegate = self.find.get_delegate()
+        if isinstance(delegate, Gtk.Text):
+            delegate.connect("preedit-changed", self.search_preedit)
         self.find.connect("changed", self.search)
         self.find.connect("activate", self.first_result)
         self.find.connect("next-match", self.first_result)
@@ -1243,7 +1252,7 @@ class Overview:
         self.balances = Gtk.Box(spacing=12, homogeneous=True, margin_start=10, margin_end=10)
         self.readings = []
         self.reading.append(self.balances)
-        self.reader_find = ReaderFind(self.reader)
+        self.reader_find = ReaderFind(self.reader, self.sync_visits)
         self.reading.append(self.reader_find.bar)
         self.transcript = scroll(self.reader, self.reading)
         self.transcript.set_vexpand(True)
@@ -1323,6 +1332,10 @@ class Overview:
         self.compact = not self.compact
         self.metrics()
 
+    def search_preedit(self, _, marked):
+        self.find_marked = bool(marked)
+        self.sync_choice_buttons()
+
     def search(self, field):
         if self.refreshing or not self.view or self.replying() or self.review_key:
             return
@@ -1335,7 +1348,7 @@ class Overview:
     def current_results(self):
         pending = any(i and i["op"] in ("search", "filter") for i in [self.waiting, *self.queue])
         return (self.view is not None and not self.switching() and not self.refused and not self.marked
-                and not self.replying() and not self.review_key and not pending
+                and not self.replying() and not self.review_key and not pending and not self.find_marked
                 and self.find.get_text() == self.view["query"])
 
     def first_result(self, *_):
@@ -1428,6 +1441,7 @@ class Overview:
         self.compose.set_size_request(-1, max(1, min(cap, max(low, needed))))
 
     def sync_choice_buttons(self):
+        self.sync_visits()
         if self.view:
             self.page_strip.set_sensitive(self.current_results() and self.view["connected"])
             enabled = self.view["draft"]["editable"] and self.view["connected"]
@@ -1446,6 +1460,7 @@ class Overview:
         self.hint.set_visible(False)
         if not self.refreshing and not self.marked and self.commit_source is None:
             self.commit_source = GLib.idle_add(self.commit)
+            self.sync_visits()
 
     def commit(self):
         self.commit_source = None
@@ -1807,7 +1822,7 @@ class Overview:
         mods = state & Gtk.accelerator_get_default_mod_mask()
         ctrl = Gdk.ModifierType.CONTROL_MASK
         shift = Gdk.ModifierType.SHIFT_MASK
-        if self.reader_find.composing:
+        if self.reader_find.composing or self.find_marked:
             return False
         if not self.marked and self.reader_find.shortcut(key, mods):
             return True
@@ -1863,7 +1878,7 @@ class Overview:
         return True
 
     def find_text(self):
-        if self.refused or self.marked or self.reader_find.composing or self.switching():
+        if self.refused or self.marked or self.find_marked or self.reader_find.composing or self.switching():
             return
         if self.review_key or self.replying():
             self.find_in_reader()
@@ -2421,7 +2436,8 @@ class Overview:
         if not same and self.reader_visit and scroll.get_value() > 0:
             # Remember the visible line, not its text. A return after a
             # resize can place it at the top even if the wrap changed.
-            _, line = self.reader.get_iter_at_location(1, int(scroll.get_value()) + 1)
+            _, line = self.reader.get_iter_at_location(self.reader.get_left_margin(),
+                                                        self.reader.get_visible_rect().y + 1)
             inset = scroll.get_value() - self.reader.get_iter_location(line).y
             if len(self.reader_offsets) >= 32:
                 del self.reader_offsets[min(self.reader_offsets)]
@@ -2458,10 +2474,20 @@ class Overview:
         # Re-measure before GTK snapshots the scrollbar for a shorter page.
         self.reader.queue_resize()
         if returning and returning[0] == hash(selected) and returning[1] < buffer.get_char_count():
+            # GTK lays out long buffers in batches, sometimes over several
+            # frames. Never clamp to the old page or override a manual scroll.
+            deadline = GLib.get_monotonic_time() + 750_000
+
             def restore(*_):
-                if self.reader_id == selected and self.reader.get_buffer() == buffer and not self.reader_find.match:
-                    line = buffer.get_iter_at_offset(returning[1])
-                    scroll.set_value(max(0, self.reader.get_iter_location(line).y + returning[2]))
+                if (self.reader_id != selected or self.reader.get_buffer() != buffer
+                        or self.reader_find.match or scroll.get_value() != 0):
+                    return False
+                line = buffer.get_iter_at_offset(returning[1])
+                top = max(0, self.reader.get_iter_location(line).y + returning[2])
+                if (top + scroll.get_page_size() > scroll.get_upper()
+                        and GLib.get_monotonic_time() < deadline):
+                    return True
+                scroll.set_value(top)
                 return False
             self.reader.add_tick_callback(restore)
 
@@ -2612,7 +2638,7 @@ class Overview:
             # The toolbar needs the current filter width and the query
             # that Home restored on return from the terminal.
             self.find.set_sensitive(not self.refused)
-            if (not self.find.get_focus_child() and not self.find.has_focus()
+            if (not self.find_marked and not self.find.get_focus_child() and not self.find.has_focus()
                     and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
                 self.find.set_text(view["query"])
             self.review_panel(panel)

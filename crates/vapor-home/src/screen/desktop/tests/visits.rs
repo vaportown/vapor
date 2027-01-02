@@ -179,3 +179,121 @@ fn sixteen_stops_per_direction_and_no_history_after_reconnect() {
     assert_eq!((keys(&state).1, keys(&state).2), (None, None));
     assert!(state.handle(&mut screen, forward(state.frame)).is_err());
 }
+
+// [queue.changed] [sessions.open] The feed and the click can share a turn.
+// Validate Back and Forward against the exact target before consuming it.
+#[test]
+fn travel_acknowledges_only_a_live_occurrence_in_either_order() {
+    for towards_next in [false, true] {
+        for request in [false, true] {
+            for feed_first in [false, true] {
+                let (mut screen, mut state) = open();
+                go(&mut screen, &mut state, page(7));
+                let target = if request {
+                    go(&mut screen, &mut state, page(3));
+                    let view = state.view.as_ref().unwrap();
+                    Some(
+                        view.requests
+                            .iter()
+                            .find(|n| n.selected)
+                            .unwrap()
+                            .version
+                            .clone(),
+                    )
+                } else {
+                    go(&mut screen, &mut state, session("s0"));
+                    None
+                };
+                if towards_next {
+                    go(&mut screen, &mut state, back);
+                } else {
+                    go(&mut screen, &mut state, page(7));
+                }
+                let (source, prev, next) = keys(&state);
+                let old = if towards_next { next } else { prev }.unwrap();
+                let id = state.last_ack + 1;
+                for feed in [feed_first, !feed_first] {
+                    if !feed {
+                        let click = Request {
+                            v: VERSION,
+                            epoch: state.epoch.clone(),
+                            id,
+                            intent: Intent::Travel {
+                                frame: state.frame,
+                                forward: towards_next,
+                            },
+                        };
+                        state.apply(&mut screen, click);
+                    } else if let Some(version) = &target {
+                        screen
+                            .home
+                            .needs
+                            .iter_mut()
+                            .find(|n| queue::is(n, version))
+                            .unwrap()
+                            .seen
+                            .push('x');
+                    } else {
+                        screen
+                            .home
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.id == "s0")
+                            .unwrap()
+                            .started += 1;
+                    }
+                }
+                let bytes = state.update(&mut screen).unwrap();
+                let packet: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(packet["ack"], id);
+                assert_eq!(packet["error"], "stale");
+                assert_eq!(state.page, 7);
+                let (current, prev, next) = keys(&state);
+                assert_eq!(current, source);
+                assert_ne!(if towards_next { next } else { prev }, Some(old));
+                assert!(state.review.is_none());
+            }
+        }
+    }
+}
+
+// [queue.changed] A dead stop must not strand the reader on Settings.
+#[test]
+fn back_skips_an_expired_or_ambiguous_request() {
+    for duplicate in [false, true] {
+        let (mut screen, mut state) = open();
+        let first = keys(&state).0;
+        go(&mut screen, &mut state, page(3));
+        let request = keys(&state).0;
+        let version = state
+            .view
+            .as_ref()
+            .unwrap()
+            .requests
+            .iter()
+            .find(|r| r.selected)
+            .unwrap()
+            .version
+            .clone();
+        go(&mut screen, &mut state, page(7));
+        assert_eq!(keys(&state).1, Some(request));
+        let at = screen
+            .home
+            .needs
+            .iter()
+            .position(|n| queue::is(n, &version))
+            .unwrap();
+        if duplicate {
+            let mut other = screen.home.needs[at].clone();
+            other.seen.push('x');
+            screen.home.needs.push(other);
+        } else {
+            screen.home.needs[at].until = Some(screen.cx(Which::Queue).now);
+        }
+        state.update(&mut screen);
+        assert_eq!(keys(&state).1, Some(first));
+        go(&mut screen, &mut state, back);
+        assert_eq!(state.page, 0);
+        assert_eq!(keys(&state).0, first);
+    }
+}

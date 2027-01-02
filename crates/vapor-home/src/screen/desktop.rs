@@ -594,14 +594,33 @@ impl Opening {
         Self::present(screen, &self.version) && Self::selected(screen, &self.version)
     }
 
+    // A preview may retain an old version when the feed is changing.
+    // Buttons and clicks must agree on the exact selectable row.
+    fn position(
+        inbox: &crate::view::DesktopInbox<'_>,
+        version: &(String, String),
+        now: vapor_proto::home::Secs,
+    ) -> Result<usize, &'static str> {
+        let mut matches = inbox
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, need)| need.id == version.0);
+        let (at, need) = matches.next().ok_or("missing_request")?;
+        if !queue::is(need, version) {
+            return Err("missing_request");
+        }
+        if !inbox.can_select || need.until.is_some_and(|end| end <= now) || matches.next().is_some()
+        {
+            return Err("stale");
+        }
+        Ok(at)
+    }
+
     fn selected(screen: &Screen, version: &(String, String)) -> bool {
         let cx = screen.cx(Which::Queue);
         let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
-        inbox.can_select
-            && inbox.items.get(inbox.selected).is_some_and(|need| {
-                queue::is(need, version) && need.until.is_none_or(|until| until > cx.now)
-            })
-            && inbox.items.iter().filter(|n| n.id == version.0).count() == 1
+        Self::position(&inbox, version, cx.now) == Ok(inbox.selected)
     }
 }
 
@@ -1118,16 +1137,8 @@ impl State {
         let cx = screen.cx(Which::Queue);
         let queue = &mut screen.parts[Which::Queue as usize];
         let inbox = queue.desktop_inbox(&screen.home, &cx);
-        let mut matches = inbox
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| (n.id == version.0).then_some(i));
-        let at = matches.next().ok_or("missing_request")?;
-        if !queue::is(inbox.items[at], version) {
-            return Err("missing_request");
-        }
-        if matches.next().is_some() || !queue.desktop_request(&screen.home, &cx, at) {
+        let at = Opening::position(&inbox, version, cx.now)?;
+        if !queue.desktop_request(&screen.home, &cx, at) {
             return Err("stale");
         }
         self.worker = None;
@@ -1705,7 +1716,10 @@ impl State {
             // are about to publish. A superseding intent retires the click.
             let displaced = self.pending_navigation.take().is_some();
             self.error = match request.intent {
-                nav @ (Intent::Notice { .. } | Intent::Request { .. } | Intent::Follow { .. }) => {
+                nav @ (Intent::Notice { .. }
+                | Intent::Request { .. }
+                | Intent::Follow { .. }
+                | Intent::Travel { .. }) => {
                     self.pending_question = None;
                     self.pending_navigation = Some(nav);
                     None

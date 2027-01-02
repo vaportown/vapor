@@ -4,7 +4,7 @@
 //! Reading history lives only for this Home connection. It contains no
 //! text, drafts, reviews, account names or saved commands. Each trip uses
 //! the visible results and the same checks as a fresh navigation.
-use super::{Intent, Overview, Screen, State, Which, pages, presentation, queue};
+use super::{Intent, Opening, Overview, Screen, State, Which, pages, presentation, queue};
 use serde::Serialize;
 use std::cell::OnceCell;
 
@@ -90,8 +90,8 @@ impl Place {
                         .desktop_inbox(&screen.home, &screen.cx(Which::Queue))
                 });
                 offered(3)
-                    && inbox.can_select
-                    && inbox.items.iter().filter(|n| queue::is(n, version)).count() == 1
+                    && Opening::present(screen, version)
+                    && Opening::position(inbox, version, screen.cx(Which::Queue).now).is_ok()
             }
             Self::Mission(id) => {
                 offered(4)

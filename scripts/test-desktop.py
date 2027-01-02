@@ -558,6 +558,57 @@ def native_checkpoint(app, name):
     return True
 
 
+def check_visit_scroll():
+    """[screen.select] Reflow on another page and return to the same words."""
+    import time
+    Gtk = host["Gtk"]
+    window = Gtk.Window()
+    home = host["Overview"](SimpleNamespace(window=window, stack=Gtk.Stack()))
+    home.schedule_report = lambda *_: None
+    home.build()
+    home.reading.remove(home.transcript)
+    window.set_child(home.transcript)
+
+    def wait(until):
+        deadline = time.monotonic() + 4
+        while not until():
+            assert time.monotonic() < deadline, "reader did not settle"
+            GLib.MainContext.default().iteration(False)
+            time.sleep(.002)
+
+    def show(visit):
+        home.view = {
+            "visits": {"current": visit}, "controls": {"page": 0 if visit == 1 else 5},
+            "selected": None, "style": [21, 15, 16, 13, 14],
+            "reader": [{"role": 1, "text": f"Item {i} · " + "wider words in this example " * 4, "gap": 6}
+                       for i in range(100 if visit == 1 else 1)],
+        }
+        home.render_reader()
+
+    try:
+        window.set_default_size(670, 333)
+        show(1)
+        window.present()
+        scroll = home.transcript.get_vadjustment()
+        wait(lambda: home.reader.get_width() >= 650 and scroll.get_upper() > 3000)
+        scroll.set_value(1350)
+        _, anchor = home.reader.get_iter_at_location(home.reader.get_left_margin(), home.reader.get_visible_rect().y + 1)
+        offset = anchor.get_offset()
+        inset = scroll.get_value() - home.reader.get_iter_location(anchor).y
+        assert offset > 500
+        show(2)
+        window.set_default_size(355, 333)
+        wait(lambda: 300 < home.reader.get_width() < 401 and scroll.get_value() == 0)
+        show(1)
+        start = home.reader.get_buffer().get_iter_at_offset(offset)
+        wait(lambda: scroll.get_value() > 1500 and
+             abs(scroll.get_value() - home.reader.get_iter_location(start).y - inset) < 3)
+    finally:
+        Gtk.StyleContext.remove_provider_for_display(window.get_display(), home.style)
+        window.destroy()
+        home.close()
+
+
 def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
@@ -1044,11 +1095,19 @@ def native(binary, role="history"):
         home = app.home
         assert home.visit_bar.get_visible()
         previous_buttons.append((home.visit_bar.get_first_child(), home.view["visits"]["current"]))
-        assert previous_buttons[0][0].get_sensitive()
-        home.marked = True
-        assert not home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
-        home.marked = False
+        back = previous_buttons[0][0]
+        assert back.get_sensitive()
+        for entry in (home.reader_find.field.get_delegate(), home.find.get_delegate(), home.editor):
+            entry.emit("preedit-changed", "あ")
+            assert not back.get_sensitive()
+            assert not home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+            home.refresh()
+            assert not back.get_sensitive()
+            entry.emit("preedit-changed", "")
+            home.finish_edit()
+            assert back.get_sensitive() and not home.waiting and not home.queue
         assert home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+        assert not back.get_sensitive()
 
     def request_forward(app):
         home = app.home
@@ -1775,6 +1834,7 @@ if __name__ == "__main__":
         os.environ["HOME"] = home
         check_request_receipts()
         if sys.argv[1:2] == ["--native"]:
+            check_visit_scroll()
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
             for role in ("review", "writing", "several", "other", "article", "permission", "defaults"):
