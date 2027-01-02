@@ -4,11 +4,14 @@
 //! [field.project] Check every path under the same SQLite writer lock.
 //! Each renewal keeps the reservation number and advances its revision.
 
+mod decision;
+
 use super::{Author, SELECT, entry, project_time};
 use crate::{
     VaporStore,
     sqlite_ffi::{SqlVal, SqliteConn},
 };
+use decision::{Observation, Operation, REFUSED, decide, observe};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vapor_proto::field::{Board, Change, Conflict, ConflictKind, Entry, Kind, Reserve, valid_id};
@@ -237,19 +240,20 @@ pub(super) fn reserve(
     let files = json(&request.files)?;
     transact(db, project, now, key, |conn, at| {
         let held = lookup(conn, project, at, &files, true)?;
+        let checks = held.iter().map(|e| Observation::Live {
+            mine: e.session == actor,
+            current: false,
+        });
+        let results = decide(Operation::Reserve, actor.is_some(), checks)?;
         if !held.is_empty() {
-            let conflicts = held
-                .into_iter()
-                .map(|e| Conflict {
-                    kind: if e.session == actor {
-                        ConflictKind::AlreadyYours
-                    } else {
-                        ConflictKind::Reserved
-                    },
+            let mut conflicts = Vec::with_capacity(held.len());
+            for (e, result) in held.into_iter().zip(results) {
+                conflicts.push(Conflict {
+                    kind: result.ok_or(REFUSED)?,
                     id: e.id,
                     entry: Some(e),
-                })
-                .collect();
+                });
+            }
             return Ok(Board {
                 conflicts,
                 ..Board::default()
@@ -320,27 +324,33 @@ pub(super) fn change(
         let mut found = lookup(conn, project, at, &ids, false)?
             .into_iter()
             .peekable();
-        let mut entries = Vec::with_capacity(request.targets.len());
+        let matched: Vec<_> = request
+            .targets
+            .iter()
+            .map(|target| found.next_if(|e| e.id == target.id))
+            .collect();
+        let checks = matched
+            .iter()
+            .zip(&request.targets)
+            .map(|(entry, target)| observe(entry.as_ref(), actor.as_deref(), target.revision));
+        let operation = if renew {
+            Operation::Renew
+        } else {
+            Operation::Release
+        };
+        let results = decide(operation, actor.is_some(), checks)?;
+        let mut entries = Vec::with_capacity(matched.len());
         let mut conflicts = Vec::new();
-        for target in &request.targets {
-            let entry = found.next_if(|e| e.id == target.id);
-            let kind = match entry {
-                None => ConflictKind::Missing,
-                Some(ref e) if e.ended.is_some() || e.expires.is_none() => ConflictKind::Ended,
-                Some(ref e) if (renew || actor.is_some()) && actor != e.session => {
-                    ConflictKind::WrongWriter
-                }
-                Some(ref e) if Some(target.revision) != e.revision => ConflictKind::Stale,
-                Some(e) => {
-                    entries.push(e);
-                    continue;
-                }
-            };
-            conflicts.push(Conflict {
-                id: target.id,
-                kind,
-                entry,
-            });
+        for ((entry, result), target) in matched.into_iter().zip(results).zip(&request.targets) {
+            if let Some(kind) = result {
+                conflicts.push(Conflict {
+                    id: target.id,
+                    kind,
+                    entry,
+                });
+            } else {
+                entries.push(entry.ok_or(REFUSED)?);
+            }
         }
         if !conflicts.is_empty() {
             return Ok(Board {

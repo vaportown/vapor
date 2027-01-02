@@ -1,0 +1,47 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [field.project] Check a whole reservation request under one writer lock.
+/// Reserve receives the live holders of the requested files. Renew and
+/// release receive one row per target, including missing and ended rows.
+/// No path, session identifier, database key or pointer escapes this call.
+namespace vaporpolicy
+
+/// A missing row is 0, an ended row 1 and a live row 2. A live row adds
+/// 4 for the same writer and 8 for the requested revision. No revision is
+/// supplied on reserve. The high bit on output marks a checked row.
+priv fn reservation_conflict(op: u8, named: bool, row: u8) -> u8 {
+    let mine = (row & 4u8) != 0
+    if op == 0 { return if mine { 5u8 } else { 6u8 } }
+    if row == 0 { return 4 }
+    if row == 1 { return 1 }
+    // A person can release a reservation at the terminal. Renewing it or
+    // releasing it as a named writer always requires the original writer.
+    if !mine && (op == 1 || named) { return 2 }
+    if (row & 8u8) == 0 { return 3 }
+    0
+}
+
+/// Return zero for malformed input, one to apply all, two to apply none.
+/// Report every conflict in request order, even after the first refusal.
+@budget(max_heap_allocs: 0)
+@export("vapor_reservations_v1")
+pub fn reservations(op: u8, named: u8, mut rows: [u8]) -> u8 {
+    decide_reservations(op, named, mut rows)
+}
+
+priv fn decide_reservations(op: u8, named: u8, mut rows: [u8]) -> u8 {
+    if op > 2 || named > 1 { return 0 }
+    if op != 0 && (rows.len() == 0 || rows.len() > 32) { return 0 }
+    for row in rows {
+        if op == 0 && row != 2 && row != 6 { return 0 }
+        if row > 1 && (row & 0xf3u8) != 2 { return 0 }
+    }
+    let verdict = 1u8
+    for i in 0u64..rows.len() {
+        let conflict = reservation_conflict(op, named == 1, rows[i])
+        if conflict != 0 { verdict = 2 }
+        rows[i] = 128u8 + conflict
+    }
+    verdict
+}

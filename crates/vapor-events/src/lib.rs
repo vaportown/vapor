@@ -8,6 +8,8 @@
 
 pub mod envelope;
 pub mod map;
+#[cfg(test)]
+mod paging_tests;
 pub mod query;
 pub mod registry;
 
@@ -187,27 +189,111 @@ pub struct Page {
 }
 
 impl Page {
-    /// Refuses a page that breaks the cursor rules for a reader at `after`.
+    /// Finish a filtered page under the same snapshot that supplied the rows.
+    pub fn for_reader(
+        host: String,
+        log: String,
+        events: Vec<Event>,
+        head: u64,
+        gap: Option<Gap>,
+        after: u64,
+        limit: usize,
+    ) -> Result<Self, String> {
+        let next = checked_cursor(after, head, gap, limit, &events, None)?;
+        Ok(Self {
+            host,
+            log,
+            events,
+            next,
+            head,
+            gap,
+        })
+    }
+
+    /// Refuse a malformed page before the reader can advance past an event.
     pub fn check(&self, after: u64, limit: usize) -> Result<(), String> {
-        let ordered = self.events.windows(2).all(|pair| pair[0].seq < pair[1].seq);
-        let in_range = self
-            .events
-            .iter()
-            .all(|event| event.seq > after && event.seq <= self.next && event.seq <= self.head);
-        let gap_ok = self
-            .gap
-            .is_none_or(|gap| gap.from == after + 1 && gap.to >= gap.from);
-        if ordered
-            && in_range
-            && gap_ok
-            && self.events.len() <= limit
-            && self.next >= after
-            && self.next <= self.head.max(after)
-        {
-            Ok(())
-        } else {
-            Err("The daemon returned an inconsistent event page.".into())
+        checked_cursor(
+            after,
+            self.head,
+            self.gap,
+            limit,
+            &self.events,
+            Some(self.next),
+        )
+        .map(|_| ())
+    }
+}
+
+fn checked_cursor(
+    after: u64,
+    head: u64,
+    gap: Option<Gap>,
+    limit: usize,
+    events: &[Event],
+    claimed: Option<u64>,
+) -> Result<u64, String> {
+    const INVALID: &str = "The daemon returned an inconsistent event page.";
+    if !(1..=MAX_PAGE).contains(&limit) || events.len() > limit {
+        return Err(INVALID.into());
+    }
+    let positions: Vec<_> = events.iter().map(|event| event.seq).collect();
+    cursor(after, head, gap, limit, &positions, claimed).ok_or_else(|| INVALID.into())
+}
+
+#[cfg(feature = "blood")]
+fn cursor(
+    after: u64,
+    head: u64,
+    gap: Option<Gap>,
+    limit: usize,
+    positions: &[u64],
+    claimed: Option<u64>,
+) -> Option<u64> {
+    vapor_core::event_cursor(
+        after,
+        head,
+        gap.map(|g| (g.from, g.to)),
+        limit,
+        positions,
+        claimed,
+    )
+}
+
+#[cfg(not(feature = "blood"))]
+use reference_cursor as cursor;
+
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_cursor(
+    after: u64,
+    head: u64,
+    gap: Option<Gap>,
+    limit: usize,
+    positions: &[u64],
+    claimed: Option<u64>,
+) -> Option<u64> {
+    let start = if let Some(gap) = gap {
+        if gap.from != after.checked_add(1)? || gap.to < gap.from || gap.to > head {
+            return None;
         }
+        gap.to
+    } else {
+        after
+    };
+    if !(1..=MAX_PAGE).contains(&limit)
+        || positions.len() > limit
+        || positions.first().is_some_and(|&first| first <= start)
+        || positions.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return None;
+    }
+    let last = positions.last().copied().unwrap_or(start);
+    let end = head.max(after);
+    if let Some(next) = claimed {
+        (last..=end).contains(&next).then_some(next)
+    } else if last > end {
+        None
+    } else {
+        Some(if positions.len() == limit { last } else { end })
     }
 }
 
@@ -250,12 +336,28 @@ impl Retention {
     /// `aged_through` is the latest position recorded before the age limit, `head`
     /// the latest position, and `pruned_through` what earlier runs removed.
     pub fn prune_through(self, aged_through: Option<u64>, head: u64, pruned_through: u64) -> u64 {
-        aged_through
-            .unwrap_or(0)
-            .max(head.saturating_sub(self.max_rows))
-            .max(pruned_through)
-            .min(head)
+        #[cfg(feature = "blood")]
+        {
+            vapor_core::retained_prefix(
+                aged_through.unwrap_or(0),
+                head,
+                pruned_through,
+                self.max_rows,
+            )
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            reference_prefix(aged_through, head, pruned_through, self.max_rows)
+        }
     }
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_prefix(aged: Option<u64>, head: u64, previous: u64, capacity: u64) -> u64 {
+    aged.unwrap_or(0)
+        .max(head.saturating_sub(capacity))
+        .max(previous)
+        .min(head)
 }
 
 /// The two families whose state lives outside the store and is reconciled at start.
