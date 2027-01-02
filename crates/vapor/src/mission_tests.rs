@@ -979,6 +979,27 @@ Log
     let detail = show(&asking, NOW, 0);
     assert!(detail.contains("paused, needs you"));
     assert!(!detail.contains("next check"));
+    // [missions.chat] A follow-up needs an answer without changing why
+    // the manager stopped. Show both facts once, including on an older feed.
+    let mut stopped = asking.clone();
+    stopped.mission.done = true;
+    stopped.progress = Some(serde_json::json!({
+        "open_request": true, "stop": {"outcome": "finished"}
+    }));
+    for state in [MissionState::NeedsYou, MissionState::Done] {
+        stopped.state = state;
+        let check = check_in(&stopped);
+        assert_eq!(
+            check.pause,
+            Some(vapor_proto::missions::PauseReason::Complete)
+        );
+        let words = list(stopped.clone());
+        assert!(
+            words.ends_with("brief complete, scheduled checks stopped, needs you"),
+            "{words}"
+        );
+        assert_eq!(words.matches("needs you").count(), 1);
+    }
     let mut paused = asking.clone();
     paused.state = MissionState::Paused;
     paused.mission.auto_stop = None;

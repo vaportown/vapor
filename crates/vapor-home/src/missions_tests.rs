@@ -2116,7 +2116,7 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     failed.failed = true;
     let mut paused_at_bound = mission("ask", "Wait for build", MissionState::NeedsYou);
     paused_at_bound.code = "vap".into();
-    paused_at_bound.status = "Paused at check limit; waiting for your answer.".into();
+    paused_at_bound.status = "Paused at the check limit.".into();
     paused_at_bound.auto_stop = Some(StopPolicy {
         max_checks: Some(2),
         until: Some(NOW + 1_800),
@@ -2166,6 +2166,66 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     );
     assert!(!details.contains("Check now"), "{details}");
     assert!(!details.contains(" Pause "), "{details}");
+}
+
+// [missions.stop] [queue.changed] A separate approval can arrive while
+// the report is open. An earlier tap must not archive the new question.
+#[test]
+fn a_finished_report_leads_to_chat_and_a_new_request_leads_to_the_queue() {
+    for width in [40, 60, 80, 124, 219] {
+        let mut home = crate::sample::mission_report();
+        let id = home.missions[0].id.clone();
+        let cx = tall(width, 30);
+        assert!(heading(&home, width).contains("1 report"));
+        let mut part = entered(&home, &cx);
+        press_in(&mut part, &home, &cx, &[Code::Enter]);
+        let shown = draw(&part, &home, width);
+        assert!(
+            shown.contains("report ready") && shown.contains("2 unassigned"),
+            "{width}: {shown}"
+        );
+        assert!(text(&part.preview(&id, &home, &cx)[..2]).contains("checks stopped"));
+        assert!(!shown.contains("Needs you") && !shown.contains("Review request"));
+        assert!(matches!(
+            press_in(&mut part, &home, &cx, &[Code::Enter]),
+            Did::And(Then::Ask(HomeRequest::Open { session, .. })) if session == id
+        ));
+
+        let mut request = crate::sample::busy().needs.remove(0);
+        request.kind = NeedKind::Permission;
+        request.text = "Change the brief?".into();
+        request.mission = Some(id.clone());
+        home.needs.push(request);
+        home.missions[0].state = MissionState::NeedsYou;
+        part.changed(&home, &cx);
+        let pending = draw(&part, &home, width);
+        assert!(
+            pending.contains("Review request") && pending.contains("Change the brief?"),
+            "{width}: {pending}"
+        );
+        assert!(!pending.contains("Archive"), "{pending}");
+        assert_eq!(
+            part.tap(&Tap(format!("action archive {id}")), &home, &cx),
+            Did::Done
+        );
+        let review = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('g'))
+        };
+        assert!(matches!(
+            part.key(review, &home, &cx),
+            Did::And(Then::Tap(Which::Queue, target)) if target == queue::item(&home.needs[0])
+        ));
+        home.needs.clear();
+        home.missions[0].state = MissionState::Done;
+        part.changed(&home, &cx);
+        press_in(&mut part, &home, &cx, &[Code::Enter]);
+        let restored = draw(&part, &home, width);
+        assert!(
+            !restored.contains("Review request") && restored.contains("report ready"),
+            "{restored}"
+        );
+    }
 }
 
 // [missions.stop] [screen.widths] A handoff can change while the report is open.

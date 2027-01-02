@@ -137,9 +137,13 @@ impl Action {
     fn available(mission: &Mission, home: &Home, now: Secs) -> impl Iterator<Item = Self> {
         let restricted = crate::picker::restricted(home);
         let report = report_pause(mission, now);
+        // [missions.chat] Archiving closes the tabs and withdraws the
+        // question. Check the same condition for drawing, keys, and taps.
+        let asking = request(mission, home).is_some();
         Self::of(mission)
             .iter()
             .copied()
+            .filter(move |action| !asking || *action != Self::Set(MissionAct::Archive))
             .filter(move |action| {
                 !restricted
                     || !matches!(
@@ -364,6 +368,8 @@ pub fn activity_label(activity: MissionActivity) -> &'static str {
 fn completion(mission: &Mission) -> &'static str {
     if active(mission) {
         "done, still checking"
+    } else if updated_findings(mission) {
+        "report ready"
     } else {
         "brief complete"
     }
@@ -493,6 +499,8 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
             5,
             if active(mission) {
                 "checking"
+            } else if updated_findings(mission) {
+                "report"
             } else {
                 "complete"
             },
@@ -659,6 +667,9 @@ fn below(mission: &Mission, words: &str, cx: &Cx, more: bool) -> Line {
 /// Auto-stop policy in words, such as `stops when the brief is met, max 5 checks`.
 fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
     let policy = mission.auto_stop?;
+    if updated_findings(mission) {
+        return Some("Scheduled checks stopped.".into());
+    }
     if mission.state == MissionState::Done && mission.next_check.is_none() {
         return Some("Brief complete. Checks stopped.".into());
     }
@@ -696,7 +707,7 @@ fn metadata(
     let facts = [folder]
         .into_iter()
         .chain(schedule)
-        .chain(auto_stop(mission, cx));
+        .chain(auto_stop(mission, cx).filter(|_| include_check || !updated_findings(mission)));
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
     if let Some(checks) = &mission.checks {
         let tone = if checks.problem.is_some() {
@@ -1642,16 +1653,26 @@ impl Part for Missions {
         let archived = self.in_order(home, true).len();
         let missions = self.in_order(home, false);
         let active = missions.iter().filter(|m| active(m)).count();
-        let complete = missions
+        let finished = missions
             .iter()
             .filter(|m| m.state == MissionState::Done && !self::active(m))
             .count();
-        let paused = missions.len() - active - complete;
+        let reports = missions.iter().filter(|m| updated_findings(m)).count();
+        let paused = missions.len() - active - finished;
         let count = |n, word| (n > 0).then(|| Token::new(Tone::Dim, format!("{n} {word}")));
-        let complete = count(complete, "complete").map(|words| match active + paused {
-            0 => words,
-            _ => words.or(9, ""),
-        });
+        let complete =
+            count(finished - reports, "complete").map(|words| match active + paused + reports {
+                0 => words,
+                _ => words.or(9, ""),
+            });
+        let reports =
+            count(reports, if reports == 1 { "report" } else { "reports" }).map(|words| {
+                if active + paused > 0 {
+                    words.or(9, "")
+                } else {
+                    words
+                }
+            });
         // A row of the list says so too.
         let paused = count(paused, "paused").map(|words| match active {
             0 => words,
@@ -1662,6 +1683,7 @@ impl Part for Missions {
             .into_iter()
             .chain(paused)
             .chain(complete)
+            .chain(reports)
             .collect();
         let head = Head::of(Which::Missions).left(left);
         Some(head.right(archived.into_iter().collect()).tap("count"))
@@ -2028,6 +2050,8 @@ impl Part for Missions {
             latest
                 .right
                 .push(Piece::new(Tone::Dim, format!("next {check}")));
+        } else if updated_findings(mission) {
+            latest.right.push(Piece::new(Tone::Dim, "checks stopped"));
         }
         let status = if updated_findings(mission) {
             &mission.status

@@ -206,22 +206,27 @@ impl Reports {
         if let Some(outcomes) = outcomes {
             lines.push(plain(outcomes));
         }
-        lines.push(plain(format!("Details · vapor mission show {id}")));
-        // [missions.stop] Name the most urgent follow-ups in Open mission.
-        // Keep reproduction steps and the full list in the command above.
+        // [missions.stop] Name the most urgent follow-ups in the report.
+        // Keep reproduction steps and the full list in the command below.
         if matches!(self.0.get(id), Some((MissionState::Done, _, _))) {
             let mut pending: Vec<_> = items
                 .values()
                 .filter(|item| item.state == Disposition::Reported && item.to.is_none())
                 .collect();
             pending.sort_by_key(|item| item.priority);
-            for item in pending.into_iter().take(2) {
+            for item in pending.iter().take(2) {
                 lines.push(plain(format!(
                     "Unassigned · {:?} {}",
                     item.priority, item.title
                 )));
             }
+            if !pending.is_empty() {
+                lines.push(plain(
+                    "Open chat to plan repairs for unassigned findings.".into(),
+                ));
+            }
         }
+        lines.push(plain(format!("Details · vapor mission show {id}")));
         lines
     }
 }
