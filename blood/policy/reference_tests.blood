@@ -1,0 +1,26 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] only an ordinary reading surface can start a reference" {
+    for flags in 0u8..128u8 {
+        let next = reference(flags)
+        let keep = (flags & 1u8) != 0 && (flags & 2u8) != 0
+        assert ((next & 1u8) != 0) == keep
+        assert ((next & 2u8) != 0) == (flags == 7 || flags == 5)
+    }
+    assert reference(128) == 0
+    assert reference(255) == 0
+}
+
+test "[screen.guard] replay a withdrawn reference during review" (seed: u64, mut t: std.Tape) {
+    let editor = t.pick(8).to_u8() << 4
+    let opening = reference(7)
+    assert opening == 3
+    let reviewing = reference(editor | 11u8)
+    assert reviewing == 1
+    let lost = reference(editor | 9u8)
+    let dismissed = lost == 0
+    assert dismissed == true
+}
