@@ -3,7 +3,7 @@
 
 //! The sessions, as a list that is always there.
 //!
-//! The list and tiles share a priority order independent of Rex tabs. Search
+//! The list and tiles keep the same order independent of Rex tabs. Search
 //! ranks matches across open and closed sessions. Closed history opens separately.
 
 pub(crate) mod projects;
@@ -79,6 +79,7 @@ pub struct DesktopList<'a> {
 #[derive(Debug, Default)]
 pub struct Sessions {
     projects: projects::Projects,
+    order: crate::view::ListOrder,
     /// The search is there, and the list has the whole pane.
     open: bool,
     show: Show,
@@ -125,10 +126,14 @@ const fn in_main(session: &Session) -> bool {
     matches!(session.place, Place::Rex { .. }) || session.finished()
 }
 
-pub(crate) fn has_open(home: &Home) -> bool {
+fn open_sessions(home: &Home) -> impl Iterator<Item = &Session> {
     home.sessions
         .iter()
-        .any(|s| own(home, s) && (in_main(s) || s.place == Place::Elsewhere))
+        .filter(|s| own(home, s) && (in_main(s) || s.place == Place::Elsewhere))
+}
+
+pub(crate) fn has_open(home: &Home) -> bool {
+    open_sessions(home).next().is_some()
 }
 
 /// The group that shows a session.
@@ -213,8 +218,14 @@ impl Sessions {
             list.main
                 .sort_by_key(|s| (self.found.get(&s.id).map(Found::rank), Reverse(s.updated)));
         } else {
-            list.main.sort_by_cached_key(|s| s.list_key());
-            list.outside.sort_by_cached_key(|s| s.list_key());
+            for group in [&mut list.main, &mut list.outside] {
+                group.sort_by_cached_key(|s| {
+                    (
+                        s.state != SessionState::NeedsYou,
+                        self.order.key(&s.id, || s.list_key()),
+                    )
+                });
+            }
         }
         list
     }
@@ -778,7 +789,7 @@ impl Part for Sessions {
         if !cx.tiles {
             match (self.open, from) {
                 // Opening search can replace the grid with a list. Remember
-                // the highlighted session before a status update moves it.
+                // the highlighted session before a request moves it.
                 (true, _) | (_, From::Tab) => self.settle(true, home, cx),
                 (_, From::Above) => self.go(0, &self.items(home, cx)),
                 (_, From::Below) => self.go(usize::MAX, &self.items(home, cx)),
@@ -792,6 +803,9 @@ impl Part for Sessions {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        // A search or Closed can hide the entire list while work continues.
+        self.order
+            .update(open_sessions(home).collect(), |s| &s.id, Session::list_key);
         // One that was opened again isn't closed, also before the daemon says so.
         let open: HashSet<_> = home.sessions.iter().map(|session| &*session.id).collect();
         self.closed.retain(|session| !open.contains(&*session.id));

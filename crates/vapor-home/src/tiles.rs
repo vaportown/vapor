@@ -35,7 +35,7 @@ pub(crate) mod activity;
 /// Rows above the transcript for the title, activity, and summary.
 const HEAD: usize = 4;
 /// A transcript needs at least one line of activity and room to separate it from the title.
-const LOWEST: usize = HEAD + 3;
+pub(crate) const LOWEST: usize = HEAD + 2;
 /// The verbs stand in a column of their own, so that what they are about lines up.
 const VERB: usize = 8;
 /// Cells for the age of a session, or for the time or the day it was closed, with a space before.
@@ -83,7 +83,8 @@ pub(crate) fn in_group(
     let now = (room > 1 + needed)
         .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
         .flatten();
-    let summary = !report(session, recent).is_empty() || local_reply(session, recent).is_some();
+    let summary = !beside_title(session, report(session, recent)).is_empty()
+        || local_reply(session, recent).is_some();
     let reserve = needed.max(usize::from(summary || now.is_some()));
     let name = Marked::default().plain(&session.title);
     let mut rows = label(session, name, home, cx, labels, tone, room > 1 + reserve);
@@ -236,7 +237,8 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
     // While it works, what it does matters more than what it said.
     let said = if ground == Ground::Soft { 3 } else { 6 };
     let mut rows = vec![Line::blank()];
-    rows.extend(gist(moments, width, said, height - 2, Tone::Quiet));
+    // Keep the activity when the only spare row is the gap above it.
+    rows.extend(gist(moments, width, said, (height - 2).max(1), Tone::Quiet));
     rows.resize(height, Line::blank());
     on(ground, 1, width, rows)
 }
@@ -306,6 +308,16 @@ fn current_subtitle(session: &Session) -> bool {
     }
 }
 
+const NO_USAGE: &str = "No usage left.";
+
+fn beside_title<'a>(session: &Session, text: &'a str) -> &'a str {
+    if text.trim() == session.title.trim() {
+        ""
+    } else {
+        text
+    }
+}
+
 /// The current question or wait can leave room for the outcome that led to it.
 /// A landing line belongs only to its own decision, even during a handoff.
 pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
@@ -321,10 +333,31 @@ pub(crate) fn context<'a>(session: &'a Session, home: &Home) -> &'a str {
     {
         return "";
     }
-    if session.state == SessionState::NeedsYou {
-        return need(session, home).map_or("", |n| beside_request(summary, n));
+    let words = match (session.state, session.turn_end) {
+        (SessionState::NeedsYou, _) => {
+            need(session, home).map_or("", |n| beside_request(summary, n))
+        }
+        (SessionState::WaitingForUsage { .. }, _) => after_status(summary, NO_USAGE),
+        (SessionState::Done, Some(end)) => after_status(summary, end.label()),
+        _ => summary,
+    };
+    beside_title(session, words)
+}
+
+// The fallback summary can start with the status itself. Compare the
+// original words before either line can wrap or clip them.
+fn after_status<'a>(summary: &'a str, label: &str) -> &'a str {
+    let text = summary.trim();
+    let label = label.trim_end_matches('.');
+    let repeats = |s: &str| same_words(s.trim_end().trim_end_matches('.'), label);
+    for boundary in ["\n", ". "] {
+        if let Some((first, rest)) = text.split_once(boundary)
+            && repeats(first)
+        {
+            return rest.trim_start();
+        }
     }
-    summary
+    if repeats(text) { "" } else { summary }
 }
 
 /// Prefer the actual request over a paraphrase. A report can continue
@@ -616,9 +649,9 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
         SessionState::WaitingForUsage { until } => match until.filter(|at| *at > cx.now) {
             Some(at) => {
                 let at = when(at, cx.now, cx.utc_offset);
-                format!("No usage left. It returns {at}.")
+                format!("{NO_USAGE} It returns {at}.")
             }
-            None => "No usage left.".into(),
+            None => NO_USAGE.into(),
         },
         SessionState::Done if has_landing_summary(session) => {
             format!("Landing · {}", plain(&session.summary))
@@ -965,7 +998,12 @@ pub(crate) fn subtitle(
 ) -> Vec<Line> {
     let need = need(session, home).filter(|need| need.kind == NeedKind::Permission);
     if !current_subtitle(session) {
-        return excerpt(&summary(session, home), cx, most, tone);
+        return excerpt(
+            beside_title(session, &summary(session, home)),
+            cx,
+            most,
+            tone,
+        );
     }
     let rows = match need {
         Some(need) if session.state == SessionState::NeedsYou => {

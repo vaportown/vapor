@@ -740,12 +740,50 @@ pub struct DesktopInbox<'a> {
     pub can_select: bool,
 }
 
+/// [sessions.count] [missions.list] Keep the first order of a list for the
+/// lifetime of the screen. A request can temporarily take a card to the
+/// front without changing where it belongs when the request ends.
+#[derive(Debug, Default)]
+pub(crate) struct ListOrder(std::collections::HashMap<String, usize>);
+
+impl ListOrder {
+    /// Sort arrivals together after the surviving cards. Forget departed IDs.
+    pub(crate) fn update<'a, T: 'a, K: Ord>(
+        &mut self,
+        mut rows: Vec<&'a T>,
+        id: impl Fn(&T) -> &str,
+        initial: impl Fn(&'a T) -> K,
+    ) {
+        if rows.len() == self.0.len() && rows.iter().all(|row| self.0.contains_key(id(row))) {
+            return;
+        }
+        rows.sort_by_cached_key(|row| self.key(id(row), || initial(row)));
+        self.0 = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (id(row).to_owned(), i))
+            .collect();
+    }
+
+    pub(crate) fn key<K>(&self, id: &str, initial: impl FnOnce() -> K) -> (usize, Option<K>) {
+        match self.0.get(id) {
+            Some(&index) => (index, None),
+            None => (usize::MAX, Some(initial())),
+        }
+    }
+}
+
 /// One part of the screen.
 pub trait Part {
     /// Names before fitting them to terminal cells, in this part's display order.
     #[cfg(feature = "desktop")]
     fn desktop_sessions<'a>(&'a self, _home: &'a Home) -> Option<crate::sessions::DesktopList<'a>> {
         None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_missions<'a>(&self, _home: &'a Home) -> Vec<&'a vapor_proto::home::Mission> {
+        Vec::new()
     }
 
     #[cfg(feature = "desktop")]

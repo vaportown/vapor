@@ -131,6 +131,37 @@ fn tapping_the_grid_without_hover_returns_to_the_grid_even_beside_updates() {
     }
 }
 
+pub(super) fn card_text(screen: &mut Screen, region: Region, id: &str) -> String {
+    screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|row| row.region == region && row.key == id)
+        .flat_map(|row| &row.spots)
+        .filter_map(|spot| match &spot.what {
+            What::Words(words, _) => Some(words.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// [sessions.live] A repeated headline adds no summary in either column.
+#[test]
+fn the_grid_and_updates_each_show_a_turn_check_once() {
+    let mut home = day();
+    let end = vapor_proto::home::TurnEnd::Checking;
+    let s = &mut home.sessions[0];
+    s.state = SessionState::Done;
+    s.turn_end = Some(end);
+    s.summary = end.label().into();
+    let mut screen = opened(home, true, 240, 48);
+    for region in [Region::Tiles, Region::Side] {
+        let words = card_text(&mut screen, region, "s0");
+        assert_eq!(words.matches(end.label()).count(), 1, "{region:?} {words}");
+    }
+}
+
 // [sessions.live]
 #[test]
 fn updates_show_each_landing_watch_once_before_the_transcript_arrives() {
@@ -140,18 +171,7 @@ fn updates_show_each_landing_watch_once_before_the_transcript_arrives() {
     session.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
     session.summary = "demo/app#7 1/3 checks passed · demo/app#8 held · demo/app#9 merging".into();
     let mut screen = opened(home, true, 219, 43);
-    let shown = screen
-        .frame()
-        .rows
-        .iter()
-        .filter(|row| row.region == Region::Side && row.key == "s0")
-        .flat_map(|row| &row.spots)
-        .filter_map(|spot| match &spot.what {
-            What::Words(words, _) => Some(words.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let shown = card_text(&mut screen, Region::Side, "s0");
     for watch in ["demo/app#7", "demo/app#8", "demo/app#9"] {
         assert_eq!(shown.matches(watch).count(), 1, "{shown}");
     }

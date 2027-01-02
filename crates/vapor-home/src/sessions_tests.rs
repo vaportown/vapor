@@ -125,7 +125,7 @@ fn answer(part: &mut Sessions, home: &Home, words: &str, found: &[(&str, &str)])
 
 // [sessions.count] [sessions.search] [screen.widths]
 #[test]
-fn open_sessions_keep_their_places_between_state_changes() {
+fn open_sessions_keep_their_places_through_state_changes() {
     let mut home = busy();
     home.sessions.truncate(7);
     home.recently_closed = 0;
@@ -172,6 +172,7 @@ fn open_sessions_keep_their_places_between_state_changes() {
             assert_eq!(ids, expected, "width {width}");
         }
     };
+    part.changed(&home, &cx(60));
     check(&part, &home, &expected);
     part.start(&home, &cx(60));
     press(&mut part, &home, &[Code::Down]);
@@ -192,7 +193,15 @@ fn open_sessions_keep_their_places_between_state_changes() {
         .unwrap()
         .state = SessionState::Working;
     part.changed(&home, &cx(60));
-    check(&part, &home, &["s2", "s4", "s3", "s1", "s6", "s0", "s5"]);
+    check(&part, &home, &expected);
+    // A new question takes priority. On answering, the same session
+    // returns to its spot even if its status has changed.
+    home.sessions[0].state = SessionState::NeedsYou;
+    part.changed(&home, &cx(60));
+    check(&part, &home, &["s2", "s6", "s5", "s4", "s3", "s1", "s0"]);
+    home.sessions[0].state = SessionState::Done;
+    part.changed(&home, &cx(60));
+    check(&part, &home, &expected);
     assert_eq!(
         press(&mut part, &home, &[Code::Enter]),
         Did::And(Then::Detail("s5".into()))
