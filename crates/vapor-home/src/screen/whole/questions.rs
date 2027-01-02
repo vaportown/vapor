@@ -337,6 +337,37 @@ fn a_withdrawn_form_and_its_notification_have_one_place() {
     }
 }
 
+// [queue.next] Moving past a temporary row restores its normal place.
+// Once the person answers the neighbor, continue from the neighbor.
+#[test]
+fn an_answer_after_skipping_the_preview_advances_from_the_chosen_row() {
+    let (mut screen, _) = opened_preview();
+    let other = sample::busy().needs.remove(1);
+    let third = Need {
+        session: Some("s3".into()),
+        ..editor()
+    };
+    screen.daemon(all(requests([withdrawn(), other.clone(), third])), 800);
+    screen.frame();
+    screen.input(Input::Key(Key::plain(Code::Down)), 1_000);
+    screen.frame();
+    screen.input(Input::Key(Key::plain(Code::Down)), 1_500);
+    let shown = text(&mut screen);
+    assert!(shown.contains("Postgres"), "{shown}");
+    let pick = tap_words(screen.frame(), "Postgres").unwrap();
+    screen.input(pick, 2_000);
+    assert_eq!(
+        actions(&mut screen),
+        [HomeRequest::Answer {
+            need: other.id,
+            seen: other.seen,
+            given: Given::One("1".into()),
+        }]
+    );
+    let shown = text(&mut screen);
+    assert!(shown.contains("Tablet"), "{shown}");
+}
+
 // [queue.next] A tap in the space below the preview must not start
 // writing in the next request's field.
 #[test]

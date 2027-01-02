@@ -1170,10 +1170,14 @@ impl Queue {
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
         let items = self.items(home, cx);
-        self.revealing = None;
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
         self.at = item.map(|need| version(need));
+        // Leaving the preview can restore a session row before the
+        // neighbor. Advance from its place in the restored list.
+        if self.revealing.take().is_some() && items.len() < home.needs.len() {
+            self.index = self.current(&self.items(home, cx));
+        }
         self.reading = None;
         self.from = item.map_or_else(String::new, |need| need.from.clone());
         self.writing = item.is_some_and(|need| need.reply == Reply::Text);

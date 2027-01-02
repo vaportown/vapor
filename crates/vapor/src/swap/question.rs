@@ -164,9 +164,7 @@ impl Questions {
                         labels: labels.clone(),
                     }
                 }
-                Control::Choices { labels, .. }
-                    if !labels.is_empty() && notes_row(panel, labels.len()).is_some() =>
-                {
+                Control::Choices { labels, .. } if notes_target(panel, labels.len()).is_some() => {
                     Input::Menu {
                         answers: labels.len() - 1,
                         labels: labels.clone(),
@@ -178,7 +176,10 @@ impl Questions {
                 Control::Window { selected, total } => {
                     let actions = window(panel, *selected, *total);
                     Input::Menu {
-                        answers: usize::from(matches!(actions.first(), Some((_, Step::Enter)))),
+                        answers: usize::from(
+                            matches!(actions.first(), Some((_, Step::Enter)))
+                                && notes_target(panel, 1).is_none(),
+                        ),
                         labels: actions.into_iter().map(|(label, _)| label).collect(),
                     }
                 }
@@ -679,8 +680,18 @@ fn echo_end(rows: &[String], start: usize, prefix: &str, text: &str) -> Option<u
     None
 }
 
-// [queue.next] Codex opens the notes field only on its own write-in
-// row. A choice called “None of the above” alone is a named answer.
+// [queue.next] The last option has its own button in a complete list.
+// In a scrolling list the first button chooses the pointed option.
+fn notes_target(panel: &Question, button: usize) -> Option<(usize, usize)> {
+    let option = match &panel.control {
+        Control::Choices { labels, .. } if button > 0 && button == labels.len() => button,
+        Control::Window { selected, total } if button == 1 && selected == total => *selected,
+        _ => return None,
+    };
+    Some((option, notes_row(panel, option)?))
+}
+
+// A choice called “None of the above” alone is a named answer.
 fn notes_row(panel: &Question, n: usize) -> Option<usize> {
     if panel.kind != Kind::Request {
         return None;
@@ -795,25 +806,18 @@ impl Offered {
         }
         // Codex opens a second editor when the person chooses its write-in
         // row. Acknowledge only that transition. The note needs its own send.
-        if let (
-            Control::Choices { labels, .. },
-            Control::Notes { selected },
-            Some(Value::Choice(n)),
-        ) = (
-            &old.control,
-            &current.control,
-            self.answer.as_ref().map(|a| &a.value),
-        ) {
-            return n == selected
-                && *n == labels.len()
-                && notes_row(old, *n).is_some_and(|i| {
-                    notes_row(current, *n) == Some(i)
-                        && old
-                            .body
-                            .lines()
-                            .take(i + 1)
-                            .eq(current.body.lines().take(i + 1))
-                });
+        if let (Control::Notes { selected }, Some(Value::Choice(button))) =
+            (&current.control, self.answer.as_ref().map(|a| &a.value))
+        {
+            return notes_target(old, *button).is_some_and(|(option, i)| {
+                option == *selected
+                    && notes_row(current, option) == Some(i)
+                    && old
+                        .body
+                        .lines()
+                        .take(i + 1)
+                        .eq(current.body.lines().take(i + 1))
+            });
         }
         let counter = |p: &Question| {
             p.body.lines().next().and_then(|s| {
@@ -1465,6 +1469,46 @@ mod tests {
         assert!(!opens(
             &notes.replace("› 2.", "  2.").replace("  1.", "› 1.")
         ));
+    }
+
+    // [queue.next] With only a window on the choices, the first button
+    // selects the pointed row. Codex can open notes on the last row.
+    #[test]
+    fn choosing_a_windowed_notes_row_waits_for_the_notes_editor() {
+        let text = Q
+            .replace("› 1.", "  1.")
+            .replace(
+                "  2. Phone",
+                "› 2. None of the above  Optionally, add details in notes (tab)",
+            )
+            .replace("tab to add notes", "option 2/2 | tab to add notes");
+        let live = offer(&text, Value::Choice(1));
+        assert!(matches!(
+            live.panel.control,
+            Control::Window {
+                selected: 2,
+                total: 2
+            }
+        ));
+        let form = Questions::form(1, (24, 80), &live.panel).unwrap();
+        assert!(matches!(&form.input, Input::Menu { labels, answers: 0 }
+            if labels == &["Choose option 2", "Previous option"]));
+        let notes = text.replace(
+            "option 2/2 | tab to add notes | enter to submit answer | esc to interrupt",
+            "› Add notes\ntab or esc to clear notes | enter to submit answer",
+        );
+        let editor = read_question(Codex, &rows(&notes)).unwrap();
+        assert!(live.advanced(&editor));
+        assert!(!offer(&text, Value::Choice(2)).advanced(&editor));
+        assert!(
+            !live.advanced(
+                &read_question(Codex, &rows(&notes.replace("Desktop", "Watch"))).unwrap()
+            )
+        );
+        let normal = offer(&text.replace("2/2", "2/3"), Value::Choice(1));
+        let form = Questions::form(2, (24, 80), &normal.panel).unwrap();
+        assert!(matches!(form.input, Input::Menu { answers: 1, .. }));
+        assert!(!normal.advanced(&editor));
     }
 
     #[test]
