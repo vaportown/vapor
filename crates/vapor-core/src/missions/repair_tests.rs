@@ -129,9 +129,18 @@ fn a_route_accepts_urgent_reports_once_across_folders_and_preserves_the_scan() {
         ("upload-later", Priority::P2),
         ("upload-now", Priority::P0),
     ] {
-        let mut copy = source.manager.findings["upload"].clone();
-        copy.priority = priority;
-        source.manager.findings.insert(key.into(), copy);
+        source
+            .act(
+                Author::Chat,
+                Act::Finding {
+                    key: key.into(),
+                    priority: Some(priority),
+                    title: Some("Upload".into()),
+                    state: Disposition::Reported,
+                    detail: "Test a new report.".into(),
+                },
+            )
+            .unwrap();
     }
     source.manager = Manager::decode(&source.manager.json()).unwrap();
     assert_eq!(accept(&mut source, &mut owner), ["upload-now", "upload"]);
