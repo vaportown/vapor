@@ -3166,8 +3166,8 @@ fn the_settings_take_the_place_of_the_logins() {
      pane. Done shows the same reply from the
      saved conversation.
  [✓] Summarize sessions
-     Session text goes to Claude, Codex, or
-     Antigravity, at most 20 cents a day.
+     Send chats, including Grok, to Claude,
+     Codex, or Antigravity. Max $0.20/day.
    [ ] Local session summaries
        Write summaries in local Ollama.
  [✓] Renew sign-ins"
@@ -3255,11 +3255,11 @@ fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up(
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        notice.contains("Claude, Codex, or Antigravity, at most 20 cents a day."),
+        notice.contains("Codex, or Antigravity. Max $0.20/day."),
         "{notice}"
     );
     let on = asks(press(&mut part, &home, &pane, &[Code::Enter]));
-    assert_eq!(on, set(Setting::SummarizeWithClaudeCodexAntigravity, true));
+    assert_eq!(on, set(Setting::SummarizeIncludingGrok, true));
     part.reply_to(&on, HomeReply::Done, &home, &pane);
     assert_eq!(selected_setting(&part, &home), "> [✓] Summarize sessions");
     assert!(text(&part.lines(&home, &pane)).contains("Antigravity"));

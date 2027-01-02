@@ -9,11 +9,11 @@ mod session;
 mod writer;
 
 use crate::{
-    native_output,
+    LaunchError, native_output,
     stage::{self, HandoffAction, HandoffSource},
     trail,
 };
-pub use launch::{COMMANDS, can_switch_clients, conversation, replacement, resume_id};
+pub use launch::{COMMANDS, can_switch_clients, choice, conversation, replacement, resume_id};
 use serde::Deserialize;
 pub(crate) use session::{answers, completed, first_request, history, limit_digest, read_at, rows};
 pub use session::{failed_since, saved_turn, transcript, usage_path};
@@ -23,7 +23,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use vapor_core::{ProviderAdapter, SpawnSpec, mission_routing::GROK_5_BETA};
+use vapor_core::{ProviderAdapter, SpawnSpec, mission_routing::GrokRelease};
 use vapor_proto::{
     AccountRecord, BasisPoints, HandoffBundle, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
     home::Effort,
@@ -36,23 +36,43 @@ const CLIENT: ProviderKind = ProviderKind::Grok;
 const INSTALL: &str =
     "Install the unified Grok Build CLI (grok 2) from https://docs.grok.com/build/whats-new.";
 pub const LOGIN: &str = "Sign in to this Grok login again.";
-const METER: &str = "Vapor needs a Grok subscription with a usage limit and pay-as-you-go disabled. Check grok usage --json.";
-pub const UNLISTED: &str = "This Grok login doesn't list Grok 5 Beta. Check grok models.";
+const METER: &str =
+    "Vapor couldn't verify a weekly or monthly Grok allowance. Check grok usage --json.";
+pub const PAYGO: &str =
+    "Grok pay-as-you-go is enabled. Turn it off in Grok billing to use your subscription in Vapor.";
+pub const UNLISTED: &str = "This login doesn't list Grok 4.7 or Grok 5 Beta. Check grok models.";
+// A verified reading can also lift a hold recorded by the previous client.
+const PRIOR_BILLING: &str = "Vapor needs a Grok subscription with a usage limit and pay-as-you-go disabled. Check grok usage --json.";
+pub const BETA_UNLISTED: &str = "This Grok login doesn't list Grok 5 Beta. Check grok models.";
+pub(crate) const CHECK_WITHIN: Duration = Duration::from_secs(45);
 pub const UNVERIFIED: &str =
     "Vapor couldn't verify this Grok subscription. Check grok usage --json.";
 const MODELS: &str = "Grok couldn't list the models for this login.";
+const SETTINGS: &str = "Vapor needs a Grok profile without custom models or request headers. Check the profile’s config.toml or use a separate Grok login.";
 
 /// Only these fixed explanations can enter a saved readiness record. [usage.login]
 pub(crate) fn access_issue(reason: &str) -> Option<&'static str> {
-    [UNLISTED, METER, UNVERIFIED, INSTALL, MODELS]
-        .into_iter()
-        .find(|issue| *issue == reason)
+    [
+        UNLISTED,
+        METER,
+        UNVERIFIED,
+        INSTALL,
+        MODELS,
+        PAYGO,
+        PRIOR_BILLING,
+        BETA_UNLISTED,
+        SETTINGS,
+    ]
+    .into_iter()
+    .find(|issue| *issue == reason)
 }
 
-const EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
-
-pub fn effort(value: &str) -> bool {
-    EFFORTS.into_iter().any(|e| e.name() == value)
+/// A raw command can leave the release open until we check the selected
+/// login. A pinned release must accept this effort itself. [prompt.models]
+pub fn accepts(model: Option<&str>, effort: Option<&str>) -> bool {
+    GrokRelease::ALL.into_iter().any(|r| {
+        model.is_none_or(|id| r.id() == id) && effort.is_none_or(|level| r.supports(level))
+    })
 }
 
 /// The native CLI also supports other credentials, agents, and model services.
@@ -79,6 +99,19 @@ pub(crate) const REMOVE_ENV: &[&str] = &[
     "GROK_MODEL",
     "GROK_AGENT",
     "GROK_AGENT_ID",
+    // The unified CLI accepts a caller-selected daemon, program, and
+    // model service. A nested launch must use the enrolled profile's own.
+    "GROK_AGENT_HOST_SOCKET",
+    "GROK_AGENT_HOST_BUNDLE",
+    "GROK_AGENT_HOST_NODE",
+    "GROK_AGENT_HOST_NODE_ARGS",
+    "GROK_AGENT_HOST_DENO",
+    "GROK_AGENT_HOST_HOOK_SERVICE_ADDON",
+    "GROK_AGENT_HOST_INITIAL_MODEL",
+    "GROK_AGENT_HOST_MODEL_ENDPOINT",
+    "GROK_AGENT_HOST_MODEL_ENDPOINT_KEY_HELPER",
+    "GROK_AGENT_HOST_MODEL_CONTEXT_WINDOW",
+    "GROK_AGENT_HOST_MODEL_VISION",
     "GROK_SESSION_ID",
 ];
 
@@ -96,6 +129,112 @@ pub fn set_profile(command: &mut Command, profile: &Path) {
         command.env_remove(k);
     }
     command.envs(environment(profile));
+}
+
+/// A profile can define a custom model under the same ID as a native one,
+/// or route background calls separately. Inspect only the presence of those
+/// settings, never credential fields. Parser errors may quote private input.
+/// https://docs.grok.com/build/settings/reference [usage.login]
+pub fn subscription_profile(profile: &Path) -> Result<(), String> {
+    inspect_settings(profile, false).map(|_| ())
+}
+
+/// A sandbox or deny rule belongs to its profile. Never assume a different
+/// login enforces it. Check at launch and again when choosing a replacement.
+/// Project permissions apply to Grok but would be lost in another client.
+/// [limit.safe] [limit.other-client]
+pub fn can_leave_login(account: &AccountRecord, cwd: &Path) -> bool {
+    let Ok(profile) = folder(account) else {
+        return false;
+    };
+    if !matches!(inspect_settings(profile, false), Ok(true)) {
+        return false;
+    }
+    for dir in cwd.ancestors() {
+        if !matches!(inspect_settings(dir, true), Ok(true)) {
+            return false;
+        }
+        if dir.join(".git").try_exists().unwrap_or(true) {
+            break;
+        }
+    }
+    true
+}
+
+// Return only whether another login could keep these restrictions. A
+// malformed or unreadable file cannot count as an unrestricted profile.
+fn inspect_settings(root: &Path, project: bool) -> Result<bool, String> {
+    use std::io::{ErrorKind, Read};
+    const MAX: u64 = 1 << 20;
+    let name = if project {
+        ".grok/config.toml"
+    } else {
+        "config.toml"
+    };
+    let file = match vapor_os::private_file::open_regular_below(root, Path::new(name)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Err(SETTINGS.into()),
+    };
+    let mut text = String::new();
+    file.take(MAX + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| SETTINGS)?;
+    if text.len() as u64 > MAX {
+        return Err(SETTINGS.into());
+    }
+    let config = toml_edit::Document::parse(text.as_str()).map_err(|_| SETTINGS)?;
+    let populated = |item: &toml_edit::Item| item.as_table_like().is_none_or(|t| !t.is_empty());
+    let has = |key: &str| config.get(key).is_some_and(populated);
+    if project {
+        return Ok(!has("permission"));
+    }
+    if has("model")
+        || config.get("models").is_some_and(|m| {
+            m.as_table_like()
+                .is_none_or(|t| t.get("extra_headers").is_some_and(populated))
+        })
+    {
+        return Err(SETTINGS.into());
+    }
+    Ok(![
+        "sandbox",
+        "permission",
+        "tools",
+        "toolset",
+        "goal",
+        "hooks",
+        "features",
+        "subagents",
+        "memory",
+        "compat",
+        "plugins",
+        "mcp_servers",
+    ]
+    .into_iter()
+    .any(has))
+}
+
+/// The only eligible process is the enrolled CLI with its profile, the
+/// native key chooser disabled, and an exact named session and release.
+/// The host removes inherited overrides on spawn. [usage.login]
+pub fn local_subscription(spec: &SpawnSpec) -> bool {
+    let Some((_, folder)) = spec.env.iter().find(|(key, _)| key == FOLDER) else {
+        return false;
+    };
+    let profile = Path::new(folder);
+    profile.is_absolute()
+        && environment(profile).into_iter().all(|(key, value)| {
+            let mut assigned = spec.env.iter().filter(|(k, _)| k == key);
+            assigned.next().is_some_and(|(_, v)| v.as_str() == value) && assigned.next().is_none()
+        })
+        && !spec
+            .env
+            .iter()
+            .any(|(k, _)| REMOVE_ENV.contains(&k.as_str()))
+        && subscription_profile(profile).is_ok()
+        && launch::conversation(&spec.argv).is_some()
+        && matches!(launch::requested(&spec.argv), Ok((Some(_), _)))
 }
 
 pub fn verified_program(name: &str) -> Result<PathBuf, String> {
@@ -330,13 +469,13 @@ pub struct Reading {
     pub email: String,
     pub usage: UsageSnapshot,
     pub plan: String,
-    pub offered: bool,
+    pub release: GrokRelease,
+    pub blocked: Option<&'static str>,
 }
 
-fn usage(bytes: &[u8], now: u64, email: String) -> Result<Reading, String> {
+fn usage(bytes: &[u8], now: u64, email: String, release: GrokRelease) -> Result<Reading, String> {
     let m: Meter = serde_json::from_slice(bytes).map_err(|_| METER)?;
     if m.status != "ok"
-        || m.pay_as_you_go.mode != "disabled"
         || !m.partial_failure.is_null()
         || m.plan.trim().is_empty()
         || m.plan.len() > 128
@@ -361,7 +500,12 @@ fn usage(bytes: &[u8], now: u64, email: String) -> Result<Reading, String> {
     Ok(Reading {
         email,
         plan: m.plan,
-        offered: false,
+        release,
+        blocked: match m.pay_as_you_go.mode.as_str() {
+            "disabled" => None,
+            "unlimited" | "limited" | "noPersonalLimit" => Some(PAYGO),
+            _ => return Err(METER.into()),
+        },
         usage: UsageSnapshot {
             observed_at_secs: now,
             weekly: Some(QuotaWindow {
@@ -376,26 +520,31 @@ fn usage(bytes: &[u8], now: u64, email: String) -> Result<Reading, String> {
 
 /// Only the exact native id in a model row. An unauthenticated CLI can list
 /// custom models, even under the same name, so this is only one of the checks.
-fn listed(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
+fn listed(bytes: &[u8], requested: Option<GrokRelease>) -> Result<GrokRelease, ProbeError> {
+    let invalid = || ProbeError::Unavailable(MODELS.into());
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     if text
         .lines()
         .any(|line| line.trim() == "You are not authenticated.")
     {
-        return false;
+        return Err(invalid());
     }
-    let mut rows = text
-        .lines()
-        .skip_while(|l| l.trim() != "Available models:")
-        .skip(1);
-    rows.any(|l| {
-        let line = l.trim();
-        let Some(id) = line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")) else {
-            return false;
-        };
-        id.strip_suffix(" (default)").unwrap_or(id) == GROK_5_BETA
+    let mut lines = text.lines();
+    if !lines.any(|l| l.trim() == "Available models:") {
+        return Err(invalid());
+    }
+    let mut saw_offer = false;
+    let newest = lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map_while(|line| line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")))
+        .filter_map(|id| GrokRelease::parse(id.strip_suffix(" (default)").unwrap_or(id)))
+        .inspect(|_| saw_offer = true)
+        .filter(|release| requested.is_none_or(|want| want == *release))
+        .max();
+    newest.ok_or_else(|| match requested {
+        Some(release) if saw_offer => ProbeError::NotListed(release),
+        _ => ProbeError::Unavailable(UNLISTED.into()),
     })
 }
 
@@ -404,6 +553,7 @@ fn listed(bytes: &[u8]) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProbeError {
     SignedOut,
+    NotListed(GrokRelease),
     Unavailable(String),
 }
 
@@ -417,6 +567,10 @@ impl ProbeError {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::SignedOut => LOGIN,
+            Self::NotListed(GrokRelease::FiveBeta) => BETA_UNLISTED,
+            Self::NotListed(GrokRelease::FourSeven) => {
+                "This Grok login doesn't list Grok 4.7. Check grok models."
+            }
             Self::Unavailable(why) => access_issue(why).unwrap_or(UNVERIFIED),
         }
     }
@@ -430,12 +584,23 @@ pub fn probe(
     now: u64,
     deadline: Instant,
 ) -> Result<Reading, ProbeError> {
+    probe_for(program, account, now, deadline, None)
+}
+
+fn probe_for(
+    program: &Path,
+    account: &AccountRecord,
+    now: u64,
+    deadline: Instant,
+    requested: Option<GrokRelease>,
+) -> Result<Reading, ProbeError> {
     let cli = Native {
         program,
         profile: folder(account)?,
         deadline,
     };
     let expected = binding(account).ok_or(ProbeError::SignedOut)?;
+    subscription_profile(cli.profile)?;
     cli.version()?;
     let owner = || {
         cli.who()
@@ -444,15 +609,29 @@ pub fn probe(
             .ok_or(ProbeError::SignedOut)
     };
     let before = owner()?;
-    let mut result = usage(
-        &cli.read(&["--model", GROK_5_BETA, "usage", "--json"], METER)?,
+    let recheck = || -> Result<(), ProbeError> {
+        if owner()? != before {
+            return Err(ProbeError::SignedOut);
+        }
+        subscription_profile(cli.profile)?;
+        Ok(())
+    };
+    // Usage alone can succeed even for a model the login cannot start.
+    let release = match listed(&cli.read(&["models"], MODELS)?, requested) {
+        Err(missing @ ProbeError::NotListed(_)) => {
+            // A reply from a different owner cannot authorize trying another login.
+            recheck()?;
+            return Err(missing);
+        }
+        answer => answer?,
+    };
+    let result = usage(
+        &cli.read(&["--model", release.id(), "usage", "--json"], UNVERIFIED)?,
         now,
         before.email.clone(),
+        release,
     )?;
-    result.offered = listed(&cli.read(&["models"], MODELS)?);
-    if owner()? != before {
-        return Err(ProbeError::SignedOut);
-    }
+    recheck()?;
     Ok(result)
 }
 
@@ -467,29 +646,53 @@ pub(crate) fn catalog(
 }
 
 impl Reading {
-    pub fn models(&self) -> Vec<(String, Vec<Effort>)> {
-        if self.offered {
-            vec![(GROK_5_BETA.into(), EFFORTS.to_vec())]
+    // Grok Build fixes Plus and the legacy Start plan at medium.
+    // https://docs.grok.com/build/agents-window/help/models-and-usage/grok-4-7
+    fn efforts(&self) -> &'static [Effort] {
+        if self.release == GrokRelease::FourSeven
+            && matches!(
+                self.plan.trim().to_ascii_lowercase().as_str(),
+                "plus" | "grok plus" | "supergrok plus" | "start" | "grok build start"
+            )
+        {
+            &[Effort::Medium]
         } else {
+            self.release.efforts()
+        }
+    }
+
+    pub fn models(&self) -> Vec<(String, Vec<Effort>)> {
+        if self.blocked.is_some() {
             Vec::new()
+        } else {
+            vec![(self.release.id().into(), self.efforts().to_vec())]
         }
     }
 }
 
-pub fn confirm(
+/// Finish an unpinned launch only after the same owner confirms the exact
+/// named-model meter. On any failure no arguments have changed. [usage.login]
+pub(crate) fn prepare(
     program: &Path,
     account: &AccountRecord,
-    timeout: Duration,
-) -> Result<Reading, String> {
-    let found = probe(
+    argv: &mut Vec<String>,
+    preferred: Option<Effort>,
+) -> Result<(), LaunchError> {
+    let (pin, effort) = launch::requested(argv)?;
+    let found = probe_for(
         program,
         account,
         vapor_os::time::now_secs(),
-        Instant::now() + timeout,
+        Instant::now() + CHECK_WITHIN,
+        pin,
     )
-    .map_err(|e| e.reason().to_owned())?;
-    if !found.offered {
-        return Err(UNLISTED.into());
+    .map_err(|err| match err {
+        ProbeError::NotListed(_) => LaunchError::NotOffered(err.reason().into()),
+        ProbeError::SignedOut => LaunchError::Stop(LOGIN.into()),
+        ProbeError::Unavailable(reason) => LaunchError::Stop(reason),
+    })?;
+    if let Some(reason) = found.blocked {
+        return Err(LaunchError::Stop(reason.into()));
     }
     if found
         .usage
@@ -497,9 +700,32 @@ pub fn confirm(
         .as_ref()
         .is_none_or(|w| w.used == BasisPoints::FULL)
     {
-        return Err("This Grok login has used its allowance. Check grok usage --json.".into());
+        return Err(LaunchError::Stop(
+            "This Grok login has used its allowance. Check grok usage --json.".into(),
+        ));
     }
-    Ok(found)
+    if effort.is_some_and(|level| !found.efforts().iter().any(|e| e.name() == level)) {
+        return Err(LaunchError::NotOffered(format!(
+            "{} on this login accepts {} effort. Omit --effort to use its default.",
+            found.release.id(),
+            found
+                .efforts()
+                .iter()
+                .map(|e| e.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if effort.is_none()
+        && let Some(want) = preferred
+        && let Some(level) = vapor_core::strength::level(want, found.efforts())
+    {
+        argv.splice(0..0, ["--effort".into(), level.name().into()]);
+    }
+    if pin.is_none() {
+        argv.splice(0..0, ["--model".into(), found.release.id().into()]);
+    }
+    Ok(())
 }
 
 pub struct GrokAdapter;
@@ -572,6 +798,66 @@ mod tests {
         super::identity(bytes, || Err(LOGIN.into()))
     }
 
+    // [usage.login] A custom model has the same display in "grok models" as a native id.
+    #[test]
+    fn grok_subscription_keeps_custom_models_and_headers_out_of_the_billing_path() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("config.toml");
+        assert_eq!(subscription_profile(profile.path()), Ok(()));
+        for allowed in [
+            "",
+            "[models]\ndefault = 'grok-4.7'\n[permission]\nprofile = 'strict'",
+            "[models]\nextra_headers={}\n[model]",
+            "[permissions]\nallow = ['Read']",
+        ] {
+            std::fs::write(&path, allowed).unwrap();
+            assert_eq!(subscription_profile(profile.path()), Ok(()));
+        }
+        for custom in [
+            "[model.'grok-4.7']\nbase_url = 'https://fixture.invalid/v1'",
+            "model = { 'grok-5-beta' = { env_key = 'FIXTURE' } }",
+            "models.extra_headers = { 'X-Route' = 'other' }",
+            "model.billed.model = 'grok-4.7'\n[models]\nsession_summary = 'billed'",
+            "[model",
+            "[models]\nextra_headers = 0",
+        ] {
+            std::fs::write(&path, custom).unwrap();
+            assert_eq!(subscription_profile(profile.path()).unwrap_err(), SETTINGS);
+        }
+        std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        assert!(subscription_profile(profile.path()).is_err());
+    }
+
+    // [usage.login] A custom socket or model endpoint can belong to a different payer.
+    #[test]
+    fn grok_native_processes_ignore_inherited_agent_host_overrides() {
+        let mut cmd = Command::new("grok");
+        let overrides = [
+            "GROK_AGENT_HOST_SOCKET",
+            "GROK_AGENT_HOST_INITIAL_MODEL",
+            "GROK_AGENT_HOST_MODEL_ENDPOINT",
+            "GROK_AGENT_HOST_MODEL_ENDPOINT_KEY_HELPER",
+            "GROK_AGENT_HOST_BUNDLE",
+            "GROK_AGENT_HOST_NODE_ARGS",
+            "GROK_AGENT_HOST_HOOK_SERVICE_ADDON",
+        ];
+        for key in overrides {
+            cmd.env(key, "fixture");
+        }
+        cmd.env("GROK_SANDBOX", "strict");
+        set_profile(&mut cmd, Path::new("/profiles/grok"));
+        for key in overrides {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "{key}"
+            );
+        }
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "GROK_SANDBOX" && v.is_some_and(|v| v == "strict"))
+        );
+    }
+
     #[test]
     fn the_account_address_never_creates_a_sign_in() {
         let signed = br#"{"status":"authenticated","isAuthenticated":true}"#;
@@ -640,8 +926,14 @@ mod tests {
         assert_ne!(signed(1).key, signed(2).key);
         let meter = json!({"status":"ok","plan":"Pro","period":"weekly","usedPercent":42.5,
             "resetsAt":"2026-06-08T00:00:00Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null});
-        let read =
-            |v: &serde_json::Value| usage(v.to_string().as_bytes(), 1780272000, signed(1).email);
+        let read = |v: &serde_json::Value| {
+            usage(
+                v.to_string().as_bytes(),
+                1780272000,
+                signed(1).email,
+                GrokRelease::FourSeven,
+            )
+        };
         let w = read(&meter).unwrap().usage.weekly.unwrap();
         assert_eq!(
             (w.used, w.window_secs, w.resets_at_secs),
@@ -650,8 +942,7 @@ mod tests {
         for (key, v) in [
             ("status", json!("apiKey")),
             ("status", json!("modelEndpoint")),
-            ("payAsYouGo", json!({"mode":"limited"})),
-            ("payAsYouGo", json!({"mode":"unlimited"})),
+            ("payAsYouGo", json!({"mode":"unrecognized"})),
             ("payAsYouGo", json!(null)),
             ("usedPercent", json!(null)),
             ("usedPercent", json!(-1)),
@@ -665,6 +956,22 @@ mod tests {
             bad[key] = v;
             assert!(read(&bad).is_err(), "{key}");
         }
+        for mode in ["unlimited", "limited", "noPersonalLimit"] {
+            let mut using_extra = meter.clone();
+            using_extra["payAsYouGo"]["mode"] = json!(mode);
+            let blocked = read(&using_extra).unwrap();
+            assert_eq!(blocked.blocked, Some(PAYGO));
+            assert!(blocked.models().is_empty());
+            assert_eq!(blocked.usage.weekly.unwrap().used, BasisPoints(4250));
+        }
+        for plan in ["Plus", "Grok Build Start"] {
+            let mut fixed = meter.clone();
+            fixed["plan"] = json!(plan);
+            assert_eq!(
+                read(&fixed).unwrap().models(),
+                vec![("grok-4.7".to_owned(), vec![Effort::Medium])]
+            );
+        }
         let mut month = meter.clone();
         month["period"] = json!("monthly");
         month["usedPercent"] = json!(100);
@@ -672,17 +979,51 @@ mod tests {
         assert_eq!((w.used, w.window_secs), (BasisPoints::FULL, 2592000));
     }
 
+    // [prompt.models] A missing or unreadable catalog cannot authorize
+    // trying another login, even when the command names a release.
+    #[test]
+    fn a_broken_list_is_not_a_verified_model_mismatch() {
+        for catalog in [
+            "Available models:",
+            "Available models:\n-- request interrupted --",
+            "Available models:\n  - grok-5-beta-fast",
+            "Available models:\nCustom:\n  - grok-4.7",
+            "You are not authenticated.\nAvailable models:\n  * grok-4.7",
+        ] {
+            assert!(
+                matches!(
+                    listed(catalog.as_bytes(), Some(GrokRelease::FiveBeta)),
+                    Err(ProbeError::Unavailable(_))
+                ),
+                "{catalog}"
+            );
+        }
+    }
+
     #[test]
     fn the_catalog_requires_an_exact_model_row() {
-        assert!(listed(b"Available models:\n  * grok-5-beta (default)\n"));
-        assert!(listed(b"Available models:\n  - grok-5-beta\n"));
-        for bad in [
+        use GrokRelease::*;
+        let old = b"Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n  - grok-4.5\n";
+        let both = b"Available models:\n  * grok-4.7 (default)\n  - grok-5-beta\n";
+        assert_eq!(listed(old, None), Ok(FourSeven));
+        assert_eq!(listed(both, None), Ok(FiveBeta));
+        assert_eq!(listed(both, Some(FourSeven)), Ok(FourSeven));
+        assert_eq!(
+            listed(old, Some(FiveBeta)),
+            Err(ProbeError::NotListed(FiveBeta))
+        );
+        assert_eq!(
+            listed(b"Available models:\n  * grok-5-beta (default)\n", None),
+            Ok(FiveBeta)
+        );
+        for input in [
             "You are not authenticated.\nAvailable models:\n  - grok-5-beta",
             "Default model: grok-5-beta",
             "Available models:\n  - grok-5-beta-fast",
+            "Available models:\n  - grok-4.5\nCustom:\n  - grok-4.7",
             "  - grok-5-beta",
         ] {
-            assert!(!listed(bad.as_bytes()));
+            assert!(listed(input.as_bytes(), None).is_err());
         }
     }
 }

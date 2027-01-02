@@ -497,7 +497,7 @@ impl Lists {
         if let Some(answer) = self.answer(login) {
             return answer.offers.iter().find(|o| o.family == family).cloned();
         }
-        // A beta offer belongs to the login that returned it. [prompt.models]
+        // A Grok release belongs to the login that returned it. [prompt.models]
         if family == Family::Grok {
             return None;
         }
@@ -555,7 +555,7 @@ impl Lists {
     ) -> Vec<Vec<AccountId>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for login in logins {
-            let Some(offer) = self.offer(&login.id, started.family) else {
+            let Some((offer, listed_release)) = self.ranked_offer(&login.id, started) else {
                 continue;
             };
             let level = started
@@ -567,6 +567,7 @@ impl Lists {
             // A level above the wanted one means that the model has nothing lower.
             let rank = (
                 version(&offer.release),
+                listed_release,
                 level <= started.effort,
                 level,
                 switch,
@@ -577,11 +578,40 @@ impl Lists {
         groups.into_values().collect()
     }
 
-    /// The options for this start on a login. An exact release stays, unless the login said
-    /// that it has only older ones.
-    pub fn args(&self, login: &AccountId, start: &Started) -> Option<Vec<String>> {
+    /// Keep pinned Grok starts out of a login with only an older offer.
+    /// The cache stores the newest release per login. For an explicit older
+    /// release, the final live check verifies both access and effort. [prompt.models]
+    pub fn for_start(&self, login: &AccountId, start: &Started) -> Option<Offer> {
+        self.ranked_offer(login, start).map(|(offer, _)| offer)
+    }
+
+    /// [prompt.models] The cache keeps one release per family. A login
+    /// listing a newer Grok may also have an older pin, but only try it
+    /// after the logins that listed that exact release.
+    fn ranked_offer(&self, login: &AccountId, start: &Started) -> Option<(Offer, bool)> {
         let mut offer = self.offer(login, start.family)?;
-        if let Some(exact) = start.release.as_ref().filter(|own| !self.lacks(login, own)) {
+        if start.family == Family::Grok
+            && let Some(id) = &start.release
+        {
+            let release = vapor_core::mission_routing::GrokRelease::parse(id)?;
+            if self.lacks(login, id) {
+                return None;
+            }
+            if offer.release != *id {
+                offer.release.clone_from(id);
+                offer.efforts = release.efforts().to_vec();
+                return Some((offer, false));
+            }
+        }
+        Some((offer, true))
+    }
+
+    /// The options for this start on a login.
+    pub fn args(&self, login: &AccountId, start: &Started) -> Option<Vec<String>> {
+        let mut offer = self.for_start(login, start)?;
+        if start.family != Family::Grok
+            && let Some(exact) = start.release.as_ref().filter(|own| !self.lacks(login, own))
+        {
             offer.release.clone_from(exact);
         }
         Some(offer.args(start))
@@ -937,6 +967,31 @@ mod tests {
             .collect()
     }
 
+    // [prompt.models] One family follows the newest release in this login.
+    #[test]
+    fn grok_advances_without_borrowing_another_logins_model_or_effort() {
+        let old = ("grok-4.7".to_owned(), vec![Effort::High, Effort::Xhigh]);
+        let beta = ("grok-5-beta".to_owned(), vec![Effort::Max]);
+        let older = ("grok-4.6".to_owned(), vec![Effort::Medium]);
+        let login = id("grok:one");
+        for listed in [
+            vec![old.clone(), older.clone()],
+            vec![older.clone(), old.clone()],
+        ] {
+            let offers = newest(&login, Client::Grok, listed);
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].release, old.0);
+            assert_eq!(offers[0].efforts, old.1);
+        }
+        for listed in [vec![beta.clone(), old.clone()], vec![old, beta.clone()]] {
+            let offers = newest(&login, Client::Grok, listed);
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].release, beta.0);
+            assert_eq!(offers[0].efforts, beta.1);
+        }
+        assert!(newest(&login, Client::Grok, vec![older]).is_empty());
+    }
+
     // [prompt.models] A beta login cannot supply another login's catalog.
     #[test]
     fn grok_requires_an_offer_from_the_selected_login() {
@@ -972,6 +1027,23 @@ mod tests {
             ["--model", GROK_5_BETA, "--effort", "high"]
         );
         assert!(lists.offer(&other, Family::Grok).is_none());
+        let mut exact = Started::new(Family::Grok, Some(Effort::Xhigh));
+        exact.release = Some("grok-4.7".into());
+        // Do not borrow the beta's effort list for a pinned 4.7 launch.
+        assert_eq!(
+            lists.args(&offered, &exact).unwrap(),
+            ["--model", "grok-4.7", "--effort", "xhigh"]
+        );
+        let offers = newest(
+            &offered,
+            Client::Grok,
+            vec![("grok-4.7".to_owned(), vec![High])],
+        );
+        lists.0.get_mut(&offered).unwrap().offers = offers;
+        exact.release = Some(GROK_5_BETA.into());
+        assert!(lists.args(&offered, &exact).is_none());
+        exact.release = None;
+        assert_eq!(lists.args(&offered, &exact).unwrap()[1], "grok-4.7");
     }
 
     #[test]

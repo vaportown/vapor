@@ -171,7 +171,7 @@ impl Notes {
                 && match account.provider {
                     ProviderKind::Codex => true,
                     // Grok confirms one window. Monthly plans and accounts without
-                    // the beta can never supply weekly spare capacity.
+                    // an available model cannot supply weekly spare capacity.
                     ProviderKind::Grok => {
                         !session
                             && account.readiness == AccountReadiness::Ready

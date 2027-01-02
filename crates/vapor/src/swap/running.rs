@@ -62,6 +62,10 @@ pub(crate) struct Kept {
     /// The person wants this very release. Otherwise a newer one takes its place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exact: bool,
+    /// A rule at launch that only this login could enforce. Retain the
+    /// decision across a wrapper upgrade without keeping any rule text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) login_bound: bool,
     effort: Option<String>,
     /// The level from before `ultra` or `persistent`, which Codex writes in the level's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +259,38 @@ impl Kept {
 
     pub(crate) fn effort(&self) -> Option<&str> {
         self.lower.as_deref().or(self.effort.as_deref())
+    }
+
+    /// Leave Grok family options out of the command until the selected
+    /// login has answered. Raw flags and explicit pins stay exact.
+    pub(super) fn follows_catalog(&self, kind: ProviderKind) -> bool {
+        kind == ProviderKind::Grok && !self.exact
+    }
+
+    pub(super) fn preferred_effort(&self) -> Option<Effort> {
+        self.effort
+            .as_deref()
+            .or(self.lower.as_deref())
+            .and_then(level)
+    }
+
+    /// Grok has no later model report. Keep the requested release and
+    /// effort for comparison, and report what the live check selected.
+    pub(super) fn grok_launched(&mut self, actual: &Self) {
+        use vapor_core::mission_routing::GrokRelease;
+
+        let wanted = self.model.as_deref().and_then(GrokRelease::parse);
+        let ran = actual.model.as_deref().and_then(GrokRelease::parse);
+        if wanted.zip(ran).is_some_and(|(want, got)| got < want) {
+            self.older.clone_from(&actual.model);
+        } else {
+            self.model.clone_from(&actual.model);
+            self.older = None;
+        }
+        self.lower = actual
+            .effort
+            .clone()
+            .filter(|word| self.effort.as_ref() != Some(word));
     }
 
     /// Takes what is newer over what was known. What it doesn't say stays.
@@ -532,7 +568,7 @@ impl Kept {
                 && !lists.lacks(login, model)
                 && wanted.word().is_none_or(|level| {
                     lists
-                        .offer(login, wanted.family)
+                        .for_start(login, wanted)
                         .is_some_and(|o| o.efforts.contains(&level))
                 })
         })
@@ -587,7 +623,11 @@ impl Kept {
             return;
         }
         let newer = !self.exact && lists.newer(login, ran);
-        own.release = (!newer).then(|| ran.to_owned());
+        // A family choice may follow the selected Grok login in either direction.
+        // The model it ran last is a pin only if the person selected that release.
+        if kind != ProviderKind::Grok {
+            own.release = (!newer).then(|| ran.to_owned());
+        }
         let Some(args) = lists.args(login, &own) else {
             return;
         };
@@ -762,6 +802,76 @@ fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
 mod tests {
     use super::*;
     use vapor_proto::home::Family;
+
+    // [prompt.newest] If access changes after the picker, name what
+    // launched, even when the requested effort stays the same.
+    #[test]
+    fn grok_reports_an_older_live_release_until_the_login_has_the_new_one_again() {
+        let release = |id: &str| Kept {
+            model: Some(id.to_owned()),
+            effort: Some("high".into()),
+            ..Kept::default()
+        };
+        let mut family = release("grok-5-beta");
+        family.grok_launched(&release("grok-4.7"));
+        assert_eq!(family.model(), Some("grok-4.7"));
+        assert_eq!(family.fallback().as_deref(), Some("grok-4.7"));
+        family.grok_launched(&release("grok-5-beta"));
+        assert_eq!(family.model(), Some("grok-5-beta"));
+        assert_eq!(family.fallback(), None);
+    }
+
+    // [prompt.newest] The other login's newer release is never proof of access here.
+    #[test]
+    fn a_grok_family_choice_follows_one_login_at_a_time_and_a_pin_never_moves() {
+        let kind = ProviderKind::Grok;
+        let answer = |login: &str, release: &str, efforts: &[&str]| {
+            serde_json::json!({
+                "folder": "", "program": "", "asked": 1, "read": 1, "offers": [
+                    {"login": login, "family": "grok", "release": release, "efforts": efforts}
+                ]
+            })
+        };
+        let old = AccountId("grok:old".into());
+        let new = AccountId("grok:new".into());
+        let lists: Lists = serde_json::from_value(serde_json::json!({
+            "grok:old": answer(&old.0, "grok-4.7", &["medium"]),
+            "grok:new": answer(&new.0, "grok-5-beta", &["low","medium","high","max"]),
+        }))
+        .unwrap();
+        let wish = Started::new(Family::Grok, Some(Effort::High));
+        let launch = |kept: &mut Kept, login: &AccountId| {
+            kept.complete(kind, login, &wish, &lists);
+            kept.fit(kind, login, &lists);
+            let mut args = Vec::new();
+            kept.apply(kind, &mut args);
+            args.join(" ")
+        };
+        let mut family = Kept::default();
+        let four = "--model grok-4.7 --effort medium";
+        let five = "--model grok-5-beta --effort high";
+        assert_eq!(launch(&mut family, &old), four);
+        family.grok_launched(&Kept::of(kind, &words(four)));
+        assert_eq!(
+            family.fallback().as_deref(),
+            Some("grok-4.7 at medium effort")
+        );
+        assert_eq!(launch(&mut family, &new), five);
+        family.grok_launched(&Kept::of(kind, &words(five)));
+        assert_eq!(family.fallback(), None);
+        assert_eq!(launch(&mut family, &old), four);
+        assert_eq!(launch(&mut family, &new), five);
+        let mut pinned = Kept::typed(kind, &words(five));
+        pinned.fit(kind, &old, &lists);
+        assert_eq!(pinned.model(), Some("grok-5-beta"));
+        assert!(lists.args(&old, &pinned.started(kind).unwrap()).is_none());
+        let mut pinned = Kept::typed(kind, &words("--model grok-4.7 --effort xhigh"));
+        let choice = pinned.started(kind).unwrap();
+        assert!(pinned.fits(&new, &lists, &choice));
+        pinned.fit(kind, &new, &lists);
+        assert_eq!(pinned.model(), Some("grok-4.7"));
+        assert_eq!(pinned.effort(), Some("xhigh"));
+    }
 
     #[test]
     fn grok_effort_survives_a_move_and_prompt_words_cannot_override_it() {

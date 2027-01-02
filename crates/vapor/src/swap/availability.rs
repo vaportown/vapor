@@ -214,6 +214,10 @@ impl Snapshot {
         });
     }
 
+    pub(super) fn stay_on_login(&mut self) {
+        self.own_only = true;
+    }
+
     /// Which other logins the session may use, both for the watch and the lease.
     pub(super) fn allows_switch(&self, config: &RunnerConfig, other_client: bool) -> bool {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))

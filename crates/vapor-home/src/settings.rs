@@ -161,14 +161,16 @@ impl Chosen {
         }
     }
 
-    /// Both answers about summaries belong to the same switch.
+    /// Every summary notice belongs to the same switch.
     pub fn join(&mut self, mut later: Self) {
         self.quality = later.quality.or(self.quality);
-        if let Some(on) = later
-            .to
-            .remove(&Setting::SummarizeWithClaudeCodexAntigravity)
-        {
-            later.to.insert(Setting::SummarizeSessions, on);
+        for answer in [
+            Setting::SummarizeWithClaudeCodexAntigravity,
+            Setting::SummarizeIncludingGrok,
+        ] {
+            if let Some(on) = later.to.remove(&answer) {
+                later.to.insert(Setting::SummarizeSessions, on);
+            }
         }
         self.to.extend(later.to);
     }
@@ -390,9 +392,7 @@ impl List {
                 Setting::QuestionHints => {
                     (LOCAL_HINTS, "Uses Muse Glimmer 1.5 or your local model.")
                 }
-                Setting::SummarizeSessions => {
-                    (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
-                }
+                Setting::SummarizeSessions => (Setting::SummarizeIncludingGrok.says(), PURPOSE),
                 Setting::LocalSummaries => (
                     "Write summaries in local Ollama.",
                     "Uses your local model at zero plan cost.",

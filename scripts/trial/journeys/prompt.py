@@ -3,6 +3,7 @@
 
 """The prompt and what it starts: the list of models, names, earlier prompts, selected text, a login without room, two Enters, and a restart
 of the screen."""
+import json
 import sys
 import time
 
@@ -45,11 +46,11 @@ def models(home):
     me.sees("Describe the work")
 
 
-@journey("prompt.models", "prompt.start", "usage.actions", "queue.first", "queue.answer-once", limit=120, new=True)
+@journey("prompt.models", "prompt.start", "usage.actions", "queue.first", "queue.answer-once", "sessions.options", limit=120, new=True)
 def grok(home):
     """Start Grok 5 Beta once at high effort, then check what happens if billing changes before the next launch."""
     home.login("codex")
-    home.login("grok")
+    profile = home.login("grok", offers=["grok-4.7", "grok-5-beta"])
     home.approvals("off")
     home.begin()
     home.wait_for_logins(2)
@@ -94,11 +95,23 @@ def grok(home):
     home.check(len(home.calls("prompt")) == 1, "a second prompt reached a client")
     home.meter("grok", extra="disabled")
     prompt = "Check the label"
-    home.vapor("dispatch", "--choice", "grok", "--json", "--prompt-stdin", text=prompt)
+    (profile / "config.toml").write_text('[sandbox]\nprofile = "read-only"\n')
+    receipt = home.vapor("dispatch", "--choice", "grok", "--json", "--prompt-stdin", text=prompt)
+    task = json.loads(receipt)["task"]["id"]
     until(lambda: len(home.calls("prompt")) >= 2, "the dispatch didn't reach a client", 30)
     _, dispatched = home.calls("prompt")
     home.check(dispatched["client"] == "grok" and dispatched["prompt"] == prompt and choice(dispatched["args"])[0] == "grok-5-beta",
                "the model choice went to the wrong session")
+
+    def launched_options():
+        facets = json.loads(home.ask(f"/v1/tasks/{task}")).get("facets", {})
+        if "vapor.launched" in facets:
+            return facets.get("vapor.session_options")
+
+    saved = until(launched_options, "the Grok launch did not reach Home")
+    home.check(saved["mode"] == "plan" and saved["permissions"] in ("off", "no-copy:off")
+               and not any(saved[action] for action in ("native_review", "launch_questions", "retries", "followup")),
+               "Home lost the read-only limit when it saved the dispatched Grok session")
 
 
 @journey("screen.select", "prompt.models", limit=100, new=True)

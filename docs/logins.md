@@ -26,29 +26,43 @@ For Claude Code and Codex, the source build groups logins that point to the same
 | Keep this login’s files and turn off shared preferences and automatic switches | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
 | Share one preference across different clients | [Review the audience for guidance](#share-a-preference-across-clients) |
 
-## Use Grok 5 Beta
+## Use Grok Build
 
-Vapor runs the unified `grok` executable. If you use the original Grok CLI or Cursor’s `agent` CLI, follow the [Grok Build update instructions for your client](https://docs.grok.com/build/whats-new). Check the version, then list your logins with a matching Vapor CLI and service built from source.
+Run `vapor grok` to start the newest supported release on your login. [The 0.8.28 release](https://github.com/vaportown/vapor/releases/tag/v0.8.28) requires Grok 5 Beta. To use Grok 4.7, [build the CLI and service from the same source](../README.md#build-from-source).
 
 ```sh
 grok --version
-vapor harness ls
-```
-
-Look for `grok 2.` and `[unified]` in the version line. In your own terminal, sign in to a subscription with [Grok 5 Beta access](https://docs.grok.com/build/agents-window/models/grok-5-beta).
-
-```sh
 vapor harness login grok
 vapor harness status
 ```
 
-When the client offers both choices, pick **Sign in with Grok Build** for a Cursor account or work SSO. Pick **Sign in with Grok** for a Grok account. A unified account can use either.
+Look for `grok 2.` and `[unified]` in the version line. If you use the original Grok CLI or Cursor’s `agent` CLI, follow the [Grok Build update instructions](https://docs.grok.com/build/whats-new).
 
-Choose **Grok 5 Beta** in Home or run `vapor grok --effort high`. You can use `low`, `medium`, `high`, or `max`. Vapor checks the login, model list, and [usage limit](https://docs.grok.com/build/cli/reference) before starting. If the model is missing, the usage reading is incomplete, or pay-as-you-go is on, the session stops before it sends a prompt.
+Run the login command in your own terminal. Choose **Sign in with Grok Build** for a Cursor account or work SSO. Choose **Sign in with Grok** for a Grok account. A unified account can use either. Both routes can open a Cursor page.
+
+Choose **Grok** in Home or run `vapor grok --effort high`. Vapor checks the [model list and usage](https://docs.grok.com/build/cli/reference) for the same login before sending a prompt.
+
+| Releases the login lists | What starts | Effort choices |
+| --- | --- | --- |
+| [Grok 5 Beta](https://docs.grok.com/build/agents-window/models/grok-5-beta), with or without 4.7 | `grok-5-beta` | `low`, `medium`, `high`, or `max` |
+| [Grok 4.7](https://docs.grok.com/build/agents-window/help/models-and-usage/grok-4-7) without 5 Beta | `grok-4.7` | `low`, `medium`, `high`, or `xhigh`. Plus and Start use `medium`. |
+| Neither | No session starts | Run `grok models` for the login you use in your terminal. |
+
+Leave out `--effort` to use the client’s default. To require one release, run `vapor grok --model grok-4.7` or `vapor grok --model grok-5-beta`. If that release is missing, Vapor stops before sending the prompt.
+
+Vapor can show a weekly or monthly allowance while the login waits. To start a session, the same login must report `disabled` for `payAsYouGo.mode` in `grok usage --json`. If the field is missing or has any other value, including `unlimited`, Vapor stops before sending a prompt.
+
+Check [Grok billing](https://grok.com/dashboard/billing) for [additional usage or on-demand charges](https://docs.grok.com/build/agents-window/help/account-and-billing/overages). Turning off Auto Top-up can [leave prepaid credit available](https://docs.grok.com/x-subscription/prepaid-balance). After you turn off pay-as-you-go, open **Usage** in Vapor, select your Grok login, and choose **Read again**. Run `vapor harness status` to see the latest reading.
+
+If your profile defines [custom models or request headers](https://docs.grok.com/build/settings/reference), keep those settings in a separate Grok profile. A custom model can use the same ID as a subscription model. Vapor checks the profile before it starts a session.
 
 To use a second subscription, run `vapor harness login grok` again. Each login has its own `GROK_HOME`. Vapor turns off API-key sign-in for the Grok processes it starts. Reopen a saved conversation with the original login in its project folder. At a limit, a different login starts a new conversation with a handoff.
 
-If you set a Grok sandbox, limit the tools, or supply custom rules, a switch can use another Grok login. Vapor keeps those settings and leaves other clients out of the switch. If you reopen the session from Home without those settings, Grok starts in plan mode with automatic actions off. To keep the same restrictions, pass them again when you resume from the terminal.
+Where you set a restriction matters at a limit.
+
+- With a sandbox, tool limit, or custom rule on the command line, Vapor can start another Grok login with the same options. It leaves other clients out of the switch.
+- With a [sandbox or tool rules in the login’s configuration](https://docs.grok.com/build/settings/reference), Vapor waits for that login. It also waits when a project sets Grok permissions or Vapor can’t read the settings.
+- When Vapor can’t save the restrictions, it skips unattended recovery. Reopening from Home starts Grok in plan mode with automatic actions off. To keep command-line restrictions, pass them again when you resume from the terminal.
 
 After you run `/new` or `/clear`, send a request in the new tab. Vapor waits for Grok to save it before offering that conversation for recovery.
 

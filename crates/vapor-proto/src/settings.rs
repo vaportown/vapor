@@ -10,6 +10,43 @@
 use crate::home::WakeMode;
 use serde::{Deserialize, Serialize};
 
+/// Session text covered by a summary grant. The recorded "all" answer
+/// predates Grok. Neither it nor a new answer includes a future client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummarySources {
+    Claude,
+    ClaudeCodexAntigravity,
+    IncludingGrok,
+}
+
+impl SummarySources {
+    pub const INCLUDING_GROK: &'static str = "including-grok";
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "claude" => Some(Self::Claude),
+            "all" => Some(Self::ClaudeCodexAntigravity),
+            Self::INCLUDING_GROK => Some(Self::IncludingGrok),
+            _ => None,
+        }
+    }
+
+    pub fn multiple(name: &str) -> bool {
+        matches!(
+            Self::parse(name),
+            Some(Self::ClaudeCodexAntigravity | Self::IncludingGrok)
+        )
+    }
+
+    pub fn allows(self, provider: &str) -> bool {
+        match provider {
+            "claude" => true,
+            "codex" | "antigravity" => self != Self::Claude,
+            "grok" => self == Self::IncludingGrok,
+            _ => false,
+        }
+    }
+}
+
 /// Which readers the person saw named when accepting summaries. Older
 /// screens can confirm the whole list without ever naming another client.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +55,7 @@ pub enum SummaryReaders {
     #[default]
     Claude,
     ClaudeCodexAntigravity,
+    IncludingGrokSessions,
 }
 
 impl SummaryReaders {
@@ -26,6 +64,9 @@ impl SummaryReaders {
             Self::Claude => "Session text goes to Claude, at most 20 cents a day.",
             Self::ClaudeCodexAntigravity => {
                 "Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."
+            }
+            Self::IncludingGrokSessions => {
+                "Send chats, including Grok, to Claude, Codex, or Antigravity. Max $0.20/day."
             }
         }
     }
@@ -58,6 +99,8 @@ pub enum Setting {
     /// Only in a Set request. An older screen sends SummarizeSessions
     /// even when it confirms the whole list. Both answer the same switch.
     SummarizeWithClaudeCodexAntigravity,
+    /// Confirmation of the notice that also names Grok as a source.
+    SummarizeIncludingGrok,
 }
 
 impl Setting {
@@ -95,14 +138,17 @@ impl Setting {
     /// The request names the readers only when the person accepted the
     /// complete notice. A delay or a different notice grants nothing extra.
     pub fn answer(self, on: bool, shown: &str) -> Self {
-        if self == Self::SummarizeSessions
-            && on
-            && shown == SummaryReaders::ClaudeCodexAntigravity.notice()
-        {
-            Self::SummarizeWithClaudeCodexAntigravity
-        } else {
-            self
+        if self == Self::SummarizeSessions && on {
+            for answer in [
+                Self::SummarizeWithClaudeCodexAntigravity,
+                Self::SummarizeIncludingGrok,
+            ] {
+                if shown == answer.says() {
+                    return answer;
+                }
+            }
         }
+        self
     }
 
     /// Its wire name. Only the switches in [`Self::ALL`] have command names.
@@ -124,6 +170,7 @@ impl Setting {
             Self::Shepherd => "shepherd",
             Self::CloseFinished => "close-finished",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
+            Self::SummarizeIncludingGrok => "summarize-including-grok",
         }
     }
 
@@ -137,9 +184,9 @@ impl Setting {
             Self::ApprovePermissions => "Approve routine permissions",
             Self::ContinueTurns => "Continue incomplete turns",
             Self::SwitchLogins => "Switch logins at usage limits",
-            Self::SummarizeSessions | Self::SummarizeWithClaudeCodexAntigravity => {
-                "Summarize sessions"
-            }
+            Self::SummarizeSessions
+            | Self::SummarizeWithClaudeCodexAntigravity
+            | Self::SummarizeIncludingGrok => "Summarize sessions",
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
@@ -193,6 +240,7 @@ impl Setting {
             Self::SummarizeWithClaudeCodexAntigravity => {
                 SummaryReaders::ClaudeCodexAntigravity.notice()
             }
+            Self::SummarizeIncludingGrok => SummaryReaders::IncludingGrokSessions.notice(),
         }
     }
 }
@@ -517,6 +565,7 @@ impl Saved {
             Setting::LocalSummaries => self.local_summaries,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
+            | Setting::SummarizeIncludingGrok
             | Setting::SummarizeWithClaudeCodexAntigravity
             | Setting::OtherClients
             | Setting::Shepherd => {
@@ -545,6 +594,7 @@ impl Saved {
             Setting::CloseFinished => &mut self.close_finished,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
+            | Setting::SummarizeIncludingGrok
             | Setting::SummarizeWithClaudeCodexAntigravity
             | Setting::OtherClients
             | Setting::Shepherd => {
@@ -815,6 +865,17 @@ mod tests {
         assert_eq!(Setting::named(yes.name()), None);
         assert!(!Setting::FIRST_RUN.contains(&yes));
         assert!(!Saved::default().set(yes, true));
+        let grok = SummaryReaders::IncludingGrokSessions.notice();
+        assert!(
+            grok.contains("Grok")
+                && grok.len() <= 80
+                && grok.contains(&format!("$0.{:02}/day", crate::home::SUMMARY_FUEL))
+        );
+        assert_eq!(setting.answer(true, grok), Setting::SummarizeIncludingGrok);
+        assert_eq!(setting.answer(false, grok), setting);
+        assert_eq!(setting.answer(true, &grok[1..]), setting);
+        assert_eq!(Setting::named(Setting::SummarizeIncludingGrok.name()), None);
+        assert!(!Saved::default().set(Setting::SummarizeIncludingGrok, true));
     }
 
     #[test]

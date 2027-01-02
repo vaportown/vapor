@@ -448,12 +448,10 @@ pub(crate) async fn probe_observations(
                             }
                             account.readiness = match why {
                                 grok::ProbeError::SignedOut => AccountReadiness::SignedOut,
-                                grok::ProbeError::Unavailable(_)
-                                    if *before == AccountReadiness::SignedOut =>
-                                {
+                                _ if *before == AccountReadiness::SignedOut => {
                                     return None;
                                 }
-                                grok::ProbeError::Unavailable(_) => AccountReadiness::Limited {
+                                _ => AccountReadiness::Limited {
                                     reason: why.reason().into(),
                                     resets_at_secs: None,
                                 },
@@ -473,17 +471,23 @@ pub(crate) async fn probe_observations(
                                     reading.usage.observed_at_secs,
                                 )
                             });
-                            if !reading.offered {
-                                failed(grok::UNLISTED);
+                            // A verified meter can be displayed even when this
+                            // login would charge for overages. Keep it out of
+                            // selection, reset detection, and forecast training.
+                            if let Some(reason) = reading.blocked {
+                                failed(reason);
                                 account.readiness = AccountReadiness::Limited {
-                                    reason: grok::UNLISTED.into(),
+                                    reason: reason.into(),
                                     resets_at_secs: None,
                                 };
-                            } else if recoverable {
-                                account.readiness = AccountReadiness::Ready;
+                                Some((reading.usage, None))
+                            } else {
+                                if recoverable {
+                                    account.readiness = AccountReadiness::Ready;
+                                }
+                                allows_usage = true;
+                                Some((reading.usage, identity))
                             }
-                            allows_usage = reading.offered;
-                            Some((reading.usage, identity))
                         }
                     }
                 }
@@ -1624,7 +1628,7 @@ cd "$GROK_HOME"
 case "$*" in
   --version) echo 'grok 2.0.31 (test) [unified]' ;;
   'whoami --format json') cat who ;;
-  '--model grok-5-beta usage --json') cat usage ;;
+  '--model grok-5-beta usage --json'|'--model grok-4.7 usage --json') echo "$2" > read-model; cat usage ;;
   models)
     test ! -f after || cp after who
     cat models ;;
@@ -1667,6 +1671,24 @@ esac
         write("usage", &meter.replace("2026-06-08", "2099-06-08"));
         state.probe_with_programs(dir, &bins).await.unwrap();
         assert_eq!(offer().unwrap().release, "grok-5-beta");
+        let four = "Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n  - grok-4.5\n";
+        write("models", four);
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        let old = offer().expect("a login without the beta can use Grok 4.7");
+        assert_eq!(old.release, "grok-4.7");
+        assert_eq!(
+            fs::read_to_string(dir.join("read-model")).unwrap().trim(),
+            old.release
+        );
+        assert!(old.efforts.contains(&vapor_proto::home::Effort::Xhigh));
+        write("models", &format!("{four}  - grok-5-beta\n"));
+        state.probe_with_programs(dir, &bins).await.unwrap();
+        assert_eq!(offer().unwrap().release, "grok-5-beta");
+        assert_eq!(
+            fs::read_to_string(dir.join("read-model")).unwrap().trim(),
+            "grok-5-beta"
+        );
+        write("models", listed);
         let local = state.local_snapshot().await;
         assert_eq!(local.accounts[0].login_email(), Some("dev@example.org"));
         assert_eq!(local.accounts[0].login_plan(), Some("Pro"));
@@ -1697,15 +1719,12 @@ esac
         write("models", listed);
         state.probe_with_programs(dir, &bins).await.unwrap();
         assert!(offer().is_some());
-        write("usage", &meter.replace("disabled", "unlimited"));
+        write("usage", &weekly.replace("disabled", "unlimited"));
         state.probe_with_programs(dir, &bins).await.unwrap();
         assert!(offer().is_none());
-        assert!(
-            state.local_snapshot().await.accounts[0]
-                .login_email()
-                .is_none()
-        );
         let denied = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(denied.login_email(), Some("dev@example.org"));
+        assert!(denied.usage.is_some());
         assert_eq!(extra(&denied), None);
         assert!(
             matches!(denied.readiness, AccountReadiness::Limited { reason, .. } if reason.contains("pay-as-you-go"))
@@ -1745,7 +1764,10 @@ esac
         );
         write("usage", &meter.replace("disabled", "unlimited"));
         let blocked = read(fresh.clone()).await.account;
-        assert!(blocked.usage.is_none());
+        assert_eq!(
+            blocked.usage.unwrap().weekly.unwrap().used,
+            BasisPoints(4250)
+        );
         assert!(matches!(
             blocked.readiness,
             AccountReadiness::Limited { .. }

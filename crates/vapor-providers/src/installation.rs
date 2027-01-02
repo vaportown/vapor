@@ -111,6 +111,28 @@ pub(crate) fn locate(name: &str, home: Option<&Path>) -> Option<PathBuf> {
         .find(|p| usable(p))
 }
 
+/// Only a verified mismatch before the client starts can move a fresh
+/// request to another login. Keep billing, identity, and spawn failures final.
+#[derive(Debug)]
+pub enum LaunchError {
+    NotOffered(String),
+    Stop(String),
+}
+
+impl LaunchError {
+    pub fn message(self) -> String {
+        match self {
+            Self::NotOffered(why) | Self::Stop(why) => why,
+        }
+    }
+}
+
+impl From<String> for LaunchError {
+    fn from(why: String) -> Self {
+        Self::Stop(why)
+    }
+}
+
 /// The program checked for one launch, together with the inherited settings
 /// to remove before applying its login. [sessions.by-hand]
 pub struct SessionProgram {
@@ -121,8 +143,21 @@ pub struct SessionProgram {
 impl SessionProgram {
     /// Do this only for a session about to start, never while previewing a
     /// command, selecting a model, or restoring the previous screen.
-    pub fn prepare(account: &AccountRecord, program: &str) -> Result<Self, String> {
-        let mut path = PathBuf::from(program);
+    pub fn prepare(
+        account: &AccountRecord,
+        spec: &mut vapor_core::SpawnSpec,
+    ) -> Result<Self, String> {
+        Self::prepare_with_effort(account, spec, None).map_err(LaunchError::message)
+    }
+
+    /// A family preference can be fitted to a live offer. A level written
+    /// on the command line always takes precedence. [prompt.newest]
+    pub fn prepare_with_effort(
+        account: &AccountRecord,
+        spec: &mut vapor_core::SpawnSpec,
+        preferred: Option<vapor_proto::home::Effort>,
+    ) -> Result<Self, LaunchError> {
+        let mut path = PathBuf::from(&spec.program);
         let remove_env: &'static [&'static str] = match account.provider {
             // The parent shell or session can name a different login.
             ProviderKind::Claude => &[crate::claude_auth::FOLDER],
@@ -130,8 +165,8 @@ impl SessionProgram {
             ProviderKind::Antigravity if account.has_agy_profile() => crate::agy_profile::REMOVE,
             ProviderKind::Antigravity => &[],
             ProviderKind::Grok => {
-                path = crate::grok::verified_program(program)?;
-                crate::grok::confirm(&path, account, crate::LOGIN_STATUS_TIMEOUT)?;
+                path = crate::grok::verified_program(&spec.program)?;
+                crate::grok::prepare(&path, account, &mut spec.argv, preferred)?;
                 crate::grok::REMOVE_ENV
             }
         };

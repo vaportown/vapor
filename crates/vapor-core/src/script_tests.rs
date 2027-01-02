@@ -9,6 +9,17 @@ fn shows(script: &str, label: &str) {
 }
 
 #[test]
+fn vapor_labels_each_subscription_command_without_the_prompt() {
+    for provider in vapor_proto::ProviderKind::ALL {
+        for command in [provider.command(), provider.as_str()] {
+            let label = format!("vapor {command}");
+            shows(&format!("{label} -- private words"), &label);
+        }
+    }
+    shows("vapor private words", "vapor");
+}
+
+#[test]
 fn a_label_has_programs_and_subcommands_and_no_argument() {
     shows("cargo test -p acme --lib usage", "cargo test");
     shows("git push origin main", "git push");

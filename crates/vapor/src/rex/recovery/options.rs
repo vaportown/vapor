@@ -92,16 +92,25 @@ pub(super) fn known(
         } else {
             &[]
         };
-        if !vapor_providers::grok::can_switch_clients(args) {
-            // Don't store tool lists, sandbox profiles, or the environment.
-            // Refuse an unattended checkpoint. A person can reopen the
-            // session in plan mode, with automatic actions off. [sessions.open]
-            all = false;
-            only_read(kind, &mut opts);
-            opts.turn_off_approvals();
-        }
+        all &= grok_recovery(
+            &mut opts,
+            used.is_some_and(|launch| launch.login_bound),
+            args,
+        );
     }
     (opts, all)
+}
+
+/// Apply the same limits to a Rex checkpoint and a task opened from Home.
+/// Keep tool lists, sandbox profiles, and the environment out of both.
+/// A false result also rules out unattended recovery. [sessions.open]
+pub(super) fn grok_recovery(opts: &mut Options, login_bound: bool, args: &[String]) -> bool {
+    if !login_bound && vapor_providers::grok::can_switch_clients(args) {
+        return true;
+    }
+    only_read(Grok, opts);
+    opts.turn_off_approvals();
+    false
 }
 
 /// Takes out every word that no start of this client may name, and answers with the names of
@@ -124,7 +133,16 @@ pub(super) fn leave_out_unknown(kind: ProviderKind, opts: &mut Options) -> Vec<&
         }
         unknown
     });
-    unknown.map(|(name, _)| name).collect()
+    let mut unknown: Vec<_> = unknown.map(|(name, _)| name).collect();
+    // Grok can accept either setting alone but reject the pair. Preserve
+    // the model and every restriction when a checkpoint mixes releases.
+    if kind == Grok
+        && !vapor_providers::grok::accepts(opts.model.as_deref(), opts.effort.as_deref())
+    {
+        opts.effort = None;
+        unknown.push("effort");
+    }
+    unknown
 }
 
 /// The strictest start of this client: it only reads, and the person answers its questions.
@@ -211,11 +229,13 @@ fn note(opts: &mut Options, used: Option<&Kept>) {
 }
 
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
+    if kind == Grok
+        && !vapor_providers::grok::accepts(opts.model.as_deref(), opts.effort.as_deref())
+    {
+        return None;
+    }
     let mut args = Vec::new();
     if let Some(model) = &opts.model {
-        if kind == Grok && model != vapor_core::mission_routing::GROK_5_BETA {
-            return None;
-        }
         if !model_id(model)
             && !(kind == Antigravity && model.len() <= 160 && model.split(' ').all(model_id))
         {
@@ -224,9 +244,6 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
         args.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &opts.effort {
-        if kind == Grok && !vapor_providers::grok::effort(effort) {
-            return None;
-        }
         if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
             return None;
         }
@@ -279,6 +296,38 @@ mod tests {
         all.then_some(options)
     }
 
+    // [sessions.open] Invalid settings must not clear an unrelated restriction.
+    #[test]
+    fn grok_requires_a_person_to_reopen_a_login_bound_to_its_profile() {
+        let config = RunnerConfig::new(Grok, "/work");
+        let mut launch = Kept::default();
+        assert!(!launch.login_bound);
+        launch.login_bound = true;
+        let id = AccountId("grok:one".into());
+        let (options, all) = known(&config, Grok, &id, Some(&launch));
+        assert!(!all);
+        assert_eq!(options.mode.as_deref(), Some("plan"));
+        assert_eq!(options.permissions, "off");
+        assert!(!options.retries && !options.launch_questions && !options.followup);
+    }
+
+    #[test]
+    fn grok_recovery_keeps_plan_mode_when_the_effort_belongs_to_another_release() {
+        for (model, effort) in [("grok-4.7", "max"), ("grok-5-beta", "xhigh")] {
+            let mut options =
+                saved(Grok, &["--model", model, "--permission-mode", "plan"]).unwrap();
+            options.effort = Some(effort.into());
+            options.permissions = "off".into();
+            let mut config = RunnerConfig::new(Grok, "/work");
+            super::super::apply(&mut config, &options);
+            assert_eq!(
+                config.extra_args,
+                ["--model", model, "--permission-mode", "plan"]
+            );
+            assert_eq!(config.left_out, ["effort"]);
+        }
+    }
+
     #[test]
     fn grok_recovers_the_model_effort_and_mode_without_a_prompt_or_session_id() {
         let grok = ProviderKind::Grok;
@@ -308,9 +357,14 @@ mod tests {
                 "plan"
             ]
         );
+        let four = saved(grok, &["--model=grok-4.7", "--effort=xhigh"]).unwrap();
+        assert_eq!(
+            arguments(grok, &four).unwrap(),
+            ["--model", "grok-4.7", "--effort", "xhigh"]
+        );
         for wrong in [
             "--model=other",
-            "--effort=xhigh",
+            "--effort=ultra",
             "--permission-mode=bypassPermissions",
             "--resume=last",
         ] {

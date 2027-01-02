@@ -652,11 +652,17 @@ test "$GROK_DISABLE_API_KEY_AUTH" = 1 || exit 18
 case "$*" in
 --version) echo 'grok 2.0.31 (test) [unified]'; exit 0 ;;
 "whoami --format json") echo '{"isAuthenticated":true,"status":"authenticated","email":"dev@example.org"}'; exit 0 ;;
-"--model grok-5-beta usage --json")
-    if test -f "$GROK_HOME/paid"; then echo '{"status":"apiKey"}'; exit 0; fi
-    echo '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null}'
+"--model grok-5-beta usage --json"|"--model grok-4.7 usage --json")
+    echo "$2" > "$GROK_HOME/asked"
+    if test -f "$GROK_HOME/api-key"; then echo '{"status":"apiKey"}'; exit 0; fi
+    mode=disabled
+    if test -f "$GROK_HOME/paid"; then mode=unlimited; fi
+    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"%s"},"partialFailure":null}\n' "$mode"
     exit 0 ;;
-models) printf 'Available models:\n  * grok-5-beta (default)\n'; exit 0 ;;
+models)
+    printf 'Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n'
+    if ! test -f "$GROK_HOME/four"; then printf '  - grok-5-beta\n'; fi
+    exit 0 ;;
 esac
 [ -t 0 ] || exit 17
 "#;
@@ -712,6 +718,62 @@ esac
             &grok_program(body).replace("dev@example.org", &format!("{name}@example.org")),
         );
         path.to_string_lossy().into_owned()
+    }
+
+    // [prompt.models] [usage.login] No client has received the prompt when a
+    // live model check contradicts what the login last offered.
+    fn real_pty_grok_finds_the_pin_on_another_login_before_sending_the_prompt() {
+        for (name, args, expected) in [
+            ("release", "--model grok-5-beta", Some("b")),
+            ("effort", "--effort max", Some("b")),
+            ("pinned", "--model grok-5-beta", None),
+            ("billing", "--model grok-5-beta", None),
+        ] {
+            let (dir, store, mut config) = grok_workspace();
+            config.pin_initial_provider = true;
+            config.initial_prompt = Some("One request".into());
+            config.extra_args = args.split_whitespace().map(str::to_owned).collect();
+            if name == "pinned" {
+                config.first_login = Some(AccountId("grok:a".into()));
+            }
+            let issue = if name == "billing" { "paid" } else { "four" };
+            fs::write(dir.join("a").join(issue), "").unwrap();
+            let body = r#"
+case "$*" in *'--model grok-5-beta'*'One request'*) ;; *) exit 3;; esac
+echo "$GROK_HOME" >> launched
+"#;
+            let first = grok_client(&dir, "a", body);
+            let second = grok_client(&dir, "b", body);
+            let result = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |login, mut spec| {
+                    spec.program = if login.id.0 == "grok:a" {
+                        first.clone()
+                    } else {
+                        second.clone()
+                    };
+                    spec
+                })
+                .run_with_writer(SharedBuf::default(), None);
+            let sent = dir.join("launched");
+            if let Some(profile) = expected {
+                let outcome = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(outcome.exit_code, 0);
+                assert_eq!(outcome.active_account_id.0, "grok:b");
+                assert_eq!(
+                    fs::read_to_string(sent).unwrap().trim(),
+                    dir.join(profile).to_string_lossy()
+                );
+            } else {
+                let why = result.expect_err("the launch must stop");
+                let reason = if name == "billing" {
+                    "pay-as-you-go"
+                } else {
+                    "5 Beta"
+                };
+                assert!(why.contains(reason), "{name}: {why}");
+                assert!(!sent.exists() && !dir.join("b/asked").exists());
+            }
+        }
     }
 
     // [sessions.open]
@@ -897,7 +959,9 @@ perl -0777 -e '
     $| = 1;
     my ($idle, $working) = <>;
     print $idle;
-    {PASTED_LINE}
+    sysread(STDIN, my $line, 65536) or exit 4;
+    exit 3 if $line =~ /\r/ || length($line) > 360;
+    exit 4 unless $line =~ /\AVapor handoff `.*\.json`\. Check progress\./;
     my $draft = join "\r\n",map {{sprintf "  │ %s %-40s │", $_ == 0 ? "❯" : " ", substr($line,$_,40)}} grep {{$_ % 40 == 0}} (0..length($line)-1);
     $idle =~ s/  │ ❯[ ]+│/$draft/;
     $idle =~ s/Shift\+Tab:mode/Enter:send/;
@@ -987,11 +1051,7 @@ perl -0777 -e '
         );
     }
 
-    // [sessions.by-hand] [prompt.models]
-    fn real_pty_grok_checks_the_subscription_and_starts_the_named_model() {
-        // Use a short socket path so the offline import gets ENOENT on macOS.
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
+    fn grok_shell(home: &Path) -> (PathBuf, impl Fn(&[&str]) -> std::process::Output + '_) {
         let profile = home.join(".grok");
         fs::create_dir(&profile).unwrap();
         let mock = home.join(".local/bin/grok");
@@ -1004,7 +1064,7 @@ perl -0777 -e '
             ),
         );
         // A fresh shell can have the client's standard install outside PATH.
-        let vapor = || {
+        let vapor = move || {
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
             command
                 .current_dir(home)
@@ -1028,14 +1088,84 @@ perl -0777 -e '
                 && String::from_utf8_lossy(&imported.stdout).contains("dev@example.org"),
             "{imported:?}"
         );
-        let launch = |options: &[&str]| {
+        let launch = move |options: &[&str]| {
             vapor()
                 .args(["grok", "--here", "--approvals", "off"])
                 .args(options)
                 .output()
                 .unwrap()
         };
+        (mock, launch)
+    }
 
+    // [prompt.newest] Several separate invocations exercise the cached catalog
+    // and the signed-in client's response when beta access changes.
+    fn real_pty_grok_follows_the_catalog_across_cli_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, launch) = grok_shell(temp.path());
+        let profile = temp.path().join(".grok");
+        let read = || fs::read_to_string(profile.join("launched")).unwrap();
+        let mut before = String::new();
+        for (options, tail) in [
+            (&["--effort", "high"][..], None),
+            (&["Review the changes"], Some("--\nReview the changes\n")),
+            (&["-p", "Print this"], Some("--single\nPrint this\n")),
+        ] {
+            let result = launch(options);
+            assert!(
+                result.status.success(),
+                "{options:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let launched = read();
+            let last = launched.strip_prefix(&before).unwrap();
+            assert_eq!(last.matches("--model\ngrok-5-beta\n").count(), 1, "{last}");
+            if let Some(tail) = tail {
+                assert!(last.ends_with(tail), "{last}");
+            } else {
+                assert!(last.contains("--effort\nhigh\n"), "{last}");
+            }
+            before = launched;
+        }
+        // The meter answers both names. Only the signed-in catalog can grant access.
+        fs::write(profile.join("four"), "").unwrap();
+        assert!(!launch(&["--model", "grok-5-beta"]).status.success());
+        assert!(!launch(&["--effort", "max"]).status.success());
+        assert_eq!(read(), before);
+        let result = launch(&["--effort", "xhigh", "--", "--model grok-5-beta"]);
+        assert!(result.status.success(), "{result:?}");
+        let args = read();
+        let last = args.strip_prefix(&before).unwrap();
+        assert!(
+            last.contains("--model\ngrok-4.7\n") && last.contains("--effort\nxhigh\n"),
+            "{last}"
+        );
+        assert!(last.ends_with("--\n--model grok-5-beta\n"));
+        assert_eq!(
+            fs::read_to_string(profile.join("asked")).unwrap().trim(),
+            "grok-4.7"
+        );
+        fs::remove_file(profile.join("four")).unwrap();
+        assert!(launch(&[]).status.success());
+        assert!(
+            read()
+                .strip_prefix(&args)
+                .unwrap()
+                .contains("--model\ngrok-5-beta\n")
+        );
+        assert_eq!(
+            fs::read_to_string(profile.join("asked")).unwrap().trim(),
+            "grok-5-beta"
+        );
+    }
+
+    // [sessions.by-hand] [prompt.models]
+    fn real_pty_grok_checks_the_subscription_and_starts_the_named_model() {
+        // Use a short socket path so the offline import gets ENOENT on macOS.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mock, launch) = grok_shell(home);
+        let profile = home.join(".grok");
         assert!(!launch(&["--model", "grok-5-beta-extra"]).status.success());
         assert!(!profile.join("launched").exists());
         let output = launch(&[
@@ -1063,28 +1193,11 @@ perl -0777 -e '
                 .nth(1)
                 .is_some_and(vapor_providers::trail::uuid)
         );
-        for (options, tail) in [
-            (&["--effort", "high"][..], None),
-            (&["Review the changes"], Some("--\nReview the changes\n")),
-            (&["-p", "Print this"], Some("--single\nPrint this\n")),
-        ] {
-            let before = read();
-            let result = launch(options);
-            assert!(
-                result.status.success(),
-                "{options:?}: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let launched = read();
-            let last = launched.strip_prefix(&before).unwrap();
-            assert_eq!(last.matches("--model\ngrok-5-beta\n").count(), 1, "{last}");
-            if let Some(tail) = tail {
-                assert!(last.ends_with(tail), "{last}");
-            } else {
-                assert!(last.contains("--effort\nhigh\n"), "{last}");
-            }
-        }
         let before = read();
+        fs::write(profile.join("api-key"), "").unwrap();
+        assert!(!launch(&[]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("api-key")).unwrap();
         fs::write(profile.join("paid"), "").unwrap();
         assert!(!launch(&[]).status.success());
         assert_eq!(read(), before);
@@ -1102,7 +1215,10 @@ perl -0777 -e '
                 spec
             })
             .run_with_writer(SharedBuf::default(), None);
-        assert!(result.is_err_and(|reason| reason.contains("pay-as-you-go")));
+        let Err(reason) = result else {
+            panic!("Grok overages must block the launch")
+        };
+        assert!(reason.contains("pay-as-you-go"), "{reason}");
         let events = events.lock().unwrap();
         assert!(
             !events
@@ -20419,7 +20535,9 @@ exec perl -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_grok_follows_the_catalog_across_cli_invocations,
         real_pty_grok_delivers_a_message_only_after_the_editor_echo,
+        real_pty_grok_finds_the_pin_on_another_login_before_sending_the_prompt,
         real_pty_grok_resumes_on_the_login_with_the_named_workspace,
         real_pty_grok_follows_a_new_tab_after_clear,
         real_pty_grok_moves_a_failed_request_without_copying_the_database,

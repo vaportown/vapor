@@ -193,7 +193,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ),
     (
         "vapor",
-        "agy ask claude codex completions daemon dispatch doctor event guide harness history land \
+        "ask completions daemon dispatch doctor event guide harness history land \
          mission msg notification opencode prs rex search sessions settings telemetry trail update",
     ),
     (
@@ -474,7 +474,8 @@ fn subcommand(program: &str, words: &[String]) -> Option<String> {
         return Some(format!("{word} {name}"));
     }
     let known = |(programs, known): &(&str, &str)| has(programs, program) && has(known, word);
-    (task(word) || SUBCOMMANDS.iter().any(known)).then(|| word.clone())
+    let client = program == "vapor" && vapor_proto::ProviderKind::from_command(word).is_some();
+    (client || task(word) || SUBCOMMANDS.iter().any(known)).then(|| word.clone())
 }
 
 /// The file or the Python module that an interpreter runs.

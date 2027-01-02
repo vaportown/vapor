@@ -292,11 +292,22 @@ fn query(row: &Value) -> Option<(String, String)> {
     if !trail::uuid(id) {
         return None;
     }
-    let text = words(&row["content"])?;
-    let body = text
-        .strip_prefix("<user_query>\n")?
-        .strip_suffix("\n</user_query>")?;
-    (!body.trim().is_empty()).then(|| (id.to_owned(), body.to_owned()))
+    // The CLI appends the query to the same row as private reminders.
+    // Only one complete text part can speak for the person.
+    let mut prompts = row["content"].as_array()?.iter().filter_map(|part| {
+        if part["type"] != "text" {
+            return None;
+        }
+        part["text"]
+            .as_str()?
+            .strip_prefix("<user_query>\n")?
+            .strip_suffix("\n</user_query>")
+    });
+    let prompt = prompts.next()?;
+    if prompts.next().is_some() {
+        return None;
+    }
+    (!prompt.trim().is_empty()).then(|| (id.to_owned(), prompt.to_owned()))
 }
 
 fn messages(path: &Path, meta: &Meta, first: bool) -> io::Result<Vec<Value>> {
@@ -573,6 +584,36 @@ mod tests {
 
     fn finish(path: &Path, id: &str, calls: u32, out: u32) {
         grok::finish(path, ID, id, calls, out);
+    }
+
+    #[test]
+    fn grok_reads_one_wrapped_question_beside_the_clients_private_reminders() {
+        // Grok 2.0.31 puts reminders and the person's question on the same user row.
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = request("Check one case");
+        let prompt = row["content"][0].clone();
+        let context =
+            json!({"type":"text","text":"<system_reminder>\nprivate\n</system_reminder>"});
+        row["content"] = json!([context, context, prompt]);
+        let meta = snapshot(dir.path(), &[row.clone(), answer("Done")]);
+        finish(&meta, ASK, 1, 10);
+        assert_eq!(
+            first_request(&meta).unwrap().as_deref(),
+            Some("Check one case")
+        );
+        assert_eq!(
+            completed(&meta).unwrap().unwrap().user_prompt.as_deref(),
+            Some("Check one case")
+        );
+        assert!(!records(&meta).unwrap().contains("private"));
+        for parts in [
+            json!([context]),
+            json!([prompt, prompt]),
+            json!([context,{"type":"tool-result","text":prompt["text"]}]),
+        ] {
+            row["content"] = parts;
+            assert!(query(&row).is_none());
+        }
     }
 
     #[test]

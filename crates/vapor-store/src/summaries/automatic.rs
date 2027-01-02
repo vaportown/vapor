@@ -7,6 +7,7 @@ use super::{
     digest::{self, CapacityQuote, Measured, Request, Reserved},
 };
 use crate::history::{ChapterBinding, chapter_binding_from};
+use vapor_proto::settings::SummarySources;
 
 mod fallbacks;
 pub use fallbacks::Fallback;
@@ -266,6 +267,15 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
     {
         return Err("Unreadable automatic summary settings".into());
     }
+    if p.source == "all"
+        && table(db, "automatic_summary_inputs")?
+        && !db.query_cached(
+            "SELECT 1 FROM automatic_summary_inputs WHERE host=?1 AND epoch=?2 AND provider='grok'",
+            &[host.into(), p.epoch.into()],
+        )?.is_empty()
+    {
+        p.source = SummarySources::INCLUDING_GROK.into();
+    }
     p.enabled = p.source != "off";
     Ok(p)
 }
@@ -278,8 +288,7 @@ impl Policy {
         // New destinations do not add new input sources. Keep even a
         // future session provider outside an existing "all" grant.
         self.enabled
-            && matches!(provider, "claude" | "codex" | "antigravity")
-            && (self.source == "all" || self.source == provider)
+            && SummarySources::parse(&self.source).is_some_and(|scope| scope.allows(provider))
     }
 
     fn covers_turn(&self) -> bool {
@@ -410,7 +419,12 @@ impl VaporStore {
             || (source == "off" && choice != Choice::default())
             || !matches!(
                 (source, daily, turn),
-                ("off", 0, 0) | ("claude" | "all", 1..=10000, 1..=100)
+                ("off", 0, 0)
+                    | (
+                        "claude" | "all" | SummarySources::INCLUDING_GROK,
+                        1..=10000,
+                        1..=100
+                    )
             )
             || turn > daily
         {
@@ -433,11 +447,19 @@ impl VaporStore {
             if same_model_and_limits && existing.source == source && existing.fallbacks == fallbacks {
                 return Ok(existing);
             }
+            // Keep the original scope for earlier readers. Only a grant
+            // at this policy revision permits reading a Grok session.
+            let include_grok = source == SummarySources::INCLUDING_GROK;
+            let source = if include_grok { "all" } else { source };
             // The screen can widen the old Claude Code default to all three
             // clients. Keep the original start time, queue and event cursor.
             let session_writers = fallbacks == Fallback::SESSION_WRITERS;
-            let adding_readers = same_model_and_limits && existing.enabled
-                && existing.fallbacks.is_empty() && session_writers;
+            let adding_readers = !include_grok
+                && !existing.allows_provider("grok")
+                && same_model_and_limits
+                && existing.enabled
+                && existing.fallbacks.is_empty()
+                && session_writers;
             // 0.7.85 can keep writing with Claude under "all". It cannot
             // decode a routed list that names Helium, even to turn it off.
             let stored_source = if !fallbacks.is_empty() && !session_writers {
@@ -477,6 +499,17 @@ impl VaporStore {
                   last_generated.into(), last_issue.into()],
             )?;
             fallbacks::write(db, host, fallbacks)?;
+            db.execute_cached(
+                "DELETE FROM automatic_summary_inputs WHERE host=?1",
+                &[host.into()],
+            )?;
+            if include_grok {
+                db.execute_cached(
+                    "INSERT INTO automatic_summary_inputs(host,epoch,provider)
+                     SELECT host,epoch,'grok' FROM automatic_summaries WHERE host=?1",
+                    &[host.into()],
+                )?;
+            }
             policy(db, host, now)
         })
     }

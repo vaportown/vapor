@@ -287,6 +287,18 @@ impl<'a> Current<'a> {
 }
 
 fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
+    if policy.allows_provider("grok") {
+        if policy.daily_microfuel == u64::from(vapor_proto::home::SUMMARY_FUEL) * 1_000_000
+            && policy.fallbacks == vapor_store::summaries::automatic::Fallback::SESSION_WRITERS
+        {
+            return SummaryReaders::IncludingGrokSessions.notice().into();
+        }
+        return format!("Includes Grok sessions. {}", summary_destinations(policy));
+    }
+    summary_destinations(policy)
+}
+
+fn summary_destinations(policy: &vapor_store::summaries::automatic::Policy) -> String {
     use vapor_store::summaries::automatic::Fallback;
     let cents = policy.daily_microfuel / 1_000_000;
     let unit = if cents == 1 { "cent" } else { "cents" };
@@ -724,6 +736,7 @@ async fn change(
                 | Setting::OtherClients
                 | Setting::SummarizeSessions
                 | Setting::SummarizeWithClaudeCodexAntigravity
+                | Setting::SummarizeIncludingGrok
                 | Setting::LocalSummaries
                 | Setting::RenewSignIns
                 | Setting::MissionScaling
@@ -736,11 +749,24 @@ async fn change(
     }
     // Reject conflicting answers before writing any part of the list.
     // Older screens also send confirm, so that alone cannot add readers.
-    let approved = match to.remove(&Setting::SummarizeWithClaudeCodexAntigravity) {
-        None => false,
-        Some(true) if to.insert(Setting::SummarizeSessions, true).is_none() => true,
-        Some(_) => return Err(failed("Check the summary setting and try again.")),
-    };
+    let mut approved = None;
+    for (answer, readers) in [
+        (
+            Setting::SummarizeWithClaudeCodexAntigravity,
+            SummaryReaders::ClaudeCodexAntigravity,
+        ),
+        (
+            Setting::SummarizeIncludingGrok,
+            SummaryReaders::IncludingGrokSessions,
+        ),
+    ] {
+        if let Some(on) = to.remove(&answer) {
+            if !on || to.insert(Setting::SummarizeSessions, true).is_some() {
+                return Err(failed("Check the summary setting and try again."));
+            }
+            approved = Some(readers);
+        }
+    }
     let _writer = state.usage_notes().settings.writer.lock().await;
     let hints = to.contains_key(&Setting::QuestionHints);
     let local_requested = local_model.is_some();
@@ -756,13 +782,8 @@ async fn change(
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
-    if approved {
-        sessions::save_summaries_with_local(
-            state,
-            Some(SummaryReaders::ClaudeCodexAntigravity),
-            changes.local_summaries,
-        )
-        .await?;
+    if approved.is_some() {
+        sessions::save_summaries_with_local(state, approved, changes.local_summaries).await?;
     } else if let Some(on) = changes.summaries {
         sessions::save_summaries_with_local(
             state,
@@ -1017,6 +1038,45 @@ mod tests {
         let yes = r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true}}"#;
         assert_eq!(send(yes).await, HomeReply::Done);
         assert_eq!(notice(), SummaryReaders::ClaudeCodexAntigravity.notice());
+        let allowed = || {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+                .allows_provider("grok")
+        };
+        assert!(!allowed());
+        for invalid in [
+            r#"{"do":"set","to":{"summarize-including-grok":false}}"#,
+            r#"{"do":"set","to":{"summarize-including-grok":true,"summarize-sessions":true}}"#,
+            r#"{"do":"set","to":{"summarize-including-grok":true,"summarize-with-claude-codex-antigravity":true}}"#,
+        ] {
+            assert!(matches!(send(invalid).await, HomeReply::Refused { .. }));
+            assert!(!allowed());
+        }
+        let include = r#"{"do":"set","to":{"summarize-including-grok":true}}"#;
+        assert_eq!(send(include).await, HomeReply::Done);
+        assert!(allowed());
+        assert!(notice().contains("Grok"));
+        let current = || {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+                .revision()
+        };
+        let accepted = current();
+        assert_eq!(send(include).await, HomeReply::Done);
+        assert_eq!(current(), accepted);
+        assert_eq!(
+            send(r#"{"do":"set","to":{"summarize-sessions":false}}"#).await,
+            HomeReply::Done
+        );
+        assert!(!allowed());
+        assert_eq!(send(old).await, HomeReply::Done);
+        assert!(!allowed());
     }
 
     #[tokio::test]
@@ -2372,6 +2432,16 @@ mod tests {
             notice(&state),
             "Session text tries local Ollama first, then Claude, Codex, or Antigravity, at most 20 cents a day."
         );
+        // [settings.on] Opting in to another source preserves the approved readers.
+        let before = policy(&state);
+        assert!(!before.allows_provider("grok"));
+        set(&state, [(SummarizeIncludingGrok, true)].into(), false)
+            .await
+            .unwrap();
+        let included = policy(&state);
+        assert!(included.allows_provider("grok"));
+        assert_eq!(included.fallbacks, before.fallbacks);
+        assert_eq!(included.revision(), before.revision() + 1);
 
         // Disabling LocalSummaries restores SESSION_WRITERS.
         set(&state, [(LocalSummaries, false)].into(), false)
@@ -2380,8 +2450,9 @@ mod tests {
         assert_eq!(policy(&state).fallbacks, Fallback::SESSION_WRITERS);
         assert_eq!(
             notice(&state),
-            SummaryReaders::ClaudeCodexAntigravity.notice()
+            SummaryReaders::IncludingGrokSessions.notice()
         );
+        assert!(policy(&state).allows_provider("grok"));
 
         // Enabling both SummarizeSessions and LocalSummaries in one request writes vapor.db once.
         set(&state, [(SummarizeSessions, false)].into(), false)

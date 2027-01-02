@@ -28,7 +28,7 @@ use vapor_proto::home::{
     Secs, Session, SessionState, TurnEnd,
 };
 use vapor_proto::missions::mission_of;
-use vapor_proto::settings::SummaryReaders;
+use vapor_proto::settings::{SummaryReaders, SummarySources};
 use vapor_proto::{NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
@@ -1466,7 +1466,10 @@ pub(crate) async fn sync_local_summaries(state: &DaemonState, local_on: bool) ->
         let db = writer.vapor_store().ok()?;
         let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
         let previous = db.auto_summary_status(host, now).ok()?;
-        if !previous.enabled || previous.source != "all" || previous.choice != Choice::default() {
+        if !previous.enabled
+            || !SummarySources::multiple(&previous.source)
+            || previous.choice != Choice::default()
+        {
             return Some(false);
         }
         let mut next = previous.fallbacks.clone();
@@ -1484,7 +1487,7 @@ pub(crate) async fn sync_local_summaries(state: &DaemonState, local_on: bool) ->
         db.configure_summary_destinations(
             host,
             Settings {
-                source: "all",
+                source: &previous.source,
                 daily: previous.daily_microfuel / 1_000_000,
                 turn: previous.per_turn_microfuel / 1_000_000,
                 choice: Choice::default(),
@@ -1533,27 +1536,38 @@ pub(crate) async fn save_summaries_with_local(
         let db = writer.vapor_store().ok()?;
         let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
         let on = readers.is_some();
-        let backups = readers == Some(SummaryReaders::ClaudeCodexAntigravity);
+        let backups = matches!(
+            readers,
+            Some(SummaryReaders::ClaudeCodexAntigravity | SummaryReaders::IncludingGrokSessions)
+        );
         if !backups && summary_choice(&writer).ok()? == Some(on) {
             return Some(());
         }
-        let (source, daily, turn) = match on {
-            true => ("all", u64::from(SUMMARY_FUEL), 2),
-            false => ("off", 0, 0),
+        let (source, daily, turn) = match readers {
+            Some(SummaryReaders::IncludingGrokSessions) => {
+                (SummarySources::INCLUDING_GROK, u64::from(SUMMARY_FUEL), 2)
+            }
+            Some(_) => ("all", u64::from(SUMMARY_FUEL), 2),
+            None => ("off", 0, 0),
         };
         let saved_local = on && crate::settings::is_on(&writer, Setting::LocalSummaries);
         let local_on = on && local_override.unwrap_or(saved_local);
         let stored = if backups {
             let previous = db.auto_summary_status(host, now).ok()?;
-            // The new notice covers all three clients, including for people
-            // who kept the old Claude Code default. Keep custom choices.
-            let default_claude = previous.fallbacks.is_empty()
-                || ((saved_local || local_on) && previous.fallbacks == [Fallback::Opencode]);
+            // [settings.on] A separate answer can add Grok sessions after
+            // the person has approved the three readers. Keep custom plans.
+            let with_local = saved_local || local_on;
+            let standard = previous.fallbacks.is_empty()
+                || (with_local && previous.fallbacks == [Fallback::Opencode])
+                || (readers == Some(SummaryReaders::IncludingGrokSessions)
+                    && (previous.fallbacks == Fallback::SESSION_WRITERS
+                        || (with_local
+                            && previous.fallbacks == Fallback::SESSION_WRITERS_WITH_LOCAL)));
             if previous.enabled
                 && (previous.choice != Choice::default()
                     || previous.daily_microfuel != daily * 1_000_000
                     || previous.per_turn_microfuel != turn * 1_000_000
-                    || !default_claude)
+                    || !standard)
             {
                 return Some(());
             }

@@ -18,9 +18,7 @@ use vapor_providers::trail::{account_key, claude_plan, executable_path, provider
 /// changes.
 pub(crate) fn trail_session_id(provider: &str, native: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    if !matches!(provider, "claude" | "codex" | "antigravity")
-        || !vapor_proto::is_conversation_id(native)
-    {
+    if ProviderKind::parse_str(provider).is_none() || !vapor_proto::is_conversation_id(native) {
         return None;
     }
     let hash = format!("{:x}", Sha256::digest(format!("{provider}:{native}")));
@@ -43,6 +41,8 @@ fn a_conversation_has_the_id_that_trail_gives_it() {
             "22222222-2222-2222-2222-222222222222",
             Some("codex:be091036101ef54cb90cfb22"),
         ),
+        ("grok", native, Some("grok:2128bc9655e0d9e384b1e180")),
+        ("agy", native, None),
         ("other", native, None),
         ("codex", "bad", None),
     ] {
@@ -142,14 +142,26 @@ pub(crate) fn agy_identity(raw: &str) -> Option<Identity> {
     )
 }
 
+/// The long window in a Grok reading can cover a month. Keep its Trail
+/// observations separate from a weekly subscription on the same login.
+pub(crate) fn long_bucket(kind: ProviderKind, usage: &vapor_proto::UsageSnapshot) -> &'static str {
+    if kind == ProviderKind::Grok
+        && usage
+            .weekly
+            .as_ref()
+            .is_some_and(|w| w.window_secs > 7 * 86_400)
+    {
+        "monthly"
+    } else {
+        "weekly"
+    }
+}
+
 pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Identity) -> bool {
     let Some(usage) = &account.usage else {
         return false;
     };
     let provider = provider(account.provider);
-    if !vapor_providers::trail::accepts_usage(provider) {
-        return false;
-    }
     let mut meters: Vec<(String, &QuotaWindow)> = Vec::new();
     // AGY's top-level windows are derived maxima across groups and may change subject.
     if account.provider != ProviderKind::Antigravity {
@@ -157,7 +169,7 @@ pub(crate) async fn record(path: &Path, account: &AccountRecord, identity: &Iden
             meters.push(("primary".into(), w));
         }
         if let Some(w) = &usage.weekly {
-            meters.push(("weekly".into(), w));
+            meters.push((long_bucket(account.provider, usage).into(), w));
         }
     }
     for group in &usage.groups {

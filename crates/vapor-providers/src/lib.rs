@@ -35,8 +35,8 @@ pub mod host_identity;
 pub mod import;
 mod installation;
 pub use installation::{
-    Installation, SessionProgram, inherited_profile, installation, installed_program, program,
-    service_path,
+    Installation, LaunchError, SessionProgram, inherited_profile, installation, installed_program,
+    program, service_path,
 };
 pub mod interrupted;
 pub mod judge;

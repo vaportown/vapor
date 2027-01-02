@@ -179,7 +179,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "grok",
-        description: "Start a Grok 5 Beta session",
+        description: "Start a Grok Build session",
         subcommands: &[],
         flags: &[
             "--subscription",

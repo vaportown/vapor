@@ -78,7 +78,9 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
                 ("host_id", json!(value))
             }
             ("on" | "off", "--if-revision") => ("revision", json!(value.parse::<u64>().ok()?)),
-            ("on", "--source") if matches!(*value, "claude" | "all") => ("source", json!(value)),
+            ("on", "--source") if vapor_proto::settings::SummarySources::parse(value).is_some() => {
+                ("source", json!(value))
+            }
             ("on", "--daily-fuel") => ("daily_fuel", json!(value.parse::<u64>().ok()?)),
             ("on", "--turn-fuel") => ("turn_fuel", json!(value.parse::<u64>().ok()?)),
             ("on", "--model")
@@ -110,7 +112,9 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
                 || fields["model"].is_null()
                 || fields["effort"].is_null()
                 || (!providers.is_empty()
-                    && (fields["source"] != "all"
+                    && (!fields["source"]
+                        .as_str()
+                        .is_some_and(vapor_proto::settings::SummarySources::multiple)
                         || fields["model"] != "sonnet"
                         || fields["effort"] != "low")))
         {
@@ -154,7 +158,7 @@ pub(crate) async fn automatic(
         ["models"] => ("/v1/history/auto-summaries/models", None),
         _ => {
             let settings = summary_change(options).ok_or(if options.contains(&"--fallbacks") {
-                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. To allow backups, use --source all --model sonnet --effort low with a comma-separated subset of codex,agy,opencode,deepseek-flash-zdr in that order. opencode uses Ollama here. deepseek-flash-zdr sends session text to Cohere through OpenRouter and spends OpenCode credits."
+                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. For backups, use --model sonnet --effort low with --source all (Claude Code, Codex, and Antigravity) or --source including-grok (adds Grok Build). Choose a comma-separated subset of codex,agy,opencode,deepseek-flash-zdr in that order. opencode uses Ollama here. deepseek-flash-zdr sends session text to Cohere through OpenRouter and spends OpenCode credits."
             } else {
                 "Check the summary model, sources, and fuel limits."
             })?;
@@ -193,7 +197,7 @@ async fn session_check() -> Result<String, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (chapters|session-summaries) --query-stdin | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all|including-grok --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (chapters|session-summaries) --query-stdin | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["--help"] {
         println!("{usage}");
@@ -389,6 +393,16 @@ mod tests {
             invalid.extend(["--fallbacks", "codex"]);
             assert!(summary_change(&invalid).is_none());
         }
+        let with_grok = |writer| {
+            let mut selection = args.clone();
+            selection[2] = "including-grok";
+            selection.extend(["--fallbacks", writer]);
+            summary_change(&selection)
+        };
+        let selected = with_grok("codex").unwrap();
+        assert_eq!(selected["source"], "including-grok");
+        assert_eq!(selected["fallbacks"], serde_json::json!(["codex"]));
+        assert!(with_grok("grok").is_none());
         let clear = ["--fallbacks", "none"];
         for missing in [3, 5] {
             let mut incomplete = args.clone();
@@ -415,6 +429,11 @@ mod tests {
                 "action":"on","source":"all","daily_fuel":20,"turn_fuel":2
             })
         );
+        let mut extra = on;
+        extra[2] = "including-grok";
+        assert_eq!(summary_change(&extra).unwrap()["source"], "including-grok");
+        extra[2] = "any";
+        assert!(summary_change(&extra).is_none());
         let add = |args: &[&str]| summary_change(&[on.as_slice(), args].concat());
         let chosen = add(&[
             "--effort",

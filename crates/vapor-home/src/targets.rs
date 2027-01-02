@@ -843,7 +843,7 @@ mod tests {
             };
             let asks = frame.rows.iter().filter(|row| row.asks).map(words);
             let asks = asks.collect::<Vec<_>>().join(" ");
-            assert!(asks.contains("cents a day"), "{asks}");
+            assert!(asks.contains("$0.20/day"), "{asks}");
 
             // The daemon changes what the button says yes to, and the button stays where it is.
             let mut later = sample::defaults();
@@ -887,7 +887,7 @@ mod tests {
         screen.resize(40, 4);
         let frame = screen.frame();
         let tap = on(frame, "[ ] Summarize sessions").unwrap();
-        assert!(on(frame, "cents a day").is_none());
+        assert!(on(frame, "$0.20/day").is_none());
         screen.effects();
         screen.input(tap, 1_200);
         screen.input(key(Code::Enter), 1_700);
@@ -896,7 +896,15 @@ mod tests {
 
         screen.resize(80, 40);
         let frame = screen.frame();
-        assert!(on(frame, "Antigravity, at most 20 cents a day.").is_some());
+        for visible in [
+            "including Grok",
+            "Claude,",
+            "Codex,",
+            "Antigravity.",
+            "Max $0.20/day.",
+        ] {
+            assert!(on(frame, visible).is_some(), "{visible}");
+        }
         screen.input(key(Code::Char(' ')), 2_599);
         assert!(screen.effects().is_empty());
         screen.input(key(Code::Char(' ')), 3_000);
@@ -904,7 +912,7 @@ mod tests {
         let [Effect::Ask(_, HomeRequest::Set { to, confirm, .. })] = effects.as_slice() else {
             panic!("{effects:?}");
         };
-        assert!(!*confirm && to[&Setting::SummarizeWithClaudeCodexAntigravity]);
+        assert!(!*confirm && to[&Setting::SummarizeIncludingGrok]);
     }
 
     // [screen.guard] [settings.now]
@@ -947,7 +955,7 @@ mod tests {
             let [Effect::Ask(_, HomeRequest::Set { to, .. })] = effects.as_slice() else {
                 panic!("{effects:?}");
             };
-            assert!(to[&Setting::SummarizeWithClaudeCodexAntigravity]);
+            assert!(to[&Setting::SummarizeIncludingGrok]);
         }
     }
 
@@ -972,7 +980,7 @@ mod tests {
                 on(screen.frame(), "[✓] Summarize sessions")
             });
             let frame = screen.frame();
-            assert!(on(frame, "Keep these").is_none() && on(frame, "cents a day").is_none());
+            assert!(on(frame, "Keep these").is_none() && on(frame, "$0.20/day").is_none());
             screen.effects();
             screen.input(tap.unwrap(), 1_000);
             assert!(screen.effects().is_empty(), "it waits for the button");

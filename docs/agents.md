@@ -38,7 +38,7 @@ The primer travels in each client's own channel for instructions, so your prompt
 | Claude Code | `--append-system-prompt` | Your own `--append-system-prompt` is kept, with the primer after it. With `--append-system-prompt-file`, Vapor sends no primer. |
 | Codex | `-c developer_instructions=...`, read as a developer message | When you set `developer_instructions` on the command line, or in a `config.toml` in your Codex home, the project's `.codex` folders, or `/etc/codex`, Vapor sends no primer and leaves yours alone. |
 | Antigravity | `--add-dir` naming `~/.local/state/vapor/primer/<digest>/`, whose `AGENTS.md` Antigravity loads as an always-on rule | Rules add up, so your own rules stay in force. |
-| [Grok Build](logins.md#use-grok-5-beta) | `--rules` | With `--rules`, `--system-prompt`, `--system-prompt-file`, or `--system-prompt-override`, Vapor keeps your instructions and skips the primer. |
+| [Grok Build](logins.md#use-grok-build) | `--rules` | With `--rules`, `--system-prompt`, `--system-prompt-file`, or `--system-prompt-override`, Vapor keeps your instructions and skips the primer. |
 
 After a switch, Vapor applies the same rules to the next client. It sends the primer to `claude`, `codex`, `agy`, `grok`, or the program you configured for that client.
 

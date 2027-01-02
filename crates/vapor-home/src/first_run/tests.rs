@@ -990,7 +990,7 @@ fn keeps(quality: Option<Quality>, off: &[Setting]) -> Did {
     let to = Setting::FIRST_RUN.map(|setting| {
         let on = !off.contains(&setting) && setting != Setting::QuestionHints;
         if on && setting == Setting::SummarizeSessions {
-            (Setting::SummarizeWithClaudeCodexAntigravity, true)
+            (Setting::SummarizeIncludingGrok, true)
         } else {
             (setting, on)
         }
@@ -1024,7 +1024,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
                     setting.label()
                 );
             }
-            _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
+            _ => Setting::SummarizeIncludingGrok.says(),
         };
         format!("[✓] {:<31}{says}", setting.label())
     };
@@ -1412,9 +1412,10 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
         let words = words.join(" ");
         let words: Vec<_> = words.split_whitespace().collect();
         let words = words.join(" ");
-        let mut price = "] Summarize sessions Session text goes to Claude, Codex, or Antigravity, \
-                         at most 20 cents a day."
-            .to_owned();
+        let mut price =
+            "] Summarize sessions Send chats, including Grok, to Claude, Codex, or Antigravity. \
+                         Max $0.20/day."
+                .to_owned();
         if width < 48 {
             // On a phone the last row of the screen has no room for this.
             price += " Titles and chapters, covered by your plans.";

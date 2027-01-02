@@ -10,7 +10,7 @@ import Speech
 
 /// Words that Apple's recognizer doesn't expect. Without them it writes "cloud code".
 let names = [
-    "Claude", "Claude Code", "Codex", "Antigravity", "Grok", "Grok Build", "Grok 5 Beta",
+    "Claude", "Claude Code", "Codex", "Antigravity", "Grok", "Grok Build", "Grok 4.7", "Grok 5 Beta",
     "Vapor", "Rex", "Opus", "Astra", "GitHub",
     "pull request", "README", "JSON", "TypeScript", "Rust", "refactor",
 ]

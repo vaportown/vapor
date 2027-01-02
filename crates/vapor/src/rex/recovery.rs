@@ -11,8 +11,8 @@ pub(crate) use recorder::Recorder;
 
 use crate::VaporClient;
 use crate::approvals::ApprovalMode;
-use crate::swap::RunnerConfig;
 use crate::swap::settings::Permissions;
+use crate::swap::{RunnerConfig, Runs};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -284,7 +284,7 @@ pub(crate) fn launched_options(
     saved: &Options,
     original: ProviderKind,
     provider: ProviderKind,
-    launch: Option<&vapor_proto::dispatch::Launched>,
+    runs: &Runs,
 ) -> Options {
     let mut next = saved.clone();
     if original != provider {
@@ -294,13 +294,18 @@ pub(crate) fn launched_options(
         next.sandbox = None;
         next.mode = None;
     }
-    if let Some(launch) = launch {
+    if let Some(launch) = &runs.launch {
         next.model = (!launch.model.is_empty()).then(|| launch.model.clone());
         next.effort = launch.effort.map(|level| level.name().to_owned());
         if options::arguments(provider, &next).is_none() {
             next.model = None;
             next.effort = None;
         }
+    }
+    if provider == ProviderKind::Grok {
+        // The original flags were checked before the launch. The login
+        // is known only after selection, including a switch into Grok.
+        options::grok_recovery(&mut next, runs.login_bound, &[]);
     }
     next
 }
@@ -449,8 +454,12 @@ mod tests {
                     fixed.is_none_or(|mode| mode == ApprovalMode::Auto)
                 );
 
-                let moved =
-                    launched_options(&for_registration(&config), config.provider, Codex, None);
+                let moved = launched_options(
+                    &for_registration(&config),
+                    config.provider,
+                    Codex,
+                    &Runs::default(),
+                );
                 let checkpoint = options::capture(&config, Codex, &login, None).unwrap();
                 assert_eq!(moved, checkpoint);
                 let mut next = RunnerConfig::new(Codex, "/work");
@@ -590,14 +599,18 @@ mod tests {
             effort: Some(Effort::Xhigh),
             changed: false,
         };
-        let saved = launched_options(&flags, kind, kind, Some(&ran));
+        let runs = Runs {
+            launch: Some(ran),
+            ..Runs::default()
+        };
+        let saved = launched_options(&flags, kind, kind, &runs);
         let mut next = RunnerConfig::new(kind, "/work");
         apply(&mut next, &saved);
         assert_eq!(
             next.extra_args,
             ["--model", "claude-opus-5-6", "--effort", "xhigh"]
         );
-        let switched = launched_options(&saved, kind, ProviderKind::Codex, None);
+        let switched = launched_options(&saved, kind, ProviderKind::Codex, &Runs::default());
         assert!(switched.model.is_none() && switched.effort.is_none());
         assert_eq!(switched.permissions, "off");
     }

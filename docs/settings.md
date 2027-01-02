@@ -17,7 +17,7 @@ Use `on` to turn it back on. Add `--json` to print the whole list, including whe
 
 With summaries on, run `vapor settings summarize-sessions` to see which clients may read session text and how much they can use each day. If sessions wait an hour without a new summary, the note explains the delay and when Vapor will try again. You can still turn summaries off.
 
-Turning summaries on with `vapor settings summarize-sessions on` gives Claude permission to read new sessions. To allow Codex and Antigravity too, accept **Summarize sessions** when the screen names all three clients.
+Turning summaries on with `vapor settings summarize-sessions on` lets Claude read new Claude Code, Codex, and Antigravity sessions. To include new Grok sessions, turn **Summarize sessions** on in Settings when the notice names Grok. If you accepted an earlier notice, turn it off and back on to review the new scope. Claude, Codex, or Antigravity can write those summaries. Grok can supply the chat text.
 
 Accepting that notice also lets Vapor read Codex and Antigravity sessions that began after you turned summaries on, starting with their first turn. Vapor keeps the chapters it already wrote.
 
@@ -25,7 +25,7 @@ Each summary uses the plan allowance of the login that writes it. Vapor uses Tra
 
 ## Pick a default model for each client
 
-The source build tries **Codex → Claude → Antigravity → Grok** by default. With Codex available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.
+Home tries **Codex → Claude → Antigravity → Grok** by default. With Codex available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.
 
 1. Under **Home starts with**, choose the client to move to the front. Repeat to arrange the others. Home skips clients you haven’t set up.
 2. Select **Codex**, then **Astra**. Select **Claude Code**, then **Opus**. You can save them in either order.
@@ -63,7 +63,7 @@ claude = "opus"
 agy = "neon"
 ```
 
-List each subscription client once in `order`. The source build adds [Grok Build](logins.md#use-grok-5-beta) last when it reads a three-client order. A saved `home = "claude"` without `order` puts Claude first and keeps the default order for the others. If you set both, put the client from `home` first in `order`.
+List each subscription client once in `order`. Vapor adds [Grok Build](logins.md#use-grok-build) last when it reads a three-client order. A saved `home = "claude"` without `order` puts Claude first and keeps the default order for the others. If you set both, put the client from `home` first in `order`.
 
 Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. Omit a model setting to use Automatic for that subscription.
 
@@ -74,7 +74,7 @@ Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. Omit 
 | `codex` | `astra`, `sol`, `terra` |
 | `claude` | `opus`, `sonnet`, `fable` |
 | `agy` | `neon`, `carbon`, `helium`, `claude-opus`, `claude-sonnet` |
-| `grok` | `grok` for Grok 5 Beta |
+| `grok` | `grok` for the newest supported Grok release on the selected login |
 
 Vapor imports saved subscription choices once on upgrade. Values you put in the file take precedence. Recent folders and sessions stay separate. If a setting is invalid, fix the line Vapor names before saving again. A TOML syntax error also prevents update checks.
 
