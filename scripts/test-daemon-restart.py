@@ -103,7 +103,7 @@ while IFS= read -r line; do
         cat "$HOME/own"
         dd bs=1 count=1 of="$HOME/erase" 2>/dev/null
         cat "$HOME/empty"
-        dd bs=1 count=17 of="$HOME/revised" 2>/dev/null
+        dd bs=1 count=23 of="$HOME/revised" 2>/dev/null
         cat "$HOME/edited"
       else
         dd bs=1 count=3 of="$HOME/named" 2>/dev/null
@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "wrapped").write_text(write_in.replace("North wind", "North\r\n       wind") + "\x1b[9;12H")
     (home / "own").write_text(write_in + "\x1b[8;18H")
     (home / "empty").write_text(write_in.replace("North wind", "\x1b[2mOther\x1b[m") + "\x1b[8;8H")
-    (home / "edited").write_text(write_in.replace("North wind", "South") + "\x1b[8;13H")
+    (home / "edited").write_text(write_in.replace("North wind", "South  wind") + "\x1b[8;19H")
     (home / "selected").write_text(write_in.replace("    2.", "  \x1b[1m› 2.\x1b[m")
                                    .replace("  \x1b[1m› 3. \x1b[m", "    3. "))
     (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
@@ -484,17 +484,19 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert pending and pending["seen"] == unfinished["seen"] and "North" not in str(pending)
             # [queue.changed] A refusal before Ctrl+U must leave the same
             # revision open so the person can correct their edit in Home.
-            for invalid in ["North  wind", "Other", "Other (write an answer)", "x" * 220, "abc " * 249 + "abcd"]:
+            # Repeated spaces need one row. A wrap could hide a space.
+            wrapped = "N" * 95 + "  " + "w" * 95
+            for invalid in [wrapped, "Other", "Other (write an answer)", "x" * 220, "abc " * 249 + "abcd"]:
                 refused = ask("POST", "/v1/home/act", dict(edit, do="answer", given=dict(text=invalid)))
                 assert refused["result"] == "refused" and "Open" in refused["say"], refused
                 retry = until("the original draft", lambda: (n := question_item()) and n["reply"].get("answers") and n)
                 assert retry["seen"] == unfinished["seen"], (retry["seen"], unfinished["seen"])
                 assert not (home / "erase").exists() or not (home / "erase").stat().st_size
-            revised = dict(edit, do="answer", given=dict(text="South"))
+            revised = dict(edit, do="answer", given=dict(text="South  wind"))
             before = len(shown)
             assert ask("POST", "/v1/home/act", revised)["result"] == "done"
             assert (home / "erase").read_bytes() == b"\x15"
-            assert (home / "revised").read_bytes() == b"\x1b[200~South\x1b[201~"
+            assert (home / "revised").read_bytes() == b"\x1b[200~South  wind\x1b[201~"
             assert (home / "editdraft-enter").read_bytes() == b"\r"
             until("the next question in the pane", lambda: b"Which name?" in shown[before:])
             os.write(terminal, b"z")

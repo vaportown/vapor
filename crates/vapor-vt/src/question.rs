@@ -6,8 +6,14 @@
 //! The question at the bottom of the active screen. A footer is evidence of a
 //! dialog, never authority to type. Only a complete, known control yields input.
 
-use crate::rows::{is_decorative, strip_box_frame};
+use crate::rows::{is_decorative, strip_box_frame, text_width};
 use crate::{ProviderKind, claude_question, codex_screen, dialog};
+
+mod native;
+mod opencode;
+pub use native::{Editor, Native};
+pub(crate) use native::{editing, unwrapped};
+pub use opencode::opencode_write_in;
 
 pub(crate) const MAX_ROWS: usize = 80;
 pub(crate) const MAX_BYTES: usize = 16_384;
@@ -16,6 +22,9 @@ pub(crate) const MAX_BYTES: usize = 16_384;
 pub struct Question {
     /// Includes descriptions and navigation hints. No editor content.
     pub original: String,
+    // A prompt can contain paragraphs. Keep the boundary before
+    // appending labels, descriptions, and a write-in field.
+    pub(crate) choices_at: Option<usize>,
     pub control: Control,
     pub kind: Kind,
     /// Known number of pending Codex questions, independent of the cursor.
@@ -31,6 +40,27 @@ pub struct Question {
 }
 
 impl Question {
+    /// A complete prompt whose answer belongs in the client's own panel.
+    pub(crate) fn preview(kind: Kind, original: String, body: String) -> Self {
+        Self {
+            original,
+            choices_at: None,
+            body,
+            kind,
+            control: Control::Preview,
+            pending: None,
+            drawn_choice: false,
+            submit: Submit::Enter,
+            private: Vec::new(),
+        }
+    }
+
+    /// The public prompt above the first visible option.
+    #[must_use]
+    pub fn choice_prompt(&self) -> Option<&str> {
+        self.original.get(..self.choices_at?)
+    }
+
     /// [queue.unsure] Keep the editor boundary through a resize, even
     /// if the available space will only fit a prompt and a hint.
     #[must_use]
@@ -59,6 +89,16 @@ impl Question {
         use unicode_segmentation::UnicodeSegmentation;
 
         if self.private == before.private {
+            return true;
+        }
+        // Codex shows trailing blanks only with the insertion cursor
+        // past them. An arrow or End can reveal or hide that margin.
+        // This comparison is for navigation. Sending requires the
+        // exact private row, including every visible trailing space.
+        if let (Some(now), Some(was)) = (self.codex_candidate(), before.codex_candidate())
+            && now.trim_end_matches(' ') == was.trim_end_matches(' ')
+            && self.write_in().is_some() != before.write_in().is_some()
+        {
             return true;
         }
         let editing = |q: &Self| {
@@ -95,7 +135,7 @@ impl Question {
         parts.nth(2).is_some() && shown.strip_suffix("...") == Some(&text[..end])
     }
 
-    fn private_lines(&self) -> Option<impl Iterator<Item = &str>> {
+    fn private_lines(&self) -> Option<impl Iterator<Item = &str> + Clone> {
         let (first, rest) = self.private.split_first()?;
         let (_, text) = first.split_once('.')?;
         let text = text.strip_prefix(' ').unwrap_or(text);
@@ -113,39 +153,149 @@ impl Question {
     /// in the other. Check each against its own exact draw before use.
     #[must_use]
     pub fn expands_write_in(&self, narrow: &Self) -> bool {
-        let (Some(mut text), Some(lines)) = (self.write_in(), narrow.private_lines()) else {
+        let (
+            Control::Draft {
+                labels, selected, ..
+            },
+            Control::Draft {
+                labels: previous,
+                selected: row,
+                ..
+            },
+        ) = (&self.control, &narrow.control)
+        else {
             return false;
         };
-        // Only the wide editor supplies the text. Each break in the
-        // pane can stand for one space or split a word in two.
-        for line in lines {
-            let Some(rest) = text.strip_prefix(line) else {
-                return false;
-            };
-            text = rest.strip_prefix(' ').unwrap_or(rest);
+        if labels.len() != previous.len() || selected != row {
+            return false;
         }
-        text.is_empty()
-            && narrow.wrapped_write_in()
+        let (Some(text), Some(lines)) = (self.codex_candidate(), narrow.private_lines()) else {
+            return false;
+        };
+        let viewport = matches!(
+            narrow.control,
+            Control::Draft {
+                editor: Editor::Viewport,
+                ..
+            }
+        );
+        native::matches_rows(text, lines, viewport)
+            && (narrow.needs_draft_view() || self.private == narrow.private)
             && self.pending == narrow.pending
             && self.submit == narrow.submit
             && same_wrapped_body(&self.body, &narrow.body)
     }
 
     #[must_use]
-    pub fn wrapped_write_in(&self) -> bool {
-        matches!(&self.control, Control::Draft { labels, selected, .. }
-            if *selected == labels.len() + 1)
-            && self.private.iter().skip(1).any(|s| !s.trim().is_empty())
+    pub fn needs_draft_view(&self) -> bool {
+        matches!(self.control, Control::Draft { editor, .. }
+            if editor == Editor::Summary || self.private.iter().skip(1).any(|s| !s.trim().is_empty()))
+    }
+
+    /// [queue.changed] Codex scrolls longer answers. A saved
+    /// preview gives no upper bound on the words that follow it.
+    /// Give those and longer edits room for 999 double-width letters.
+    #[must_use]
+    pub fn long_write_in(&self) -> bool {
+        self.needs_draft_view()
+            && (matches!(
+                self.control,
+                Control::Draft {
+                    editor: Editor::Viewport,
+                    ..
+                }
+            ) || self.private.iter().any(|row| row.ends_with("..."))
+                || self
+                    .private
+                    .iter()
+                    .map(|row| text_width(row) + 1)
+                    .sum::<usize>()
+                    > 190)
     }
 
     /// [queue.person-answers] Only the active editor shows the person's
     /// words verbatim. A label on an unselected row can be a summary.
     #[must_use]
     pub fn write_in(&self) -> Option<&str> {
-        let Control::Draft { editable: true, .. } = self.control else {
+        if let Control::Native(field) = &self.control {
+            return self.private.first().map(String::as_str).filter(|s| {
+                !s.is_empty()
+                    && matches!(
+                        field.editor,
+                        Editor::Writing { .. }
+                            | Editor::Saved
+                            | Editor::Unchecked { clipped: false }
+                    )
+            });
+        }
+        let Control::Draft {
+            editor: Editor::Writing { end: true },
+            ..
+        } = self.control
+        else {
+            return None;
+        };
+        self.codex_candidate()
+    }
+
+    fn codex_candidate(&self) -> Option<&str> {
+        let Control::Draft {
+            editor: Editor::Saved | Editor::Summary | Editor::Writing { .. },
+            ..
+        } = self.control
+        else {
             return None;
         };
         self.private.first()?.split_once(". ").map(|(_, text)| text)
+    }
+
+    /// [queue.person-answers] Check eligibility for reopening Codex's
+    /// editor without treating the text in a saved row as an answer.
+    /// Only write_in supplies the copy after the cursor is at the end.
+    #[must_use]
+    pub fn can_resume(&self, allowed: impl FnOnce(&str) -> bool) -> bool {
+        self.codex_candidate().is_some_and(allowed)
+    }
+
+    /// A collapsed Grok row can quote only a prefix. It is never
+    /// itself a draft or a paste acknowledgment.
+    #[must_use]
+    pub fn expands_summary(&self, full: &Self) -> bool {
+        matches!(&self.control, Control::Native(field) if field.editor == Editor::Summary)
+            && self.kind == Kind::Grok
+            && self.body == full.body
+            && self
+                .private
+                .first()
+                .and_then(|s| s.strip_suffix('…'))
+                .is_some_and(|start| full.write_in().is_some_and(|s| s.starts_with(start)))
+    }
+
+    /// [queue.changed] An unfocused “Other” may be a saved answer
+    /// that happens to match the hint. Only Codex's dim text at the
+    /// insertion point proves that a paste will start an empty field.
+    #[must_use]
+    pub fn empty_write_in(&self, screen: &crate::VtScreen, lines: &[String]) -> bool {
+        let Control::Choices { labels, selected } = &self.control else {
+            return false;
+        };
+        let Some(hint) = labels.last() else {
+            return false;
+        };
+        if self.kind != Kind::Async
+            || *selected != labels.len()
+            || !matches!(hint.as_str(), "Other" | "Other (write an answer)")
+        {
+            return false;
+        }
+        let (row, col) = screen.cursor();
+        let prefix = format!("  › {selected}. ");
+        col == text_width(&prefix)
+            && lines
+                .get(row)
+                .is_some_and(|s| s.strip_prefix(&prefix) == Some(hint))
+            && screen.bold_pointer(row)
+            && screen.dim_from(row, col)
     }
 
     /// [queue.changed] After Ctrl+U, require the empty editor on the
@@ -160,7 +310,7 @@ impl Question {
         let (
             Control::Draft {
                 labels,
-                editable: true,
+                editor: Editor::Writing { end: true },
                 ..
             },
             Control::Choices {
@@ -179,20 +329,10 @@ impl Question {
             || self.pending != next.pending
             || self.submit != next.submit
             || names != labels
-            || *selected != choices.len()
-            || !matches!(hint.as_str(), "Other" | "Other (write an answer)")
         {
             return false;
         }
-        let (row, col) = screen.cursor();
-        let prefix = format!("  › {selected}. ");
-        if col != crate::rows::text_width(&prefix)
-            || !lines
-                .get(row)
-                .is_some_and(|s| s.strip_prefix(&prefix) == Some(hint))
-            || !screen.bold_pointer(row)
-            || !screen.dim_from(row, col)
-        {
+        if !next.empty_write_in(screen, lines) {
             return false;
         }
         next.body
@@ -245,12 +385,15 @@ pub enum Kind {
     Async,
     Confirm,
     Claude,
+    Antigravity,
+    Grok,
     Queue,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum Control {
     Preview,
+    Native(Native),
     Recover(Recovery),
     Reveal,
     Text,
@@ -267,7 +410,7 @@ pub enum Control {
     Draft {
         labels: Vec<String>,
         selected: usize,
-        editable: bool,
+        editor: Editor,
     },
     Choices {
         labels: Vec<String>,
@@ -286,7 +429,7 @@ pub enum Recovery {
 }
 
 /// Reserve room for margins, the choice number, and the rest of
-/// the visible prompt. Codex shows at most six rows of the editor.
+/// the visible prompt. Allow up to six rows for a replacement.
 #[must_use]
 pub fn echo_room(panel: &Question, (height, width): (usize, usize)) -> (usize, usize) {
     let cols = width.saturating_sub(10);
@@ -317,10 +460,12 @@ pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
         Some("Use one line of text.")
     } else if matches!(text, "Other" | "Other (write an answer)") {
         Some("This matches the Codex hint.")
-    } else if text.contains("  ") {
-        Some("Use single spaces between words.")
     } else if !echo_fits_in(text, room) {
-        Some("Shorten your answer to fit the Codex editor.")
+        if text.contains("  ") {
+            Some("Use single spaces between words.")
+        } else {
+            Some("Shorten your answer to fit the Codex editor.")
+        }
     } else {
         None
     }
@@ -329,8 +474,13 @@ pub fn edit_problem(text: &str, room: (usize, usize)) -> Option<&'static str> {
 // A long word can wrap without a space.
 fn echo_fits_in(text: &str, (rows, cols): (usize, usize)) -> bool {
     use unicode_width::UnicodeWidthStr;
-    if cols < 8 || text.chars().count() > 999 || text.contains("  ") {
+    if cols < 8 || rows == 0 || text.chars().count() > 999 {
         return false;
+    }
+    // The echo must reproduce every space. A soft wrap can swallow
+    // blanks at a margin. Only allow repeated spaces on one row.
+    if text.contains("  ") {
+        return text.width() <= cols;
     }
     let mut used = 1;
     let mut left = cols;
@@ -351,12 +501,23 @@ fn echo_fits_in(text: &str, (rows, cols): (usize, usize)) -> bool {
     true
 }
 
+/// [queue.unsure] An editor can replace a paste or an attachment
+/// with a short label anywhere in the draft. Never send that label
+/// to Home as the person's words.
+#[must_use]
+pub fn folded_answer(text: &str) -> bool {
+    text.contains('[')
+        && ["[Pasted ", "[Image", "[Attachment"]
+            .iter()
+            .any(|marker| crate::rows::contains_ci(text, marker))
+}
+
 pub(crate) fn safe(s: &str) -> bool {
     !s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
-fn position(number: &[u8]) -> Option<usize> {
+pub(super) fn position(number: &[u8]) -> Option<usize> {
     match number {
         [n @ b'1'..=b'9'] => Some(usize::from(n - b'0')),
         [t @ b'1'..=b'9', n @ b'0'..=b'9'] => Some(usize::from((t - b'0') * 10 + (n - b'0'))),
@@ -379,12 +540,19 @@ fn question_position_is_nonzero_and_bounded() {
     }
 }
 
-fn option(line: &str) -> Option<(usize, &str)> {
+pub(super) fn option(line: &str) -> Option<(usize, &str)> {
     let (number, label) = line.split_once(". ")?;
     if label.trim().is_empty() {
         return None;
     }
     Some((position(number.as_bytes())?, label.trim()))
+}
+
+// In a narrower pane the entire gap may be replaced by a line break.
+pub(crate) fn repeats_button(labels: &[String], label: &str) -> bool {
+    labels
+        .iter()
+        .any(|old| old.split_whitespace().eq(label.split_whitespace()))
 }
 
 // [queue.unsure] Codex can put the final label entirely below its
@@ -587,9 +755,10 @@ fn read_panel(
     screen: Option<&crate::VtScreen>,
 ) -> Option<Question> {
     match provider {
-        ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
+        ProviderKind::ClaudeCode => claude_question::read(lines, screen),
         ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
-        ProviderKind::Antigravity | ProviderKind::Grok => None,
+        ProviderKind::Antigravity => crate::antigravity_screen::question_panel(lines, screen),
+        ProviderKind::Grok => crate::grok_screen::question_panel(lines, screen),
     }
 }
 
@@ -663,6 +832,7 @@ fn expansion(region: &[String], narrow: bool) -> Option<Question> {
 
 fn request_space(private: Vec<String>) -> Question {
     Question {
+        choices_at: None,
         original: "Request a larger view to separate the Codex question from the editor.".into(),
         control: Control::Recover(Recovery::Expand),
         kind: Kind::Async,
@@ -735,7 +905,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
-            Kind::Claude | Kind::Queue => false,
+            Kind::Claude | Kind::Antigravity | Kind::Grok | Kind::Queue => false,
         }
     });
     // A single remaining question loses its counter. If navigation is
@@ -772,6 +942,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         })
     {
         return Some(Question {
+            choices_at: None,
             original: "Codex has a draft answer. Clear the line before writing a new answer."
                 .into(),
             control: Control::Recover(Recovery::ClearLine),
@@ -862,6 +1033,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         && timer.is_none_or(|(_, seconds)| seconds > 6);
     let mut first = None;
     let mut notes_visible = false;
+    let mut choices_at = None;
     let mut original: Vec<&str> = Vec::new();
     let mut body = Vec::new();
     let mut has_prompt = false;
@@ -921,6 +1093,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }) {
             if editor && !notes && pointed {
                 return None;
+            }
+            if first.is_none() {
+                choices_at = original
+                    .iter()
+                    .rposition(|s| !s.is_empty())
+                    .map(|i| original[..=i].iter().map(|s| s.len()).sum::<usize>() + i);
             }
             let start = *first.get_or_insert(n);
             if n != start + labels.len()
@@ -993,6 +1171,30 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     }
     let mut private_rows = Vec::new();
     let mut recovery = None;
+    // [queue.unsure] In the focused row Codex dims its own “Other”.
+    // The same word in normal ink, with an insertion point on it, is
+    // the person's edit. Never infer this from an unfocused label.
+    let hint = labels
+        .last()
+        .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))
+        && !screen.is_some_and(|s| {
+            let Some(i) = selected_row.filter(|i| Some(*i) == last_option) else {
+                return false;
+            };
+            let row = bottom - visible.len() + start + i;
+            let (at, col) = s.cursor();
+            let Some((prefix, _)) = region[i].split_once(". ") else {
+                return false;
+            };
+            let first = text_width(prefix) + 2;
+            s.cursor_shown
+                && drawn_choice
+                && row == at
+                // The visible row omits trailing spaces. The editor
+                // checks the right margin before returning the text.
+                && col >= first
+                && !s.dim_from(row, first)
+        });
     // Codex renders a write-in draft in the final option, or a reverse
     // search right below it. It is never a suggested answer.
     if kind == Kind::Async
@@ -1000,10 +1202,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         && (ambiguous_rows
             || region.iter().any(|s| s.contains("reverse-i-search:"))
             || (window.is_none_or(|(_, total)| first.is_some_and(|n| n + labels.len() > total))
-                && (!labels
-                    .last()
-                    .is_some_and(|s| matches!(s.as_str(), "Other" | "Other (write an answer)"))
-                    || original[i + 1..].iter().any(|s| !s.is_empty()))))
+                && (!hint || original[i + 1..].iter().any(|s| !s.is_empty()))))
     {
         let focused = selected_row == Some(i);
         let search = region.iter().any(|s| s.contains("reverse-i-search:"));
@@ -1028,10 +1227,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             && !original[..private]
                 .iter()
                 .any(|s| s.contains("reverse-i-search:") || s.ends_with('…'))
-            && !matches!(
-                labels.last().map(String::as_str),
-                Some("Other" | "Other (write an answer)")
-            )
+            && !hint
         {
             if search
                 && focused
@@ -1054,26 +1250,84 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 // A narrow pane can clip the cancel binding. Don't send
                 // Escape unless Codex draws that binding in full.
                 recovery = Some(Control::Recover(Recovery::Expand));
-            } else if !search && drawn_choice && valid && !text && window.is_none() {
-                // [queue.first] The last option belongs to the person.
+            } else if !search && drawn_choice && !text && window.is_none() {
+                // [queue.first] The names and keys were verified above.
+                // An ellipsis in the private row cannot hide those names.
                 // Retain all complete named choices and compare the draft
                 // locally, ignoring only the pointer that an arrow moves.
                 // Ctrl+U clears only up to the cursor. Require the end of
                 // one fully visible line, with no collapsed paste or image.
-                let prefix = format!("  › {total}. ");
-                let editable = focused
-                    && draft.len() == 2
+                let prefix = if focused {
+                    format!("  › {total}. ")
+                } else {
+                    format!("    {total}. ")
+                };
+                let mut editor = Editor::Menu;
+                if draft.len() == 2
                     && draft[1].is_empty()
-                    && draft[0]
-                        .strip_prefix(&prefix)
-                        .is_some_and(|s| s.trim() == s && !s.contains(['[', ']', '…']))
-                    && screen.is_some_and(|s| {
-                        let row = bottom - visible.len() + start + i;
-                        let end = crate::rows::text_width(&draft[0]);
-                        s.cursor() == (row, end)
-                            && end < s.cols().saturating_sub(1)
-                            && !s.dim_from(row, crate::rows::text_width(&prefix))
-                    });
+                    && let Some(text) = draft[0].strip_prefix(&prefix)
+                    && !text.trim().is_empty()
+                    && let Some(screen) = screen
+                    // A saved label only requests a move back to the
+                    // editor. Punctuation there needs the live caret
+                    // before we can return a single word to Home.
+                    && !folded_answer(text)
+                    && (!focused || screen.cursor_shown
+                        || !(text.contains(['[', ']', '…']) || text.ends_with("...")))
+                {
+                    let row = bottom - visible.len() + start + i;
+                    let start = text_width(&prefix);
+                    let end = text_width(&draft[0]);
+                    if end < screen.cols().saturating_sub(1) && !screen.dim_from(row, start) {
+                        if focused {
+                            editor = editing(
+                                screen,
+                                row,
+                                start,
+                                &[text],
+                                &mut private_rows[0],
+                                screen.cursor_shown,
+                            )
+                            .unwrap_or(Editor::Menu);
+                        } else if text.len() < 512 {
+                            use unicode_segmentation::UnicodeSegmentation;
+                            editor = match text.strip_suffix("...") {
+                                Some(prefix) if prefix.graphemes(true).count() == 125 => {
+                                    Editor::Summary
+                                }
+                                _ => Editor::Saved,
+                            };
+                        }
+                    }
+                }
+                // [queue.changed] Codex keeps eight rows around the
+                // cursor. Only a new draw can supply the complete line.
+                if focused
+                    && draft.len() == 9
+                    && draft[8].is_empty()
+                    && let Some(screen) = screen
+                    && let Some(first) = draft[0].strip_prefix(&prefix)
+                {
+                    let row = bottom - visible.len() + start + i;
+                    let column = text_width(&prefix);
+                    let pad = " ".repeat(column);
+                    if let Some(lines) = std::iter::once(Some(first))
+                        .chain(draft[1..8].iter().map(|s| s.strip_prefix(&pad)))
+                        .collect::<Option<Vec<_>>>()
+                        && lines.iter().all(|s| !s.trim().is_empty())
+                        && editing(
+                            screen,
+                            row,
+                            column,
+                            &lines,
+                            &mut private_rows[7],
+                            screen.cursor_shown,
+                        )
+                        .is_some()
+                    {
+                        editor = Editor::Viewport;
+                    }
+                }
                 if focused {
                     private_rows[0] = private_rows[0].replacen('›', " ", 1);
                 }
@@ -1081,7 +1335,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 recovery = Some(Control::Draft {
                     labels: std::mem::take(&mut labels),
                     selected: cursor,
-                    editable,
+                    editor,
                 });
             } else if !search
                 && focused
@@ -1139,6 +1393,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let body = body.join("\n");
     original.extend_from_slice(&end[index..]);
     Some(Question {
+        choices_at,
         original: original.join("\n"),
         private: private_rows,
         kind,
@@ -1206,6 +1461,7 @@ pub fn queue_label(count: u32) -> String {
 // announcement. A conflicting one must replace even a same-size queue.
 fn queued_panel(lines: &[String], count: u32) -> Question {
     let mut panel = Question {
+        choices_at: None,
         original: queue_label(count),
         body: String::new(),
         private: Vec::new(),

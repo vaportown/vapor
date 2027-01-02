@@ -27,6 +27,16 @@ pub struct Report {
 pub struct Draft {
     pub issued_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteIn {
+    None,
+    Other,
+    Draft,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +64,13 @@ pub enum Input {
         /// Rows and columns available for checking the pasted answer.
         room: (usize, usize),
     },
+    /// The client's own question. The checked options and text
+    /// travel together, only in a reply to ReadDraft.
+    Native {
+        labels: Vec<String>,
+        many: bool,
+        write: WriteIn,
+    },
     Text,
     Reveal,
     Preview,
@@ -62,6 +79,10 @@ pub enum Input {
 #[serde(rename_all = "snake_case")]
 pub enum Value {
     Choice(usize),
+    Several {
+        picks: Vec<usize>,
+        text: Option<String>,
+    },
     Text(String),
     ReadDraft,
     Reveal,
@@ -86,8 +107,42 @@ fn valid(s: &str, lines: bool) -> bool {
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
 }
+// A wrap in Home can turn any gap between words into the same line break.
+fn distinct(labels: &[String]) -> bool {
+    labels.iter().enumerate().all(|(i, label)| {
+        labels[..i]
+            .iter()
+            .all(|other| other.split_whitespace().ne(label.split_whitespace()))
+    })
+}
+
+impl Input {
+    /// Use the same labels for redaction, validation and dispatch.
+    pub fn labels(&self) -> Option<&[String]> {
+        match self {
+            Self::Choices(labels)
+            | Self::Menu { labels, .. }
+            | Self::Native { labels, .. }
+            | Self::WithDraft { labels, .. }
+            | Self::WithOther(labels) => Some(labels),
+            Self::Text | Self::Reveal | Self::Preview => None,
+        }
+    }
+}
+
+/// [queue.answer-once] Every checked option occurs once in form order.
+pub fn valid_picks(picks: &[usize], labels: usize) -> bool {
+    picks.last().is_none_or(|last| *last < labels) && picks.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// [queue.first] An unfinished line can end at a word break. Preserve
+/// that space for the next keystroke. Submitted text has its own check.
+pub fn valid_draft(text: &str) -> bool {
+    text.len() <= 4000 && valid(text, false)
+}
+
 pub fn valid_text(text: &str) -> bool {
-    text.len() <= 4000 && text.trim() == text && valid(text, false)
+    text.trim() == text && valid_draft(text)
 }
 
 impl Form {
@@ -96,34 +151,71 @@ impl Form {
             && self.original.len() <= 16_384
             && valid(&self.original, true)
             && !matches!(&self.input, Input::Menu { labels, answers } if *answers > labels.len())
-            && match &self.input {
-                Input::WithDraft {
-                    room: (rows, cols), ..
-                } if !(1..=6).contains(rows) || !(8..=65_535).contains(cols) => false,
-                Input::Choices(labels)
-                | Input::Menu { labels, .. }
-                | Input::WithOther(labels)
-                | Input::WithDraft { labels, .. } => {
-                    (1..=32).contains(&labels.len())
-                        && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
-                }
-                _ => true,
-            }
+            && !matches!(&self.input, Input::WithDraft { room: (rows, cols), .. }
+                if !(1..=6).contains(rows) || !(8..=65_535).contains(cols))
+            && self.input.labels().is_none_or(|labels| {
+                (1..=32).contains(&labels.len())
+                    && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
+            })
     }
+
+    /// [queue.unsure] An older wrapper can send identical first rows for
+    /// different choices. Keep the original offer for renewal checks, but
+    /// use the same controls to display and accept an answer.
+    pub fn controls(&self) -> &Input {
+        if self.input.labels().is_some_and(|labels| !distinct(labels)) {
+            &Input::Preview
+        } else {
+            &self.input
+        }
+    }
+
     pub fn accepts(&self, value: &Value) -> bool {
-        match (&self.input, value) {
-            (
-                Input::Choices(labels)
-                | Input::Menu { labels, .. }
-                | Input::WithOther(labels)
-                | Input::WithDraft { labels, .. },
-                Value::Choice(i),
-            ) => (1..=labels.len()).contains(i),
-            (Input::Reveal, Value::Reveal) | (Input::WithDraft { .. }, Value::ReadDraft) => true,
-            (Input::Text | Input::WithOther(_) | Input::WithDraft { .. }, Value::Text(s)) => {
-                valid_text(s)
+        let input = self.controls();
+        match value {
+            Value::Several { picks, text } => {
+                let Input::Native {
+                    labels,
+                    many: true,
+                    write,
+                } = input
+                else {
+                    return false;
+                };
+                (!picks.is_empty() || text.is_some())
+                    && valid_picks(picks, labels.len())
+                    && text
+                        .as_ref()
+                        .is_none_or(|s| *write != WriteIn::None && valid_text(s))
             }
-            _ => false,
+            Value::Choice(i) => {
+                !matches!(input, Input::Native { many: true, .. })
+                    && input
+                        .labels()
+                        .is_some_and(|labels| (1..=labels.len()).contains(i))
+            }
+            Value::Reveal => *input == Input::Reveal,
+            Value::ReadDraft => matches!(
+                input,
+                Input::WithDraft { .. }
+                    | Input::Native {
+                        write: WriteIn::Draft,
+                        ..
+                    }
+            ),
+            Value::Text(s) => {
+                matches!(
+                    input,
+                    Input::Text
+                        | Input::WithOther(_)
+                        | Input::WithDraft { .. }
+                        | Input::Native {
+                            many: false,
+                            write: WriteIn::Other | WriteIn::Draft,
+                            ..
+                        }
+                ) && valid_text(s)
+            }
         }
     }
 }
@@ -138,6 +230,10 @@ impl Answer {
 /// no permission or terminal controls in this protocol.
 pub const ASK: &str = "/v2/question/ask";
 pub const OPENCODE: &str = "/v2/question/opencode";
+/// [queue.answer-once] Older hooks and brokers accept only labels for
+/// checkboxes. Signal support in the query so old daemons can ignore it
+/// without rejecting a field or requiring a second submission.
+pub const WITH_TEXT: &str = "with_text=1";
 pub const PERMIT_TOOL: &str = "Allow once";
 pub const DECLINE_TOOL: &str = "Decline";
 pub const WAIT_SECS: u64 = 270;
@@ -151,6 +247,22 @@ pub struct Field {
 }
 
 impl Field {
+    /// [queue.person-answers] The last answer may be the person's
+    /// own text. All earlier answers must name different labels.
+    pub fn accepts(&self, values: &[String]) -> bool {
+        if values.is_empty()
+            || (!self.many && values.len() != 1)
+            || values.len() > self.labels.len() + 1
+        {
+            return false;
+        }
+        values.iter().enumerate().all(|(i, value)| {
+            !values[..i].contains(value)
+                && (self.labels.contains(value)
+                    || (i + 1 == values.len() && value.len() <= 4000 && valid(value, true)))
+        })
+    }
+
     pub fn valid(&self) -> bool {
         self.prompt.len() <= 16_384
             && valid(&self.prompt, true)
@@ -228,6 +340,11 @@ mod tests {
         assert!(draft.accepts(&Value::Choice(1)));
         assert!(!draft.accepts(&Value::Choice(2)));
         assert!(!draft.accepts(&Value::Text("x\ny".into())));
+        assert!(valid_draft("North  "));
+        assert!(!draft.accepts(&Value::Text("North  ".into())));
+        for invalid in ["   ", "North\nwind", "North\t", &"a".repeat(4001)] {
+            assert!(!valid_draft(invalid));
+        }
     }
 
     #[test]
@@ -251,5 +368,41 @@ mod tests {
         for now in [None, Some(999), Some(6000)] {
             assert!(!answer.current(now));
         }
+    }
+}
+
+// [queue.changed] An answer cannot add a hidden check, two write-ins,
+// or a write-in when a client has disabled bracketed paste.
+#[cfg(test)]
+#[test]
+fn a_native_question_accepts_only_its_own_kind_of_answer() {
+    let form = |many, write: &str| {
+        serde_json::from_value::<Form>(serde_json::json!({
+        "id":3,"original":"Which platform?","input":{"native":{"labels":["Desktop","Phone"],"many":many,"write":write}}
+    })).unwrap()
+    };
+    let checks = |picks: Vec<usize>, text: Option<&str>| {
+        serde_json::from_value(serde_json::json!({"several":{"picks":picks,"text":text}})).unwrap()
+    };
+    let one = form(false, "draft");
+    let multi = form(true, "draft");
+    let no_text = form(true, "none");
+    assert!(one.accepts(&Value::Choice(1)) && one.accepts(&Value::ReadDraft));
+    assert!(!multi.accepts(&Value::Choice(1)));
+    assert!(multi.accepts(&Value::ReadDraft));
+    let checked = checks(vec![0, 1], Some("Watch"));
+    assert!(multi.accepts(&checked));
+    assert!(!one.accepts(&checked) && !no_text.accepts(&checked));
+    assert!(!no_text.accepts(&Value::ReadDraft));
+    assert!(no_text.accepts(&checks(vec![1], None)));
+    for invalid in [
+        checks(vec![], None),
+        checks(vec![2], None),
+        checks(vec![1, 0], None),
+        checks(vec![1, 1], Some("Watch")),
+        checks(vec![0], Some(" ")),
+        checks(vec![0], Some("a\u{1b}b")),
+    ] {
+        assert!(!multi.accepts(&invalid));
     }
 }

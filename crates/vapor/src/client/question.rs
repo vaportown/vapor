@@ -18,13 +18,13 @@ impl VaporClient {
         session: &str,
         field: vapor_notify::question::OpenCode,
     ) -> Option<vapor_notify::question::Selection> {
-        use vapor_notify::question::{OPENCODE, WAIT_SECS};
+        use vapor_notify::question::{OPENCODE, WAIT_SECS, WITH_TEXT};
         let token = self.reports.session_approval_token(session).await?;
         let body = serde_json::to_vec(&field).ok()?;
         let (status, data) = self
             .v2_send(
                 "POST",
-                OPENCODE,
+                &format!("{OPENCODE}?{WITH_TEXT}"),
                 Some(&body),
                 Some(&token),
                 Duration::from_secs(WAIT_SECS + 5),
@@ -88,7 +88,7 @@ impl Link {
         });
     }
 
-    fn take_draft(&self, form: Option<&Form>) -> Option<Draft> {
+    pub(crate) fn take_draft(&self, form: Option<&Form>) -> Option<Draft> {
         let form = form?;
         let mut draft = None;
         self.0.send_if_modified(|s| {
@@ -160,6 +160,91 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
     assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
+// [queue.first] A running daemon may reject a new input before
+// offering it. Retry the display once with the same prompt, ID and
+// buttons. Receipts always travel alone and are never retried here.
+fn older_form(status: u16, report: &mut Report) -> bool {
+    if status != 400 || report.took.is_some() || report.draft.is_some() {
+        return false;
+    }
+    let Some(form) = &mut report.form else {
+        return false;
+    };
+    if !form.valid() {
+        return false;
+    }
+    form.input = match &mut form.input {
+        Input::Native { many: true, .. } => Input::Preview,
+        Input::Native { labels, .. } | Input::Menu { labels, .. } => {
+            Input::Choices(std::mem::take(labels))
+        }
+        _ => return false,
+    };
+    true
+}
+
+#[test]
+fn an_older_daemon_can_show_the_page_without_retrying_answers() {
+    let mut report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 2,
+            original: "Which platform?".into(),
+            input: Input::Native {
+                labels: vec!["Mac".into(), "Phone".into()],
+                many: true,
+                write: vapor_notify::question::WriteIn::Draft,
+            },
+        }),
+        took: None,
+        draft: None,
+    };
+    for status in [200, 403, 404, 409, 500] {
+        assert!(!older_form(status, &mut report));
+    }
+    report.took = Some(Took {
+        id: 1,
+        pressed: true,
+    });
+    assert!(!older_form(400, &mut report));
+    report.took = None;
+    report.draft = Some(Draft {
+        issued_ms: 4,
+        text: "North".into(),
+        picks: vec![],
+    });
+    assert!(!older_form(400, &mut report));
+    report.draft = None;
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
+    let shown = report.form.as_ref().unwrap();
+    assert_eq!(shown.id, 2);
+    assert_eq!(shown.original, "Which platform?");
+    assert!(shown.input == Input::Preview);
+    let labels = vec!["Mac".into(), "Phone".into()];
+    report.form.as_mut().unwrap().input = Input::Native {
+        labels: labels.clone(),
+        many: false,
+        write: vapor_notify::question::WriteIn::Draft,
+    };
+    assert!(!older_form(409, &mut report));
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
+    let shown = report.form.as_ref().unwrap();
+    assert!(shown.input == Input::Choices(labels));
+    assert_eq!(shown.id, 2);
+    assert_eq!(shown.original, "Which platform?");
+    for input in [
+        Input::Reveal,
+        Input::Text,
+        Input::Choices(vec!["Mac".into()]),
+    ] {
+        report.form.as_mut().unwrap().input = input;
+        assert!(!older_form(400, &mut report));
+    }
+}
+
 // [queue.person-answers] [queue.changed] A renewal must never repeat
 // a reply, even when a withdrawal or replacement interrupts it.
 #[test]
@@ -180,6 +265,7 @@ fn a_question_only_returns_the_requested_draft_once() {
     let draft = Draft {
         issued_ms: 5,
         text: "North".into(),
+        picks: vec![],
     };
     link.return_draft(form.clone(), draft.clone());
     assert!(link.take_draft(Some(&next)).is_none());
@@ -188,23 +274,6 @@ fn a_question_only_returns_the_requested_draft_once() {
     link.return_draft(form, draft);
     link.publish(Some(next.clone()), None);
     assert!(link.take_draft(Some(&next)).is_none());
-}
-
-// [queue.changed] A daemon from before menus rejects the report
-// before accepting a poll. The same numbered buttons work there.
-// A receipt, draft, or interrupted request is never retried this way.
-fn legacy_menu(report: &mut Report, status: u16) -> bool {
-    if status == 400
-        && report.took.is_none()
-        && report.draft.is_none()
-        && let Some(form) = &mut report.form
-        && form.valid()
-        && let Input::Menu { labels, .. } = &mut form.input
-    {
-        form.input = Input::Choices(std::mem::take(labels));
-        return true;
-    }
-    false
 }
 
 #[test]
@@ -225,22 +294,23 @@ fn a_rejected_menu_can_offer_the_same_buttons_once_to_an_older_daemon() {
         took: None,
     };
     for status in [200, 403, 404, 409, 500] {
-        assert!(!legacy_menu(&mut report, status));
+        assert!(!older_form(status, &mut report));
     }
     report.took = Some(Took {
         id: 1,
         pressed: true,
     });
-    assert!(!legacy_menu(&mut report, 400));
+    assert!(!older_form(400, &mut report));
     report.took = None;
     report.draft = Some(Draft {
         issued_ms: 1,
         text: "Unsent".into(),
+        picks: vec![],
     });
-    assert!(!legacy_menu(&mut report, 400));
+    assert!(!older_form(400, &mut report));
     report.draft = None;
-    assert!(legacy_menu(&mut report, 400));
-    assert!(!legacy_menu(&mut report, 400));
+    assert!(older_form(400, &mut report));
+    assert!(!older_form(400, &mut report));
     let form = report.form.unwrap();
     assert_eq!(form.id, 2);
     assert!(form.input == Input::Choices(labels));
@@ -300,7 +370,7 @@ pub(super) fn watch(
                     )
                     .await
                     .ok()?;
-                    if !legacy_menu(&mut report, response.status) {
+                    if !older_form(response.status, &mut report) {
                         break response;
                     }
                 };

@@ -145,10 +145,73 @@ struct Place {
 
 /// [queue.person-answers] Keep typing with the field that requested
 /// the draft, even when the client needs another frame to return it.
-#[derive(Debug)]
+#[derive(Default)]
 struct Opening {
     version: (String, String),
-    typed: Field,
+    edits: Vec<DraftEdit>,
+    bytes: usize,
+}
+
+enum DraftEdit {
+    Key(Key),
+    Paste(String),
+}
+
+impl std::fmt::Debug for Opening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opening")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Opening {
+    /// [queue.first] Apply edits to the returned text in arrival order.
+    /// Ctrl+U belongs to that text even before the first paste arrives.
+    fn push(&mut self, edit: DraftEdit) -> Did {
+        let cost = match &edit {
+            DraftEdit::Key(_) => 1,
+            DraftEdit::Paste(s) => s.len().max(1),
+        };
+        if self.bytes.saturating_add(cost) > vapor_core::typed_input::MAX_TYPED_BYTES {
+            return Did::And(Then::Say(FULL.into()));
+        }
+        self.bytes += cost;
+        self.edits.push(edit);
+        Did::Done
+    }
+
+    fn apply(self, field: &mut Field, cx: &Cx) -> bool {
+        let cx = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
+        for edit in self.edits {
+            match edit {
+                DraftEdit::Key(key) => {
+                    field.key(key, &cx);
+                }
+                DraftEdit::Paste(text) => {
+                    if !field.paste(&text) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn edit_key(key: Key) -> bool {
+    matches!(
+        key.code,
+        Code::Erase | Code::Backspace | Code::Delete | Code::All | Code::Cut | Code::Undo
+    ) || key.ctrl
+        && matches!(
+            key.code,
+            Code::Char('u' | 'w' | 'h' | 'd' | 'k' | 'a' | 'e' | 'j' | 'x' | 'y' | 'z' | 'Z')
+        )
+        || key.alt && matches!(key.code, Code::Char('d' | 'b' | 'f'))
 }
 
 /// An item that was answered here.
@@ -173,12 +236,12 @@ struct Sent {
 
 impl Sent {
     fn awaits_text(&self) -> bool {
-        !self.taken && matches!(self.given, Given::Text(_))
+        !self.taken && self.given.written().is_some()
     }
 
     /// Whether these words went out as this answer.
     fn gave(&self, version: &(String, String), words: &str) -> bool {
-        matches!(self.given, Given::Text(_)) && self.version == *version && self.words == words
+        self.given.written().is_some() && self.version == *version && self.words == words
     }
 }
 
@@ -280,7 +343,7 @@ pub(crate) fn version(need: &Need) -> (String, String) {
 }
 
 fn draft(need: &Need) -> Option<&Answer> {
-    let Reply::One { answers } = &need.reply else {
+    let (Reply::One { answers } | Reply::Several { answers }) = &need.reply else {
         return None;
     };
     answers.last().filter(|answer| {
@@ -511,8 +574,8 @@ pub(crate) fn desktop_form(need: &Need) -> Option<vapor_core::presentation::Answ
     })
 }
 
-/// Shared by the terminal and the native review. The latter must show the
-/// exact combined answer, including any options chosen before writing.
+/// The native review shows the same combined answer as the terminal.
+/// Only the delivery step separates the option indices from the text.
 fn written_answer(need: &Need, ticked: &[usize], own: &str) -> Given {
     let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
     said.push(own);
@@ -1572,12 +1635,33 @@ impl Queue {
             return Did::Done;
         }
         let version = version(need);
-        self.refused.remove(&version);
         let words = self
             .written
             .get(&version)
             .map_or("", Field::text)
             .to_owned();
+        // [queue.answer-once] Both editors reviewed the words with the
+        // choices. Use the field and ticks themselves for a structured
+        // reply. A newline or comma in a label is not a separator.
+        if given.written().is_some()
+            && vapor_proto::below::terminal_answers(need)
+            && let Some(why) = vapor_core::question::terminal_edit_problem(words.trim())
+        {
+            return Did::And(Then::Say(why.into()));
+        }
+        let given = match given {
+            Given::Text(_)
+                if matches!(need.reply, Reply::Several { .. })
+                    && vapor_proto::below::structured_choices(need) =>
+            {
+                Given::WithText {
+                    picks: self.ticks(need).to_vec(),
+                    text: words.trim().to_owned(),
+                }
+            }
+            other => other,
+        };
+        self.refused.remove(&version);
         let rows = match self.open || self.page.is_some() {
             true => 0,
             false => self.full(shown, true, home, cx).len(),
@@ -1700,10 +1784,10 @@ impl Queue {
         draft(need).is_some() && !self.written.contains_key(&version(need))
     }
 
-    fn opening(&mut self, shown: &Shown<'_>) -> Option<&mut Field> {
+    fn opening(&mut self, shown: &Shown<'_>) -> Option<&mut Opening> {
         let pending = self.reading.as_mut()?;
         (shown.choice() == Some(Choice::Write) && is(shown.need, &pending.version))
-            .then_some(&mut pending.typed)
+            .then_some(pending)
     }
 
     fn begin_writing(&mut self, need: &Need) -> Did {
@@ -1717,7 +1801,7 @@ impl Queue {
         }
         self.reading = Some(Box::new(Opening {
             version: version(need),
-            typed: Field::default(),
+            ..Opening::default()
         }));
         ask(HomeRequest::ReadAnswer {
             need: need.id.clone(),
@@ -2139,7 +2223,12 @@ impl Part for Queue {
         let need = self.desktop_question(home, cx)?;
         let text = self.desktop_words(need).map_or("", Field::text);
         let given = desktop_given(need, choice, text)?;
-        if need != expected || !choice.ready || &given != reviewed {
+        if need != expected
+            || !choice.ready
+            || &given != reviewed
+            || matches!(need.reply, Reply::Several { .. })
+                && self.desktop_selected(need)? != choice.selected
+        {
             return None;
         }
         // The native reader has its own disclosure receipt. The hidden terminal may have zero rows.
@@ -2612,19 +2701,31 @@ impl Part for Queue {
             }
         }
         let chooses = self.can_choose(&shown, cx);
-        if let Some(field) = self.opening(&shown) {
-            if key.code == Code::Enter {
-                return Did::Done;
+        if let Some(pending) = self.opening(&shown) {
+            // A plain arrow can leave before typing starts. Once there
+            // are edits, move within those words. Esc cancels the read.
+            let cursor = matches!(key.code, Code::Home | Code::End)
+                || matches!(key.code, Code::Left | Code::Right | Code::Up | Code::Down)
+                    && (!pending.edits.is_empty() || key.shift || key.alt || key.ctrl);
+            if key.letter().is_some()
+                || edit_key(key)
+                || cursor
+                || key.code == Code::Enter && (key.alt || key.shift)
+            {
+                return pending.push(DraftEdit::Key(key));
             }
-            if key.letter().is_some() || matches!(key.code, Code::Backspace | Code::Delete) {
-                field.key(key, cx);
+            if key.code == Code::Enter {
                 return Did::Done;
             }
         }
         if chooses && shown.choice() == Some(Choice::Write) && !sends && !self.needs_draft(need) {
             // Someone who moved to "Other…" and types means the answer, and so does a voice.
             let speaks = key == Key::plain(Code::F2) && self.voice.hears();
-            let starts = self.chose_write(need) && (key.letter().is_some() || speaks);
+            // [queue.changed] After a resize, the first Enter can be
+            // held back while the buttons move. Editing a draft we
+            // already opened must not clear the new-session prompt.
+            let edits = self.written.contains_key(&version(need)) && edit_key(key);
+            let starts = self.chose_write(need) && (key.letter().is_some() || speaks || edits);
             if self.writing || starts {
                 let field = self.written.entry(version(need)).or_default();
                 if speaks {
@@ -2922,9 +3023,8 @@ impl Part for Queue {
             });
         }
         let shown = self.shown(need, home, cx);
-        if let Some(field) = self.opening(&shown) {
-            field.paste(text);
-            return Did::Done;
+        if let Some(pending) = self.opening(&shown) {
+            return pending.push(DraftEdit::Paste(text.to_owned()));
         }
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
         let takes = self.writing || self.chose_write(need);
@@ -3123,7 +3223,7 @@ impl Part for Queue {
         }
         // What stood in the field when an answer went out, and whether the daemon has it.
         let answered = self.sent.iter().map(|sent| {
-            let has = self.below && sent.taken && matches!(sent.given, Given::Text(_));
+            let has = self.below && sent.taken && sent.given.written().is_some();
             (sent.version.clone(), sent.words.clone(), has)
         });
         let answered: Vec<_> = answered.collect();
@@ -3242,22 +3342,27 @@ impl Part for Queue {
             {
                 return Did::Done;
             }
-            match reply {
-                HomeReply::AnswerDraft { text, room } => {
-                    let mut field = Field::default();
-                    if field.set(&text.0) && field.text() == text.0 {
-                        field.move_to_end();
-                        let fits = field.paste(pending.typed.text());
-                        self.draft_room.insert(revision.clone(), room);
-                        self.written.insert(revision, field);
-                        self.writing = true;
-                        if !fits {
-                            return Did::And(Then::Say(FULL.into()));
-                        }
-                    }
-                }
+            let (text, room, picks) = match reply {
+                HomeReply::AnswerDraft { text, room } => (text, Some(room), Vec::new()),
+                HomeReply::PaneDraft { text, picks } => (text, None, picks),
                 HomeReply::Refused { say, .. } => return Did::And(Then::Say(say)),
-                _ => {}
+                _ => return Did::Done,
+            };
+            let mut field = Field::default();
+            if field.set(&text.0) && field.text() == text.0 {
+                field.move_to_end();
+                let fits = pending.apply(&mut field, cx);
+                if let Some(room) = room {
+                    self.draft_room.insert(revision.clone(), room);
+                }
+                if !picks.is_empty() {
+                    self.ticked.entry(revision.clone()).or_insert(picks);
+                }
+                self.written.insert(revision, field);
+                self.writing = true;
+                if !fits {
+                    return Did::And(Then::Say(FULL.into()));
+                }
             }
             return Did::Done;
         }

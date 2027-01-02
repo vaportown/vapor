@@ -5,6 +5,8 @@
 //! Keep a question bound to one child and one interval without local input.
 //! Each arrow requires the expected redraw before another key can leave.
 
+mod native;
+
 use super::*;
 use crate::client::question::Link;
 use vapor_notify::{
@@ -14,8 +16,8 @@ use vapor_notify::{
 use vapor_vt::{
     FolderStep,
     question::{
-        Control, Kind, Question, Recovery, Submit, echo_fits, queue_label, read_live_question,
-        read_question,
+        Control, Editor, Kind, Question, Recovery, Submit, echo_fits, queue_label,
+        read_live_question, read_question,
     },
 };
 
@@ -27,6 +29,7 @@ struct Owner {
 }
 
 struct Offered {
+    mode: ReplyMode,
     owner: Owner,
     panel: Question,
     /// The exact pane from which a wrapped draft was expanded. While
@@ -37,12 +40,44 @@ struct Offered {
     phase: Phase,
 }
 
+// [queue.unsure] The client can change how it takes input without
+// redrawing the question. Keep the prompt, even when every key belongs
+// to the person typing in the pane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyMode {
+    InPane,
+    Buttons,
+    Full,
+}
+
+impl ReplyMode {
+    fn controls(self, input: Input) -> Input {
+        match (self, input) {
+            (_, Input::Preview) => Input::Preview,
+            (Self::InPane, _) | (Self::Buttons, Input::Text) => Input::Preview,
+            (Self::Buttons, Input::Native { labels, many, .. }) => Input::Native {
+                labels,
+                many,
+                write: vapor_notify::question::WriteIn::None,
+            },
+            (Self::Buttons, Input::WithOther(labels) | Input::WithDraft { labels, .. }) => {
+                Input::Choices(labels)
+            }
+            (_, input) => input,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     Ready,
-    Restoring(Instant),
+    Inspecting,
+    Restoring(Instant, bool),
     Editing,
     Clearing,
+    Widening { editing: bool },
+    Native(native::Expect, bool),
+    Driving(bool),
     Moving(usize),
     Typing,
     Scrolling(u64, usize),
@@ -51,11 +86,19 @@ enum Phase {
     Unconfirmed,
 }
 
+struct WriteIn {
+    client: Instant,
+    // None once we cannot rule out a saved edit.
+    empty: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
+    inspected: Option<Owner>,
     freeform: Option<Instant>,
+    write_in: Option<WriteIn>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -80,9 +123,14 @@ fn window(panel: &Question, selected: usize, total: usize) -> Vec<(String, Step<
     actions
 }
 
+fn draft_width(panel: &Question) -> u16 {
+    if panel.long_write_in() { 2048 } else { 200 }
+}
+
 fn can_widen_draft(panel: &Question, size: (usize, usize)) -> bool {
-    panel.wrapped_write_in()
-        && look::question_size(size).is_some_and(|next| usize::from(next.cols) > size.1)
+    panel.needs_draft_view()
+        && look::question_size_for(size, draft_width(panel))
+            .is_some_and(|next| usize::from(next.cols) > size.1)
 }
 
 impl Questions {
@@ -97,7 +145,10 @@ impl Questions {
             l.owner.start == pty.started
                 && (l.panel.control == Control::Recover(Recovery::Expand)
                     || l.pane.is_some() && pty.looks.on()
-                    || matches!(l.phase, Phase::Restoring(_)))
+                    // A key can cause a client to erase the question
+                    // before drawing its new cursor. Keep the request
+                    // through that redraw, never permission for a key.
+                    || matches!(l.phase, Phase::Restoring(..) | Phase::Inspecting | Phase::Native(..) | Phase::Widening { .. }))
         })
     }
 
@@ -136,12 +187,13 @@ impl Questions {
                 }
                 Control::Choices { .. } if panel.kind == Kind::Async => Input::Preview,
                 Control::Draft { labels, .. }
-                    if panel.write_in().is_some_and(|text| {
-                        vapor_notify::question::valid_text(text)
-                            && vapor_core::typed_input::check(text).is_ok()
-                            && vapor_core::secrets::redact_secrets(text) == text
-                            && echo_fits(text, panel, size)
-                    }) =>
+                    if !can_widen_draft(panel, size)
+                        && panel.can_resume(|text| {
+                            // Reading a verified line does not need room
+                            // to paste it back. Check the replacement at send.
+                            vapor_notify::question::valid_draft(text)
+                                && vapor_core::question::shareable(text)
+                        }) =>
                 {
                     Input::WithDraft {
                         labels: labels.clone(),
@@ -200,22 +252,22 @@ impl Questions {
                 },
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
+                Control::Native(_) if panel.may_scroll_options(size.0) => Input::Preview,
+                Control::Native(field) => native::input(panel, field),
                 Control::Preview => Input::Preview,
             },
         };
+        // [queue.changed] An arrow we send to reopen the write-in
+        // moves Codex's pointer. Keep the public form identical across
+        // those verified movements. The private panel retains the row.
+        if matches!(form.input, Input::WithDraft { .. }) {
+            form.original.clone_from(&panel.body);
+        }
         if matches!(panel.control, Control::Notes { .. }) {
             form.original
                 .push_str("\nWrite an answer to add notes to the selected option.");
         }
         let hides = |text: &str| vapor_core::secrets::redact_secrets(text) != text;
-        if panel.kind == Kind::Claude {
-            // Claude Code reports its own question. Without a form, Home shows those words, and
-            // any secret in them is gone. Two rows can hold a secret that neither gives away.
-            let rows = panel.body.lines().map(|row| row.trim_matches([' ', '│']));
-            let rows: Vec<_> = rows.collect();
-            let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
-            return (form.valid() && !secret).then_some(form);
-        }
         if panel.kind == Kind::Queue {
             // The verified count can still open the editor when the
             // announcement itself must stay in the pane.
@@ -225,12 +277,35 @@ impl Questions {
             {
                 form.original = queue_label(panel.pending?);
             }
-        } else if hides(&form.original)
-            || matches!(&form.input, Input::Choices(labels) | Input::Menu { labels, .. } | Input::WithDraft { labels, .. }
-                | Input::WithOther(labels) if labels.iter().any(|s| hides(s)))
-        {
-            form.original = "Hidden because this question may contain a secret.".into();
-            form.input = Input::Preview;
+        } else {
+            // A wrap can break a word in two or leave a space between
+            // words. The choices can also join rows into a single label.
+            let rows: Vec<_> = panel
+                .body
+                .lines()
+                .map(|row| row.trim_matches([' ', '│']))
+                .collect();
+            // Grok and Antigravity have already joined wrapped text
+            // within each option. Their remaining breaks separate
+            // independent controls. Concatenating "Fit", "Tall", and
+            // "Wide" would check a word the client never displayed.
+            let separate = matches!(panel.kind, Kind::Grok | Kind::Antigravity)
+                && matches!(panel.control, Control::Native(_));
+            let secret = hides(&form.original)
+                || !separate && hides(&rows.concat())
+                || hides(&rows.join(" "))
+                || form
+                    .input
+                    .labels()
+                    .is_some_and(|labels| labels.iter().any(|s| hides(s)));
+            if panel.kind == Kind::Claude {
+                // Without a form, Home shows the client's redacted report.
+                return (form.valid() && !secret).then_some(form);
+            }
+            if secret {
+                form.original = "Hidden because this question may contain a secret.".into();
+                form.input = Input::Preview;
+            }
         }
         if !form.valid() {
             form.input = Input::Preview;
@@ -238,7 +313,14 @@ impl Questions {
         form.valid().then_some(form)
     }
 
-    fn show(&mut self, link: &Link, owner: Owner, panel: Question, temporary: bool) {
+    fn show(
+        &mut self,
+        link: &Link,
+        owner: Owner,
+        panel: Question,
+        temporary: bool,
+        mode: ReplyMode,
+    ) {
         let Some(id) = self.next.checked_add(1) else {
             return;
         };
@@ -255,8 +337,10 @@ impl Questions {
         if panel.freeform_editor() {
             self.freeform = Some(owner.start);
         }
+        form.input = mode.controls(form.input);
         link.publish(Some(form), None);
         self.live = Some(Offered {
+            mode,
             owner,
             panel,
             pane: None,
@@ -278,6 +362,42 @@ impl Questions {
             || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
     }
 
+    // [queue.unsure] Leaving a write-in can put the pointer on a
+    // named choice while keeping a draft identical to the hint.
+    // Claude Code sends both. Codex appends the next paste.
+    fn protect_write_in(&mut self, client: Instant, router: &InputRouter, panel: &mut Question) {
+        if panel.kind == Kind::Async && panel.choice_prompt().is_none() {
+            // A verified text-only page has a separate editor. An
+            // untouched menu can stop tracking keys while it is away.
+            // A possible edit stays private across a round trip.
+            if panel.control == Control::Text {
+                self.write_in.take_if(|field| {
+                    field.empty.is_some() && field.empty == router.empty_draft_generation()
+                });
+            }
+            return;
+        }
+        if !matches!(panel.kind, Kind::Claude | Kind::Async) {
+            return;
+        }
+        let empty = router.empty_draft_generation();
+        let field = self.write_in.get_or_insert(WriteIn { client, empty });
+        if field.empty != empty || panel.kind == Kind::Claude && panel.control == Control::Preview {
+            field.empty = None;
+        }
+        // A verified Codex menu can keep the names. Check the
+        // focused editor separately before pasting anything into it.
+        if field.empty.is_none()
+            && !(panel.kind == Kind::Async && panel.drawn_choice)
+            && matches!(panel.control, Control::Choices { .. })
+            && let Some(prompt) = panel.choice_prompt()
+        {
+            panel.original.truncate(prompt.len());
+            panel.body.clone_from(&panel.original);
+            panel.control = Control::Preview;
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         link: &Link,
@@ -285,14 +405,35 @@ impl Questions {
         view: &ScreenView,
         local: MenuSelection<'_>,
     ) {
-        if self.freeform.is_some()
-            && view.at_empty_prompt
+        self.observe_frame(link, pty, view, local);
+        if matches!(pty.provider, ProviderKind::Grok | ProviderKind::Antigravity)
+            && pty.looks.question()
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|l| matches!(l.phase, Phase::Unconfirmed))
+        {
+            pty.looks.finish_question();
+        }
+    }
+
+    fn observe_frame(
+        &mut self,
+        link: &Link,
+        pty: &mut LivePty,
+        view: &ScreenView,
+        local: MenuSelection<'_>,
+    ) {
+        self.write_in.take_if(|field| field.client != pty.started);
+        if (self.freeform.is_some() || self.write_in.is_some())
+            && (view.at_empty_prompt || at_work(view.classification))
             && !view.working_question
             && pty.screen.frame_complete()
             && pty.screen.drawn_since_resize()
             && pty.output_current()
         {
             self.freeform = None;
+            self.write_in = None;
         }
         if self.live.is_none() && !view.person_question() && !view.working_question {
             return;
@@ -308,13 +449,15 @@ impl Questions {
             .as_ref()
             .is_some_and(|l| l.panel.kind == Kind::Claude && matches!(l.phase, Phase::Sent(_)));
         let in_pane = self.live.as_ref().is_some_and(|l| {
-            matches!(l.phase, Phase::Restoring(_) | Phase::Editing)
-                && l.pane.as_ref().is_some_and(|p| p.0 == owner)
+            matches!(
+                l.phase,
+                Phase::Restoring(..) | Phase::Ready | Phase::Editing
+            ) && l.pane.as_ref().is_some_and(|p| p.0 == owner)
         });
         if self.live.as_ref().is_some_and(|l| {
             // A silent client may never draw another complete frame.
             l.owner != owner && !in_pane
-                || matches!(l.phase, Phase::Restoring(until) if Instant::now() >= until)
+                || matches!(l.phase, Phase::Restoring(until, _) if Instant::now() >= until)
         }) || !local.current()
             || pty.screen_reset
             || pty.eof_seen
@@ -368,9 +511,30 @@ impl Questions {
             }
         });
         let mut current = current.filter(|q| self.permits(pty.started, q));
+        // [queue.changed] Only a pending edit may check the empty hint
+        // after Ctrl+U. Keep that verified frame intact until the paste
+        // echoes. Hiding the unchanged hint would look like a new form.
+        if let Some(panel) = &mut current
+            && !self.live.as_ref().is_some_and(|l| {
+                matches!(l.phase, Phase::Clearing)
+                    || matches!(l.phase, Phase::Typing) && *panel == l.panel
+            })
+        {
+            self.protect_write_in(pty.started, local.router, panel);
+        }
+        let can_answer = |panel: &Question| {
+            local
+                .router
+                .can_answer_question(panel.control == Control::Reveal)
+        };
+        let mode = match &current {
+            Some(panel) if !can_answer(panel) => ReplyMode::InPane,
+            _ if pty.modes.bracketed_paste => ReplyMode::Full,
+            _ => ReplyMode::Buttons,
+        };
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
-                self.show(link, owner, panel, pty.looks.question());
+                self.show(link, owner, panel, pty.looks.question(), mode);
             }
             return;
         };
@@ -378,11 +542,61 @@ impl Questions {
         // [queue.changed] Codex can update the timer on the old grid,
         // then erase it before drawing the question at the new size.
         // Wait for the whole draw before comparing it with the pane.
-        if matches!(live.phase, Phase::Restoring(_)) {
+        if let Phase::Restoring(_, editing) = live.phase {
             if !in_pane || !pty.screen.redrawn() || !quiet || current.is_none() {
                 return;
             }
-            live.phase = Phase::Editing;
+            // Grok can reset its scroll position. Reopening a saved
+            // Codex answer can move its pointer. The verified full
+            // view must account for the changed pane in either case.
+            if let Some((_, narrow)) = live.pane.as_deref_mut()
+                && let Some(shown) = current.as_ref()
+                && (live.panel.expands_options(shown)
+                    || editing && live.panel.expands_write_in(shown))
+            {
+                narrow.clone_from(shown);
+            }
+            live.phase = if editing {
+                Phase::Editing
+            } else {
+                Phase::Ready
+            };
+        }
+        // [queue.show-all] Read the list without sending a key. Cache
+        // exactly one verified pair until local input or a resize. Any
+        // later request rechecks the pane and the full list separately.
+        if matches!(live.phase, Phase::Inspecting) {
+            if !quiet || current.is_none() {
+                return;
+            }
+            let Some(wide) = current.filter(|q| q.expands_options(&live.panel)) else {
+                self.close(link, false);
+                return;
+            };
+            let pane = live.pane.take();
+            self.inspected = None;
+            self.show(link, owner, wide, false, mode);
+            if let Some(wide) = &mut self.live {
+                wide.pane = pane;
+                wide.phase = Phase::Restoring(Instant::now() + look::LIMIT, false);
+            }
+            pty.looks.finish_question();
+            return;
+        }
+        if matches!(live.phase, Phase::Ready)
+            && quiet
+            && mode != ReplyMode::InPane
+            && live.pane.is_none()
+            && live.panel.may_scroll_options(owner.size.0)
+            && current.as_ref() == Some(&live.panel)
+            && self.inspected != Some(owner)
+            && pty.expand_question(local)
+        {
+            self.inspected = Some(owner);
+            live.pane = Some(Box::new((owner, live.panel.clone())));
+            live.owner.size = (pty.screen.rows(), pty.screen.cols());
+            live.phase = Phase::Inspecting;
+            return;
         }
         // Codex prints the announcement once. Progress scrolls it away
         // while the same queue remains pinned. The owner check above
@@ -408,7 +622,7 @@ impl Questions {
                     && let (Some(pane), Some(wide)) = (pane, current)
                     && wide.expands_write_in(&pane.1)
                 {
-                    self.show(link, owner, wide, false);
+                    self.show(link, owner, wide, false, mode);
                     if let Some(next) = &mut self.live {
                         next.pane = Some(pane);
                     }
@@ -457,7 +671,7 @@ impl Questions {
                 }
                 self.close(link, true);
                 if reveal && let Some(next) = current {
-                    self.show(link, owner, next, pty.looks.question());
+                    self.show(link, owner, next, pty.looks.question(), mode);
                 }
             } else if live
                 .answer
@@ -480,15 +694,22 @@ impl Questions {
         }
         let pane = live.pane.as_deref().filter(|_| in_pane);
         let Some(answer) = live.answer.as_ref() else {
-            if current.as_ref() != Some(pane.map_or(&live.panel, |(_, narrow)| narrow)) {
+            if current.as_ref() != Some(pane.map_or(&live.panel, |(_, narrow)| narrow))
+                || mode != live.mode
+            {
                 self.close(link, false);
                 if let Some(panel) = current {
-                    self.show(link, owner, panel, pty.looks.question());
+                    self.show(link, owner, panel, pty.looks.question(), mode);
                 }
             }
             return;
         };
-        if answer.id != live.id || !answer.current(continuous_millis()) {
+        if answer.id != live.id
+            || !answer.current(continuous_millis())
+            || mode == ReplyMode::InPane
+            || (answer.value == Value::ReadDraft || native::text(&answer.value).is_some())
+                && (mode != ReplyMode::Full || live.mode != ReplyMode::Full)
+        {
             self.close(link, false);
             return;
         }
@@ -499,29 +720,122 @@ impl Questions {
         // while Home edits. Verify that narrow draw, then request the
         // wide draw again. No key can leave on this pass.
         if let Some((_, narrow)) = pane {
-            if current.as_ref() != Some(narrow) || !pty.expand_question(local) {
+            if current.as_ref() != Some(narrow)
+                || !pty.expand_for(local, (live.owner.size.1 as u16).max(200))
+            {
                 self.close(link, false);
             }
             return;
         }
-        if answer.value == Value::ReadDraft {
-            if matches!(live.phase, Phase::Ready | Phase::Editing)
-                && current.as_ref() == Some(&live.panel)
+        // [queue.changed] Antigravity draws the blank screen and
+        // the resized editor in separate frames. Neither a blank
+        // nor the preceding view authorizes a key. The answer's
+        // deadline and the input fence apply across both draws.
+        if live.panel.kind == Kind::Antigravity
+            && pty.looks.question()
+            && matches!(live.phase, Phase::Widening { .. } | Phase::Editing)
+            && current.as_ref().is_none_or(|q| {
+                q.control == Control::Preview || live.pane.as_deref().is_some_and(|(_, n)| n == q)
+            })
+        {
+            return;
+        }
+        if let Phase::Widening { editing } = live.phase {
+            let Some(wide) = current.as_ref().filter(|q| {
+                if answer.value == Value::ReadDraft {
+                    q.expands_viewport(&live.panel)
+                } else {
+                    **q == live.panel
+                }
+            }) else {
+                pty.looks.finish_question();
+                self.close(link, false);
+                return;
+            };
+            live.panel.clone_from(wide);
+            live.phase = if editing {
+                Phase::Editing
+            } else {
+                Phase::Ready
+            };
+        }
+        // [queue.changed] A full viewport may omit either end. Read it
+        // in private at the larger size, then give the pane back before
+        // the person starts editing in Home. This path sends no keys.
+        let read_window = answer.value == Value::ReadDraft
+            && matches!(&live.panel.control,
+                Control::Native(field) if field.editor == Editor::Viewport);
+        // Leave room for the whole echo before clearing a short answer.
+        // The write can use the larger view only if it is the exact
+        // question and draft we just saw, including the cursor and ticks.
+        let long_reply = live.panel.kind == Kind::Antigravity
+            && !pty.looks.question()
+            && matches!(live.phase, Phase::Ready | Phase::Editing)
+            && native::text(&answer.value).is_some_and(|text| text.len() + 4 >= live.owner.size.1);
+        if read_window || long_reply {
+            if current.as_ref() != Some(&live.panel) || !pty.expand_question(local) {
+                self.close(link, false);
+            } else {
+                if read_window {
+                    live.pane = Some(Box::new((live.owner, live.panel.clone())));
+                }
+                live.owner.size = (pty.screen.rows(), pty.screen.cols());
+                live.phase = Phase::Widening {
+                    editing: matches!(live.phase, Phase::Editing),
+                };
+            }
+            return;
+        }
+        if let Phase::Native(expected, checked) = live.phase {
+            if current.as_ref() == Some(&live.panel) {
+                return;
+            }
+            let Some(now) = current
+                .as_ref()
+                .filter(|q| expected.saw(&live.panel, q, &answer.value))
+            else {
+                self.close(link, false);
+                return;
+            };
+            live.panel.clone_from(now);
+            live.phase = Phase::Driving(checked);
+        }
+        let reopen = matches!(&live.panel.control, Control::Native(field) if native::reopen(live.panel.kind, field))
+            || matches!(
+                live.panel.control,
+                Control::Draft {
+                    editor: Editor::Saved | Editor::Summary | Editor::Writing { end: false },
+                    ..
+                }
+            );
+        if answer.value == Value::ReadDraft && !reopen {
+            let picks = match &live.panel.control {
+                Control::Native(field) => field.checks.as_deref().unwrap_or_default(),
+                _ => &[],
+            };
+            if matches!(
+                live.phase,
+                Phase::Ready | Phase::Editing | Phase::Driving(_)
+            ) && current.as_ref() == Some(&live.panel)
                 && let Some(form) = Self::form(live.id, live.owner.size, &live.panel)
                 && form.accepts(&answer.value)
-                && let Some(text) = live.panel.write_in()
+                && let Some(text) = live
+                    .panel
+                    .write_in()
+                    .or_else(|| (!picks.is_empty()).then_some(""))
             {
                 link.return_draft(
                     form,
                     Draft {
                         issued_ms: answer.issued_ms,
+                        picks: picks.to_vec(),
                         text: text.to_owned(),
                     },
                 );
                 live.answer = None;
                 live.phase = if live.pane.is_some() {
                     pty.looks.finish_question();
-                    Phase::Restoring(Instant::now() + look::LIMIT)
+                    Phase::Restoring(Instant::now() + look::LIMIT, true)
                 } else {
                     Phase::Editing
                 };
@@ -546,15 +860,34 @@ impl Questions {
             live.panel.clone_from(empty);
             live.phase = Phase::Ready;
         }
-        let step = live.step(current.as_ref(), provider, &lines);
+        let mut step = live.step(current.as_ref(), provider, &lines);
+        // [queue.changed] An edit on an earlier page is not evidence
+        // that this page has a draft. Keep every named choice. If a
+        // saved answer could look like Other, visit the row and verify
+        // the dim placeholder before pasting into it.
+        if matches!(step, Step::Write(_))
+            && self
+                .write_in
+                .as_ref()
+                .is_some_and(|field| field.empty.is_none())
+            && let Some(shown) = &current
+            && shown.kind == Kind::Async
+            && let Control::Choices { labels, selected } = &shown.control
+        {
+            step = match live.choose(*selected, labels.len()) {
+                Step::Enter if shown.empty_write_in(&pty.screen, &lines) => step,
+                Step::Enter => Step::Stop,
+                move_to_row => move_to_row,
+            };
+        }
         let Some((bytes, phase)) = (match step {
             Step::Wait => return,
             Step::Stop => None,
             Step::Recover(Recovery::Expand) => {
                 // This changes the child's dimensions only. The original
                 // request cannot authorize any key on the larger screen.
-                if pty.expand_question(local) {
-                    if live.panel.wrapped_write_in() {
+                if pty.expand_for(local, draft_width(&live.panel)) {
+                    if live.panel.needs_draft_view() {
                         live.pane = Some(Box::new((live.owner, live.panel.clone())));
                     }
                     live.owner.size = (pty.screen.rows(), pty.screen.cols());
@@ -573,6 +906,21 @@ impl Questions {
             Step::Move(key, n) => Some((pty.modes.key_for(key).to_vec(), Phase::Moving(n))),
             Step::Scroll(key, n) => {
                 Some((pty.modes.key_for(key).to_vec(), Phase::Scrolling(epoch, n)))
+            }
+            Step::Native(key, expect) => {
+                let checked =
+                    matches!(live.phase, Phase::Driving(true)) || native::empty(&live.panel);
+                let phase =
+                    expect.map_or(Phase::Sent(epoch), |change| Phase::Native(change, checked));
+                match key {
+                    native::Key::Literal(key) => Some(vec![key]),
+                    native::Key::Move(key) => Some(pty.modes.key_for(key).to_vec()),
+                    native::Key::Paste(text) if pty.modes.bracketed_paste => {
+                        pty.modes.typed_text(text).ok()
+                    }
+                    native::Key::Paste(_) => None,
+                }
+                .map(|bytes| (bytes, phase))
             }
             Step::Reveal if !local.router.has_draft() => {
                 Some((b"\x1b[1;2D".to_vec(), Phase::Sent(epoch)))
@@ -607,7 +955,14 @@ impl Questions {
         match pty.write_key_if_current(&bytes, || {
             local.current() && !pty.reserved() && answer.current(continuous_millis())
         }) {
-            Ok(KeyWrite::Written) => live.phase = phase,
+            Ok(KeyWrite::Written) => {
+                if matches!(phase, Phase::Typing)
+                    && let Some(shown) = current
+                {
+                    live.panel = shown;
+                }
+                live.phase = phase;
+            }
             // Keep the prior phase, never the bytes. Recheck the same owner,
             // deadline, question, and expected cursor on the next full frame.
             Ok(KeyWrite::ReadAgain) => {}
@@ -619,6 +974,7 @@ impl Questions {
 
 #[derive(PartialEq, Eq)]
 enum Step<'a> {
+    Native(native::Key<'a>, Option<native::Expect>),
     Move(FolderStep, usize),
     Scroll(FolderStep, usize),
     Recover(Recovery),
@@ -712,7 +1068,7 @@ fn notes_row(panel: &Question, n: usize) -> Option<usize> {
 
 impl Offered {
     fn expanding(&self) -> bool {
-        self.panel.control == Control::Recover(Recovery::Expand) || self.panel.wrapped_write_in()
+        self.panel.control == Control::Recover(Recovery::Expand) || self.panel.needs_draft_view()
     }
 
     fn recovered(&self, new: &Question) -> bool {
@@ -797,12 +1153,52 @@ impl Offered {
                     .pending
                     .is_some_and(|n| n > 1 && current.pending == Some(n - 1));
         }
-        if old.kind != current.kind || current.control == Control::Preview {
+        if old.kind != current.kind {
             return false;
         }
-        // Claude Code puts the next question of the same message in the answered one's place.
+        if matches!(old.control, Control::Native(_)) {
+            if old.kind == Kind::Claude
+                && current.control == Control::Preview
+                && current.original == "Submit answers"
+            {
+                return true;
+            }
+            if !matches!(current.control, Control::Native(_)) {
+                return false;
+            }
+            if old.kind == Kind::Claude {
+                return old
+                    .body
+                    .lines()
+                    .next()
+                    .is_some_and(|s| s.ends_with("Submit"))
+                    && old.choice_prompt() != current.choice_prompt();
+            }
+            let page = |p: &Question| {
+                let (at, total) = p
+                    .body
+                    .split_whitespace()
+                    .next()?
+                    .trim_start_matches('[')
+                    .split_once('/')?;
+                Some((at.parse::<u16>().ok()?, total.parse::<u16>().ok()?))
+            };
+            return matches!((page(old), page(current)),
+                (Some((i, n)), Some((j, m))) if n == m && i.checked_add(1) == Some(j));
+        }
+        // Claude Code puts the next question in the answered one's place.
+        // It can be a complete page that only the client can answer.
         if old.kind == Kind::Claude {
+            if current.control == Control::Preview {
+                // Opening the write-in hides the choices on the same page.
+                return old
+                    .choice_prompt()
+                    .is_some_and(|prompt| prompt != current.original);
+            }
             return old.body != current.body;
+        }
+        if current.control == Control::Preview {
+            return false;
         }
         // Codex opens a second editor when the person chooses its write-in
         // row. Acknowledge only that transition. The note needs its own send.
@@ -838,6 +1234,38 @@ impl Offered {
         let Some(answer) = &self.answer else {
             return Step::Stop;
         };
+        if let Control::Native(field) = &self.panel.control {
+            if current != Some(&self.panel) {
+                return Step::Stop;
+            }
+            return native::step(&self.panel, field, self.phase, &answer.value);
+        }
+        // [queue.changed] Reading a saved option or a moved caret can
+        // only move toward the editor. Recheck every intermediate row.
+        if answer.value == Value::ReadDraft
+            && let Control::Draft {
+                labels,
+                selected,
+                editor,
+            } = &self.panel.control
+        {
+            if current != Some(&self.panel)
+                || !Questions::form(self.id, self.owner.size, &self.panel)
+                    .is_some_and(|form| form.accepts(&answer.value))
+            {
+                return Step::Stop;
+            }
+            return match editor {
+                Editor::Saved | Editor::Summary if *selected <= labels.len() => Step::Native(
+                    native::Key::Move(FolderStep::MoveDown),
+                    Some(native::Expect::Pointer(selected + 1)),
+                ),
+                Editor::Writing { end: false } => {
+                    Step::Native(native::Key::Literal(5), Some(native::Expect::End))
+                }
+                _ => Step::Stop,
+            };
+        }
         if let (Phase::Typing, Value::Text(text)) = (&self.phase, &answer.value) {
             if current == Some(&self.panel) {
                 return Step::Wait;
@@ -845,6 +1273,14 @@ impl Offered {
             // Compare the entire form with only the input row restored.
             let mut rows = lines.to_owned();
             if let Control::Choices { labels, .. } = &self.panel.control {
+                // [queue.changed] The live cursor can expose trailing
+                // spaces that the trimmed rows below cannot show.
+                if current
+                    .and_then(Question::write_in)
+                    .is_some_and(|echo| echo != text)
+                {
+                    return Step::Stop;
+                }
                 // In the async editor bracketed paste focuses the final
                 // write-in row. An identically named choice is separate.
                 let Some(placeholder) = labels.last() else {
@@ -924,9 +1360,15 @@ impl Offered {
                 Step::Write(text)
             }
             (Value::Text(text), Control::Text, Control::Text) => Step::Write(text),
-            (Value::Text(text), Control::Draft { editable: true, .. }, _)
-                if matches!(self.phase, Phase::Editing)
-                    && !matches!(text.as_str(), "Other" | "Other (write an answer)") =>
+            (
+                Value::Text(text),
+                Control::Draft {
+                    editor: Editor::Writing { end: true },
+                    ..
+                },
+                _,
+            ) if matches!(self.phase, Phase::Editing)
+                && !matches!(text.as_str(), "Other" | "Other (write an answer)") =>
             {
                 Step::Clear(text)
             }
@@ -998,6 +1440,7 @@ mod tests {
     }
     fn offer_to(client: vapor_vt::ProviderKind, text: &str, value: Value) -> Offered {
         Offered {
+            mode: ReplyMode::Full,
             owner: Owner {
                 start: Instant::now(),
                 input: 1,
@@ -1019,7 +1462,15 @@ mod tests {
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
 
     fn codex_menu(selected: usize, draft: &str) -> Question {
-        let mut screen = vapor_vt::VtScreen::new(24, 80, 0);
+        codex_position(selected, draft, draft.chars().count())
+    }
+
+    fn codex_position(selected: usize, draft: &str, cursor: usize) -> Question {
+        codex_columns(selected, draft, cursor, 80)
+    }
+
+    fn codex_columns(selected: usize, draft: &str, cursor: usize, columns: usize) -> Question {
+        let mut screen = vapor_vt::VtScreen::new(24, columns, 0);
         let mut menu = "  1 of 3\r\n  Which size?\r\n\r\n".to_owned();
         for (i, item) in ["Use the\r\n       original size", "Fit the window", draft]
             .into_iter()
@@ -1037,9 +1488,104 @@ mod tests {
         );
         screen.feed(menu.as_bytes());
         if selected == 3 {
-            screen.feed(format!("\x1b[7;{}H", 8 + draft.chars().count()).as_bytes());
+            let row = 6 + draft.lines().count();
+            screen.feed(format!("\x1b[{row};{}H", 8 + cursor).as_bytes());
         }
         read_live_question(Codex, &screen, &screen.visible_lines()).unwrap()
+    }
+
+    // [queue.first] [queue.changed] Moving to a named row or moving
+    // the caret inside the draft must not make the draft inaccessible.
+    #[test]
+    fn an_interrupted_codex_edit_can_be_resumed_but_never_sent_by_navigation() {
+        let start = codex_menu(1, "North");
+        let next = codex_menu(2, "North");
+        let midway = codex_position(3, "North", 2);
+        let end = codex_menu(3, "North");
+        for (before, after) in [(&start, &next), (&next, &midway), (&midway, &end)] {
+            let form = Questions::form(1, (24, 80), before).unwrap();
+            assert!(form.accepts(&Value::ReadDraft));
+            assert!(before.write_in().is_none());
+            assert!(
+                Questions::form(1, (24, 80), after).unwrap() == form,
+                "the broker must keep the same question while reopening the editor"
+            );
+            assert!(form.accepts(&Value::Choice(1)) && form.accepts(&Value::Choice(2)));
+            assert!(!serde_json::to_string(&form).unwrap().contains("North"));
+            let mut live = offer(OTHER, Value::ReadDraft);
+            live.panel = before.clone();
+            let Step::Native(key, Some(expected)) = live.step(Some(before), Codex, &[]) else {
+                panic!("need a verified movement")
+            };
+            assert!(matches!(
+                key,
+                native::Key::Move(FolderStep::MoveDown) | native::Key::Literal(5)
+            ));
+            assert!(expected.saw(before, after, &Value::ReadDraft));
+            for wrong in [&codex_menu(3, "Changed"), before, &codex_menu(1, "Changed")] {
+                assert!(!expected.saw(before, wrong, &Value::ReadDraft));
+            }
+            assert!(matches!(live.step(Some(after), Codex, &[]), Step::Stop));
+        }
+        for text in ["password: hunter2", "[Pasted Content 2000 chars]"] {
+            let form = Questions::form(1, (24, 80), &codex_menu(2, text)).unwrap();
+            assert!(!form.accepts(&Value::ReadDraft));
+        }
+    }
+
+    // [queue.first] Pausing between words is a common way to leave
+    // an editor. An unfinished answer need not be ready to send.
+    #[test]
+    fn codex_keeps_the_spaces_in_an_unfinished_edit() {
+        for text in ["North  wind", " North", "North ", "North    "] {
+            let before = codex_menu(2, text);
+            let mut open = codex_menu(3, text);
+            if text.ends_with(' ') {
+                // The terminal trims the right margin. Only a visible
+                // caret gives the width of the last run of spaces.
+                open = codex_position(3, &format!("{text}\x1b[?25h"), text.len());
+            }
+            let form = Questions::form(1, (24, 80), &open).unwrap();
+            assert!(form.accepts(&Value::ReadDraft), "{text:?}");
+            assert!(form.accepts(&Value::Choice(1)) && form.accepts(&Value::Choice(2)));
+            assert!(!serde_json::to_string(&form).unwrap().contains("North"));
+            assert_eq!(open.write_in(), Some(text));
+            assert!(Questions::form(1, (24, 80), &before).unwrap() == form);
+            assert!(native::Expect::Pointer(3).saw(&before, &open, &Value::ReadDraft));
+            assert!(before.same_write_in(&open));
+        }
+        let middle = codex_position(3, "North  wind", 6);
+        for (other, same) in [("North  wind", true), ("North wind", false)] {
+            let next = codex_menu(3, other);
+            assert_eq!(
+                native::Expect::End.saw(&middle, &next, &Value::ReadDraft),
+                same
+            );
+        }
+        let path = "p".repeat(71);
+        let shown = codex_menu(3, &path);
+        assert!(!echo_fits(&path, &shown, (24, 80)));
+        assert!(
+            Questions::form(1, (24, 80), &shown)
+                .unwrap()
+                .accepts(&Value::ReadDraft)
+        );
+        assert!(echo_fits("North  wind", &shown, (24, 80)));
+        assert!(!echo_fits("North  wind", &shown, (24, 18)));
+        let mut rows = vec!["  › 3. North wind".to_owned()];
+        assert!(!restore_echo(
+            &mut rows,
+            "› 3. ",
+            "North  wind",
+            "› 3. Other"
+        ));
+        rows[0] = "  › 3. North  wind".to_owned();
+        assert!(restore_echo(
+            &mut rows,
+            "› 3. ",
+            "North  wind",
+            "› 3. Other"
+        ));
     }
 
     // [queue.changed] A replacement needs the editor that was read,
@@ -1071,7 +1617,6 @@ mod tests {
         for text in [
             "password: hunter2",
             "[Pasted Content 2000 chars]",
-            "a  b",
             "a\r\n       b",
         ] {
             let form = Questions::form(1, (24, 80), &codex_menu(3, text)).unwrap();
@@ -1121,7 +1666,7 @@ mod tests {
         assert!(!changed.expands_write_in(&live.panel));
         let link = Link::default();
         let mut questions = Questions::default();
-        questions.show(&link, live.owner, changed, true);
+        questions.show(&link, live.owner, changed, true, ReplyMode::Full);
         let (Some(temporary), None) = link.shown() else {
             panic!("expected the named options");
         };
@@ -1130,6 +1675,91 @@ mod tests {
         assert!(matches!(live.step(Some(&expanded), Codex, &[]), Step::Stop));
         let next = Questions::form(2, (80, 200), &expanded).unwrap();
         assert!(!next.accepts(&Value::Choice(3)) && next.accepts(&Value::ReadDraft));
+    }
+
+    // [queue.changed] Moving the cursor or selecting a named row
+    // cannot strand a wrapped answer in the narrower pane.
+    #[test]
+    fn a_wrapped_answer_remains_available_after_an_interruption() {
+        for selected in [1, 2, 3] {
+            let narrow = codex_menu(selected, "Unsent\r\n       second line");
+            let wide = codex_position(selected, "Unsent second line", 3);
+            let form = Questions::form(1, (24, 80), &narrow).unwrap();
+            assert!(form.accepts(&Value::Choice(3)) && !form.accepts(&Value::ReadDraft));
+            assert!(wide.expands_write_in(&narrow));
+            assert!(wide.write_in().is_none());
+            assert!(
+                Questions::form(2, (80, 200), &wide)
+                    .unwrap()
+                    .accepts(&Value::ReadDraft)
+            );
+            assert!(!codex_menu(selected, "Unsent second file").expands_write_in(&narrow));
+            assert!(!codex_menu(1 + selected % 3, "Unsent second line").expands_write_in(&narrow));
+        }
+    }
+
+    // [queue.changed] A long answer can wrap in the ordinary expanded
+    // view. A shortened row cannot supply any part of the edit.
+    #[test]
+    fn a_long_answer_uses_one_verified_line_even_after_leaving_its_row() {
+        let words = "answer ".repeat(33);
+        let full = words.trim();
+        let wrapped = codex_columns(
+            3,
+            &format!("{}\r\n       {}", &full[..181], &full[182..]),
+            0,
+            200,
+        );
+        assert!(can_widen_draft(&wrapped, (80, 200)));
+        let open = codex_columns(3, full, full.len(), 2048);
+        assert!(open.expands_write_in(&wrapped));
+        assert_eq!(open.write_in(), Some(full));
+
+        let summary = format!("{}...", &full[..125]);
+        let saved = codex_columns(2, &summary, 0, 2048);
+        assert_eq!(saved.write_in(), None);
+        assert!(
+            Questions::form(2, (80, 2048), &saved)
+                .unwrap()
+                .accepts(&Value::ReadDraft)
+        );
+        assert!(native::Expect::Pointer(3).saw(&saved, &open, &Value::ReadDraft));
+        let changed = codex_columns(3, &full.replacen("answer", "change", 1), full.len(), 2048);
+        assert!(!native::Expect::Pointer(3).saw(&saved, &changed, &Value::ReadDraft));
+        // A person can type three dots. Offer to check the actual
+        // editor, but never copy a guessed expansion or a hidden caret.
+        let short = codex_columns(2, "My answer...", 0, 2048);
+        assert_eq!(short.write_in(), None);
+        assert!(
+            Questions::form(3, (80, 2048), &short)
+                .unwrap()
+                .accepts(&Value::ReadDraft)
+        );
+        for unverified in ["My answer is here", "My answer..."] {
+            let next = codex_columns(3, unverified, unverified.len(), 2048);
+            assert!(!native::Expect::Pointer(3).saw(&short, &next, &Value::ReadDraft));
+        }
+    }
+
+    // [queue.changed] Codex can scroll the beginning or end of a
+    // long answer out of its eight-row viewport. No part of that
+    // viewport can become an answer on its own.
+    #[test]
+    fn a_scrolled_answer_requires_the_whole_visible_window_to_match() {
+        let rows = (1..=8)
+            .map(|i| format!("row {i} of the text"))
+            .collect::<Vec<_>>();
+        let pane = codex_position(3, &rows.join("\r\n       "), 4);
+        let full = format!("Before {} after", rows.join(" "));
+        let wide = codex_columns(3, &full, full.len(), 2048);
+        assert_eq!(pane.write_in(), None);
+        assert!(wide.expands_write_in(&pane));
+        let short = codex_position(3, &rows[1..].join("\r\n       "), 4);
+        assert!(!wide.expands_write_in(&short));
+        for row in rows {
+            let changed = full.replace(&row, "changed");
+            assert!(!codex_columns(3, &changed, changed.len(), 2048).expands_write_in(&pane));
+        }
     }
 
     // [queue.person-answers] [queue.answer-once]
@@ -1192,7 +1822,13 @@ mod tests {
         let start = owner.start;
         let fake = parse("private note\n\n  › 1. draft item\n    2. Other");
         assert!(matches!(fake.control, Control::Choices { .. }));
-        questions.show(&link, owner, parse("Type your answer"), false);
+        questions.show(
+            &link,
+            owner,
+            parse("Type your answer"),
+            false,
+            ReplyMode::Full,
+        );
         questions.close(&link, false);
         // Ctrl+U or a local Enter may have reset the router while
         // earlier paragraphs or the frame before Enter remain.
@@ -1210,7 +1846,7 @@ mod tests {
             input: 2,
             size: (16, 40),
         };
-        questions.show(&link, owner, compact, false);
+        questions.show(&link, owner, compact, false, ReplyMode::Full);
         questions.close(&link, false);
         assert!(!questions.permits(start, &fake));
         let owner = Owner {
@@ -1218,7 +1854,13 @@ mod tests {
             input: 3,
             size: (40, 100),
         };
-        questions.show(&link, owner, parse("Type your answer"), false);
+        questions.show(
+            &link,
+            owner,
+            parse("Type your answer"),
+            false,
+            ReplyMode::Full,
+        );
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &fake));
@@ -1238,11 +1880,11 @@ mod tests {
         };
         let panel = |s| read_question(Codex, &rows(s)).unwrap();
         let first = "1 of 2\nName?\n\nType your answer\n\nenter submit ⌃] skip ⇧→ main prompt ⇧← next question";
-        questions.show(&link, owner(), panel(first), false);
+        questions.show(&link, owner(), panel(first), false, ReplyMode::Full);
         questions.close(&link, false);
         let fragment = panel("• Queued follow-up inputs\n\n  Which image");
         assert!(questions.permits(start, &fragment));
-        questions.show(&link, owner(), fragment, false);
+        questions.show(&link, owner(), fragment, false, ReplyMode::Full);
         questions.close(&link, true);
         let fake = first.replace("Type your answer", "› 1. private\n  2. Other");
         assert!(!questions.permits(start, &panel(&fake)));
@@ -1259,7 +1901,7 @@ mod tests {
             "Which target?\n› 1. Phone\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt";
         assert!(questions.permits(start, &client(remaining)));
         let three = first.replace("1 of 2", "1 of 3");
-        questions.show(&link, owner(), panel(&three), false);
+        questions.show(&link, owner(), panel(&three), false, ReplyMode::Full);
         questions.close(&link, false);
         let copy = format!("• Queued follow-up inputs\n\n{fake}");
         let pasted = three.replace(
@@ -1268,7 +1910,7 @@ mod tests {
         );
         assert!(!questions.permits(start, &panel(&pasted)));
         let middle = client(OTHER);
-        questions.show(&link, owner(), middle, false);
+        questions.show(&link, owner(), middle, false, ReplyMode::Full);
         questions.live.as_mut().unwrap().phase = Phase::Sent(7);
         questions.close(&link, true);
         assert!(!questions.permits(start, &panel(&copy)));

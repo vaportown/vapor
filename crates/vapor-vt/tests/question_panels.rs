@@ -765,7 +765,7 @@ fn a_named_answer_can_leave_a_path_that_wraps_inside_one_word() {
         let old = read(true, &format!("{start}\r\n       {end}"));
         let new = read(false, &format!("{start}\r\n       {label}"));
         assert!(
-            matches!(&new.control, Control::Draft { labels, selected: 1, editable: false } if labels == &["Default"])
+            matches!(&new.control, Control::Draft { labels, selected: 1, editor: vapor_vt::question::Editor::Menu } if labels == &["Default"])
         );
         assert!(new.body == old.body && new.same_write_in(&old));
         assert!(new.write_in().is_none() && !new.original.contains(&start));
@@ -846,6 +846,118 @@ fn only_an_active_unclipped_editor_can_supply_a_write_in() {
         (menu.replace("enter", "f8"), 13),
     ] {
         assert!(active(&changed, col).is_none_or(|q| q.write_in().is_none()));
+    }
+}
+
+// [queue.changed] The last blank is visible only through the position
+// of the insertion cursor. A hidden cursor or the edge cannot prove it.
+#[test]
+fn a_live_caret_can_finish_the_last_word_with_spaces() {
+    let raw = "  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[mNorth\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt";
+    for (pos, expected) in [
+        ("\x1b[5;14H\x1b[?25h", Some("North ")),
+        ("\x1b[5;16H\x1b[?25h", Some("North   ")),
+        ("\x1b[5;14H\x1b[?25l", None),
+        ("\x1b[5;80H\x1b[?25h", None),
+        ("\x1b[6;14H\x1b[?25h", None),
+    ] {
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(format!("{raw}{pos}").as_bytes());
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert_eq!(q.write_in(), expected);
+        assert!(!q.original.contains("North") && !q.body.contains("North"));
+    }
+}
+
+// [queue.first] [queue.unsure] The client's insertion cursor can
+// disambiguate ordinary punctuation from an abbreviated label. A
+// collapsed paste and an image are never the contents of an editor.
+#[test]
+fn codex_draft_punctuation_keeps_the_choices_and_only_real_editor_text() {
+    let inspect = |value: &str, caret: &str| {
+        let col = 8 + value.chars().count();
+        let raw = format!(
+            "  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[m{value}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt\x1b[5;{col}H{caret}"
+        );
+        let mut screen = VtScreen::new(24, 80, 0);
+        for chunk in raw.as_bytes().chunks(2) {
+            screen.feed(chunk);
+        }
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&q.control, Control::Draft { labels, .. }
+            if labels == &["Small", "Large"]),
+            "{value:?}"
+        );
+        assert!(!q.original.contains(value) && !q.body.contains(value));
+        q.write_in().map(str::to_owned)
+    };
+    for literal in ["Other ", "Other   ", "Other (write an answer) "] {
+        assert_eq!(inspect(literal, "\x1b[?25h").as_deref(), Some(literal));
+    }
+    for value in [
+        "A moment…",
+        "Choose targets[1]",
+        "One… or two?",
+        "Other",
+        "Wait...",
+    ] {
+        assert_eq!(inspect(value, "\x1b[?25h").as_deref(), Some(value));
+    }
+    for value in ["A moment…", "Choose targets[1]", "Wait..."] {
+        assert_eq!(inspect(value, "\x1b[?25h\x1b[?25l"), None);
+    }
+    for value in [
+        "[Pasted Content 2000 chars]",
+        "See [Image #1]",
+        "[Pasted text #1] and more",
+    ] {
+        assert_eq!(inspect(value, "\x1b[?25h"), None);
+    }
+}
+
+// [queue.first] [queue.changed] Moving onto a named option
+// hides the caret. Reopen the write-in to verify punctuation. A
+// saved label alone never supplies the answer.
+#[test]
+fn codex_saved_punctuation_can_reopen_without_copying_a_preview() {
+    let saved = |value: &str| {
+        let raw = format!(
+            "  Which size?\r\n\r\n  \x1b[1m›\x1b[m 1. Small\r\n    2. Large\r\n    3. {value}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt\x1b[?25l"
+        );
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(raw.as_bytes());
+        let q = vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap();
+        assert!(q.write_in().is_none() && !q.original.contains(value) && !q.body.contains(value));
+        assert!(
+            matches!(&q.control, Control::Draft { labels, .. } if labels == &["Small", "Large"])
+        );
+        q.can_resume(|_| true)
+    };
+    for value in ["Use targets[1]", "One…", "Wait...", "See [the file]"] {
+        assert!(saved(value), "{value}");
+    }
+    for marker in [
+        "[Pasted Content 2000 chars]",
+        "File [Image #1]",
+        "[Attachment]",
+    ] {
+        assert!(!saved(marker), "{marker}");
     }
 }
 

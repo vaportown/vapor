@@ -14146,6 +14146,7 @@ mod tests {
     mod look;
     mod matrix;
     mod open_agent;
+    mod question_native;
     mod renderer;
     mod reopen;
     mod replies;
