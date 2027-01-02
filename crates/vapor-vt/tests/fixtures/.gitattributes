@@ -1,0 +1,2 @@
+# Cursor moves and line endings are part of the terminal recording.
+*.raw binary

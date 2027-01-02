@@ -7403,6 +7403,7 @@ perl -0777 -MIO::Select -e '
             mission,
             ProviderKind::Codex,
             200,
+            &[],
             &codex_repository_question(root, tree),
         );
     }
@@ -7430,7 +7431,37 @@ perl -0777 -MIO::Select -e '
             &root,
             ProviderKind::Antigravity,
             cols as u16,
+            &[],
             &question,
+        );
+    }
+
+    // [approvals.judge] The first Enter keeps the theme. The second may
+    // reach Done only after the unchecked box has lost focus.
+    fn real_pty_antigravity_worker_finishes_setup_without_sharing() {
+        let dir = unique_temp_dir("launch-antigravity-setup");
+        let (root, _, tree) = repository(&dir);
+        let recording =
+            include_str!("../../vapor-vt/tests/fixtures/antigravity-tall-request-80x24.raw");
+        let mut pages =
+            recording[recording.find("\x1b[?1049h").unwrap()..].split_inclusive("\x1b[?2026l");
+        let theme = format!(
+            "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg=RmluaXNoIHNldHVw\x07{}",
+            pages.next().unwrap()
+        );
+        answers_mission_question(
+            &dir,
+            &tree,
+            &root,
+            ProviderKind::Antigravity,
+            80,
+            &[
+                (&theme, "0d"),
+                (pages.next().unwrap(), "1b5b42"),
+                (pages.next().unwrap(), "1b5b43"),
+                (pages.next().unwrap(), "0d"),
+            ],
+            &samples::ANTIGRAVITY_FOLDER_QUESTION.replace(samples::FOLDER, tree.to_str().unwrap()),
         );
     }
 
@@ -7440,15 +7471,26 @@ perl -0777 -MIO::Select -e '
         mission: &Path,
         provider: ProviderKind,
         cols: u16,
+        setup: &[(&str, &str)],
         question: &str,
     ) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let script = dir.join("mock_client.sh");
+        let mut before = String::new();
+        for (i, (page, expected)) in setup.iter().enumerate() {
+            before.push_str(&format!(
+                "cat '{}'\n\
+                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 [ \"$key\" = '{expected}' ] || exit {}\n",
+                frame_file(dir, &format!("page-{i}"), page),
+                10 + i,
+            ));
+        }
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 40\n{before}cat '{}'\n\
                  key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
                 frame_file(dir, "question", question)
@@ -20480,6 +20522,7 @@ exec perl -e '
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_answers_antigravitys_wrapped_mission_folder_once,
+        real_pty_antigravity_worker_finishes_setup_without_sharing,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_separate_login_opens_where_the_shell_names_its_folder,

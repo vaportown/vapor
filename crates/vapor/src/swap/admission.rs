@@ -153,6 +153,7 @@ pub(super) fn wait_for_replacement_admission(
     let mut starting = true;
     let mut pending_output = None;
     let mut switching = settings::Watch::default();
+    let mut setup = startup::Setup::new(&answerer);
     let mut resumes = answerer.beside::<vapor_vt::ResumeQuestion>();
     let mut imports = answerer.beside::<vapor_vt::ImportsQuestion>();
     let mut recap_escapes = 0u8;
@@ -259,6 +260,18 @@ pub(super) fn wait_for_replacement_admission(
         let policy = gate.current();
         if rep.fit_folder(now, &view, &answerer, policy.enabled, None) {
             view = ScreenView::read(rep);
+            continue;
+        }
+        setup.observe(rep, now, &view, gate, None, &mut pending_output);
+        if view.startup.is_some() {
+            if policy.known
+                && !setup.answering(now)
+                && !rep.looks.folder()
+                && rep.output_current()
+                && pending_output.is_none()
+            {
+                return AdmissionResult::Asks(StartQuestion::Other);
+            }
             continue;
         }
         if rep.looks.folder() && (view.folder_question.is_none() || !rep.folder_stood(now)) {

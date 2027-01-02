@@ -8,6 +8,8 @@
 //! each to a neutral one of the same length, so every cursor position in a recording still
 //! holds.
 //!
+//! - Claude Code 2.1.358 shows its theme picker and security notes in the two
+//!   claude-setup recordings, with a fresh profile and a dummy provider.
 //! - `claude-folder-question-120x40.raw`: Claude Code asks about the folder, pointer on
 //!   "No, exit".
 //! - `antigravity-folder-question-120x40.raw`: Antigravity asks, pointer on the accepting
@@ -27,8 +29,57 @@
 
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexEditor, CodexState, FolderQuestion, FolderStep,
-    ProviderKind, ScreenClassification, VtScreen, classify, codex_editor, read_folder_question,
+    ProviderKind, ScreenClassification, StartupPage::*, StartupScreen, StartupScreen::Ready,
+    VtScreen, classify, client_rows, codex_editor, read_folder_question, read_startup,
 };
+
+// [approvals.judge] Re-read the relative redraws, including the changes
+// that move just the pointer. A separate tool sample lives in the preview.
+#[test]
+fn antigravity_setup_keeps_sharing_unchecked_until_done() {
+    for (rows, cols, recording) in [
+        (
+            24,
+            80,
+            include_str!("fixtures/antigravity-tall-request-80x24.raw"),
+        ),
+        (40, 120, include_str!("fixtures/limits/agy-quota.raw")),
+    ] {
+        let recording = &recording[recording.find("\x1b[?1049h").unwrap()..];
+        for step in [1, 73, recording.len()] {
+            let mut screen = VtScreen::new(rows, cols, 0);
+            let mut frames = recording.split_inclusive("\x1b[?2026l");
+            for expected in [Theme, SharingOff, Previous, Done]
+                .map(Ready)
+                .map(Some)
+                .into_iter()
+                .chain([None])
+            {
+                for bytes in frames.next().unwrap().as_bytes().chunks(step) {
+                    screen.feed(bytes);
+                }
+                for client in [
+                    ProviderKind::Antigravity,
+                    ProviderKind::ClaudeCode,
+                    ProviderKind::Codex,
+                    ProviderKind::Grok,
+                ] {
+                    let lines = client_rows(client, &screen);
+                    let want = if client == ProviderKind::Antigravity {
+                        expected
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        read_startup(client, &screen, &lines),
+                        want,
+                        "{cols} {client:?}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 const CLAUDE: &[u8] = include_bytes!("fixtures/claude-folder-question-120x40.raw");
 const ANTIGRAVITY: &[u8] = include_bytes!("fixtures/antigravity-folder-question-120x40.raw");
@@ -409,4 +460,268 @@ fn antigravitys_answered_question_left_on_the_screen_is_not_asked_again() {
             choice_count: 2,
         }]
     );
+}
+
+// [approvals.judge] The short pane has lost the welcome header. It can ask
+// for a redraw. A wrapped help link on the next page is intact.
+#[test]
+fn claude_setup_reads_only_complete_pages() {
+    let provider = ProviderKind::ClaudeCode;
+    for (rows, cols, recording, first) in [
+        (
+            24,
+            80,
+            include_str!("fixtures/claude-setup-80x24.raw"),
+            Ready(Theme),
+        ),
+        (
+            18,
+            40,
+            include_str!("fixtures/claude-setup-40x18.raw"),
+            StartupScreen::Clipped,
+        ),
+    ] {
+        let mut screen = VtScreen::new(rows, cols, 0);
+        let cut = recording.find("\x1b]11;?").unwrap();
+        for (frame, expected) in [
+            (&recording[..cut], first),
+            (&recording[cut..], Ready(SecurityNotes)),
+        ] {
+            screen.feed(frame.as_bytes());
+            let lines = client_rows(provider, &screen);
+            assert_eq!(read_startup(provider, &screen, &lines), Some(expected));
+            assert_eq!(read_startup(ProviderKind::Grok, &screen, &lines), None);
+        }
+        screen.feed(b"\x1b[1;1HTrust this folder?");
+        assert_eq!(
+            read_startup(provider, &screen, &client_rows(provider, &screen)),
+            None
+        );
+    }
+}
+
+// [approvals.judge] The old pointer and the new button can coexist between
+// reads. A change in the wording, checkbox, or focus invalidates the page.
+#[test]
+fn sharing_must_stay_off_and_the_prompt_must_match() {
+    let provider = ProviderKind::Antigravity;
+    let recording = include_str!("fixtures/antigravity-tall-request-80x24.raw");
+    let mut screen = VtScreen::new(24, 80, 0);
+    for frame in recording.split_inclusive("\x1b[?2026l").take(4) {
+        screen.feed(frame.as_bytes());
+    }
+    let lines = client_rows(provider, &screen);
+    assert_eq!(read_startup(provider, &screen, &lines), Some(Ready(Done)));
+    for (before, after) in [
+        ("[ ]", "[x]"),
+        ("[ ]", "[✓]"),
+        ("[ ]", "> [ ]"),
+        ("Yes, I agree", "Yes, I must agree"),
+        ("opt out", "opt in"),
+        ("[Previous]", "[Subscribe]"),
+        ("Done", "Agree"),
+        ("Confirm", "Toggle"),
+        ("Links:", "Done confirms payment"),
+    ] {
+        let changed: Vec<_> = lines.iter().map(|l| l.replace(before, after)).collect();
+        assert_ne!(changed, lines, "{before}");
+        assert_eq!(read_startup(provider, &screen, &changed), None, "{after}");
+    }
+    screen.feed(b"\x1b[?2026h");
+    assert_eq!(read_startup(provider, &screen, &lines), None);
+    screen.feed(b"\x1b[?2026l");
+    screen.resize(40, 120);
+    assert_eq!(read_startup(provider, &screen, &lines), None);
+}
+
+// [approvals.judge]
+#[test]
+fn the_scroll_hint_can_be_on_the_enter_row_or_below_it() {
+    let client = ProviderKind::Antigravity;
+    let mut narrow = VtScreen::new(16, 16, 0);
+    narrow.feed(
+        "\x1b[?1049hWelcome to Antig\r\nChoose your colo\r\n> terminal\r\n\
+         (1–9 of 13 lin\r\n[Next]\r\n↑/↓ navigate\r\nenter confirm\r\nshift+↑/↓ scro"
+            .as_bytes(),
+    );
+    assert_eq!(
+        read_startup(client, &narrow, &client_rows(client, &narrow)),
+        Some(StartupScreen::Clipped)
+    );
+    for hint in [" · shift+↑/↓ scroll", "\r\nshift+↑/↓ scroll"] {
+        let mut screen = VtScreen::new(20, 60, 0);
+        screen.feed(
+            format!(
+                "\x1b[?1049hTerms of Service & Data Use\r\n> [ ] Yes, I agree\r\n\
+             (1–14 of 19 lines)\r\n[Previous] [Done]\r\n↑/↓ navigate · enter toggle{hint}"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            read_startup(client, &screen, &client_rows(client, &screen)),
+            Some(StartupScreen::Clipped)
+        );
+    }
+}
+
+// [approvals.judge]
+#[test]
+fn only_the_codex_subscription_receipt_can_advance() {
+    let head = "\x1b[?1049h  Welcome to Codex, OpenAI's command-line coding agent\r\n\r\n";
+    let receipt = "✓ Signed in with your ChatGPT account\r\n  You're in control\r\n\
+        Learn about permissions and approvals in the Codex docs\r\n\
+        Codex can make mistakes\r\nReview the code it writes and commands it runs\r\n\
+        Included with your ChatGPT plan\r\nYour plan's rate limits and training data preferences apply";
+    let client = ProviderKind::Codex;
+    for body in [
+        receipt,
+        "✓ Signed in with your\r\nChatGPT account\r\nYou're in",
+    ] {
+        let mut clipped = VtScreen::new(10, 60, 0);
+        clipped.feed(format!("{head}{body}").as_bytes());
+        assert_eq!(
+            read_startup(client, &clipped, &client_rows(client, &clipped)),
+            Some(StartupScreen::Clipped)
+        );
+    }
+    for (body, result) in [
+        (receipt, Some(Ready(SignedIn))),
+        (
+            "Choose how you want to use Codex.\r\n> 1. Sign in with ChatGPT",
+            None,
+        ),
+        (
+            "✓ API key configured\r\nCodex will use usage-based billing with your API key.",
+            None,
+        ),
+        (
+            "✓ Signed in with your ChatGPT account\r\nEnable usage-based billing?",
+            None,
+        ),
+        ("Choose a sign-in method", None),
+    ] {
+        let mut screen = VtScreen::new(32, 60, 0);
+        screen.feed(format!("{head}{body}\r\n\r\n  Press enter to continue").as_bytes());
+        for client in [
+            ProviderKind::Codex,
+            ProviderKind::ClaudeCode,
+            ProviderKind::Antigravity,
+            ProviderKind::Grok,
+        ] {
+            let expected = if client == ProviderKind::Codex {
+                result
+            } else {
+                None
+            };
+            assert_eq!(
+                read_startup(client, &screen, &client_rows(client, &screen)),
+                expected
+            );
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    // [approvals.judge] Split a real redraw at arbitrary byte boundaries,
+    // including inside a control sequence or a multibyte character.
+    #[test]
+    fn startup_input_splits_preserve_the_focused_control(
+        sizes in proptest::collection::vec(1usize..80, 1..15),
+        count in 1usize..=4,
+        suffix in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..32),
+    ) {
+        let client = ProviderKind::Antigravity;
+        let recording = include_str!("fixtures/antigravity-tall-request-80x24.raw");
+        let mut bytes = recording.split_inclusive("\x1b[?2026l").take(count).collect::<String>().into_bytes();
+        bytes.extend_from_slice(&suffix);
+        let mut whole = VtScreen::new(24, 80, 0);
+        whole.feed(&bytes);
+        let mut parts = VtScreen::new(24, 80, 0);
+        let mut rest = bytes.as_slice();
+        for size in sizes.iter().cycle() {
+            let (next, left) = rest.split_at((*size).min(rest.len()));
+            parts.feed(next);
+            if left.is_empty() { break; }
+            rest = left;
+        }
+        let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+        proptest::prop_assert_eq!(read(&parts), read(&whole));
+        if !parts.frame_complete() {
+            proptest::prop_assert!(read(&parts).is_none());
+        }
+    }
+}
+
+// [approvals.judge] Claude can have a saved theme before setup finishes.
+// A cursor pointing elsewhere would change the saved setting.
+#[test]
+fn setup_retains_the_marked_theme_only() {
+    let client = ProviderKind::ClaudeCode;
+    let recording = include_str!("fixtures/claude-setup-80x24.raw");
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(recording.split_once("\x1b]11;?").unwrap().0.as_bytes());
+    let mut rows = client_rows(client, &screen);
+    // Ctrl+T persists even when setup is interrupted before Enter.
+    let muted: Vec<_> = rows
+        .iter()
+        .map(|r| r.replace("disable highlighting", "enable highlighting"))
+        .collect();
+    assert_ne!(muted, rows);
+    assert_eq!(read_startup(client, &screen, &muted), Some(Ready(Theme)));
+    let mut changed = rows.clone();
+    let example = changed
+        .iter_mut()
+        .find(|row| row.contains("function greet"))
+        .unwrap();
+    *example = "Confirm a change to the login?".into();
+    assert_eq!(read_startup(client, &screen, &changed), None);
+    let first = rows
+        .iter()
+        .position(|r| r.contains("Auto (match terminal)"))
+        .unwrap();
+    rows[first] = "Auto (match terminal)".into();
+    for i in first..first + 7 {
+        let name = rows[i].trim().to_owned();
+        rows[i] = format!("❯ ✔ {name}");
+        assert_eq!(
+            read_startup(client, &screen, &rows),
+            Some(Ready(Theme)),
+            "{name}"
+        );
+        rows[i] = name;
+    }
+    rows[first + 1] = "✔ Dark mode".into();
+    rows[first + 2] = "❯ Light mode".into();
+    assert!(!matches!(
+        read_startup(client, &screen, &rows),
+        Some(Ready(_))
+    ));
+}
+
+// [approvals.judge] The color picker can have no model footer. A missing
+// pointer or one extra pointer makes the choice ambiguous.
+#[test]
+fn antigravity_setup_checks_the_selection_outside_the_example() {
+    let client = ProviderKind::Antigravity;
+    let recording = include_str!("fixtures/limits/agy-quota.raw");
+    let mut screen = VtScreen::new(40, 120, 0);
+    screen.feed(
+        recording
+            .split_inclusive("\x1b[?2026l")
+            .next()
+            .unwrap()
+            .as_bytes(),
+    );
+    let mut lines = client_rows(client, &screen);
+    let keys = lines.iter().position(|r| r.contains("↑/↓")).unwrap();
+    lines.truncate(keys + 1);
+    let first = lines.iter().position(|r| r.contains("> terminal")).unwrap();
+    assert_eq!(read_startup(client, &screen, &lines), Some(Ready(Theme)));
+    lines[first] = lines[first].replace("> terminal", "  terminal");
+    assert_eq!(read_startup(client, &screen, &lines), None);
+    lines[first + 1] = lines[first + 1].replacen("  light", "> light", 1);
+    assert_eq!(read_startup(client, &screen, &lines), Some(Ready(Theme)));
+    lines[first] = lines[first].replacen("  terminal", "> terminal", 1);
+    assert_eq!(read_startup(client, &screen, &lines), None);
 }
