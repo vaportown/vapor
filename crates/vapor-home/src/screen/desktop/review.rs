@@ -47,7 +47,7 @@ enum Offer {
     },
     Answer(Box<Need>),
     Message(Box<Message>),
-    Defaults(Box<Defaults>),
+    Defaults(Box<Defaults>, Option<(&'static str, &'static str)>),
     Preference(Box<Preference>),
     Recovery(Box<Recovery>),
 }
@@ -57,7 +57,7 @@ impl Offer {
         match self {
             Offer::Launch { .. } => Kind::Prompt,
             Offer::Recovery(recovery) => Kind::Recovery(recovery.key),
-            Offer::Defaults(_) => Kind::Defaults,
+            Offer::Defaults(..) => Kind::Defaults,
             Offer::Preference(preference) => Kind::Preference(preference.key),
             Offer::Answer(need) if need.kind == NeedKind::Permission => Kind::Permission,
             Offer::Answer(_) => Kind::Question,
@@ -67,7 +67,7 @@ impl Offer {
     }
 
     fn options(&self) -> Vec<String> {
-        if let Offer::Defaults(list) = self {
+        if let Offer::Defaults(list, _) = self {
             return list.options();
         }
         if let Offer::Answer(need) = self
@@ -146,7 +146,7 @@ impl Screen {
 
     /// First run can use the same full-height reader as a question. Only
     /// an unconfirmed list on the active Setup screen can enter this path.
-    fn initial_defaults(&self) -> Option<Box<Defaults>> {
+    fn initial_defaults(&self) -> Option<Offer> {
         if self.focus != Which::Setup
             || self.open.is_some_and(|w| w != Which::Setup)
             || self.first_run()
@@ -161,7 +161,11 @@ impl Screen {
         if !snapshot.saving && self.writing_to_home() {
             return None;
         }
-        Some(Box::new(snapshot))
+        let problem = self
+            .desktop_delivery
+            .as_ref()
+            .and_then(|ticket| ticket.defaults_problem());
+        Some(Offer::Defaults(Box::new(snapshot), problem))
     }
 
     fn writing_to_home(&self) -> bool {
@@ -191,7 +195,7 @@ impl Screen {
         }
         let home = &self.home;
         match kind {
-            Kind::Defaults => self.initial_defaults().map(Offer::Defaults),
+            Kind::Defaults => self.initial_defaults(),
             Kind::Reply | Kind::Steer => {
                 let message = self.desktop_message(kind == Kind::Steer)?;
                 Some(Offer::Message(Box::new(message)))
@@ -265,11 +269,11 @@ impl Screen {
 
 impl Review {
     pub(super) fn defaults(&self) -> bool {
-        matches!(self.offer, Offer::Defaults(_))
+        matches!(self.offer, Offer::Defaults(..))
     }
 
     pub(super) fn saving(&self) -> bool {
-        matches!(&self.offer, Offer::Defaults(d) if d.saving)
+        matches!(&self.offer, Offer::Defaults(d, _) if d.saving)
     }
 
     pub(super) fn still_current(&self, screen: &Screen) -> bool {
@@ -442,8 +446,12 @@ impl Review {
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let permission = self.offer.kind() == Kind::Permission;
         let confirm = match &self.offer {
-            Offer::Defaults(list) => {
+            Offer::Defaults(list, problem) => {
                 line(0, "Vapor defaults".into());
+                if let Some((title, detail)) = *problem {
+                    line(2, title.into());
+                    line(1, detail.into());
+                }
                 line(
                     1,
                     if list.saving {
@@ -700,17 +708,21 @@ impl State {
         } else {
             None
         };
-        let Some(list) = current else {
+        let Some(offer) = current else {
             self.review = None;
             return;
         };
-        if matches!(self.review.as_ref().map(|r| &r.offer),
-            Some(Offer::Defaults(previous)) if *previous == list)
+        // A changed result is part of the disclosure. A previous reading
+        // cannot authorize a retry even when all settings stayed the same.
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|review| review.offer == offer)
         {
             return;
         }
         self.review = Some(Review {
-            offer: Offer::Defaults(list),
+            offer,
             key: crate::prompt::new_key(),
             answer: AnswerState::default(),
             given: None,
@@ -815,7 +827,7 @@ impl State {
         index: usize,
     ) -> Result<(), &'static str> {
         let review = self.matching_review(screen, frame, key)?;
-        if let Offer::Defaults(list) = &review.offer {
+        if let Offer::Defaults(list, _) = &review.offer {
             let part = Which::Setup;
             let did = screen.parts[part as usize]
                 .desktop_configure(&screen.home, list, Some(index))
@@ -870,7 +882,7 @@ impl State {
         }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
-            Offer::Defaults(list) => {
+            Offer::Defaults(list, _) => {
                 let part = Which::Setup;
                 (
                     part,

@@ -327,6 +327,16 @@ class Window:
         self.receive(lambda p: p["overview"]["review"]["ready"])
         save = self.send("confirm", frame=self.packet["frame"], key=new["key"])
         assert os.write(self.writer, save) == len(save)
+        if self.receipt in ("changed", "failed"):
+            title = "Defaults unchanged" if self.receipt == "changed" else "Defaults unconfirmed"
+            packet = self.receive(lambda p: p["ack"] == self.number and p["overview"]
+                                  and any(line["text"] == title for line in p["overview"]["reader"]))
+            current = packet["overview"]["review"]
+            assert current["defaults"] and not current["saving"] and not current["ready"]
+            assert current["key"] != new["key"] and current["options"] == new["options"]
+            self.ask("confirm", frame=packet["frame"], key=current["key"], error="not_ready")
+            assert self.effects.read_text().splitlines() == ["defaults"]
+            return
         result = self.receive(lambda p: p["ack"] == self.number and p["overview"]
                               and not p["overview"]["review"] and p["overview"]["delivery"]
                               and not p["overview"]["delivery"]["waiting"])
@@ -528,14 +538,14 @@ if __name__ == "__main__":
                 finally:
                     window.close()
                 print(f"One {kind} answer at {width} points reached the stand-in.")
-    for later in (True, False):
+    for later, receipt in [(True, "done"), (False, "failed"), (False, "changed"), (False, "done")]:
         with tempfile.TemporaryDirectory() as profile:
-            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "defaults", "done")
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "defaults", receipt)
             try:
                 window.check_defaults(later)
             finally:
                 window.close()
-            print("Deferred defaults." if later else "Saved defaults once.")
+            print("Deferred defaults." if later else f"One save with {receipt} receipt.")
     for kind in ("prompt", "question"):
         with tempfile.TemporaryDirectory() as profile:
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "review", feedback=False)

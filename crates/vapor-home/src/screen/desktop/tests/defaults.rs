@@ -163,6 +163,66 @@ fn changes_to_a_default_bind_the_request_to_the_new_full_notice() {
     no_writes(&mut screen);
 }
 
+// [settings.first-run] [screen.guard] A failed save leaves the list open.
+// See the receipt before retrying, even if all rows have the same values.
+#[test]
+fn the_result_of_a_defaults_save_is_in_the_next_disclosure() {
+    for (why, expected) in [
+        (Refusal::Failed, "Defaults unconfirmed"),
+        (Refusal::Changed, "Defaults unchanged"),
+        (Refusal::Gone, "Defaults unchanged"),
+        (Refusal::Unsaved, "Defaults unchanged"),
+    ] {
+        let (mut screen, mut state) = welcome(true);
+        let key = panel(&state).key.clone();
+        read_all(&mut screen, &mut state, &key);
+        state.confirm(&mut screen, state.frame, &key).unwrap();
+        let request = screen.asked_so_far;
+        screen.effects();
+        state.update(&mut screen);
+        let saving = panel(&state).key.clone();
+        screen.reply(
+            request,
+            HomeReply::Refused {
+                why,
+                say: "Private message from service".into(),
+            },
+        );
+        state.update(&mut screen);
+        let next = panel(&state);
+        let current = next.key.clone();
+        assert_ne!(current, saving);
+        assert_ne!(current, key);
+        assert!(!next.saving && !next.complete);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.reader[1].text, expected);
+        assert!(view.reader[2].text.starts_with("Check "));
+        assert!(
+            view.reader
+                .iter()
+                .all(|p| !p.text.contains("Private message"))
+        );
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        assert!(state.confirm(&mut screen, state.frame, &current).is_err());
+        no_writes(&mut screen);
+        // A deliberate retry replaces the result with a new saving state.
+        read_all(&mut screen, &mut state, &current);
+        state.confirm(&mut screen, state.frame, &current).unwrap();
+        state.update(&mut screen);
+        assert!(panel(&state).saving);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .reader
+                .iter()
+                .all(|row| row.text != expected)
+        );
+        assert_ne!(screen.asked_so_far, request);
+    }
+}
+
 #[test]
 fn another_screen_or_an_interrupted_save_cannot_reuse_a_confirmation() {
     for interrupted in [false, true] {

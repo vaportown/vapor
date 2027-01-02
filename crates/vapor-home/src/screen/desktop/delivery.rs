@@ -116,6 +116,16 @@ impl Ticket {
             == Delivery::Idle
     }
 
+    /// Only show the fixed result copy for this kind of save. Neither
+    /// arbitrary service text nor another operation belongs in setup.
+    pub(super) fn defaults_problem(&self) -> Option<(&'static str, &'static str)> {
+        if self.purpose != Purpose::Defaults {
+            return None;
+        }
+        let result = self.notice(&[]);
+        result.problem.then_some((result.title, result.detail))
+    }
+
     pub(super) fn notice(&self, rows: &[Row]) -> Notice {
         use Purpose::{Answer, Defaults, Reading, Setting, SignIn, Start};
         let (title, detail) = match (self.purpose, self.phase) {
