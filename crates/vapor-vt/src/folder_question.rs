@@ -55,7 +55,7 @@ pub struct FolderQuestion {
     pub choice_count: usize,
 }
 
-/// One key toward accepting a folder question.
+/// One key toward the intended choice in a launch menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FolderStep {
     /// The pointer is on the accepting choice: Enter answers.
@@ -64,6 +64,8 @@ pub enum FolderStep {
     MoveDown,
     /// Move the pointer one row up, toward the accepting choice.
     MoveUp,
+    /// Move from Previous to Done on Antigravity's setup screen.
+    MoveRight,
 }
 
 impl FolderStep {
@@ -74,6 +76,7 @@ impl FolderStep {
             Self::Confirm => b"\r",
             Self::MoveDown => b"\x1b[B",
             Self::MoveUp => b"\x1b[A",
+            Self::MoveRight => b"\x1b[C",
         }
     }
 }

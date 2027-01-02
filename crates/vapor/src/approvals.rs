@@ -773,7 +773,7 @@ impl Approver {
                     pending.phase = Phase::Pressed(now);
                     pending.presses = pressed(1);
                 }
-                FolderStep::MoveUp | FolderStep::MoveDown => {
+                FolderStep::MoveUp | FolderStep::MoveDown | FolderStep::MoveRight => {
                     pending.moves += 1;
                     pending.last_move_distance = Some(pending.distance_to_choice());
                     pending.confirmation = Confirmation::WaitingForFrame(first);
@@ -1854,9 +1854,10 @@ impl Pending {
                     Confirmation::WaitingForFrame(_) => {
                         "The menu did not settle. Choose an answer in the terminal."
                     }
-                    Confirmation::Offered(_, FolderStep::MoveUp | FolderStep::MoveDown) => {
-                        MOVE_FAILED
-                    }
+                    Confirmation::Offered(
+                        _,
+                        FolderStep::MoveUp | FolderStep::MoveDown | FolderStep::MoveRight,
+                    ) => MOVE_FAILED,
                     _ => "Vapor could not write its answer to the client.",
                 };
                 (ReviewCause::DeliveryFailed, reason)
