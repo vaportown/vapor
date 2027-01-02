@@ -801,6 +801,9 @@ pub trait Part {
 
     /// Only the new-session field can lend its draft to the overview.
     #[cfg(feature = "desktop")]
+    fn desktop_return(&mut self, _key: &str, _home: &Home, _cx: &Cx) {}
+
+    #[cfg(feature = "desktop")]
     fn desktop_prompt(&self) -> Option<&Field> {
         None
     }

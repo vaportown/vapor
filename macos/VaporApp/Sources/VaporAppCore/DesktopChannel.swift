@@ -45,6 +45,7 @@ final class DesktopChannel: @unchecked Sendable {
             guard result == 0 else { throw PTYSessionError.spawnFailed(result) }
             environment[key] = "\(info.st_dev):\(info.st_ino)"
         }
+        environment["VAPOR_DESKTOP_DELIVERY"] = environment["VAPOR_DESKTOP_VIEWS"]
     }
 
     func read(_ receive: @escaping (Data?) -> Void) {
