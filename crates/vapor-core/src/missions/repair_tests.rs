@@ -149,7 +149,12 @@ fn a_route_accepts_urgent_reports_once_across_folders_and_preserves_the_scan() {
     assert_eq!(owner.manager.findings["upload"].state, Disposition::Open);
     assert_eq!(owner.manager.repair_deadline(), Some(source.now + HOUR));
     assert_eq!(owner.manager.look_at, Some(source.now));
-    assert_eq!(source.manager.repair_deadline(), None);
+    let pending = &source.manager.follow_up.progress;
+    assert_eq!(pending["unrelated"].review_at, Some(source.now + HOUR));
+    assert_eq!(source.manager.repair_deadline(), Some(source.now + HOUR));
+    for key in ["upload", "upload-now"] {
+        assert_eq!(pending[key].review_at, None);
+    }
     assert!(owner.manager.workers.is_empty());
     let saved = (source.manager.clone(), owner.manager.clone());
     assert!(accept(&mut source, &mut owner).is_empty());

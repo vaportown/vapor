@@ -4072,7 +4072,15 @@ fn repair_review_requires_an_active_schedule_even_if_the_owner_is_also_the_repor
 
 #[tokio::test]
 async fn an_unreadable_manager_is_incomplete_in_the_repair_queue_and_the_summary() {
-    let (_home, state) = state();
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::load_or_new(
+        Default::default(),
+        Some(home.path().join("pool.json")),
+        None,
+    )
+    .unwrap()
+    .with_home_dir(home.path().to_owned());
+    state.set_local_token("person".into());
     let id = new_mission(&state, "report").await;
     let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
     raw.execute_batch(r#"UPDATE missions SET manager='{"turns":{"future":1},"findings":{"retry":{"priority":"P0","title":"Retry","state":"reported","detail":"Test one retry."}}}'"#).unwrap();
