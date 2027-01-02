@@ -49,8 +49,9 @@ to the terminal and recover the selected emoji in the same draft. Run
 `swift test --package-path macos/VaporApp --filter DesktopOverviewTests`
 to check recovery after a refused edit or a disconnected channel.
 
-On Linux use the GTK and VTE packages in the Blood CI job, a private D-Bus
-session and Xvfb. This also checks that moving the selection in the terminal
+On Linux use the GTK, VTE, and font packages in the Blood CI job, a private D-Bus
+session, and Xvfb. Check glyph coverage on the draft and align each inline
+choice with its label before taking the review screenshots. This also checks that moving the selection in the terminal
 without editing the text replaces the previous selection in the window.
 
 ```sh

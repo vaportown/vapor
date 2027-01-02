@@ -125,34 +125,35 @@ pub fn decide(installed: &Version, answer: &CheckResponse, bucket: u8) -> Decisi
             .filter_map(|b| Version::parse(b))
             .any(|b| &b == v)
     };
-    if blocked(installed) {
-        return Decision::RollBack;
-    }
-    let Some(latest) = &answer.latest else {
-        return Decision::Current;
+    use vapor_core::limits::{Release, Rollout};
+    let candidate = answer
+        .latest
+        .as_ref()
+        .and_then(|latest| Version::parse(&latest.version).map(|version| (version, latest)));
+    let facts = Rollout {
+        installed_blocked: blocked(installed),
+        newer: candidate.as_ref().is_some_and(|(v, _)| v > installed),
+        latest_blocked: candidate.as_ref().is_some_and(|(v, _)| blocked(v)),
+        unsupported: answer
+            .min_supported
+            .as_deref()
+            .and_then(Version::parse)
+            .is_some_and(|min| installed < &min),
+        critical: candidate
+            .as_ref()
+            .is_some_and(|(_, latest)| latest.critical),
     };
-    let Some(version) = Version::parse(&latest.version) else {
-        return Decision::Current;
-    };
-    if &version <= installed {
-        return Decision::Current;
-    }
-    if blocked(&version) {
-        return Decision::LatestBlocked { version };
-    }
-    let unsupported = answer
-        .min_supported
-        .as_deref()
-        .and_then(Version::parse)
-        .is_some_and(|min| installed < &min);
-    let critical = latest.critical || unsupported;
-    if !critical && bucket >= answer.rollout_percent {
-        return Decision::Waiting { version };
-    }
-    Decision::Available {
-        version,
-        manifest_url: latest.manifest_url.clone(),
-        critical,
+    let status = facts.status(bucket, answer.rollout_percent);
+    match (status, candidate) {
+        (Release::RollBack, _) => Decision::RollBack,
+        (Release::Current, _) | (_, None) => Decision::Current,
+        (Release::Blocked, Some((version, _))) => Decision::LatestBlocked { version },
+        (Release::Waiting, Some((version, _))) => Decision::Waiting { version },
+        (Release::Critical | Release::Available, Some((version, latest))) => Decision::Available {
+            version,
+            manifest_url: latest.manifest_url.clone(),
+            critical: status == Release::Critical,
+        },
     }
 }
 

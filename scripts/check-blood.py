@@ -14,6 +14,20 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[queue.person-answers] replay an approval with no refusal", "permission.blood",
+     "(seen & 3u32) != 3", "(seen & 1u32) != 1"),
+    ("[queue.person-answers] replay a repeated permission", "permission.blood",
+     "if (seen & bit) != 0", "if (seen & bit) == 99"),
+    ("replay a price wrapped under a menu choice", "limits.blood",
+     "if opened { 2u8 }", "if opened { 1u8 }"),
+    ("replay a local tracking restriction", "limits.blood",
+     "if (facts & 16u8) != 0", "if (facts & 16u8) == 0"),
+    ("replay an enabled install before the notice", "limits.blood",
+     "if (facts & 4u8) == 0 { return 5 }", "if (facts & 4u8) != 0 { return 5 }"),
+    ("replay the exact rollout cutoff", "limits.blood",
+     "bucket >= percent", "bucket > percent"),
+    ("replay a blocked emergency release", "limits.blood",
+     "if (facts & 4u8) != 0 { return 3 }", "if (facts & 4u8) == 0 { return 3 }"),
     ("[usage.actions] replay a sign-in during a shared switch", "recovery.blood",
      "if slot == 4 { 1u8 }", "if slot == 4 { 3u8 }"),
     ("[usage.actions] replay a reset for a signed-out login", "recovery.blood",
@@ -65,6 +79,10 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[queue.person-answers] one refusal and a visible duration",
+    "vaporpolicy.a menu is the last block with a pointer or a hint",
+    "vaporpolicy.only complete consent can enable a report",
+    "vaporpolicy.a block takes priority over a critical update",
     "vaporpolicy.[usage.actions] review and recovery keep the terminal order",
     "vaporpolicy.each Codex answer belongs to its thread and tier",
     "vaporpolicy.invalid token counts are rejected without changing any bucket",

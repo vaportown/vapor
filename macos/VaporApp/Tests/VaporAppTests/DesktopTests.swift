@@ -724,7 +724,7 @@ final class DesktopTests: XCTestCase {
 
     // [queue.answer-once] [queue.person-answers] [screen.select]
     func testNativeAnswersUseTheQueueWithoutReplacingThePrompt() throws {
-        for role in ["writing", "several", "other"] {
+        for role in ["writing", "several", "other", "permission"] {
             try followScreen(role: role)
         }
     }
@@ -885,14 +885,15 @@ final class DesktopTests: XCTestCase {
             XCTAssertEqual(owner.pty?.pid, pid)
             return
         }
-        if role == "writing" || role == "several" || role == "other" {
+        if ["writing", "several", "other", "permission"].contains(role) {
             let prompt = "Keep this prompt"
             let words = "SQLite\nfor the café"
             let written = role == "other" ? "Postgres\n" + words : words
             pasteboard.setString(prompt, forType: .string)
             desktop.editor.paste(nil)
             try wait("the prompt and the question") {
-                model.packet?.overview?.draft.text == prompt && model.packet?.overview?.question == true
+                guard let view = model.packet?.overview else { return false }
+                return view.draft.text == prompt && (role == "permission" ? view.permission : view.question) == true
             }
             func begin() throws {
                 model.beginReview(prompt: false, text: prompt)
@@ -924,7 +925,19 @@ final class DesktopTests: XCTestCase {
                 }
             }
             try begin()
-            if role == "several" {
+            if role == "permission" {
+                let panel = try XCTUnwrap(model.packet?.overview?.review)
+                XCTAssertEqual(panel.permission, true)
+                XCTAssertEqual(panel.confirm, "Send decision")
+                XCTAssertTrue(panel.checked.isEmpty)
+                XCTAssertFalse(panel.ready)
+                XCTAssertTrue(desktop.reader.string.contains("make **check**\nverify 'café'"))
+                XCTAssertTrue(desktop.reader.string.contains("could not verify"))
+                desktop.review()
+                try tapAnswer("Choose 1", selected: [0])
+                try pick(1, selected: [1])
+                XCTAssertTrue(desktop.reader.string.contains("Your decision · Reject"))
+            } else if role == "several" {
                 try tapAnswer("Select 3", selected: [2])
                 try pick(1, selected: [1, 2])
                 try tapAnswer("Select 1", selected: [0, 1, 2])
