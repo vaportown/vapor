@@ -314,6 +314,7 @@ fn home() -> Home {
         windows: Vec::new(),
         speed: None,
         expiring: None,
+        same_login_as: Vec::new(),
         usual_speed: None,
         sessions: 0,
         agents: None,

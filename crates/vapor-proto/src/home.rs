@@ -1567,6 +1567,10 @@ pub struct Expiring {
 pub struct Login {
     #[serde(skip)]
     pub expiring: Option<Expiring>,
+    /// [missions.reserve] Other IDs for the same provider-confirmed
+    /// subscription. Keep them with the forecast that chose this meter.
+    #[serde(skip)]
+    pub same_login_as: Vec<String>,
     /// The harness ID, as `vapor harness` names it.
     pub id: String,
     pub client: Client,

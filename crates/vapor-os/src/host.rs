@@ -236,6 +236,9 @@ pub fn extra_worker_slots() -> Option<usize> {
 fn resources() -> Option<(f64, u64)> {
     // Hold one send right for the life of the daemon, including when
     // several workers ask about capacity at the same time.
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+    }
     static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     let mut load = 0.0;
     let mut pressure = 0_u32;
@@ -261,7 +264,7 @@ fn resources() -> Option<(f64, u64)> {
             return Some((load, 0));
         }
         let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
-        let host = *HOST.get_or_init(|| libc::mach_host_self());
+        let host = *HOST.get_or_init(|| mach_host_self());
         let mut stats: libc::vm_statistics64 = std::mem::zeroed();
         if libc::host_statistics64(
             host,

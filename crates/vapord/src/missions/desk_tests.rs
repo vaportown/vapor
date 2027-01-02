@@ -36,7 +36,6 @@ mod extra_work;
 #[derive(Default)]
 struct World {
     spare: Option<vapor_proto::home::Usage>,
-    extra_slots: Option<usize>,
     meter: Option<UsageSnapshot>,
     /// The key of every pane that Rex opened, the oldest first.
     panes: Vec<String>,
@@ -138,10 +137,6 @@ impl Hands for Stand {
     }
     fn rex(&self) -> bool {
         true
-    }
-
-    fn extra_slots(&self) -> usize {
-        self.world().extra_slots.unwrap_or(64)
     }
 
     fn spare_usage(&self) -> Option<vapor_proto::home::Usage> {
@@ -381,7 +376,9 @@ fn hire() -> Value {
 fn daemon(home: &Path) -> DaemonState {
     let pool = Some(home.join("pool.json"));
     let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
-    state.with_home_dir(home.into())
+    let state = state.with_home_dir(home.into());
+    state.mission_memory().set_extra_slots(64);
+    state
 }
 
 struct Bed {

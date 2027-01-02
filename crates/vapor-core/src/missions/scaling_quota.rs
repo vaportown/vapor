@@ -232,6 +232,10 @@ pub fn capacity(
         .filter(|g| named(&g.name) || g.models.iter().any(|name| named(name)))
     {
         if let Some(w) = &g.five_hour {
+            // Weekly-only telemetry cannot price a separate short pool.
+            if windows == Windows::WeeklyOnly {
+                return None;
+            }
             short = short.min(remaining(w, 5 * HOUR)?);
             short_end = short_end.max(w.resets_at_secs?);
         }

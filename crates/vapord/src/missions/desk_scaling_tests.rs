@@ -412,7 +412,7 @@ fn new_demand_or_a_refusal_cancels_the_offer_and_nothing_else() {
                 .usage_notes()
                 .note_mission_meter(&account, false, None),
             12 => w.meter.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(2001),
-            13 => w.extra_slots = Some(0),
+            13 => bed.stand.state.mission_memory().set_extra_slots(0),
             _ => w.spare.as_mut().unwrap().logins[0].trouble = Some("No reading.".into()),
         }
         drop(w);
@@ -628,6 +628,19 @@ fn only_a_confirmed_single_window_can_fund_a_weekly_only_start() {
     assert_eq!(notes.mission_meter(&a), Some(weekly));
     notes.note_mission_meter(&a, false, None);
     assert_eq!(notes.mission_meter(&a), None);
+    a.usage.as_mut().unwrap().groups = vec![vapor_proto::QuotaGroup {
+        name: "Sol".into(),
+        models: Vec::new(),
+        five_hour: meter(now).five_hour,
+        weekly: None,
+    }];
+    assert_eq!(
+        capacity(&codex, &a, Family::Sol, weekly, now),
+        None,
+        "no local short forecast for this model"
+    );
+    assert!(capacity(&codex, &a, Family::Astra, weekly, now).is_some());
+    a.usage.as_mut().unwrap().groups.clear();
     a.provider = ProviderKind::Grok;
     let grok = spare(Client::Grok, now);
     assert!(capacity(&grok, &a, Family::Grok, weekly, now).is_some());
@@ -718,7 +731,7 @@ fn mission_edits_can_withdraw_a_pending_lease() {
     use vapor_proto::missions::{Edit, Limit, Schedule};
     use vapor_proto::settings::Setting;
     for acknowledged in [false, true] {
-        for change in 0..3 {
+        for change in 0..4 {
             let (bed, id) = waiting();
             let pending = reserve(&bed, &id);
             let key = pending.key();
@@ -749,6 +762,16 @@ fn mission_edits_can_withdraw_a_pending_lease() {
                 matches!(request(), WorkerLogins::One(..)),
                 "before edit {change} receipt {acknowledged}"
             );
+            if change == 3 {
+                state.mission_memory().set_extra_slots(0);
+                assert!(matches!(request(), WorkerLogins::None));
+                state.mission_memory().set_extra_slots(1);
+                assert!(
+                    matches!(request(), WorkerLogins::One(..)),
+                    "count this reservation once"
+                );
+                continue;
+            }
             let before = bed.mission(&id).0;
             let edit = match change {
                 0 => {
@@ -809,12 +832,25 @@ fn twenty_workers_share_one_login_and_yield_to_ordinary_demand() {
     bed.wait(120);
     assert_eq!(bed.turns().len(), ids.len());
     assert!(bed.panes().is_empty());
-    let tick = |slots, spare_percent| {
+    let tick = |slots, spare_percent, twin| {
         *lock(&bed.stand.now) += 180;
+        // These clients are working throughout the simulated hour.
+        // Without updates, a 20-minute silence requires manager review.
+        for key in bed.panes() {
+            bed.stand.change(&key, |_| {});
+        }
         available(&bed);
         {
             let mut w = bed.stand.world();
-            w.extra_slots = Some(slots);
+            bed.stand.state.mission_memory().set_extra_slots(slots);
+            if twin {
+                // Like the live ledger, Stand::logins returns raw rows.
+                // Only the forecast knows the two entries share a week.
+                w.models[0].models[0].order = vec!["claude:b".into()];
+                let login = &mut w.spare.as_mut().unwrap().logins[0];
+                login.id = "claude:b".into();
+                login.same_login_as = vec![LOGIN.into()];
+            }
             let snapshot = w.meter.as_mut().unwrap();
             snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(reset);
             snapshot.five_hour = None;
@@ -842,17 +878,26 @@ fn twenty_workers_share_one_login_and_yield_to_ordinary_demand() {
         bed.run();
     };
     for n in 1..=20 {
-        tick(20, 41);
-        assert_eq!(bed.panes().len(), n, "start {n}");
+        tick(20, 41, false);
+        assert_eq!(
+            bed.panes().len(),
+            n,
+            "start {n}, turns {}, notes {:?}",
+            bed.turns().len(),
+            ids.iter()
+                .map(|id| bed.log(id, EntryKind::Problem))
+                .collect::<Vec<_>>()
+        );
         if n == 6 {
             assert!(ids.iter().all(|id| bed.mission(id).1.hired == 1));
             for (room, percent) in [(6, 41), (20, 0), (20, 10)] {
-                tick(room, percent);
+                tick(room, percent, false);
                 assert_eq!(bed.panes().len(), n);
             }
         }
     }
-    tick(40, 41);
+    tick(40, 41, false);
+    tick(40, 41, true);
     let keys = bed.panes();
     assert_eq!(keys.len(), 20, "all twenty debits still count");
     assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 20);
@@ -869,7 +914,7 @@ fn twenty_workers_share_one_login_and_yield_to_ordinary_demand() {
         assert!((3..=4).contains(&manager.hired));
     }
     assert_eq!(bed.turns().len(), ids.len());
-    tick(40, 50);
+    tick(40, 50, true);
     assert_eq!(
         bed.panes().len(),
         21,
@@ -904,15 +949,88 @@ fn an_offer_explains_its_wait_only_on_the_observed_revision() {
     };
     assert_eq!(why(&bed, false), Some(ScaleWait::Settings));
     available(&bed);
-    bed.stand.world().extra_slots = Some(0);
+    bed.stand.state.mission_memory().set_extra_slots(0);
     bed.run();
     assert_eq!(why(&bed, false), Some(ScaleWait::Machine));
     assert_eq!(why(&bed, true), None);
     bed.restart();
     assert_eq!(why(&bed, false), None);
-    bed.stand.world().extra_slots = Some(3);
+    bed.stand.state.mission_memory().set_extra_slots(3);
     available(&bed);
     bed.run();
     assert_eq!(bed.panes().len(), 1);
     assert_eq!(why(&bed, false), None);
+}
+
+// [missions.reserve] A worker's final usage can arrive after its archive is
+// closed and the service has restarted. Only the next meter releases it.
+#[test]
+fn archiving_is_not_a_quota_refresh() {
+    let (mut bed, first) = waiting();
+    let read = bed.now();
+    let reset = read + 1800;
+    let single_slot = |bed: &Bed, at| {
+        available(bed);
+        {
+            let mut w = bed.stand.world();
+            let mut snapshot = meter(at);
+            snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(reset);
+            w.meter = Some(snapshot);
+            let mut usage = spare(Client::Claude, at);
+            let spare = Outlook::Spare {
+                percent: 3,
+                expires: reset,
+                several: false,
+            };
+            usage.outlook = spare;
+            usage.clients[0].outlook = spare;
+            usage.logins[0].expiring.as_mut().unwrap().reset = reset;
+            w.spare = Some(usage);
+        }
+        for a in bed.stand.logins() {
+            bed.stand.state.usage_notes().note_mission_meter(
+                &a,
+                true,
+                Some(SummaryWindows::SessionAndWeek),
+            );
+        }
+    };
+    single_slot(&bed, read);
+    bed.run();
+    let key = bed.worker(&first).session.unwrap();
+    bed.finish(&key, "Compared the example.");
+    bed.stand
+        .tokio
+        .block_on(crate::home::missions::act(
+            &bed.desk.state,
+            first.clone(),
+            MissionAct::Archive,
+        ))
+        .unwrap();
+    bed.run();
+    assert_eq!(bed.mission(&first).0.status, Status::Archived);
+    bed.restart();
+    let second = bed.start("More checks");
+    bed.clients([says(
+        "Check a different example if time permits.",
+        read + DAY,
+        json!([{
+            "do":"scale","by":"earlier","client":"claude","model":"opus",
+            "effort":null,"brief":"Compare the second saved case."
+        }]),
+    )]);
+    single_slot(&bed, read);
+    bed.wait(120);
+    assert_eq!(bed.mission(&second).1.hired, 0);
+    single_slot(&bed, bed.now());
+    bed.run();
+    assert_eq!(bed.mission(&second).1.hired, 1);
+    bed.wait(600);
+    assert!(
+        bed.db()
+            .managed_missions()
+            .unwrap()
+            .iter()
+            .all(|row| row.mission.id != first)
+    );
 }

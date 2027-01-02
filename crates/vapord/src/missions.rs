@@ -150,7 +150,7 @@ pub(crate) async fn closed_to(
                 }
                 let usage = crate::home::usage::read(&state);
                 let db = state.vapor_store().ok()?;
-                let managed = db.managed_mission(id).ok()??;
+                let managed = state.mission_memory().extra_with_room(&db, id)?;
                 let m = &managed.mission;
                 let manager = keep::manager(&state, &managed, now).ok()?;
                 let week = state.used().of(id).week;

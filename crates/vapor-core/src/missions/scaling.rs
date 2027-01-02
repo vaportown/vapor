@@ -37,6 +37,14 @@ impl Extra {
         self.offer.is_none() && self.last.is_none() && self.earlier.is_empty()
     }
 
+    pub fn running(&self) -> usize {
+        self.grants().filter(|g| g.finished.is_none()).count()
+    }
+
+    pub(super) fn has_receipts(&self) -> bool {
+        self.last.is_some() || !self.earlier.is_empty()
+    }
+
     pub fn still_fits(&self, capacity: Capacity) -> bool {
         self.last.as_ref().is_some_and(|g| {
             g.reset == capacity.expires
@@ -50,7 +58,7 @@ impl Extra {
     }
 
     fn grants(&self) -> impl Iterator<Item = &Grant> {
-        self.last.iter().chain(&self.earlier)
+        self.last.iter().chain(self.earlier.iter().rev())
     }
 
     pub fn launch_until(&self) -> Option<Secs> {
@@ -109,6 +117,8 @@ struct Grant {
     by: ScaleBy,
     worker: u32,
     login: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peers: Vec<String>,
     spacing: Secs,
     reset: Secs,
     // A pre-upgrade receipt has no debit. Keep the login reserved until
@@ -122,6 +132,15 @@ struct Grant {
 }
 
 impl Grant {
+    fn outstanding(&self, now: Secs) -> bool {
+        // A balance as old as the finish cannot authorize another start
+        // after LATE. The pace can still shrink to one slot before reset.
+        let longest = self.reset.saturating_sub(self.at).div_ceil(24);
+        self.finished.is_none_or(|t| {
+            now < t.saturating_add(usage_outlook::LATE) || now < self.at.saturating_add(longest)
+        })
+    }
+
     fn worker<'a>(&self, workers: &'a [Worker]) -> Option<&'a Worker> {
         let name = format!("w{}", self.worker);
         workers.iter().find(|w| w.name == name && w.optional)
@@ -333,17 +352,24 @@ impl Work<'_> {
             .chain(&mut manager.scaling.earlier)
         {
             if g.finished.is_none()
-                && !g
-                    .worker(&manager.workers)
-                    .is_some_and(|w| stop::worker_busy(w, None))
+                && !g.worker(&manager.workers).is_some_and(|w| {
+                    stop::worker_busy(w, None)
+                        || matches!(w.stage, Stage::Ended { closing: true, .. })
+                })
             {
                 g.finished = Some(now);
             }
         }
-        manager.scaling.earlier.retain(|g| {
-            g.finished
-                .is_none_or(|t| now < t.saturating_add(usage_outlook::LATE))
-        });
+        manager.scaling.earlier.retain(|g| g.outstanding(now));
+        if self.step.status == Status::Archived
+            && manager
+                .scaling
+                .last
+                .as_ref()
+                .is_some_and(|g| !g.outstanding(now))
+        {
+            manager.scaling.last = None;
+        }
         let step = &mut self.step;
         let Some(o) = &mut step.manager.scaling.offer else {
             return;
@@ -408,18 +434,36 @@ impl Work<'_> {
     }
 }
 
+/// Count a subscription once even if multiple local IDs refer to it.
+pub struct Charge {
+    pub ids: Vec<String>,
+    pub at: Secs,
+    pub finished: Option<Secs>,
+    pub cost: Debit,
+}
+
 impl<'a> View<'a> {
     /// Pending work counts before the first session exists. Keep a
     /// finished debit until usage catches up, even across a restart.
-    pub fn reservations(self) -> impl Iterator<Item = (&'a str, Secs, Option<Secs>, Debit)> {
-        self.manager.scaling.grants().map(|g| {
-            let cost = if g.cost == Debit::default() {
-                Debit::FULL
-            } else {
-                g.cost
-            };
-            (g.login.as_str(), g.at, g.finished, cost)
-        })
+    pub fn reservations(self) -> impl Iterator<Item = Charge> {
+        self.manager
+            .scaling
+            .grants()
+            .filter(move |g| g.outstanding(self.now))
+            .map(|g| {
+                let cost = if g.cost == Debit::default() {
+                    Debit::FULL
+                } else {
+                    g.cost
+                };
+                let ids = std::iter::once(&g.login).chain(&g.peers).cloned().collect();
+                Charge {
+                    ids,
+                    at: g.at,
+                    finished: g.finished,
+                    cost,
+                }
+            })
     }
 
     fn headroom(self, by: ScaleBy, pending: Option<&str>) -> bool {
@@ -516,10 +560,16 @@ impl<'a> View<'a> {
     /// worker while waiting for a place.
     pub fn scale(self, login: &str, capacity: Capacity) -> Option<Step> {
         let index = self.assignments().next()?.0;
-        self.scale_assignment(index, login, capacity)
+        self.scale_assignment(index, login, &[], capacity)
     }
 
-    pub fn scale_assignment(self, index: usize, login: &str, capacity: Capacity) -> Option<Step> {
+    pub fn scale_assignment(
+        self,
+        index: usize,
+        login: &str,
+        peers: &[String],
+        capacity: Capacity,
+    ) -> Option<Step> {
         let (_, o) = self.assignments().find(|(i, _)| *i == index)?;
         let until = self.manager.scaling.offer.as_ref()?.until;
         if login.is_empty()
@@ -547,6 +597,11 @@ impl<'a> View<'a> {
         }
         let name = work.hire(o.model, o.effort, &o.brief, false);
         work.start_workers();
+        // Settle the opening's own fuel reservation before pinning the
+        // revision. The next scheduler pass must see a stable decision.
+        if work.pace(self.mission.limit) {
+            return None;
+        }
         let manager = &mut work.step.manager;
         let worker = manager.workers.last_mut()?;
         if !matches!(worker.stage, Stage::Opening { asked: false, .. })
@@ -581,6 +636,7 @@ impl<'a> View<'a> {
             by: o.by,
             worker: manager.hired,
             login: login.into(),
+            peers: peers.to_vec(),
             spacing: capacity.spacing,
             reset: capacity.expires,
         });

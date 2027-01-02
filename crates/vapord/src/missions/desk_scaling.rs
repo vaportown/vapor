@@ -5,8 +5,9 @@
 //! Check the specific subscription a second time before asking Rex.
 
 use super::*;
-use vapor_core::missions::scaling::{Capacity, Debit, Windows, capacity};
+use vapor_core::missions::scaling::{Capacity, Charge, Debit, Windows, capacity};
 use vapor_proto::AccountRecord;
+use vapor_proto::home::Login as Meter;
 use vapor_proto::home::{Cost, Usage};
 use vapor_proto::missions::ScaleWait;
 
@@ -16,25 +17,14 @@ pub(super) struct Offers {
     waiting: Vec<(Option<Secs>, Secs, String)>,
     reasons: BTreeMap<String, (u64, ScaleWait)>,
     running: usize,
-    charges: BTreeMap<String, Vec<Charge>>,
-}
-
-struct Charge {
-    at: Secs,
-    finished: Option<Secs>,
-    cost: Debit,
+    charges: Vec<Charge>,
 }
 
 impl Offers {
     pub(super) fn observe(&mut self, view: View<'_>, held: bool) {
         let served = view.manager.scaling.last_at();
-        for (login, at, finished, cost) in view.reservations() {
-            self.running += usize::from(finished.is_none());
-            self.charges
-                .entry(login.to_owned())
-                .or_default()
-                .push(Charge { at, finished, cost });
-        }
+        self.running += view.manager.scaling.running();
+        self.charges.extend(view.reservations());
         let Some(at) = view.offered_at() else { return };
         let m = view.mission;
         let why = if held {
@@ -79,10 +69,11 @@ impl Offers {
         now: Secs,
     ) -> Option<Capacity> {
         let mut used = Debit::default();
-        for entry in logins
-            .into_iter()
-            .filter_map(|id| self.charges.get(id))
-            .flatten()
+        let ids: Vec<_> = logins.into_iter().collect();
+        for entry in self
+            .charges
+            .iter()
+            .filter(|entry| entry.ids.iter().any(|id| ids.contains(&id.as_str())))
         {
             if now < entry.at.saturating_add(space.spacing) {
                 return None;
@@ -98,13 +89,13 @@ impl Offers {
 /// Use only the requested model, level, and a login in its normal worker
 /// order. This path cannot request a weaker, paid, or local alternative.
 fn included<'a>(
-    usage: &Usage,
-    accounts: &'a [(AccountRecord, Windows)],
+    usage: &'a Usage,
+    accounts: &[(AccountRecord, Windows)],
     rows: &[ModelRow],
     start: &Started,
     now: Secs,
-    mut accepts: impl FnMut(&AccountRecord, Capacity) -> Option<Capacity>,
-) -> Option<(&'a str, Capacity)> {
+    mut accepts: impl FnMut(&Meter, Capacity) -> Option<Capacity>,
+) -> Option<(&'a Meter, Capacity)> {
     let choice = rows
         .iter()
         .flat_map(|row| &row.models)
@@ -122,7 +113,11 @@ fn included<'a>(
         .find_map(|id| {
             let (row, windows) = accounts.iter().find(|(a, _)| a.id.0 == *id)?;
             let space = capacity(usage, row, start.family, *windows, now)?;
-            accepts(row, space).map(|space| (row.id.0.as_str(), space))
+            let meter = usage
+                .logins
+                .iter()
+                .find(|l| l.id == row.id.0 && l.client == start.family.client())?;
+            accepts(meter, space).map(|space| (meter, space))
         })
 }
 
@@ -167,7 +162,7 @@ impl Desk {
         if !quiet {
             offers.explain(ScaleWait::Regular);
         } else if !offers.waiting.is_empty() {
-            if offers.running >= self.hands.extra_slots() {
+            if offers.running >= self.state.mission_memory().extra_slots() {
                 offers.explain(ScaleWait::Machine);
             } else {
                 match self.room_for_extra() {
@@ -215,12 +210,13 @@ impl Desk {
                     included(usage, &accounts, &rows, &start, clock.now, |row, space| {
                         // The provider can choose a different local enrollment
                         // for the same subscription between two scheduler passes.
-                        let ids = std::iter::once(row.id.0.as_str()).chain(row.same_login_as());
+                        let ids = std::iter::once(row.id.as_str())
+                            .chain(row.same_login_as.iter().map(String::as_str));
                         reason = ScaleWait::Reserved;
                         offers.room(ids, space, clock.now)
                     })?;
                 reason = ScaleWait::Mission;
-                view.scale_assignment(index, login, space)
+                view.scale_assignment(index, &login.id, &login.same_login_as, space)
             });
             if let Some(step) = step {
                 // A changed revision invalidates this opportunity. Recompute
@@ -244,16 +240,16 @@ impl Desk {
         rows: &[ModelRow],
         mut clock: Clock,
     ) -> Option<super::super::Spare> {
-        if start.family != worker.model
-            || !lock(&self.turns).is_empty()
-            || self.hands.extra_slots() == 0
-        {
+        if start.family != worker.model || !lock(&self.turns).is_empty() {
             return None;
         }
         let usage = self.room_for_extra().ok()?;
         let accounts = self.extra_logins();
         let db = self.db().ok()?;
-        let managed = db.managed_mission(&mission.id).ok()??;
+        let managed = self
+            .state
+            .mission_memory()
+            .extra_with_room(&db, &mission.id)?;
         if managed.mission.revision != mission.revision
             || !db.mission_questions(&mission.id).ok()?.is_empty()
         {
@@ -264,13 +260,13 @@ impl Desk {
         let view = known.view(clock);
         let login = view.extra_login(&worker.name)?;
         let (id, space) = included(&usage, &accounts, rows, start, clock.now, |row, space| {
-            (login == row.id.0 && view.manager.scaling.still_fits(space)).then_some(space)
+            (login == row.id && view.manager.scaling.still_fits(space)).then_some(space)
         })?;
         let (required, cost) = view.manager.scaling.debit()?;
         Some(super::super::Spare {
             required,
             cost,
-            login: AccountId(id.to_owned()),
+            login: AccountId(id.id.clone()),
             family: start.family,
             reset: space.expires,
             spacing: space.spacing,
@@ -317,7 +313,8 @@ fn new_missions_get_a_turn_and_debits_wait_for_a_fresh_reading() {
         let now = 10_000 + i * pace.spacing;
         let reserved = offers.room(["a"], pace, now).unwrap();
         assert_eq!(reserved.committed.week, i as u16 * 200);
-        offers.charges.entry("a".into()).or_default().push(Charge {
+        offers.charges.push(Charge {
+            ids: vec!["a".into(), "twin".into()],
             at: now,
             finished: None,
             cost,
@@ -327,7 +324,8 @@ fn new_missions_get_a_turn_and_debits_wait_for_a_fresh_reading() {
     }
     assert!(offers.room(["a"], pace, 11_000).is_none());
     assert!(offers.room(["b", "a"], pace, 11_000).is_none());
-    offers.charges.get_mut("a").unwrap()[0].finished = Some(10_800);
+    assert!(offers.room(["twin"], pace, 11_000).is_none());
+    offers.charges[0].finished = Some(10_800);
     for read in [10_000, 10_800, 10_801] {
         let next = Capacity { read, ..pace };
         assert_eq!(offers.room(["a"], next, 11_000).is_some(), read > 10_800);

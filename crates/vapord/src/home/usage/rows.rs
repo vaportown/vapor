@@ -163,6 +163,7 @@ impl Facts {
             let tp_stats = third_party_stats(row, history, &meter, now, since);
             let login = Login {
                 expiring: None,
+                same_login_as: row.same_login_as().map(str::to_owned).collect(),
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
@@ -1374,6 +1375,40 @@ mod tests {
             to_secs: NOW - ago,
             weekly: window(left, resets_in),
             five_hour: None,
+        }
+    }
+
+    // [usage.forecast] [missions.reserve] The ledger omits the aliases
+    // that the forecast saw on the presentation rows. The chosen meter
+    // must retain them even when a fresher enrollment wins.
+    #[test]
+    fn the_representative_of_a_shared_subscription_carries_its_other_ids() {
+        for freshest in 0..2 {
+            let mut rows = ["a", "b"].map(|id| row(id, ProviderKind::Claude, 8000, 3 * DAY));
+            same_login(&mut rows);
+            rows[1 - freshest].usage.as_mut().unwrap().observed_at_secs -= 60;
+            let history = History::from(
+                rows.each_ref()
+                    .map(|r| (r.id.clone(), vec![was(8100, 3 * HOUR, 3 * DAY)])),
+            );
+            let shown = Facts {
+                rows: rows.to_vec(),
+                reserve: true,
+                ..Default::default()
+            }
+            .read(&history, NOW);
+            let found: Vec<_> = shown
+                .logins
+                .iter()
+                .filter(|l| l.expiring.is_some())
+                .collect();
+            assert_eq!(found.len(), 1);
+            let login = found[0];
+            assert_eq!(login.id, rows[freshest].id.0);
+            assert_eq!(login.same_login_as, [rows[1 - freshest].id.0.clone()]);
+            assert_eq!(login.expiring.unwrap().reset, NOW + 3 * DAY);
+            let wire = serde_json::to_value(login).unwrap();
+            assert!(wire.get("expiring").is_none() && wire.get("same_login_as").is_none());
         }
     }
 

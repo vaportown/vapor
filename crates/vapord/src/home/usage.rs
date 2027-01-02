@@ -865,15 +865,25 @@ mod tests {
             assert_eq!(windows, Windows::WeeklyOnly);
             capacity(&usage, &row, Family::Sol, windows, NOW).map(|c| (c.simultaneous, c.spacing))
         };
-        let fast = Some((3, 600));
-        let medium = Some((2, 1_800));
-        let slow = Some((1, 7_200));
+        // The week has 80 points left. One point an hour for a day
+        // plus the ten-point reserve leaves 46 points for 23 starts.
+        let fast = Some((23, 157));
         // Identical current balance and reset. Only recent demand changes.
-        for (spent, expected) in [(300, fast), (600, medium), (810, slow), (1_200, None)] {
+        for (spent, expected) in [
+            (300, fast),
+            (600, Some((11, 328))),
+            (810, Some((1, 3600))),
+            (1_200, None),
+        ] {
             assert_eq!(pace(8_000, spent), expected, "spent {spent}");
         }
         // Identical usage rate. Only the remaining weekly allowance changes.
-        for (left, expected) in [(8_000, fast), (4_500, medium), (4_000, slow), (3_600, None)] {
+        for (left, expected) in [
+            (8_000, fast),
+            (4_500, Some((5, 720))),
+            (4_000, Some((3, 1200))),
+            (3_600, None),
+        ] {
             assert_eq!(pace(left, 300), expected, "left {left}");
         }
     }

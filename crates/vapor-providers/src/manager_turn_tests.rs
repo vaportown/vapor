@@ -258,6 +258,7 @@ impl Bench {
             }],
             speed: None,
             expiring: None,
+            same_login_as: Vec::new(),
             usual_speed: None,
             sessions: 0,
             agents: None,
@@ -2181,6 +2182,8 @@ fn independent_offers_survive_every_manager_reply_format() {
         tasks.push(template.clone());
     }
     answer["actions"] = Value::Array(tasks);
+    // A null effort and an omitted effort both mean the client's default.
+    let expected: Vec<Act> = serde_json::from_value(answer["actions"].clone()).unwrap();
     for provider in CLIENTS {
         for wrapped in [false, true] {
             let raw = answer.to_string();
@@ -2193,10 +2196,7 @@ fn independent_offers_survive_every_manager_reply_format() {
             let Outcome::Answer(reply, _) = result else {
                 panic!("{provider:?}: {result:?}")
             };
-            assert_eq!(
-                serde_json::to_value(reply.actions).unwrap(),
-                answer["actions"]
-            );
+            assert_eq!(reply.actions, expected, "{provider:?} wrapped {wrapped}");
         }
     }
 }

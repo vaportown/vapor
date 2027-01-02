@@ -436,8 +436,12 @@ fn every_parallel_offer_needs_its_own_fuel() {
         set(&mut b, cost);
         assert!(b.view().extra().is_some());
         set(&mut b, 100);
+        b.look();
         let step = b.view().scale("included", space()).unwrap();
         b.store(step);
+        b.look();
+        assert_eq!(b.view().extra_login("w1"), Some("included"));
+        assert_eq!(b.todo(), vec![open(W1, "w1", None)]);
         set(&mut b, cost);
         assert_eq!(b.view().extra_login("w1"), Some("included"));
         set(&mut b, 100);
@@ -447,4 +451,69 @@ fn every_parallel_offer_needs_its_own_fuel() {
         set(&mut b, 2 * cost);
         assert!(b.view().extra().is_some());
     }
+}
+
+// [missions.reserve] The representative worker in a summary can finish
+// first. The others must remain visible on older clients and after restart.
+#[test]
+fn out_of_order_results_preserve_the_other_workers_on_the_wire() {
+    for first in 1..=3 {
+        let mut b = chapters(3);
+        for n in 1..=3 {
+            let step = b.view().scale("included", space()).unwrap();
+            b.store(step);
+            b.look();
+            b.open(&format!("w{n}"));
+        }
+        let session = b.worker(&format!("w{first}")).session.clone().unwrap();
+        b.finishes(&session, "answer", "Compared one saved example.");
+        b.look();
+        let summary = summary(&b.mission, &b.manager, MissionState::Working, false, &[]);
+        assert!(matches!(
+            summary.scalable,
+            Some(Scaling::Working { running: 2, .. })
+        ));
+        let encoded = serde_json::to_vec(&summary).unwrap();
+        let reply: MissionSummary = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(reply.scalable, summary.scalable);
+    }
+}
+
+// [missions.reserve] A newer assignment on another subscription must
+// not erase the first login's interval when its forecast tightens.
+#[test]
+fn a_finished_assignment_keeps_its_interval_after_the_meter_catches_up() {
+    let mut b = chapters(2);
+    for (i, id) in ["one", "two"].into_iter().enumerate() {
+        let step = b.view().scale(id, space()).unwrap();
+        b.store(step);
+        b.look();
+        b.open(&format!("w{}", i + 1));
+    }
+    b.finishes(W1, "answer", "Finished one.");
+    b.look();
+    b.now += 11 * MINUTE;
+    b.look();
+    assert!(
+        b.view()
+            .reservations()
+            .any(|g| g.ids == ["one"] && g.finished.is_some())
+    );
+}
+
+// [missions.reserve] Withhold the rest of a batch when an active worker
+// stops making progress. A fresh manager decision is needed.
+#[test]
+fn a_silent_worker_returns_the_batch_to_the_manager() {
+    let mut b = chapters(2);
+    let step = b.view().scale("included", space()).unwrap();
+    b.store(step);
+    b.look();
+    b.open("w1");
+    assert!(b.view().extra().is_some());
+    b.session(W1).silent = SILENT;
+    b.look();
+    assert!(b.worker("w1").silent);
+    assert!(b.view().extra().is_none());
+    assert_eq!(b.manager.hired, 1);
 }

@@ -145,9 +145,48 @@ pub(crate) struct Memory {
     /// Only for the screen. A decision always gets its own fresh fence.
     checks: Mutex<CheckFeed>,
     scale_wait: Mutex<BTreeMap<String, (u64, ScaleWait)>>,
+    #[cfg(test)]
+    slots: Mutex<Option<usize>>,
 }
 
 impl Memory {
+    #[cfg(test)]
+    pub(super) fn set_extra_slots(&self, n: usize) {
+        *self.slots.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
+    }
+
+    pub(super) fn extra_slots(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = *self.slots.lock().unwrap_or_else(|e| e.into_inner()) {
+            return n;
+        }
+        vapor_os::host::extra_worker_slots().unwrap_or(0)
+    }
+
+    /// [missions.reserve] Recount after checkout and again after probing
+    /// the first login. The saved reservation already includes this worker.
+    pub(super) fn extra_with_room(&self, db: &VaporStore, id: &str) -> Option<Managed> {
+        let slots = self.extra_slots();
+        if slots == 0 {
+            return None;
+        }
+        let mut problems = BTreeMap::new();
+        let all = db.managed_with_problems(&mut problems).ok()?;
+        if !problems.is_empty() {
+            return None;
+        }
+        let mut room = slots;
+        let mut found = None;
+        for row in all {
+            let manager = Manager::decode(&row.manager).ok()?;
+            room = room.checked_sub(manager.scaling.running())?;
+            if row.mission.id == id {
+                found = Some(row);
+            }
+        }
+        found
+    }
+
     /// [missions.reserve] Keep explanations out of the log and out of the
     /// admission decision. A revision change or restart drops the hint.
     pub(super) fn note_scaling(
