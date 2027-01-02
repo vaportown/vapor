@@ -1,7 +1,7 @@
 // Copyright 2027 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-// Blood 0.0.29 parks private 32-bit words with Darwin address waits, which
+// Blood parks private 32-bit words with Darwin address waits, which
 // first shipped on macOS 14.4. Link these functions locally into the Blood
 // object on macOS 14.0. No other object in the executable sees the definitions.
 // Each wake can be spurious. The caller always rechecks its own atomic word.
