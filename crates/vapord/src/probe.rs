@@ -4586,20 +4586,30 @@ done
             }
         }
 
-        // [usage.actions] A successful RPC can return no current allowance.
-        // A full window, on the other hand, is a usable reading.
+        // [usage.actions] After a full week, an empty response, an expired
+        // week, or a short window alone must leave the login closed.
+        // A current week can report zero left or restore room.
+        let week = |used, reset| {
+            serde_json::json!({"rateLimits":{"primary":{
+                "usedPercent":used, "windowDurationMins":10080, "resetsAt":reset
+            }}})
+        };
+        let full = BasisPoints::FULL;
+        let mut limited = None;
         for (answer, expected) in [
-            (r#"{}"#, None),
+            (week(100, now + 86_400), Some(full)),
+            (serde_json::json!({}), None),
+            (week(47, 1), None),
             (
-                r#"{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1}}}"#,
+                serde_json::json!({"rateLimits":{"primary":{
+                    "usedPercent":20, "windowDurationMins":300, "resetsAt":now + 600
+                }}}),
                 None,
             ),
-            (
-                r#"{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1899999999}}}"#,
-                Some(BasisPoints::FULL),
-            ),
+            (week(47, now + 86_400), Some(BasisPoints(4_700))),
         ] {
-            fs::write(codex_dir.join("limits"), answer).unwrap();
+            let answer = answer.to_string();
+            fs::write(codex_dir.join("limits"), &answer).unwrap();
             let rows = state
                 .refresh_usage(
                     ProviderKind::Codex,
@@ -4611,6 +4621,29 @@ done
             let usage = rows.into_iter().next().unwrap().account.usage;
             assert_eq!(usage.is_some(), expected.is_some(), "{answer}");
             assert_eq!(usage.and_then(|u| u.weekly).map(|w| w.used), expected);
+            let stored = state.local_snapshot().await.accounts.remove(0);
+            if expected == Some(full) {
+                assert!(matches!(stored.readiness, AccountReadiness::Limited { .. }));
+                limited = Some((stored.readiness, stored.usage));
+            } else if expected.is_none() {
+                assert_eq!(Some((stored.readiness, stored.usage)), limited, "{answer}");
+                // The next automatic read of the same response must not
+                // undo the protection.
+                let later = state
+                    .probe_local_usage_with_home_and_bins(
+                        &home,
+                        "missing-agy",
+                        "missing-claude",
+                        codex_bin.to_str().unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .accounts
+                    .remove(0);
+                assert_eq!(Some((later.readiness, later.usage)), limited, "{answer}");
+            } else {
+                assert_eq!(stored.readiness, AccountReadiness::Ready);
+            }
         }
 
         let _ = fs::remove_dir_all(&home);

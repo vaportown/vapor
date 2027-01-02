@@ -3829,6 +3829,10 @@ impl DaemonState {
                     let Some(current) = ledger.get_account(&account.id) else {
                         continue;
                     };
+                    if readings::incomplete(current, &account, Self::now_secs(), readings.is_some())
+                    {
+                        continue;
+                    }
                     let previous_usage = current.usage.clone();
                     // A claim can read a login after this pass did. A clock that was ahead must
                     // not keep every later reading out.

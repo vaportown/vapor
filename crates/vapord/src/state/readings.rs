@@ -24,6 +24,45 @@ pub(super) enum Request<'a> {
     },
 }
 
+/// [usage.actions] A sign-out or a hold can arrive without a meter.
+/// An empty meter cannot answer a refresh or reopen a full login.
+/// An automatic read can identify a per-token login by its lack of
+/// limits when there is no active limit to protect.
+pub(super) fn incomplete(
+    current: &AccountRecord,
+    next: &AccountRecord,
+    now: u64,
+    refresh: bool,
+) -> bool {
+    let Some(read) = &next.usage else {
+        return false;
+    };
+    if left_at(next, now).is_none() {
+        return refresh || vapor_core::ranking::account_limit(current, now);
+    }
+    // A Codex short window with room says nothing about a full week,
+    // and vice versa. Claude keeps missing limits with their payer in
+    // retain_claude_limits. Antigravity has groups and Grok a single limit.
+    if current.provider != ProviderKind::Codex {
+        return false;
+    }
+    let Some(old) = &current.usage else {
+        return false;
+    };
+    [
+        (&old.five_hour, &read.five_hour),
+        (&old.weekly, &read.weekly),
+    ]
+    .into_iter()
+    .any(|(prior, reported)| {
+        prior.as_ref().is_some_and(|window| {
+            vapor_core::ranking::window_limited(window, old.observed_at_secs, now)
+        }) && reported
+            .as_ref()
+            .is_none_or(|window| window.resets_at_secs.is_some_and(|reset| reset <= now))
+    })
+}
+
 /// So long after the time that a provider names, its meter has started anew.
 const AFTER_RESET: Duration = Duration::from_secs(5);
 
