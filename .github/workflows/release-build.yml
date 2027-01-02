@@ -88,15 +88,8 @@ jobs:
         name: Shorten crates.io source paths in release binaries
         shell: bash
         run: |
-          # Keep the crate, version, and file in diagnostics for both release builds.
-          cargo fetch --locked --target "$TARGET"
-          sep=$'\x1f'
-          flags=${CARGO_ENCODED_RUSTFLAGS:-${RUSTFLAGS// /$sep}}
-          for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*; do
-            [[ -d "$src" ]] || continue
-            flags+="${flags:+$sep}--remap-path-prefix=$src=/cargo"
-          done
-          printf 'CARGO_ENCODED_RUSTFLAGS=%s\n' "$flags" >> "$GITHUB_ENV"
+          source scripts/remap-registry.sh "$TARGET"
+          printf 'CARGO_ENCODED_RUSTFLAGS=%s\n' "$CARGO_ENCODED_RUSTFLAGS" >> "$GITHUB_ENV"
 
       # Installed versions require a separate vapor-plugin-host file during upgrades.
       - name: Build the release programs

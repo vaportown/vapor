@@ -201,6 +201,13 @@ A separate hands-on trial is optional. Check the current stable CLI tag on GitHu
 Before cutting the next version, pin its predecessor and the download checksums in `scripts/trial/old.py`.
 Keep the stable tag, the candidate tag, the full reviewed commit on main, and the Release run ID.
 
+For a joint release, include the desktop tag (such as `desktop-v0.8.29-3`) in `macos/desktop-release.txt`
+in the version change. Publish the signed desktop from that commit before pushing the CLI tag.
+When the CLI signing job has no certificate, the next job checks the desktop feed, archive, source
+record and both Developer ID signatures. It replaces the two CLI programs before the manifest is
+written. A matching pin with a missing or invalid download stops the release. Without either
+source of signed programs, the CLI can only ship as a prerelease.
+
 With Python 3.11 or later, OpenSSL 3 or later, curl, and GitHub CLI with attestations, start with a dry run.
 
 ```sh
