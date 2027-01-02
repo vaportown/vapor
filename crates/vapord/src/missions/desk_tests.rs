@@ -4822,7 +4822,10 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
     };
     assert_eq!(observes_done(), Some(true));
     let result = db
-        .needs_you()
+        .notifications(&vapor_store::notifications::ListQuery {
+            limit: 50,
+            ..Default::default()
+        })
         .unwrap()
         .into_iter()
         .find(|row| row.result_mission() == Some(id.as_str()))
@@ -4864,10 +4867,12 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
     report(&bed, finish(repair));
     assert!(!db.mission_reviewable(&id, Some(&earlier_pass)).unwrap());
     assert_eq!(observes_done(), Some(true));
-    assert!(archive().unwrap().unwrap().applied);
+    // A fresh pass restores the report, without granting an old button
+    // permission to archive it.
+    assert!(matches!(archive(), Err(vapor_notify::Refusal::Invalid(_))));
     assert_eq!(
         db.mission_record(&id).unwrap().unwrap().status,
-        Status::Archived
+        Status::Paused
     );
 
     // [missions.stop] A later report must not copy a cached pass after

@@ -375,6 +375,7 @@ fn a_stopped_report_names_the_most_urgent_unassigned_findings() {
     assert!(text.contains("1 P0, 1 P1 pending"), "{text}");
     let first = text.find("Lost update").expect("highest priority");
     assert!(first < text.find("Duplicate upload").unwrap());
+    assert!(text.contains("Open chat"), "{text}");
     assert!(!text.contains("Spelling") && !text.contains("Already fixed"));
     assert!(!text.contains("Private") && text.contains("vapor mission show audit"));
 }
@@ -2577,7 +2578,8 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         })
     );
 
-    // Clean completion via manager turn shuts off the mission and opens a Review notice.
+    // [missions.stop] The final report belongs in Missions, including
+    // the part beyond the usual preview. It needs no decision.
     let db = state.vapor_store().unwrap();
     let now = DaemonState::now_secs() + 180;
     let step_mission = |answer: Option<(&str, bool)>, at: Secs| loop {
@@ -2629,25 +2631,37 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     step_mission(Some((&status, true)), now + 5);
 
     let needs = crate::home::needs::read(&state);
-    let notice = needs
-        .iter()
-        .find(|n| n.mission.as_deref() == Some(id.as_str()))
-        .expect("expected finish notice");
-    assert_eq!(notice.kind, NeedKind::MissionResult);
-    assert!(!notice.failed);
-    assert_eq!(
-        notice.text,
-        format!(
-            "{}\n{records}TOKEN=[redacted] DNS propagation verified.",
-            vapor_core::missions::stop::COMPLETION_TITLE
-        )
-    );
+    assert!(needs.is_empty(), "{needs:?}");
+    assert_eq!(db.needs_you_count().unwrap(), 0);
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();
     assert_eq!(row.state, MissionState::Done);
-    assert_eq!(row.status, start_of(&records, WORDS));
+    assert_eq!(
+        row.status,
+        format!("{records}TOKEN=[redacted] DNS propagation verified.")
+    );
     assert_eq!(row.next_check, None);
     assert!(!row.failed);
+
+    // Keep the feed bounded even for a long multibyte report. Opening
+    // the reader retrieves the original text, without the preview hint.
+    let mut listed = db.list_missions(Some(&id), 0).unwrap().remove(0);
+    let long = "例".repeat(vapor_notify::record::MAX_BODY + 5);
+    listed.mission.status_line.clone_from(&long);
+    let (mut preview, _) = on_the_screen(&listed, &[], &[], str::to_string);
+    assert!(
+        preview
+            .status
+            .ends_with(&format!("vapor mission show {id}"))
+    );
+    assert!(preview.status.chars().count() < vapor_notify::record::MAX_BODY + 80);
+    assert!(fill_briefs(
+        &listed,
+        &mut preview,
+        &Home::empty(),
+        |_, _| {}
+    ));
+    assert_eq!(preview.status, long);
 
     // [missions.chat] [queue.changed] A follow-up can be in flight while
     // the saved report is open. The list and the command must agree.
@@ -2669,7 +2683,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert!(!busy.mission.done);
     assert_eq!(busy.mission.status_line, "The chat is working.");
     assert_eq!(busy.mission.check_at, None);
-    assert!(!crate::home::read(&state).needs.contains(notice));
+    assert!(crate::home::read(&state).needs.is_empty());
     assert!(db.mission_record(&id).unwrap().unwrap().done);
     activity(vapor_proto::SessionActivity::Idle);
     let idle = super::look(&state, Some(id.clone()), 0)
@@ -2679,10 +2693,44 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .unwrap();
     assert_eq!(idle.state, MissionState::Done);
     assert!(idle.mission.done);
-    assert!(crate::home::read(&state).needs.contains(notice));
-    let mut missing = needs.clone();
-    crate::home::needs::with_missions(&mut missing, &[]);
-    assert!(!missing.contains(notice));
+    assert!(crate::home::read(&state).needs.is_empty());
+
+    // A separate request for permission must stay reachable on this
+    // same card. Rejecting it leaves the report and pause in place.
+    let (_, agent) = session(&state, "outside", None).await;
+    let proposal = Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            title: Some("Check another record".into()),
+            ..Edit::default()
+        },
+    };
+    let before = db.mission_record(&id).unwrap().unwrap();
+    assert!(matches!(
+        ask(&state, &agent, &proposal).await,
+        Said::Proposed { .. }
+    ));
+    // [missions.chat] The Archive tap was sent before Home learned of
+    // the new edit. Leave both the mission and the person's choice intact.
+    assert!(act(&state, id.clone(), MissionAct::Archive).await.is_err());
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), before);
+    let home = crate::home::read(&state);
+    let stopped = home.missions.iter().find(|m| m.id == id).unwrap();
+    assert_eq!(home.needs.len(), 1);
+    let request = stopped.request(&home.needs).unwrap();
+    assert_eq!(request.kind, NeedKind::Permission);
+    assert_eq!(stopped.state, MissionState::NeedsYou);
+    assert_eq!(stopped.next_check, None);
+    crate::home::needs::answer(
+        &state,
+        request.id.clone(),
+        request.seen.clone(),
+        Given::One("reject_once".into()),
+    )
+    .await
+    .unwrap();
+    assert!(crate::home::read(&state).needs.is_empty());
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), before);
 
     // [queue.changed] A question can outlive its row in Sessions.
     for session in [format!("{id}-w1"), chat] {
@@ -2690,21 +2738,21 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
             id: "waiting".into(),
             kind: NeedKind::Question,
             session: Some(session),
-            ..notice.clone()
+            ..request.clone()
         };
-        let mut waiting = vec![notice.clone(), question.clone()];
+        let mut waiting = vec![question.clone()];
         let shown = read(&state, &[], &waiting);
-        assert_eq!(
-            shown.iter().find(|m| m.id == id).unwrap().state,
-            MissionState::Paused
-        );
+        let waiting_mission = shown.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(waiting_mission.state, MissionState::NeedsYou);
+        assert_eq!(waiting_mission.next_check, None);
+        assert_eq!(waiting_mission.request(&waiting), Some(&question));
         crate::home::needs::with_missions(&mut waiting, &shown);
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].id, question.id);
     }
 
     // [missions.stop] Add a finding to a report made before it had any
-    // records. Refresh the ownership without rewriting the saved notice.
+    // records. Refresh the ownership without rewriting the saved result.
     let repair = new_mission(&state, "dns-followup").await;
     let record = |mission: &str, state, detail: &str| Request::Arrange {
         mission: Some(mission.into()),
@@ -2740,17 +2788,22 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
             Said::Mission { .. }
         ));
         let screen = crate::home::read(&state);
-        let linked = screen.needs.iter().find(|n| n.id == notice.id).unwrap();
-        assert_eq!(linked.text, notice.text);
-        assert_eq!(linked.since, notice.since);
-        assert_eq!(linked.seen, notice.seen);
-        let detail = linked.detail.as_deref().unwrap();
-        assert!(detail.contains(expected), "{detail}");
-        assert_eq!(detail.contains(&repair), expected != "1 unassigned");
-        assert!(
-            !detail.contains("vapor mission show") && !detail.contains("Cache outlives the record")
-        );
+        assert!(screen.needs.is_empty());
         let original = screen.missions.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(original.status, row.status);
+        assert!(
+            original
+                .findings
+                .iter()
+                .any(|line| line.text.contains(expected))
+        );
+        assert_eq!(
+            original
+                .findings
+                .iter()
+                .any(|line| line.mission.as_ref() == Some(&repair)),
+            expected != "1 unassigned"
+        );
         assert_eq!(original.state, MissionState::Done);
         assert_eq!(original.next_check, None);
         assert_eq!(
@@ -2762,25 +2815,13 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         );
     }
 
-    // Answering "Archive" (option 0) archives the mission atomically.
-    crate::home::needs::answer(
-        &state,
-        notice.id.clone(),
-        notice.seen.clone(),
-        Given::One("0".into()),
-    )
-    .await
-    .unwrap();
+    // Only a deliberate action in Missions archives this report.
+    act(&state, id.clone(), MissionAct::Archive).await.unwrap();
     assert_eq!(
         db.mission_record(&id).unwrap().unwrap().status,
         Status::Archived
     );
     assert!(crate::home::needs::read(&state).is_empty());
-    // [queue.changed] The archive can commit between the queue and mission reads.
-    let mut previous = needs;
-    let archived = read(&state, &[], &previous);
-    crate::home::needs::with_missions(&mut previous, &archived);
-    assert!(previous.is_empty());
 
     // Bound-limit expiry ends as failed with a Problem notice and failed mission row.
     let req2 = Request::Create {
@@ -2854,6 +2895,8 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     };
     let labels: Vec<&str> = answers.iter().map(|a| a.label.as_str()).collect();
     assert_eq!(labels, ["Allow 1 more check", "End as failed"]);
+    assert!(act(&state, id2.clone(), MissionAct::Archive).await.is_err());
+    assert_eq!(crate::home::needs::read(&state), needs);
 
     // Mission chat cannot bypass the bound by calling `vapor mission resume`.
     let (_, chat2_token) = session(&state, "m2-chat", Some((&id2, Role::Chat))).await;
@@ -2866,6 +2909,11 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     // Advance notification clock past deadline.
     crate::notifications_v2::tick(&state, vapor_events::Timestamp::from_secs(deadline + 1))
         .unwrap();
+    let waiting = crate::home::read(&state);
+    let paused = waiting.missions.iter().find(|m| m.id == id2).unwrap();
+    assert_eq!(paused.state, MissionState::Paused);
+    assert!(paused.request(&waiting.needs).is_none());
+    assert_eq!(paused.status, "Paused at the check limit.");
     run_id2(None, deadline + 1);
 
     let needs = crate::home::needs::read(&state);
