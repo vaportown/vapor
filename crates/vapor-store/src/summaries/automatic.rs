@@ -157,6 +157,7 @@ pub enum SummaryResult {
     AgyPlan,
     Login,
     Price,
+    HeliumPrice,
     Meter,
     EstimateMissing,
     EstimateLimit,
@@ -530,6 +531,7 @@ impl VaporStore {
             SummaryResult::AgyExtensions => "agy-extensions",
             SummaryResult::Login => "login",
             SummaryResult::Price => "price",
+            SummaryResult::HeliumPrice => "helium-price",
             SummaryResult::Meter => "meter",
             SummaryResult::EstimateMissing => "estimate",
             SummaryResult::EstimateLimit => "turn-limit",
@@ -905,6 +907,7 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
         (SummaryResult::AgyProfile, "agy-profile"),
         (SummaryResult::AgyExtensions, "agy-extensions"),
         (SummaryResult::AgyPlan, "agy-plan"),
+        (SummaryResult::HeliumPrice, "helium-price"),
     ] {
         db.note_summary(&job, result, 8600).unwrap();
         assert_eq!(delay(8600).as_deref(), Some(explanation));

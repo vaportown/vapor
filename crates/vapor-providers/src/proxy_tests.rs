@@ -167,3 +167,31 @@ proptest::proptest! {
         proptest::prop_assert!(!endpoint(&bad));
     }
 }
+
+#[test]
+fn observers_receive_a_whole_credential_free_route_or_nothing() {
+    use std::os::unix::ffi::OsStringExt;
+    assert!(for_observer(vec![]).unwrap().is_empty());
+    let excluded = ("no_proxy", OsString::from("*.example.com,localhost"));
+    let route = ("HTTPS_PROXY", OsString::from("http://proxy.invalid:8123"));
+    assert_eq!(for_observer(vec![excluded.clone()]).unwrap().len(), 1);
+    assert_eq!(
+        for_observer(vec![route.clone(), excluded]).unwrap().len(),
+        2
+    );
+    for unsafe_value in [
+        (
+            "ALL_PROXY",
+            OsString::from("https://user:password@proxy.invalid"),
+        ),
+        ("HTTP_PROXY", OsString::from("http://proxy.invalid/auth")),
+        ("no_proxy", OsString::from("localhost\nPATH=x")),
+        ("no_proxy", OsString::from_vec(vec![255])),
+        ("API_KEY", OsString::from("http://proxy.invalid")),
+    ] {
+        assert_eq!(
+            for_observer(vec![route.clone(), unsafe_value]),
+            Err(INVALID)
+        );
+    }
+}

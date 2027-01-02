@@ -21,12 +21,114 @@ use vapor_proto::NATIVE_LOGIN as FACET;
 pub(crate) struct NativeLogin {
     email: String,
     plan: Option<String>,
+    #[serde(default, skip_serializing)]
+    quota: Option<Box<serde_json::Value>>,
 }
 
 impl NativeLogin {
     pub(crate) fn email(&self) -> &str {
         &self.email
     }
+
+    // A display name cannot authorize a charge. Match both readings on
+    // every group's used fraction and absolute resets. Never supplement
+    // a partial receipt with a plan or an account from another source.
+    pub(crate) fn meter_identity(
+        &self,
+        usage: &vapor_proto::UsageSnapshot,
+    ) -> Option<crate::trail::Identity> {
+        use vapor_providers::antigravity::{
+            is_gemini_group, is_third_party_group, parse_agy_usage_json,
+        };
+        let plan = match self.plan.as_deref()? {
+            "Pro" | "Google AI Pro" => "Google AI Pro",
+            "Ultra" | "Google AI Ultra" => "Google AI Ultra",
+            _ => return None,
+        };
+        let at = usage.observed_at_secs;
+        let quota = self.quota.as_deref()?;
+        let frame = parse_agy_usage_json(&quota.to_string(), at).ok()?;
+        if usage.groups.len() != frame.groups.len()
+            || usage.groups.iter().filter(|g| is_gemini_group(g)).count() != 1
+            || usage.five_hour != frame.five_hour
+            || usage.weekly != frame.weekly
+        {
+            return None;
+        }
+        for group in &usage.groups {
+            let key = if is_gemini_group(group) {
+                "gemini"
+            } else if is_third_party_group(group) {
+                "3p"
+            } else {
+                return None;
+            };
+            let other = frame.groups.iter().find(|g| g.name == key)?;
+            if group.five_hour != other.five_hour
+                || group.weekly != other.weekly
+                || [other.five_hour.as_ref()?, other.weekly.as_ref()?]
+                    .iter()
+                    .any(|w| w.resets_at_secs.is_none_or(|when| when <= at))
+            {
+                return None;
+            }
+        }
+        let address = self.email.trim().to_ascii_lowercase();
+        crate::trail::Identity::new(ProviderKind::Antigravity, &address, Some(plan))
+    }
+}
+
+// Only the native, explicitly anonymous usage format may obtain identity
+// from the other native frame. Unknown fields may carry conflicting data.
+pub(crate) fn anonymous_usage(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    fn only(value: &Value, allowed: &[&str]) -> bool {
+        value
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|k| allowed.contains(&k.as_str())))
+    }
+    let command = &value["command"];
+    let data = &command["data"];
+    let Some(groups) = data["groups"].as_array() else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    only(value, &["conversation_id", "status", "command"])
+        && value.get("status").is_none_or(|s| s == "SUCCESS")
+        && only(command, &["name", "data"])
+        && command.get("name").is_none_or(|s| s == "usage")
+        && only(data, &["description", "groups", "earned_reset_available"])
+        && (1..=2).contains(&groups.len())
+        && groups.iter().all(|group| {
+            only(group, &["name", "models", "buckets", "description"])
+                && group["buckets"].as_array().is_some_and(|buckets| {
+                    buckets.len() == 2
+                        && buckets.iter().all(|bucket| {
+                            let Some(id) = bucket["id"].as_str() else {
+                                return false;
+                            };
+                            matches!(id, "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly")
+                                && seen.insert(id)
+                                && only(
+                                    bucket,
+                                    &[
+                                        "id",
+                                        "window",
+                                        "remaining_fraction",
+                                        "reset_time",
+                                        "disabled",
+                                    ],
+                                )
+                                && bucket.get("disabled").is_none_or(|b| b == false)
+                                && bucket.get("window").is_none_or(|w| {
+                                    id.rsplit_once('-').is_some_and(|(_, name)| w == name)
+                                })
+                                && bucket["remaining_fraction"]
+                                    .as_f64()
+                                    .is_some_and(|n| (0.0..=1.0).contains(&n))
+                        })
+                })
+        })
 }
 
 /// A scan can invalidate an observation while the preceding native probe is finishing.
@@ -79,6 +181,7 @@ pub(crate) struct CachedLogin {
     pub stamp: Option<SignInStamp>,
     account_id: vapor_proto::AccountId,
     login: Option<NativeLogin>,
+    refresh_meter: bool,
     pin: Option<HostId>,
     observed_at: u64,
     directory: Option<String>,
@@ -107,6 +210,7 @@ impl CachedLogin {
             directory: row.config_dir.clone(),
             host: row.host_id.clone(),
             pin: row.pinned_host.clone(),
+            refresh_meter: login.as_ref().is_some_and(|login| login.quota.is_some()),
             login,
         }
     }
@@ -130,7 +234,22 @@ impl CachedLogin {
             && crate::DaemonState::now_secs().saturating_sub(self.observed_at) < seconds
     }
 
+    /// Never replay a status-line quota. A self-identifying native meter
+    /// can keep using the usual display cache between sign-in checks.
+    pub fn for_display(mut self, anonymous: bool) -> Self {
+        if let Some(login) = self.login.as_mut() {
+            login.quota = None;
+        }
+        self.refresh_meter = anonymous;
+        self
+    }
+
     pub fn fresh_for_probe(&self, row: &AccountRecord) -> bool {
+        // A receipt cannot be re-dated to a later anonymous usage probe.
+        // A partial reading must have a chance to recover at the next probe.
+        if self.refresh_meter {
+            return false;
+        }
         let retry_after = if self.login.is_some() {
             REFRESH_AFTER_SECS
         } else {
@@ -409,6 +528,19 @@ pub(crate) fn assign_meter(
         if !reading.native {
             return registered(&reading.account).is_none();
         }
+        if reading.anonymous_agy
+            && reading.identity.is_none()
+            && let Some(check) = check
+            && !check.changed()
+            && check.reading.stamp.is_some()
+            && let Some(login) = &check.reading.login
+            && let Some(usage) = &reading.account.usage
+        {
+            reading.identity = login.meter_identity(usage);
+            if reading.identity.is_some() {
+                reading.subscription = check.reading.subscription();
+            }
+        }
         if *owner != reading.account.id {
             let usage = reading.account.usage.take();
             reading.account = ledger.get_account(owner).unwrap().clone();
@@ -419,10 +551,19 @@ pub(crate) fn assign_meter(
 }
 
 pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
+    collect(binary, home, false).await
+}
+
+pub(crate) async fn observe_meter(binary: &str, home: &Path) -> Option<NativeLogin> {
+    collect(binary, home, true).await
+}
+
+async fn collect(binary: &str, home: &Path, wait_for_meter: bool) -> Option<NativeLogin> {
     let script = crate::embedded_scripts::AGY_LOGIN.text().ok()?;
     // The helper owns and reaps its isolated PTY process, including on its internal deadline.
     let output = Command::new("python3")
         .args(["-I", "-c", script, binary])
+        .args(wait_for_meter.then_some("--meter"))
         .envs(vapor_providers::proxy::client().ok()?)
         .env("HOME", home)
         .stdin(Stdio::null())
@@ -443,6 +584,112 @@ pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
 mod tests {
     use super::*;
     use vapor_proto::{AccountId, AccountReadiness, HostId};
+
+    #[test]
+    fn anonymous_quota_needs_one_identified_frame_with_both_matching_windows() {
+        use serde_json::json;
+        use vapor_providers::antigravity::parse_agy_usage_json;
+        let when = 1_800_000_000;
+        let mut data = json!({"command":{"name":"usage","data":{
+        "description":"Current usage", "groups":[{"name":"Gemini Models","models":["Gemini Helium"],
+        "buckets":[
+            {"id":"gemini-5h","remaining_fraction":0.65,"reset_time":when+16000},
+            {"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":when+600000}
+        ]}]}}});
+        let usage = parse_agy_usage_json(&data.to_string(), when).unwrap();
+        assert!(anonymous_usage(&data));
+        for key in ["account", "accountId", "plan", "email", "unknown"] {
+            data["command"]["data"][key] = json!("other");
+            assert!(!anonymous_usage(&data));
+            data["command"]["data"].as_object_mut().unwrap().remove(key);
+        }
+        for path in [
+            "",
+            "/command",
+            "/command/data/groups/0",
+            "/command/data/groups/0/buckets/0",
+        ] {
+            let mut mixed = data.clone();
+            mixed.pointer_mut(path).unwrap()["plan"] = json!("Pro");
+            assert!(!anonymous_usage(&mixed));
+        }
+        for (key, val) in [
+            ("disabled", json!(true)),
+            ("window", json!("weekly")),
+            ("remaining_fraction", json!(1.1)),
+            ("id", json!("gemini-weekly")),
+        ] {
+            let mut mixed = data.clone();
+            mixed["command"]["data"]["groups"][0]["buckets"][0][key] = val;
+            assert!(!anonymous_usage(&mixed));
+        }
+        data["status"] = json!("ERROR");
+        assert!(!anonymous_usage(&data));
+        let mut frame = json!({"email":"Builder@example.org","plan":"Pro","quota":{
+            "gemini-5h":{"remaining_fraction":0.65,"reset_time":when+16000},
+            "gemini-weekly":{"remaining_fraction":0.8,"reset_time":when+600000}
+        }});
+        let login = |value: &serde_json::Value| {
+            serde_json::from_value::<NativeLogin>(value.clone()).unwrap()
+        };
+        let identity = login(&frame).meter_identity(&usage).unwrap();
+        assert_eq!(identity.plan.as_deref(), Some("Google AI Pro"));
+        assert!(!identity.key.contains("example.org"));
+        let mut different = frame.clone();
+        different["email"] = json!("other@example.org");
+        assert_ne!(
+            identity.key,
+            login(&different).meter_identity(&usage).unwrap().key
+        );
+        assert!(
+            serde_json::to_value(login(&frame))
+                .unwrap()
+                .get("quota")
+                .is_none()
+        );
+        let row = native();
+        let reading = CachedLogin::new(&row, Some(login(&frame)), None);
+        assert!(!reading.fresh_for_probe(&row));
+        let cached = reading.clone().for_display(true);
+        assert!(!cached.fresh_for_probe(&row));
+        assert!(cached.login.unwrap().quota.is_none());
+        let partial = reading.clone().for_display(false).for_display(true);
+        assert!(!partial.fresh_for_probe(&row));
+        let cached = reading.for_display(false);
+        assert!(cached.fresh_for_probe(&row));
+        assert!(cached.login.unwrap().quota.is_none());
+        for plan in ["Pro", "Ultra", "Google AI Pro", "Google AI Ultra"] {
+            frame["plan"] = json!(plan);
+            assert!(login(&frame).meter_identity(&usage).is_some());
+        }
+        for plan in [
+            "pro",
+            "ultra",
+            "Free",
+            "Workspace",
+            "Google AI Ultra for Business",
+            "",
+        ] {
+            frame["plan"] = json!(plan);
+            assert!(login(&frame).meter_identity(&usage).is_none());
+        }
+        frame["plan"] = json!("Pro");
+        for bucket in ["gemini-5h", "gemini-weekly"] {
+            for (key, value) in [
+                ("reset_time", json!(when)),
+                ("remaining_fraction", json!(0.64)),
+            ] {
+                let mut conflict = frame.clone();
+                conflict["quota"][bucket][key] = value;
+                assert!(login(&conflict).meter_identity(&usage).is_none());
+            }
+            let mut partial = frame.clone();
+            partial["quota"].as_object_mut().unwrap().remove(bucket);
+            assert!(login(&partial).meter_identity(&usage).is_none());
+        }
+        frame["quota"]["3p-weekly"] = json!({"remaining_fraction":1.0,"reset_time":when+500000});
+        assert!(login(&frame).meter_identity(&usage).is_none());
+    }
 
     fn native() -> AccountRecord {
         AccountRecord {
@@ -484,6 +731,7 @@ mod tests {
             let login = NativeLogin {
                 email: email.into(),
                 plan: None,
+                quota: None,
             };
             matching_login(rows.iter(), &host, &first, Some(&login)).map(|row| row.id.clone())
         };
@@ -523,6 +771,7 @@ mod tests {
             let login = NativeLogin {
                 email: email.into(),
                 plan: None,
+                quota: None,
             };
             let mut reading = CachedLogin::new(&rows[0], Some(login), None);
             reading.observed_at = at;
@@ -575,6 +824,7 @@ mod tests {
             Some(NativeLogin {
                 email: "builder@example.org".into(),
                 plan: Some("Google AI Ultra".into()),
+                quota: None,
             }),
             None,
         );
@@ -602,6 +852,7 @@ mod tests {
             Some(NativeLogin {
                 email: "builder@example.org".into(),
                 plan: None,
+                quota: None,
             }),
             None,
         );

@@ -5,7 +5,7 @@
 use super::*;
 
 #[test]
-fn codex_mission_proxy_matches_the_shell_after_an_explicit_save() {
+fn codex_task_proxy_matches_the_shell_after_an_explicit_save() {
     const CHILD: &str = "VAPOR_TEST_PANE_NETWORK";
     let Some(mode) = std::env::var_os(CHILD) else {
         let tmp = tempfile::tempdir().unwrap();
@@ -21,7 +21,13 @@ fn codex_mission_proxy_matches_the_shell_after_an_explicit_save() {
                 cmd.env("HTTPS_PROXY", "http://proxy.invalid:8123")
                     .env("no_proxy", "localhost,internal.invalid");
             }
-            let out = cmd.args(["--exact","swap::tests::proxy::codex_mission_proxy_matches_the_shell_after_an_explicit_save"]).output().unwrap();
+            let out = cmd
+                .args([
+                    "--exact",
+                    "swap::tests::proxy::codex_task_proxy_matches_the_shell_after_an_explicit_save",
+                ])
+                .output()
+                .unwrap();
             assert!(
                 out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
                 "{mode:?} {out:?}"
@@ -66,7 +72,7 @@ fi
         TermSize { rows: 24, cols: 80 },
         ClientIdentity {
             session: "launch",
-            mission: mode != "interactive" && mode != "shell",
+            daemon_task: mode != "interactive" && mode != "shell",
             ..Default::default()
         },
     )

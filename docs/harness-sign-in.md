@@ -97,11 +97,21 @@ HTTPS, SOCKS5, or SOCKS5H addresses without credentials, paths, or query strings
 Choose a protocol your client supports. Keep any local bypasses in NO_PROXY.
 If any setting fails validation, the previous copy stays in place.
 
-The next native usage check, mission launch, or summary helper can use the saved
-route without a restart. A client that already inherits a proxy keeps its own
-settings. Inherited exclusions take precedence when only NO_PROXY is set.
-Interactive sessions keep their shell settings. Existing clients and service
-files stay unchanged. Run `vapor daemon proxy --clear` to remove the saved copy.
+The next usage check, sign-in helper, summary, mission, or session opened from
+Home can use the saved settings without a restart. A client that already
+inherits a proxy keeps its own settings. If it inherits only NO_PROXY, those
+exclusions take precedence. A client you start directly from a shell keeps
+that shell’s settings. Existing clients and service files stay unchanged.
+Run `vapor daemon proxy --clear` to remove the saved copy.
+
+The Codex connection check and [mission conditions](missions.md) also use
+these settings. HTTPS checks try HTTPS_PROXY, then ALL_PROXY. A lowercase
+value takes precedence over the corresponding uppercase one. An HTTP proxy
+for HTTPS traffic belongs in HTTPS_PROXY, for example
+`HTTPS_PROXY=http://127.0.0.1:8123`. Check that the proxy permits HTTPS
+tunnels. Run `vapor doctor` to check for unreadable settings or a login
+with a failed refresh and no usage reading. Open **Usage** and refresh the
+login. Vapor can retry the worker when it has a fresh reading.
 
 **Ask your agent** to compare a direct check with a managed launch using a test
 proxy and synthetic client. Keep real addresses and credentials out of the test.

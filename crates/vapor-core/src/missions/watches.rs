@@ -744,6 +744,7 @@ impl Watch {
         let mut pulse = false;
         let mut heartbeat = false;
         let mut change = false;
+        let mut failed_check = None;
         for name in self.rule.names() {
             let source = plan.resolve(name)?;
             let seen = self.observed.entry(name.into()).or_default();
@@ -783,6 +784,17 @@ impl Watch {
                 seen.cursor = Some(cursor);
             }
             let summary = head(&redact_secrets(&one_line(&sample.summary)), 256);
+            // The HTTPS and script observers return fixed explanations on
+            // failure. Show this read even if a pending change still needs its
+            // original evidence. Never display a successful script's output here.
+            if failed_check.is_none()
+                && matches!(source.kind, Kind::Http | Kind::Command)
+                && sample.matched.is_none()
+                && sample.stamp.is_empty()
+                && !summary.is_empty()
+            {
+                failed_check = Some(format!("Waiting for {name}. {summary}"));
+            }
             if !seen.changed {
                 seen.summary.clone_from(&summary);
             }
@@ -864,7 +876,8 @@ impl Watch {
                 self.pending |= pulse && !absence;
                 self.heartbeat = now;
                 self.failures = self.failures.saturating_add(1);
-                self.message = "Waiting for a complete observation.".into();
+                self.message =
+                    failed_check.unwrap_or_else(|| "Waiting for a complete observation.".into());
                 return (decision == Decision::Diagnose)
                     .then_some("needs diagnosis after three missing observations");
             }

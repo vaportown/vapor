@@ -40,9 +40,20 @@ pub(super) fn frame(class: ScreenClassification, lines: &[String], cols: usize) 
     let Some(last) = above.next() else {
         return Frame::Other;
     };
+    // Codex 0.180 can append one tip to the activity. Keep the error,
+    // timer and interrupt hint adjacent. A tip alone proves nothing.
+    let mut working = above.clone();
+    let failed = if last
+        .strip_prefix("  └ Tip: ")
+        .is_some_and(|tip| !tip.trim().is_empty())
+    {
+        working.next()
+    } else {
+        Some(last)
+    };
     if state == CodexState::Working
-        && last.starts_with("  └ Connection failed: ")
-        && let Some(status) = above.next()
+        && failed.is_some_and(|line| line.starts_with("  └ Connection failed: "))
+        && let Some(status) = working.next()
         && let Some(activity) = status.strip_prefix(['•', '◦'])
         && (activity.starts_with(" Reconnecting... waiting for network (")
             || activity.starts_with(" Reconnecting… waiting for network ("))
@@ -57,6 +68,7 @@ pub(super) fn frame(class: ScreenClassification, lines: &[String], cols: usize) 
         // The interruption notice can wrap under its own bullet.
         for row in std::iter::once(last).chain(above).take(3) {
             if row == "■ Conversation interrupted"
+                || row == "■ Conversation interrupted - use /feedback if something went wrong"
                 || row.starts_with(
                     "■ Conversation interrupted - tell the model what to do differently.",
                 )
@@ -222,6 +234,15 @@ impl Recovery {
             }
             return None;
         }
+        // Codex can report idle before it redraws the previous wait. Only
+        // the matching interruption notice above can advance past Escape.
+        // Never start another pair of probes from this stale frame.
+        if let Phase::Escaped { until, .. } = &self.phase {
+            if now > *until {
+                self.phase = Phase::Leave;
+            }
+            return None;
+        }
         if !seen.working || matches!(self.phase, Phase::Interrupted { .. }) {
             self.phase = Phase::Leave;
         }
@@ -374,6 +395,21 @@ mod tests {
         };
         let screen = format!("{WAIT}\n\n{EDITOR}");
         assert_eq!(read(&screen, 160), Waiting);
+        let tip = format!("{WAIT}\n  └ Tip: Try /help.\n\n{EDITOR}");
+        for cols in [80, 160] {
+            assert_eq!(read(&tip, cols), Waiting);
+            let feedback = format!(
+                "■ Conversation interrupted - use /feedback if something went wrong\n\n{EDITOR}"
+            );
+            assert_eq!(read(&feedback, cols), Interrupted);
+            assert_eq!(
+                read(
+                    &feedback.replace("went wrong", "went wrong or continue"),
+                    cols
+                ),
+                Other
+            );
+        }
         assert_eq!(
             read(&screen.replace("• Reconnecting...", "◦ Reconnecting…"), 80),
             Waiting
@@ -383,6 +419,13 @@ mod tests {
             screen.replace("1h 09m 19s", "later"),
             screen.replace("esc to interrupt)", "esc to inter"),
             screen.replace("Connection failed:", "Tip:"),
+            tip.replace("Connection failed:", "Tip:"),
+            tip.replace("Tip:", "Question:"),
+            tip.replace("Tip:", "Tip: Try /help.\n  └ Tip:"),
+            tip.replace("Try /help.", ""),
+            tip.replace("Try /help.", "Try /help.\n  ? 1 question"),
+            tip.replace("Ask Codex to do anything", "my draft"),
+            tip.replace("esc to interrupt)", "esc to inter"),
             screen.replace("Ask Codex to do anything", "my draft"),
             screen.replace("»", "• Working (2s • esc to interrupt)\n\n»"),
             screen.replace("»", "• Queued follow-up inputs\n  ? 1 question\n»"),
@@ -494,6 +537,62 @@ mod tests {
         assert!(matches!(recovery.phase, Phase::Interrupted { .. }));
         observe(&mut recovery, owner, 223, Other, true, Online);
         assert!(!recovery.pending());
+    }
+
+    // [settings.now]
+    #[test]
+    fn idle_can_arrive_before_the_interruption_redraw_but_cannot_authorize_a_retry() {
+        let start = Instant::now();
+        let owner = (start, 1, 1);
+        for (input, settings, allowed, delay, retry) in [
+            (1, 1, true, 1, true),
+            (2, 1, true, 1, false),
+            (1, 2, true, 1, false),
+            (1, 1, false, 1, false),
+            (1, 1, true, 31, false),
+        ] {
+            let mut recovery = Recovery::default();
+            for at in [0, 20, 20, 40] {
+                assert!(observe(&mut recovery, owner, at, Waiting, true, Online).is_none());
+            }
+            let failure = observe(&mut recovery, owner, 40, Waiting, true, Online).unwrap();
+            let sent = start + Duration::from_secs(40);
+            recovery.escaped(failure, true, sent);
+            let changed = (start, input, settings);
+            let early_idle = Observed {
+                now: sent + Duration::from_millis(1),
+                now_ms: 40_001,
+                at_empty_prompt: false,
+                working: false,
+                last_typed_ms: None,
+                clear_to_submit: false,
+            };
+            assert!(
+                recovery
+                    .observe(
+                        changed,
+                        Waiting,
+                        allowed,
+                        early_idle,
+                        Duration::from_secs(20),
+                        &|| panic!("second probe")
+                    )
+                    .is_none()
+            );
+            assert!(!matches!(recovery.phase, Phase::Interrupted { .. }));
+            assert!(
+                observe(
+                    &mut recovery,
+                    changed,
+                    40 + delay,
+                    Interrupted,
+                    true,
+                    Online
+                )
+                .is_none()
+            );
+            assert_eq!(matches!(recovery.phase, Phase::Interrupted { .. }), retry);
+        }
     }
 
     // [settings.now]

@@ -28,6 +28,7 @@ mod guidance;
 mod handoffs;
 mod home;
 pub mod http;
+mod https;
 pub mod inbox;
 pub mod landing;
 mod missions;

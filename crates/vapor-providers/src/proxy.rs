@@ -63,7 +63,13 @@ fn endpoint(value: &str) -> bool {
 }
 
 fn valid(settings: &Settings) -> bool {
-    let mut route = false;
+    settings
+        .keys()
+        .any(|key| !key.eq_ignore_ascii_case("no_proxy"))
+        && safe_values(settings)
+}
+
+fn safe_values(settings: &Settings) -> bool {
     for (key, value) in settings {
         if !KEYS.contains(&key.as_str()) || value.len() > 4096 {
             return false;
@@ -77,11 +83,9 @@ fn valid(settings: &Settings) -> bool {
             }
         } else if !endpoint(value) {
             return false;
-        } else {
-            route = true;
         }
     }
-    route
+    true
 }
 
 // A missing file is the default, including for a user with a linked
@@ -178,6 +182,21 @@ pub fn client() -> Result<Environment, &'static str> {
             .filter_map(|key| Some((key, std::env::var_os(key)?)))
             .collect())
     }
+}
+
+/// Observers may pass only validated, credential-free settings to a
+/// digest-approved script or use them to open a tunnel. In particular,
+/// an inherited route hasn't gone through the saved-file checks.
+pub fn observer() -> Result<Settings, &'static str> {
+    for_observer(client()?)
+}
+
+fn for_observer(values: Environment) -> Result<Settings, &'static str> {
+    let settings: Settings = values
+        .into_iter()
+        .map(|(key, value)| Ok((key.to_owned(), value.into_string().map_err(|_| INVALID)?)))
+        .collect::<Result<_, &'static str>>()?;
+    safe_values(&settings).then_some(settings).ok_or(INVALID)
 }
 
 fn save(home: &Path, settings: &Settings) -> Result<(), &'static str> {

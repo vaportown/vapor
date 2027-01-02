@@ -127,6 +127,66 @@ assert opener.open("http://127.0.0.1:{direct}/login", timeout=2).read() == b"dir
                 self.assertEqual(output, b"")
                 self.assertFalse(target.exists())
 
+    def test_only_complete_fraction_windows_can_name_a_summary_payer(self):
+        def callback(quota, **fields):
+            with tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "login"
+                frame = dict(email="test@example.org", plan_tier="Pro", quota=quota, **fields)
+                subprocess.run([sys.executable, "-I", "-c", PROBE_API["CALLBACK"], str(target)],
+                               input=json.dumps(frame).encode(), check=True, timeout=12)
+                return json.loads(target.read_bytes())
+
+        window = dict(remaining_fraction=.75, reset_time="2027-01-05T14:45:00Z")
+        complete = {"gemini-5h": window, "gemini-weekly": window}
+        expected = dict(email="test@example.org", plan="Pro", quota=complete)
+        full = {key: dict(value, unrelated="private") for key, value in complete.items()}
+        self.assertEqual(callback(full), expected)
+        for conflict in [dict(plan="Workspace"), dict(planTier="Free")]:
+            self.assertNotIn("quota", callback(complete, **conflict))
+        for bad in [dict(disabled=True), dict(remaining_amount=15), dict(reset_time=None),
+                    dict(window="weekly"), dict(id="3p-5h"), dict(remainingFraction=.8),
+                    dict(remaining_fraction=1.01), dict(remaining_fraction=True)]:
+            with self.subTest(bad=bad):
+                self.assertNotIn("quota", callback(dict(complete, **{"gemini-5h": dict(window, **bad)})))
+        self.assertNotIn("quota", callback({"gemini-weekly": window}))
+
+    def test_failed_frame_can_neither_activate_a_parked_login_nor_reuse_an_old_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "login"
+
+            def send(email, **fields):
+                frame = dict(email=email, plan_tier="Pro", quota={"gemini-weekly": {}}, **fields)
+                subprocess.run([sys.executable, "-I", "-c", PROBE_API["CALLBACK"], str(target)],
+                               input=json.dumps(frame).encode(), check=True, timeout=12)
+
+            for problem in [dict(status="ERROR"), dict(error="failed")]:
+                send("active@example.org")
+                self.assertEqual(json.loads(target.read_bytes())["email"], "active@example.org")
+                send("parked@example.org", **problem)
+                self.assertFalse(target.exists())
+            send("active@example.org", status="SUCCESS")
+            self.assertEqual(json.loads(target.read_bytes())["email"], "active@example.org")
+
+    def test_meter_waits_for_the_complete_frame_after_startup(self):
+        second = """
+time.sleep(.2)
+bucket = dict(remaining_fraction=.4, reset_time="2027-01-05T14:45:00Z")
+frame = dict(email="second@example.org", plan_tier="Pro",
+             quota={"gemini-5h":bucket, "gemini-weekly":bucket})
+subprocess.run(cmd, shell=True, input=json.dumps(frame), text=True, check=True)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fake agy"
+            binary.write_text(FAKE.replace("time.sleep(30)", second + "time.sleep(30)")
+                              .replace("time.sleep(1.25)", "pass"))
+            binary.chmod(0o700)
+            raw = subprocess.check_output([sys.executable, "-I", str(PROBE), str(binary), "--meter"],
+                                          timeout=12)
+            login = json.loads(raw)
+            self.assertEqual(login["email"], "second@example.org")
+            self.assertEqual(login["plan"], "Pro")
+            self.assertEqual(sorted(login["quota"]), ["gemini-5h", "gemini-weekly"])
+
     def test_allows_native_session_to_finish_after_its_last_frame(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "fake agy"

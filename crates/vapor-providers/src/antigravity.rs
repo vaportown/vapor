@@ -5,6 +5,7 @@
 //! `agy usage --json`, and how a session starts and is handed over.
 
 mod opus;
+mod receipt;
 pub use opus::OpusAllowance;
 pub use vapor_os::time::parse_rfc3339_to_unix_secs;
 
@@ -248,7 +249,12 @@ pub fn only_third_party_limit(account: &AccountRecord, now_secs: u64) -> bool {
 /// `gemini-weekly`, `3p-5h`, `3p-weekly`). Extracts model names from `"models"`
 /// arrays and from `"Models within this group: ..."` descriptions.
 pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, String> {
-    let root: Value =
+    parse_agy_usage_report(json, now_secs).map(|(usage, _)| usage)
+}
+
+/// Read the account and its limits from one unambiguous native report.
+pub fn parse_agy_usage_report(json: &str, now_secs: u64) -> Result<(UsageSnapshot, Value), String> {
+    let receipt::Receipt(root) =
         serde_json::from_str(json).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
 
     // A failed refresh may still show the previous buckets. It cannot
@@ -329,13 +335,16 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
         most_constrained_window(source_groups.iter().filter_map(|g| g.five_hour.as_ref()));
     let weekly = most_constrained_window(source_groups.iter().filter_map(|g| g.weekly.as_ref()));
 
-    Ok(UsageSnapshot {
-        observed_at_secs: now_secs,
-        five_hour,
-        weekly,
-        groups,
-        earned_reset_available,
-    })
+    Ok((
+        UsageSnapshot {
+            observed_at_secs: now_secs,
+            five_hour,
+            weekly,
+            groups,
+            earned_reset_available,
+        },
+        root,
+    ))
 }
 
 fn looks_like_bucket_object(val: &Value) -> bool {

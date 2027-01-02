@@ -652,7 +652,12 @@ async fn snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
 }
 
 async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
-    Json(state.local_snapshot().await)
+    let mut snapshot = state.local_snapshot().await;
+    let trouble = state.usage_trouble().all();
+    vapor_core::health::mark_failed_usage(&mut snapshot, |row| {
+        trouble.contains_key(&row.id) && crate::trail::local_enrollment(row, state.host_id())
+    });
+    Json(snapshot)
 }
 
 async fn upsert_account(
@@ -1604,6 +1609,54 @@ mod tests {
         assert_eq!(extra.lease, request);
         body["request"]["provider"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<LeaseBody>(body).is_err());
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    async fn only_the_local_snapshot_reports_a_failed_refresh_until_recovery() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        use vapor_core::health::usage_failed;
+        async fn read(state: &DaemonState, local: bool) -> PoolSnapshot {
+            let request = Request::builder()
+                .uri("/v1/snapshot")
+                .body(Body::empty())
+                .unwrap();
+            let app = scoped_router(state.clone(), None, local, HostRule::Socket);
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("private diagnostic"));
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let state = DaemonState::new(Default::default(), None, None);
+        let id = AccountId("claude:one".into());
+        let client = ProviderKind::Claude;
+        state
+            .upsert_account(AccountRecord {
+                id: id.clone(),
+                provider: client,
+                readiness: AccountReadiness::Ready,
+                label: "Test".into(),
+                config_dir: None,
+                host_id: None,
+                pinned_host: None,
+                facets: Default::default(),
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            })
+            .await
+            .unwrap();
+        assert!(!usage_failed(&read(&state, true).await, client));
+        state
+            .usage_trouble()
+            .note([(id, "private diagnostic".into())].into(), None);
+        assert!(usage_failed(&read(&state, true).await, client));
+        assert!(!usage_failed(&read(&state, false).await, client));
+        state.usage_trouble().note(Default::default(), None);
+        assert!(!usage_failed(&read(&state, true).await, client));
     }
 
     // Regression: only the newer routes turned pages away.

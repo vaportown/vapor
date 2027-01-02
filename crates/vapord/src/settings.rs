@@ -354,12 +354,15 @@ fn summary_note(issue: &str) -> String {
         "estimate" => "The cost estimate is missing.",
         "turn-limit" => "The estimate exceeds the turn limit.",
         "price" => "Trail has no price for this model family.",
+        "helium-price" => {
+            "Trail has no price for Gemini Helium. Vapor can use another approved client or wait for a price."
+        }
         "login" => "Vapor needs a ready Claude login.",
         "meter" => "Vapor needs a current usage reading.",
         "model" => "No login offers this model and effort.",
         "capacity" => "No idle login has enough usage left.",
         "agy-plan" => {
-            "Antigravity summaries need a usage report showing Google AI Pro or Google AI Ultra."
+            "Vapor could not confirm an idle Antigravity login, its usage, and its Google AI Pro or Google AI Ultra plan."
         }
         "agy-profile" => {
             "Vapor could not confirm the default Antigravity login folder for summaries."
@@ -1247,6 +1250,7 @@ mod tests {
         for (issue, reason, retry) in [
             ("estimate", "missing", "every minute"),
             ("agy-plan", "Google AI Pro", "every minute"),
+            ("helium-price", "Gemini Helium", "every minute"),
             ("agy-profile", "login folder", "every minute"),
             ("agy-extensions", "plugins or hooks", "every minute"),
             ("turn-limit", "exceeds", "every minute"),

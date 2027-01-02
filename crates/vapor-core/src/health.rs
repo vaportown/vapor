@@ -5,8 +5,37 @@
 
 use vapor_proto::{
     AccountRecord, BasisPoints, ExclusiveSlotMeta, HarnessHealthEvent, HarnessHealthEventKind,
-    HarnessHealthSummary,
+    HarnessHealthSummary, PoolSnapshot, ProviderKind,
 };
+
+/// For the doctor's live snapshot only. A missing meter alone could
+/// mean a new or unmetered login. Keep account IDs and raw errors out
+/// of the diagnostic, and never write it into the saved pool.
+pub fn mark_failed_usage(snapshot: &mut PoolSnapshot, failed: impl Fn(&AccountRecord) -> bool) {
+    for provider in ProviderKind::ALL {
+        let key = failed_usage_key(provider);
+        snapshot.metadata.remove(&key);
+        if snapshot.accounts.iter().any(|a| {
+            a.provider == provider
+                && a.readiness == vapor_proto::AccountReadiness::Ready
+                && a.usage.is_none()
+                && failed(a)
+        }) {
+            snapshot.metadata.insert(key, "1".into());
+        }
+    }
+}
+
+pub fn usage_failed(snapshot: &PoolSnapshot, provider: ProviderKind) -> bool {
+    snapshot
+        .metadata
+        .get(&failed_usage_key(provider))
+        .is_some_and(|s| s == "1")
+}
+
+fn failed_usage_key(provider: ProviderKind) -> String {
+    format!("usage_refresh_failed.{}", provider.as_str())
+}
 
 /// Short rolling health window length in seconds (5 minutes).
 pub const SHORT_HEALTH_WINDOW_SECS: u64 = 5 * 60;

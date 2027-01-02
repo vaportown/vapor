@@ -3176,6 +3176,48 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     }
 }
 
+// [missions.wait] A missing reading still excludes paid use. It must
+// not be reported as spent quota, or leak a provider's diagnostic.
+#[test]
+fn a_worker_reports_a_failed_refresh_then_resumes_on_its_own() {
+    let mut full = ready(Family::Opus, Effort::Max);
+    full.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    for models in [vec![], vec![full]] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        bed.stand.world().used_up = models.is_empty();
+        bed.stand.world().models = models;
+        let trouble = bed.desk.state.usage_trouble();
+        trouble.note(
+            [(
+                AccountId("claude:a".into()),
+                "private provider details".into(),
+            )]
+            .into(),
+            None,
+        );
+        let waits = says("Check usage.", T0 + DAY, json!([]));
+        bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
+        for _ in 0..20 {
+            bed.wait(120);
+        }
+        let problems = bed.log(&id, EntryKind::Problem);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("couldn't refresh usage"),
+            "{problems:?}"
+        );
+        assert!(!problems[0].contains("private provider details"));
+        assert!(!problems[0].contains("has room"));
+        assert!(bed.panes().is_empty());
+        trouble.note(Default::default(), None);
+        bed.stand.world().used_up = false;
+        bed.stand.world().models.clear();
+        bed.wait(30);
+        assert_eq!(bed.panes().len(), 1);
+    }
+}
+
 fn ready(family: Family, level: Effort) -> ModelRow {
     ModelRow {
         client: family.client(),

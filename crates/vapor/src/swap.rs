@@ -488,7 +488,7 @@ fn open_command(client: ProviderKind, id: &str) -> Vec<String> {
 /// process receives them. A new client must never inherit a parent link.
 #[derive(Default)]
 struct ClientIdentity<'a> {
-    mission: bool,
+    daemon_task: bool,
     session: &'a str,
     token: Option<vapor_os::secrets::Zeroizing<String>>,
     link: Option<vapor_os::secrets::Zeroizing<String>>,
@@ -559,6 +559,8 @@ pub struct RunnerConfig {
     pub worker: bool,
     /// The chat or a worker of a mission. Its reports and messages say what comes next.
     pub mission: bool,
+    /// A task claimed from the daemon, including a session opened from Home.
+    pub daemon_task: bool,
     /// The mission's own folder when Vapor started this worker in a worktree of it.
     pub mission_folder: Option<String>,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
@@ -652,6 +654,7 @@ impl RunnerConfig {
             first_login: None,
             worker: false,
             mission: false,
+            daemon_task: false,
             mission_folder: None,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
@@ -1052,9 +1055,9 @@ impl LivePty {
         for (key, value) in std::env::vars_os() {
             cmd.env(key, value);
         }
-        // A mission may arrive through a separate Rex server with no shell settings.
+        // Home and missions may start through a separate Rex server with no shell settings.
         // Resolve the optional route here, outside the serialized launch request.
-        if identity.mission {
+        if identity.daemon_task {
             for (key, value) in vapor_providers::proxy::client()? {
                 cmd.env(key, value);
             }
@@ -10440,7 +10443,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .unzip();
         let identity = ClientIdentity {
-            mission: self.config.mission,
+            daemon_task: self.config.daemon_task,
             session: &self.config.session_id.0,
             token: token.map(vapor_os::secrets::Zeroizing::new),
             link,
@@ -21287,7 +21290,7 @@ mod tests {
         }
         ClientIdentity {
             session: "inner",
-            mission: false,
+            daemon_task: false,
             token: Some(Zeroizing::new("inner-token".into())),
             link: Some(Zeroizing::new("inner-link".into())),
         }

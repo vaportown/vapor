@@ -735,7 +735,7 @@ async fn advance(
 fn after_failure(reason: &str) -> Option<(Progress, SummaryObservation)> {
     Some(match reason {
         "budget" => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-        "price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED => {
+        "price" | "helium-price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED => {
             (Progress::Capacity, SummaryObservation::Unavailable)
         }
         "login" | "capacity" | "credits" | "meter" | "agy-plan" | "agy-profile"
@@ -935,6 +935,10 @@ fn a_turn_keeps_its_place_while_no_login_can_write() {
             "{reason}"
         );
     }
+    assert!(matches!(
+        after_failure("helium-price"),
+        Some((Progress::Capacity, SummaryObservation::Unavailable))
+    ));
     assert!(matches!(
         after_failure("unqualified"),
         Some((Progress::Done, SummaryObservation::Unavailable))

@@ -404,7 +404,38 @@ pub(crate) async fn qualified_helper(
         return Err("unqualified");
     }
     let all = state.accounts().await;
-    let accounts = readers(&all, own);
+    let mut accounts = readers(&all, own);
+    if family.provider() == ProviderKind::Antigravity {
+        // Resolve ownership in the full pool before any reader or
+        // readiness filter could make a different slot look available.
+        let owner = vapor_providers::antigravity::local_owner(
+            all.iter(),
+            Some(state.host_id()),
+            &crate::state::local_hostname(),
+        )
+        .map(|row| &row.id);
+        accounts.retain(|a| a.provider != ProviderKind::Antigravity || Some(&a.id) == owner);
+        if let Some(row) = accounts.iter_mut().find(|a| Some(&a.id) == owner)
+            && row.active_sessions == 0
+            && row.readiness == AccountReadiness::Ready
+        {
+            let home = state.effective_home_dir();
+            let enrolled = row.clone();
+            let profile = crate::blocking::run(move || fallback::shared_profile(&home, &enrolled))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("agy-profile")?;
+            if row.config_dir.is_none() {
+                row.config_dir = Some(
+                    profile
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| "agy-profile")?,
+                );
+            }
+        }
+    }
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
     if !fallback && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
@@ -427,6 +458,9 @@ pub(crate) async fn qualified_helper(
                 continue;
             }
             let Some(meter) = state.helper_capacity_binding(&account.id, None).await else {
+                unconfirmed_plan |= account.provider == ProviderKind::Antigravity
+                    && account.readiness == AccountReadiness::Ready
+                    && account.usage.is_some();
                 continue;
             };
             if let Err(why) = fallback::check_meter(account, &meter, DaemonState::now_secs()) {
@@ -1452,6 +1486,7 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
         "agy-extensions" => Some(SummaryResult::AgyExtensions),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
+        "helium-price" => Some(SummaryResult::HeliumPrice),
         "meter" => Some(SummaryResult::Meter),
         automatic::QUOTE_UNAVAILABLE => Some(SummaryResult::EstimateMissing),
         automatic::QUOTE_EXCEEDED => Some(SummaryResult::EstimateLimit),

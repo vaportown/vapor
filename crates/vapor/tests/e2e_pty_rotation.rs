@@ -8089,6 +8089,7 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
     // ending the turn or writing a terminal API failure to its conversation.
     fn real_pty_recovers_a_codex_network_wait_once() {
         check_codex_network_retry(NetworkCase::Waiting);
+        check_codex_network_retry(NetworkCase::WithTip);
     }
 
     // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
@@ -8102,12 +8103,14 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
 
     enum NetworkCase {
         Waiting,
+        WithTip,
         Failed,
         NewRequest,
     }
 
     fn check_codex_network_retry(case: NetworkCase) {
-        let ended = !matches!(case, NetworkCase::Waiting);
+        let ended = matches!(case, NetworkCase::Failed | NetworkCase::NewRequest);
+        let tip = matches!(case, NetworkCase::WithTip);
         let dir = unique_temp_dir("codex-network");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -8117,16 +8120,26 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
             )
         };
         let empty = "Ask Codex to do anything";
+        let extra = if tip { "\r\n  └ Tip: Try /help." } else { "" };
         let wait = screen(
-            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
+            &format!(
+                "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request{extra}"
+            ),
             empty,
         );
         let stopped = if ended {
             "■ workspace routing discovery failed"
+        } else if tip {
+            "■ Conversation interrupted - use /feedback if something went wrong"
         } else {
             "■ Conversation interrupted - tell the model what to do differently."
         };
         let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let early_idle = if tip {
+            "printf '\\033]7501;state=idle:app=codex\\007'\nsleep 0.06"
+        } else {
+            ""
+        };
         let before_idle = if ended {
             format!(
                 r#"cat '{working}'
@@ -8138,6 +8151,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 r#"cat '{}'
 {}
 [ "$esc" = 1b ] || exit 2
+{early_idle}
 printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3"#,
                 frame_file(&dir, "wait", &wait),
                 read_key("esc"),

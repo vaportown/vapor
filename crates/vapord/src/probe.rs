@@ -33,8 +33,10 @@ use tokio::time::{Instant, timeout_at};
 use vapor_proto::{
     AccountId, AccountRecord, BasisPoints, PoolSnapshot, ProviderKind, QuotaWindow, UsageSnapshot,
 };
+#[cfg(test)]
+use vapor_providers::antigravity::parse_agy_usage_json;
 use vapor_providers::antigravity::{
-    FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
+    FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_report,
 };
 use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
@@ -251,6 +253,8 @@ pub(crate) struct Observation {
     pub catalog: Option<ObservedCatalog>,
     pub model_usage: Option<vapor_proto::ModelUsage>,
     pub identity: Option<Identity>,
+    /// A native shared usage response carried quotas and no identity fields.
+    pub anonymous_agy: bool,
     /// Local continuity can survive a missing Trail payer. It never authorizes spending.
     pub subscription: Option<String>,
     pub codex_plan: Option<(String, Option<String>)>,
@@ -276,6 +280,7 @@ impl Observation {
                 .then(|| ObservedCatalog::new(&account, vec![])),
             account,
             identity: None,
+            anonymous_agy: false,
             subscription: None,
             codex_plan: None,
             native: false,
@@ -411,6 +416,7 @@ pub(crate) async fn probe_observations(
             let mut login = None;
             let mut signed_in = None;
             let mut subscription = None;
+            let mut anonymous_agy = false;
             let mut codex_plan = None;
             let stamp_for = |key: &str, plan: Option<&str>| {
                 crate::home::usage::plans::fingerprint(account.provider, key, plan)
@@ -751,7 +757,11 @@ pub(crate) async fn probe_observations(
                 ProviderKind::Antigravity => probe_antigravity_usage(Command::new(&bin), now_secs)
                     .await
                     .map_err(|why| failed(&why))
-                    .ok(),
+                    .ok()
+                    .map(|(usage, identity, anonymous)| {
+                        anonymous_agy = anonymous;
+                        (usage, identity)
+                    }),
             };
             // A cached meter is never evidence for spending a reset credit.
             let native = observed.is_some();
@@ -804,6 +814,7 @@ pub(crate) async fn probe_observations(
                     catalog,
                     model_usage,
                     identity: identity.filter(|_| !carried),
+                    anonymous_agy: native && anonymous_agy,
                     // A carried limit can have the old meter's clock. This reading goes
                     // on with a series of its plan. A new plan waits for a whole reading.
                     subscription: subscription
@@ -1149,13 +1160,15 @@ async fn probe_private_agy(
     let command = verified().await?;
     let answer = probe_antigravity_usage(command.into(), now_secs).await;
     verified().await?;
-    answer.map_err(PrivateError::Meter)
+    answer
+        .map(|(usage, identity, _)| (usage, identity))
+        .map_err(PrivateError::Meter)
 }
 
 async fn probe_antigravity_usage(
     mut cmd: Command,
     now_secs: u64,
-) -> Result<(UsageSnapshot, Option<Identity>), String> {
+) -> Result<(UsageSnapshot, Option<Identity>, bool), String> {
     cmd.envs(vapor_providers::proxy::client()?)
         .args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -1175,10 +1188,14 @@ async fn probe_antigravity_usage(
         return Err(format!("Antigravity stopped with {}", output.status));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let usage = parse_agy_usage_json(stdout.trim(), now_secs)
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Antigravity showed no limits")?;
+    let (usage, report) = parse_agy_usage_report(stdout.trim(), now_secs)
         .map_err(|_| "Antigravity showed no limits")?;
-    Ok((usage, crate::trail::agy_identity(&stdout)))
+    Ok((
+        usage,
+        crate::trail::agy_identity(&report),
+        crate::agy_login::anonymous_usage(&report),
+    ))
 }
 
 fn load_vapor_usage_json(home_dir: &Path) -> Option<Value> {
