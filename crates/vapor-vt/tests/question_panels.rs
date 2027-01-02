@@ -873,6 +873,9 @@ fn codex_draft_punctuation_keeps_the_choices_and_only_real_editor_text() {
         assert!(!q.original.contains(value) && !q.body.contains(value));
         q.write_in().map(str::to_owned)
     };
+    for literal in ["Other ", "Other   ", "Other (write an answer) "] {
+        assert_eq!(inspect(literal, "\x1b[?25h").as_deref(), Some(literal));
+    }
     for value in [
         "A moment…",
         "Choose targets[1]",

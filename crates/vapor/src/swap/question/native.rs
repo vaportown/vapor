@@ -112,11 +112,16 @@ impl Expect {
         }
         let old_text = previous.write_in();
         let new_text = now.write_in();
-        // A clipped, unchecked answer cannot supply a draft. Its
-        // visible row must match while navigating named answers.
-        let same = old_text == new_text
-            && (!matches!(old.editor, Editor::Unchecked { clipped: true })
-                || old.editor == new.editor && previous.same_write_in(now));
+        // In Grok, identical words can be checked or unchecked.
+        // Moving between names and toggling one must preserve both
+        // the check and the visible write-in, even a clipped label.
+        if previous.kind == Kind::Grok
+            && matches!(self, Self::Pointer(_) | Self::Toggle(_))
+            && (old.editor != new.editor || !previous.same_write_in(now))
+        {
+            return false;
+        }
+        let same = old_text == new_text;
         if let Self::Toggle(i) = self {
             let (Some(was), Some(is)) = (&old.checks, &new.checks) else {
                 return false;

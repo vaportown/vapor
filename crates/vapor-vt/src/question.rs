@@ -1154,7 +1154,9 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             s.cursor_shown
                 && drawn_choice
                 && row == at
-                && (first..=text_width(&region[i])).contains(&col)
+                // The visible row omits trailing spaces. The editor
+                // checks the right margin before returning the text.
+                && col >= first
                 && !s.dim_from(row, first)
         });
     // Codex renders a write-in draft in the final option, or a reverse

@@ -562,6 +562,13 @@ fn reading_an_unchecked_grok_answer_never_checks_it() {
                         b"2"
                     }
                 );
+                if multi && focused {
+                    // Up may move the highlight. It never checks a
+                    // write-in, even if the text is unchanged.
+                    let moved = saved.replace("Enter:edit", "Enter:submit");
+                    assert!(s.see(&moved.replace("z [ ]", "z [x]")).is_empty());
+                    assert_eq!(s.link.shown().1.map(|t| t.pressed), Some(false));
+                }
             }
         }
     }
