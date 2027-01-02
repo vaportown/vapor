@@ -16,6 +16,9 @@ pub struct Safe(String);
 
 impl Safe {
     pub fn new(text: &str) -> Self {
+        if crate::view::plain_cells(text) {
+            return Self(text.to_owned());
+        }
         Self(
             text.chars()
                 .filter_map(|c| match c {
@@ -559,6 +562,16 @@ pub(crate) mod tests {
 
     #[test]
     fn hostile_text_loses_its_controls_and_keeps_its_letters() {
+        for byte in 0u8..=127 {
+            let c = char::from(byte);
+            let title = format!("a{c}b");
+            let expected = match c {
+                '\n' | '\t' => "a b",
+                _ if c.is_control() => "ab",
+                _ => &title,
+            };
+            assert_eq!(Safe::new(&title).as_str(), expected);
+        }
         let title = "Fix\x1b]52;c;aGk=\x07 the\u{202e} upload\ntest\u{10eeee}\u{9b}2J";
         assert_eq!(Safe::new(title).as_str(), "Fix]52;c;aGk= the upload test2J");
         assert_eq!(Safe::new("👩‍🚀 é 🇧🇷").as_str(), "👩‍🚀 é 🇧🇷");

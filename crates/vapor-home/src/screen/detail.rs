@@ -9,13 +9,14 @@ use crate::cursor::{Field, Typed};
 use crate::dictation::{self, Dictation, End};
 use crate::tiles;
 use crate::voice::{State, Voice};
+use vapor_core::reply_watch::{Observation, Progress};
 use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput, SessionSection};
 use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
 
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
-pub(super) use desktop::{Conversation, Message};
+pub(super) use desktop::{Conversation, Message, Resolution};
 
 mod draw;
 mod finished;
@@ -43,17 +44,6 @@ struct Pending {
     last_reply: u64,
 }
 
-// A claim removes the queued text before the terminal sees it. During that
-// interval the same request reads as outcome_unknown, even on a healthy link.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Progress {
-    Sending,
-    Queued,
-    CheckingQueue { since: u64 },
-    Confirming { since: u64 },
-    Unconfirmed,
-}
-
 impl Pending {
     fn status(&self) -> &'static str {
         match self.progress {
@@ -67,39 +57,15 @@ impl Pending {
     }
 
     fn can_cancel(&self) -> bool {
-        matches!(
-            self.progress,
-            Progress::Queued | Progress::CheckingQueue { .. }
-        )
-    }
-
-    fn checking(&self, ms: u64, missing: bool) -> Progress {
-        // Keep Cancel through a lost read. A fresh queue receipt ends that
-        // wait. A claim starts a separate window for echo, Enter, and reporting.
-        let queue = missing && self.can_cancel();
-        let since = match self.progress {
-            Progress::Unconfirmed => return Progress::Unconfirmed,
-            Progress::CheckingQueue { since } if queue => since,
-            Progress::Confirming { since } => since,
-            _ => ms,
-        };
-        if ms.saturating_sub(since) >= 75_000 {
-            Progress::Unconfirmed
-        } else if queue {
-            Progress::CheckingQueue { since }
-        } else {
-            Progress::Confirming { since }
-        }
+        self.progress
+            .watch(self.timing, Observation::Inspect, 0)
+            .cancel
     }
 
     fn next_check(&self, ms: u64) -> Option<u64> {
-        match self.progress {
-            Progress::Unconfirmed => None,
-            Progress::Queued if self.timing == Timing::Queue => Some(ms + 2_000),
-            Progress::CheckingQueue { .. } => Some(ms + 2_000),
-            Progress::Confirming { since } if ms.saturating_sub(since) >= 3_000 => Some(ms + 2_000),
-            _ => Some(ms + 500),
-        }
+        self.progress
+            .watch(self.timing, Observation::Inspect, ms)
+            .next
     }
 }
 
@@ -357,9 +323,15 @@ impl Replies {
         }
         pending.last_reply = number;
         match phase {
-            Phase::Queued if pending.timing != Timing::Steer => pending.progress = Progress::Queued,
             Phase::Queued | Phase::OutcomeUnknown => {
-                pending.progress = pending.checking(ms, missing)
+                let sample = if missing {
+                    Observation::Missing
+                } else if phase == Phase::Queued {
+                    Observation::Queued
+                } else {
+                    Observation::Claimed
+                };
+                pending.progress = pending.progress.watch(pending.timing, sample, ms).progress;
             }
             Phase::Submitted => {
                 draft.field.take();
@@ -385,7 +357,7 @@ impl Replies {
             reader.next = draft
                 .pending
                 .as_ref()
-                .map_or(Some(ms + 500), |p| p.next_check(ms));
+                .map_or(Some(ms.saturating_add(500)), |p| p.next_check(ms));
         }
     }
 }
@@ -650,6 +622,27 @@ impl Screen {
         self.input_request(SessionInput::Send { input });
     }
 
+    fn start_new_reply(&mut self) -> bool {
+        let Some(reader) = self.replies.reader.as_mut().filter(|r| r.query.is_none()) else {
+            return false;
+        };
+        let Some(draft) = self.replies.drafts.get_mut(&reader.id) else {
+            return false;
+        };
+        if !draft
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.progress == Progress::Unconfirmed)
+        {
+            return false;
+        }
+        draft.pending = None;
+        draft.field = Field::default();
+        draft.note.clear();
+        reader.next = Some(0);
+        true
+    }
+
     fn check_reply(&mut self, cancel: bool) {
         let reader = self.replies.reader.as_ref().unwrap();
         if reader.query.is_some() || self.away.is_some() || self.missed {
@@ -759,10 +752,7 @@ impl Screen {
                         .as_ref()
                         .is_some_and(|p| p.progress == Progress::Unconfirmed) =>
             {
-                draft.pending = None;
-                draft.field = Field::default();
-                draft.note.clear();
-                reader.next = Some(0);
+                self.start_new_reply();
             }
             Code::Char('l') if key.ctrl => self.check_reply(false),
             Code::Enter if plain => self.submit_reply(false, arrived),

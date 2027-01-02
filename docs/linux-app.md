@@ -56,6 +56,10 @@ In a wide window, use the buttons at the top to change sections or switch betwee
 | Undo or redo a prompt edit | Ctrl+Z or Ctrl+Shift+Z |
 | Copy a whole paragraph | Select part of it and press Ctrl+Alt+C |
 
+Choose **Check status** to look up a pending reply. **Withdraw** lets you review a request to remove the reply from the queue. If the session has already taken it, the message may still go through. A confirmed withdrawal restores the draft for editing.
+
+For an unconfirmed delivery, check the conversation in Rex first. **New reply** shows the text before you decide whether to stop tracking it and clear this local copy. Neither checking status nor starting fresh sends the old message again.
+
 When two sessions have the same title, look under it for the folder or branch. To compare a reply with other work, open **Latest answer** or **Activity** and press Ctrl+Shift+P when available. The second window keeps a read-only copy of the text you opened. Its status follows the original session. Press the shortcut in the main window again to replace the copy.
 
 While writing a reply or reviewing a message, Ctrl+F and the Find button search the reader too. Press Esc once to close Find. The session search stays in place.

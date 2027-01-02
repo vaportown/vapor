@@ -243,6 +243,7 @@ impl Link for StandIn {
             use vapor_proto::session_approval::Subject;
             use vapor_proto::session_input::{self, Availability, Timing};
             let mut start_id = None;
+            let mut reply_id = None;
             let effect = match _request {
                 HomeRequest::Look { .. } => return,
                 HomeRequest::Input {
@@ -283,12 +284,24 @@ impl Link for StandIn {
                     && input.text == "Reply for the café"
                     && !input.request_id.is_empty() =>
                 {
-                    match input.timing {
+                    let effect = match input.timing {
                         Timing::Reply if input.steer_turn.is_none() => "reply",
                         Timing::Queue if input.steer_turn.is_none() => "queue",
                         Timing::Steer if input.steer_turn == Some("3".repeat(32)) => "steer",
                         _ => "unexpected",
-                    }
+                    };
+                    reply_id = Some(input.request_id);
+                    effect
+                }
+                HomeRequest::Input {
+                    action: SessionInput::Check { key, cancel },
+                } if self.role == "queue"
+                    && key.subject.task_id == "s0"
+                    && key.subject.session_id == "wrapper-s0"
+                    && !key.request_id.is_empty() =>
+                {
+                    reply_id = Some(key.request_id);
+                    if cancel { "withdraw" } else { "check" }
                 }
                 HomeRequest::Login {
                     id,
@@ -360,6 +373,18 @@ impl Link for StandIn {
             if let Ok(result) = std::env::var("VAPOR_HOME_TEST_RECEIPT") {
                 use vapor_proto::home::Refusal;
                 let reply = match result.as_str() {
+                    "withdraw" if matches!(effect, "queue" | "withdraw" | "check") => {
+                        HomeReply::Delivery {
+                            receipt: session_input::Receipt {
+                                request_id: reply_id.unwrap(),
+                                phase: if effect == "withdraw" {
+                                    session_input::Phase::Cancelled
+                                } else {
+                                    session_input::Phase::Queued
+                                },
+                            },
+                        }
+                    }
                     "done" => HomeReply::Done,
                     "started" => HomeReply::Started {
                         id: start_id.unwrap(),

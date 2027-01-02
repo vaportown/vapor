@@ -303,3 +303,207 @@ fn a_gap_allows_return_to_the_local_prompt_but_no_new_reply_or_delivery() {
     );
     no_writes(&mut screen);
 }
+
+fn one_input(screen: &mut Screen) -> (u64, SessionInput) {
+    let mut input = screen.effects().into_iter().filter_map(|e| match e {
+        Effect::Ask(n, HomeRequest::Input { action }) => Some((n, action)),
+        _ => None,
+    });
+    let first = input.next().unwrap();
+    assert!(input.next().is_none());
+    first
+}
+
+fn delivery(screen: &mut Screen, state: &mut State, n: u64, id: &str, phase: session_input::Phase) {
+    let receipt = session_input::Receipt {
+        request_id: id.to_owned(),
+        phase,
+    };
+    screen.daemon(
+        FromDaemon::Reply(n, HomeReply::Delivery { receipt }),
+        screen.ms + 1,
+    );
+    state.update(screen);
+}
+
+fn queued() -> (Screen, State, session_input::InputKey) {
+    let (mut screen, mut state, key) = pending(Timing::Queue);
+    read_all(&mut screen, &mut state, &key);
+    state.confirm(&mut screen, state.frame, &key).unwrap();
+    state.update(&mut screen);
+    let (n, action) = one_input(&mut screen);
+    let SessionInput::Send { input } = action else {
+        panic!()
+    };
+    let key = session_input::InputKey {
+        request_id: input.request_id,
+        subject: input.target.subject,
+    };
+    assert!(
+        !state
+            .view
+            .as_ref()
+            .unwrap()
+            .conversation
+            .pending
+            .as_ref()
+            .unwrap()
+            .check
+    );
+    delivery(
+        &mut screen,
+        &mut state,
+        n,
+        &key.request_id,
+        session_input::Phase::Queued,
+    );
+    (screen, state, key)
+}
+
+fn resolve(screen: &mut Screen, state: &mut State, confirm: &str) -> String {
+    let intent = Intent::Review {
+        frame: state.frame,
+        revision: state.revision,
+        kind: review::Kind::Resolve,
+    };
+    state.handle(screen, intent).unwrap();
+    state.update(screen);
+    let view = state.view.as_ref().unwrap();
+    let panel = view.review.as_ref().unwrap();
+    assert!(panel.resolution && !panel.ready);
+    assert_eq!(panel.confirm, confirm);
+    assert!(view.reader.iter().any(|p| p.text == "Now"));
+    let key = panel.key.clone();
+    read_all(screen, state, &key);
+    key
+}
+
+// [sessions.open] [screen.guard] A draft is unlocked only by its receipt.
+// Two presses cannot emit two withdrawals or accidentally send a reply.
+#[test]
+fn a_queued_reply_can_be_checked_and_withdrawn_only_by_its_original_key() {
+    use session_input::Phase;
+    let (mut screen, mut state, original) = queued();
+    let frame = state.frame;
+    let view = state.view.as_ref().unwrap();
+    let options = view.conversation.pending.as_ref().unwrap();
+    assert!(options.check);
+    assert_eq!(options.change, Some("withdraw"));
+    assert!(
+        !String::from_utf8(serde_json::to_vec(view).unwrap())
+            .unwrap()
+            .contains(&original.request_id)
+    );
+    state
+        .handle(&mut screen, Intent::CheckReply { frame })
+        .unwrap();
+    assert!(
+        state
+            .handle(&mut screen, Intent::CheckReply { frame })
+            .is_err()
+    );
+    state.update(&mut screen);
+    let (n, action) = one_input(&mut screen);
+    assert!(matches!(action, SessionInput::Check { key, cancel: false } if key == original));
+    delivery(
+        &mut screen,
+        &mut state,
+        n,
+        &original.request_id,
+        Phase::Queued,
+    );
+    let review = resolve(&mut screen, &mut state, "Withdraw reply");
+    assert!(state.confirm(&mut screen, frame, &review).is_err());
+    let frame = state.frame;
+    state.confirm(&mut screen, frame, &review).unwrap();
+    assert!(state.confirm(&mut screen, frame, &review).is_err());
+    state.update(&mut screen);
+    let (n, action) = one_input(&mut screen);
+    assert!(matches!(action, SessionInput::Check { key, cancel: true } if key == original));
+    delivery(
+        &mut screen,
+        &mut state,
+        n,
+        &original.request_id,
+        Phase::Cancelled,
+    );
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(view.draft.text, "Now");
+    assert!(view.draft.editable && view.conversation.pending.is_none());
+    assert!(view.conversation.status.contains("Draft kept"));
+    switch(&mut screen, &mut state, false, 0, 0);
+    assert_eq!(state.view.as_ref().unwrap().draft.text, "First ☕");
+    no_writes(&mut screen);
+}
+
+// [sessions.open] [screen.guard] Passive polls can finish during review.
+// A claim or a final receipt makes the old withdrawal impossible.
+#[test]
+fn a_claim_during_the_preview_never_retargets_a_withdrawal_or_retries() {
+    use session_input::Phase;
+    for phase in [
+        Phase::Submitted,
+        Phase::OutcomeUnknown,
+        Phase::Expired,
+        Phase::Refused,
+    ] {
+        let (mut screen, mut state, original) = queued();
+        let key = resolve(&mut screen, &mut state, "Withdraw reply");
+        let stale = state.frame;
+        screen.ms += 2_001;
+        screen.poll_detail();
+        state.update(&mut screen);
+        let (n, action) = one_input(&mut screen);
+        assert!(matches!(action, SessionInput::Check { key, cancel: false } if key == original));
+        assert!(!state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        delivery(&mut screen, &mut state, n, &original.request_id, phase);
+        assert!(state.view.as_ref().unwrap().review.is_none());
+        assert!(state.confirm(&mut screen, stale, &key).is_err());
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.draft.text.is_empty(), phase == Phase::Submitted);
+        assert!(
+            view.conversation
+                .pending
+                .as_ref()
+                .is_none_or(|r| r.change.is_none())
+        );
+        no_writes(&mut screen);
+    }
+}
+
+// [sessions.open] Starting fresh is a local, reviewed discard. An
+// unconfirmed reply cannot enter the new editable field as a retry.
+#[test]
+fn starting_a_new_reply_never_repeats_unconfirmed_text() {
+    let (mut screen, mut state, original) = queued();
+    for delay in [2_001, 75_001] {
+        screen.ms += delay;
+        screen.poll_detail();
+        let (n, _) = one_input(&mut screen);
+        delivery(
+            &mut screen,
+            &mut state,
+            n,
+            &original.request_id,
+            session_input::Phase::OutcomeUnknown,
+        );
+    }
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(
+        view.conversation.pending.as_ref().unwrap().change,
+        Some("new")
+    );
+    let key = resolve(&mut screen, &mut state, "Start empty");
+    state.handle(&mut screen, Intent::Cancel { key }).unwrap();
+    state.update(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().draft.text, "Now");
+    let key = resolve(&mut screen, &mut state, "Start empty");
+    state.confirm(&mut screen, state.frame, &key).unwrap();
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.draft.editable && view.draft.text.is_empty());
+    assert!(view.conversation.pending.is_none());
+    no_writes(&mut screen);
+}

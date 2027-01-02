@@ -26,6 +26,27 @@ pub(in crate::screen) struct Conversation {
     pub queue: bool,
     pub steer: bool,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Receipt>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(in crate::screen) struct Receipt {
+    #[serde(skip)]
+    key: InputKey,
+    pub check: bool,
+    pub change: Option<&'static str>,
+}
+
+/// Keep the original input key in Home. Neither a title nor a session ID
+/// supplied by a host can ever withdraw a queued reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::screen) struct Resolution {
+    key: InputKey,
+    pub title: String,
+    pub folder: String,
+    pub body: String,
+    pub withdraw: bool,
 }
 
 impl Screen {
@@ -107,7 +128,66 @@ impl Screen {
             queue,
             steer,
             status,
+            pending: self.desktop_receipt(),
         })
+    }
+
+    fn desktop_receipt(&self) -> Option<Receipt> {
+        let (id, _, _) = self.desktop_composer()?;
+        let pending = self.replies.drafts.get(id)?.pending.as_ref()?;
+        let reader = self.replies.reader.as_ref()?;
+        let check = self.connected() && !self.missed && self.can_switch() && reader.query.is_none();
+        let change = if pending.can_cancel() {
+            Some("withdraw")
+        } else if pending.progress == Progress::Unconfirmed {
+            Some("new")
+        } else {
+            None
+        };
+        Some(Receipt {
+            key: pending.key.clone(),
+            check,
+            change,
+        })
+    }
+
+    pub(in crate::screen) fn desktop_check_reply(&mut self) -> bool {
+        if !self.desktop_receipt().is_some_and(|r| r.check) {
+            return false;
+        }
+        self.check_reply(false);
+        true
+    }
+
+    pub(in crate::screen) fn desktop_resolution(&self) -> Option<Resolution> {
+        if !self.connected() || self.missed || !self.can_switch() {
+            return None;
+        }
+        let receipt = self.desktop_receipt()?;
+        let change = receipt.change?;
+        let (id, field, _) = self.desktop_composer()?;
+        let session = self.home.session(id);
+        Some(Resolution {
+            key: receipt.key,
+            title: session.map_or_else(|| "Session unavailable".into(), |s| s.title.clone()),
+            folder: session.map_or_else(String::new, |s| s.folder.clone()),
+            body: field.text().to_owned(),
+            withdraw: change == "withdraw",
+        })
+    }
+
+    pub(in crate::screen) fn desktop_resolve(&mut self, review: &Resolution) -> bool {
+        if self.desktop_resolution().as_ref() != Some(review)
+            || !self.desktop_receipt().is_some_and(|r| r.check)
+        {
+            return false;
+        }
+        if review.withdraw {
+            self.check_reply(true);
+            true
+        } else {
+            self.start_new_reply()
+        }
     }
 
     pub(in crate::screen) fn desktop_message(&self, steer: bool) -> Option<Message> {
