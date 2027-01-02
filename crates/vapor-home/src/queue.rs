@@ -83,6 +83,9 @@ pub struct Queue {
     /// The item with the highlight and its version, and its place, in case it goes away.
     at: Option<(String, String)>,
     index: usize,
+    /// An expanded question before the person enters the queue. It has
+    /// no keyboard focus, draft, or saved position.
+    expanded: Option<(String, String)>,
     /// Which of the item's choices is highlighted, once the person has moved.
     on: Option<Choice>,
     /// A request that came forward by itself takes no default answer.
@@ -1165,23 +1168,31 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
         width: cx.width.saturating_sub(2),
         ..*cx
     };
-    let request = request_rows(need, inset.width.into());
+    let mut request = request_rows(need, inset.width.into());
+    let held = held(need, &inset);
+    let answers = pills(need, &choices(need, None, home, cx), None, &[], cx);
+    // Two edges around the request and one blank before its buttons.
+    let used = lines.len() + why.len() + held.len() + request.len() + answers.len() + 3;
+    let fits = used <= usize::from(cx.rows);
+    if !fits && display_text(need) != need.text {
+        // The side preview has no answer buttons at this height. Keep
+        // the client's printed menu in the scrollable question instead.
+        request = flow(&need.text, inset.width.into(), 0)
+            .into_iter()
+            .map(|(text, join)| row(need, Piece::new(Tone::Text, text)).joined(join))
+            .collect();
+    }
     let edge = || std::iter::once(Line::blank());
-    let request = held(need, &inset).into_iter().chain(request);
-    let request = edge().chain(request).chain(edge());
-    let answers = 1 + pills(need, &choices(need, None, home, cx), None, &[], cx).len();
+    let request = edge().chain(held).chain(request).chain(edge());
     let ground = if completed(need) {
         Ground::Soft
     } else {
         Ground::Alarm
     };
-    let request = request.map(|line| Line { ground, ..line });
-    let request: Vec<_> = request.collect();
-    let used = lines.len() + why.len() + request.len() + answers;
     lines.extend(why);
-    lines.extend(request);
+    lines.extend(request.map(|line| Line { ground, ..line }));
     lines.push(Line::blank());
-    (lines, past, used <= usize::from(cx.rows))
+    (lines, past, fits)
 }
 
 pub(crate) fn beyond_preview(text: &str) -> bool {
@@ -1399,10 +1410,17 @@ impl Queue {
         items
     }
 
-    /// The place of the item with the highlight, or else of the first one.
+    fn expanded_question(&self, items: &[&Need]) -> Option<usize> {
+        let version = self.expanded.as_ref()?;
+        items.iter().position(|n| is(n, version))
+    }
+
+    /// The keyboard selection takes precedence over a question being read.
     fn current(&self, items: &[&Need]) -> usize {
-        let at = self.at.as_ref();
-        at.and_then(|(id, _)| items.iter().position(|need| need.id == *id))
+        self.at
+            .as_ref()
+            .and_then(|(id, _)| items.iter().position(|need| need.id == *id))
+            .or_else(|| self.expanded_question(items))
             .unwrap_or_else(|| self.index.min(items.len().saturating_sub(1)))
     }
 
@@ -1412,6 +1430,7 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        self.expanded = None;
         let items = self.items(home, cx);
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
@@ -1593,11 +1612,12 @@ impl Queue {
         end.saturating_sub(most)..end
     }
 
-    /// How many items are in view while the first one is open.
-    fn in_view(&self, items: &[&Need], home: &Home, cx: &Cx) -> usize {
-        let first = items.first().map(|need| self.shown(need, home, cx));
-        let rows = first.map_or(0, |shown| self.full(&shown, false, home, cx).len());
-        self.view(items.len(), 0, rows, cx).len()
+    /// The visible range can start after a newly arrived request.
+    fn in_view(&self, items: &[&Need], home: &Home, cx: &Cx) -> Range<usize> {
+        let at = self.current(items);
+        let shown = items.get(at).map(|need| self.shown(need, home, cx));
+        let rows = shown.map_or(0, |shown| self.full(&shown, false, home, cx).len());
+        self.view(items.len(), at, rows, cx)
     }
 
     /// Where the person reads. Another width has other rows, so they start again.
@@ -2446,7 +2466,7 @@ impl Part for Queue {
     }
 
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
-        let (items, _) = self.displayed(home, cx);
+        let (items, at) = self.displayed(home, cx);
         let head = Head::of(Which::Queue);
         // An answer to an earlier question is still there, and closes before anything else.
         let ended = self.finished().is_some();
@@ -2487,16 +2507,23 @@ impl Part for Queue {
             return Some(head.tap(KEYS[0].0));
         }
         let keys = Token::new(Tone::Dim, "←↑↓→ ↵").or(2, "");
+        // Entering from below can move the highlight before the tap
+        // arrives. Bind the heading to the request on the painted frame.
+        let rest = || format!("rest {}", key(items[at]));
         if !ended && items.iter().all(|need| completed(need)) {
             let results = Head {
                 name: RESULTS,
                 sign: sign(items[0]),
                 ..head
             };
-            return Some(results.left(vec![count]).right(vec![keys]).tap("rest"));
+            return Some(results.left(vec![count]).right(vec![keys]).tap(rest()));
         }
         let head = head.left(vec![count]).right(vec![kinds, keys]);
-        Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
+        Some(if ended {
+            head.tap(CLOSE_FINISHED)
+        } else {
+            head.tap(rest())
+        })
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
@@ -2967,11 +2994,19 @@ impl Part for Queue {
         }
         let cx = &under(cx);
         let items = self.items(home, cx);
-        if tap.0 == "rest" {
+        if let Some(name) = tap.0.strip_prefix("rest ") {
+            if self.revealing(cx).is_some() {
+                return Did::Done;
+            }
+            let Some(at) = items.iter().position(|n| key(n) == name) else {
+                return Did::Done;
+            };
             let open = std::mem::take(&mut self.open);
-            self.stand(0, home, cx);
+            if !self.is_at(items[at]) || self.page.is_some() {
+                self.stand(at, home, cx);
+            }
             // With all of them in view, there is nothing to open.
-            self.open = !open && self.in_view(&items, home, cx) < items.len();
+            self.open = !open && self.in_view(&items, home, cx).len() < items.len();
             return Did::Done;
         }
         if let Some(index) = items.iter().position(|need| *tap == item(need)) {
@@ -3169,13 +3204,18 @@ impl Part for Queue {
         }
         let cx = &under(cx);
         let items = self.items(home, cx);
-        let last = self.in_view(&items, home, cx).saturating_sub(1);
-        self.stand(if from == From::Below { last } else { 0 }, home, cx);
+        let at = if from == From::Below {
+            self.in_view(&items, home, cx).end.saturating_sub(1)
+        } else {
+            self.expanded_question(&items).unwrap_or(0)
+        };
+        self.stand(at, home, cx);
     }
 
     fn leave(&mut self) {
         self.stop();
         self.revealing = None;
+        self.expanded = None;
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -3411,6 +3451,17 @@ impl Part for Queue {
             self.replace_selection(selected.unwrap_or(self.index), home, cx);
         } else {
             self.open &= !items.is_empty();
+            // [queue.next] The first question is already expanded while
+            // the keyboard is in the prompt. Keep its place when a new
+            // request moves ahead of it, without entering its editor.
+            // A disconnected feed suspends its buttons under the same
+            // version. Only a live question can start a new selection.
+            if !self.below && self.expanded_question(&items).is_none() {
+                self.expanded = items
+                    .first()
+                    .filter(|n| n.kind == NeedKind::Question)
+                    .map(|n| version(n));
+            }
         }
     }
 

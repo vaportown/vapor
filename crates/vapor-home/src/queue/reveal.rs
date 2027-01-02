@@ -5,7 +5,7 @@
 //! Codex can withdraw the preview and publish a new item for the editor.
 
 use super::*;
-use vapor_proto::home::REVEAL_QUESTION;
+use vapor_proto::home::{Client, EDIT_DRAFT, REVEAL_QUESTION};
 
 pub(super) const OPENING: &str = "Opening question…";
 
@@ -26,13 +26,13 @@ impl QuestionStatus {
 
 pub(crate) fn codex_question(need: &Need) -> bool {
     (need.kind == NeedKind::Question || suspended_form(need))
-        && need.client == Some(vapor_proto::home::Client::Codex)
+        && need.client == Some(Client::Codex)
         && need.seen.starts_with("question-")
         && !need.care
         && !need.unchecked
 }
 
-// [queue.show-all] The terminal's numbered choices look tappable.
+// [queue.show-all] The terminal's printed choices look tappable.
 // Show the buttons alone when they carry every word of the choices.
 pub(crate) fn display_text(need: &Need) -> &str {
     if codex_question(need)
@@ -49,7 +49,59 @@ pub(crate) fn display_text(need: &Need) -> &str {
             return prompt;
         }
     }
-    &need.text
+    terminal_prompt(need).unwrap_or(&need.text)
+}
+
+// The terminal readers separate the prompt from the menu with a blank
+// line. Claude also leaves a blank line between options. A description,
+// a continuation, or a different order keeps the whole panel intact.
+fn terminal_prompt(need: &Need) -> Option<&str> {
+    if need.kind != NeedKind::Question
+        || need.care
+        || need.unchecked
+        || need.session.is_none()
+        || need.id.starts_with("native-")
+    {
+        return None;
+    }
+    let many = matches!(need.reply, Reply::Several { .. });
+    // Hooks and direct asks supply a prompt without a terminal menu.
+    // Claude's choice-only panel also has numbered picks, but no write-in.
+    let native = vapor_proto::below::terminal_answers(need);
+    let separator = match need.client? {
+        Client::Claude if native || !many && need.seen.starts_with("question-") => "\n\n",
+        Client::Antigravity | Client::Grok if native => "\n",
+        _ => return None,
+    };
+    let mut prompt = need.text.as_str();
+    let answers = answers(need);
+    for (i, answer) in answers.iter().enumerate().rev() {
+        if answer.opens || answer.covers.is_some() {
+            return None;
+        }
+        if native
+            && i > 0
+            && i + 1 == answers.len()
+            && matches!(answer.id.as_str(), OTHER | EDIT_DRAFT)
+        {
+            continue;
+        }
+        let (number, expected) = if many {
+            (answer.id.as_str(), i)
+        } else {
+            (answer.id.strip_prefix("pick-")?, i + 1)
+        };
+        if number.parse::<usize>() != Ok(expected)
+            || answer.label.trim().is_empty()
+            || answer.label.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        prompt = prompt
+            .strip_suffix(&answer.label)?
+            .strip_suffix(if i == 0 { "\n\n" } else { separator })?;
+    }
+    (!answers.is_empty() && !prompt.trim().is_empty()).then_some(prompt)
 }
 
 #[derive(Debug)]
