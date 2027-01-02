@@ -4555,6 +4555,78 @@ fn the_time_for_a_new_client_runs_from_its_first_words() {
     assert!(matches!(start("", false), (AdmissionResult::Unwanted, 0)));
 }
 
+// [limit.safe] VT synchronization ends a frame even if another redraw
+// follows in the same read and there is no separate progress report.
+#[test]
+fn the_quiet_period_observes_frames_overwritten_inside_a_read() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING, CODEX_IDLE};
+    let frame = |body: &str| format!("\x1b[?2026h{body}\x1b[?2026l");
+    let draft = CLAUDE_IDLE.replace("❯ ", "❯ Still editing");
+    for (middle, continuous) in [
+        (CLAUDE_WORKING, false),
+        (draft.as_str(), false),
+        (CLAUDE_IDLE, true),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.draw(CLAUDE_IDLE.as_bytes());
+        let mut welcome = false;
+        let mut held = Some((Instant::now(), client.progress_seq));
+        let redraw = frame(middle) + &frame(CLAUDE_IDLE);
+        let end = client.admission_output(redraw.as_bytes(), &mut held, &mut welcome);
+        assert!(end.at_empty_prompt);
+        assert_eq!(held.is_some(), continuous);
+        assert!(!welcome && written.text().is_empty());
+    }
+
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    client.provider = ProviderKind::Codex;
+    client.modes.bracketed_paste = true;
+    let welcome_frame = CODEX_IDLE.replace("• Done.", "  >_ OpenAI Codex (v0.180.0)");
+    let redraw = frame(&welcome_frame) + &frame(CODEX_IDLE);
+    let mut welcome = false;
+    let mut held = None;
+    client.admission_output(redraw.as_bytes(), &mut held, &mut welcome);
+    assert!(welcome && written.text().is_empty());
+}
+
+// [limit.safe] With an open reader there is no EOF when the launcher
+// exits. At the final child poll either the child or the screen changes.
+#[test]
+fn a_replacement_gets_a_final_liveness_and_output_check_after_waiting() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    for exit in [true, false] {
+        let (mut client, reader, written, _) = idle_handoff_client();
+        reader.send(PtyEvent::Output(CLAUDE_IDLE.into())).unwrap();
+        let mut child = FakeChild::default();
+        let ended = Arc::clone(&child.exited);
+        let polls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&polls);
+        let next = reader.clone();
+        child.each_poll = Some(Arc::new(move || {
+            // The first two polls precede the initial read and the
+            // following 20 ms wait. The third is the final inspection.
+            if seen.fetch_add(1, Ordering::Relaxed) == 2 {
+                if exit {
+                    ended.store(true, Ordering::Relaxed);
+                } else {
+                    next.send(PtyEvent::Output(CLAUDE_WORKING.into())).unwrap();
+                }
+            }
+        }));
+        client.child = Box::new(child);
+        let result = wait_for_replacement_admission(
+            &mut client,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |_, _| polls.load(Ordering::Relaxed) < 3,
+        );
+        assert!(matches!(result, AdmissionResult::Unwanted), "exit={exit}");
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
+        assert!(written.text().is_empty());
+    }
+}
+
 // [limit.safe] An empty prompt can be just the first read of a busy frame.
 // Deliver the rest from the very next inspection, with no timing assumptions.
 #[test]

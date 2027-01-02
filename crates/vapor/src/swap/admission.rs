@@ -73,6 +73,30 @@ impl StartQuestion {
 }
 
 impl LivePty {
+    /// Inspect frames overwritten within one read as well as the last one.
+    /// A busy grid breaks the hold even when the client emits no status
+    /// report. The longer welcome interval applies to all later frames.
+    pub(super) fn admission_output(
+        &mut self,
+        chunk: &[u8],
+        empty_since: &mut Option<(Instant, u64)>,
+        welcome: &mut bool,
+    ) -> ScreenView {
+        let mut notice_welcome = |pty: &Self| {
+            if !*welcome && pty.provider == ProviderKind::Codex && pty.modes.bracketed_paste {
+                *welcome = vapor_vt::classify::codex_welcome(&pty.screen);
+            }
+        };
+        self.absorb_observing(chunk, true, &mut |frame| {
+            notice_welcome(frame);
+            if empty_since.is_some() && !frame.ready_for_swap_editor() {
+                *empty_since = None;
+            }
+        });
+        notice_welcome(self);
+        ScreenView::read(self)
+    }
+
     /// Answers a question on a terminal that nobody sees. Whether the answer is on its way.
     fn answer_unseen<Q: LaunchQuestion>(
         &mut self,
@@ -207,11 +231,7 @@ pub(super) fn wait_for_replacement_admission(
             .map_or_else(|| rep.rx.recv_timeout(remaining), Ok)
         {
             Ok(PtyEvent::Output(chunk)) => {
-                rep.absorb(&chunk, true);
-                view = ScreenView::read(rep);
-                if !welcome && rep.provider == ProviderKind::Codex && rep.modes.bracketed_paste {
-                    welcome = vapor_vt::classify::codex_welcome(&rep.screen);
-                }
+                view = rep.admission_output(&chunk, &mut empty_since, &mut welcome);
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
                 starting &= view.classification
@@ -433,7 +453,15 @@ pub(super) fn wait_for_replacement_admission(
         match editor.after(elapsed) {
             Step::Restart => {}
             Step::Observe => empty_since = Some((since, rep.progress_seq)),
-            Step::Admit => return AdmissionResult::Admitted,
+            Step::Admit => {
+                // recv_timeout may have slept through the launcher's exit.
+                // A descendant can hold its terminal open without an EOF.
+                if !matches!(rep.child.try_wait(), Ok(None)) {
+                    ended = Some(Instant::now());
+                } else if rep.output_current() && Instant::now() < deadline {
+                    return AdmissionResult::Admitted;
+                }
+            }
         }
     }
 }
