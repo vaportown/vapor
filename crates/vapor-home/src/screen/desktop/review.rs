@@ -80,9 +80,19 @@ pub(super) struct Review {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct AnswerLink {
+    pub(super) paragraph: usize,
+    pub(super) choice: usize,
+    pub(super) label: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct Panel {
     pub(super) key: String,
     pub(super) options: Vec<String>,
+    /// Only selection changes can be activated from the question text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) choices: Vec<AnswerLink>,
     pub(super) picked: Option<usize>,
     pub(super) selected: Vec<usize>,
     pub(super) multiple: bool,
@@ -327,8 +337,10 @@ impl Review {
             if !text.is_empty() {
                 body.push(Paragraph::plain(role, text, 7));
             }
+            body.len()
         };
         let options = self.offer.options();
+        let mut choices = Vec::new();
         let selected: Vec<usize> = (0..16)
             .filter(|i| self.answer.selected & (1 << i) != 0)
             .collect();
@@ -405,9 +417,34 @@ impl Review {
                 if multiple {
                     line(3, "Choose one or more answers".into());
                 }
+                let form = desktop_form(need);
                 for (n, option) in options.iter().enumerate() {
-                    let check = if selected.contains(&n) { "✓ " } else { "" };
-                    line(1, format!("{check}{}. {option}", n + 1));
+                    let checked = selected.contains(&n);
+                    let check = if checked { "✓ " } else { "" };
+                    let number = n + 1;
+                    // The number makes the paragraph nonempty even with a blank label.
+                    let end = line(1, format!("{check}{number}. {option}"));
+                    if self.writing() || (!multiple && checked) {
+                        continue;
+                    }
+                    let label = if form.as_ref().is_some_and(|f| f.writable && f.choices == n) {
+                        if matches!(self.given, Some(Given::Text(_))) {
+                            "Edit answer…".into()
+                        } else {
+                            "Write…".into()
+                        }
+                    } else if checked {
+                        format!("Remove {number}")
+                    } else if multiple {
+                        format!("Select {number}")
+                    } else {
+                        format!("Choose {number}")
+                    };
+                    choices.push(AnswerLink {
+                        paragraph: end - 1,
+                        choice: n,
+                        label,
+                    });
                 }
                 match &self.given {
                     Some(Given::Text(text)) => {
@@ -431,6 +468,7 @@ impl Review {
         Panel {
             key: self.key.clone(),
             options,
+            choices,
             picked: if multiple {
                 None
             } else {

@@ -14,6 +14,7 @@ struct DesktopPacket: Decodable {
     struct ReaderLink: Decodable {
         let paragraph: Int
         let label: String
+        let choice: Int?
     }
 
     struct Delivery: Decodable {
@@ -23,7 +24,14 @@ struct DesktopPacket: Decodable {
         var description: String { title + ". " + detail }
     }
 
+    struct Reference: Decodable, Equatable {
+        let source: UInt64
+        let session, title, status: String
+    }
+
     struct Overview: Decodable {
+        let reference: Reference?
+        let pinnable: Bool?
         let style: [Int]
         let composer: [Int]?
 
@@ -57,13 +65,27 @@ struct DesktopPacket: Decodable {
         let mission: String?
         let links: [ReaderLink]?
 
+        var readerActions: [ReaderLink] {
+            if let review { return review.choices ?? [] }
+            return links ?? []
+        }
+
         var validLinks: Bool {
-            guard let links, !links.isEmpty else { return true }
-            return connected && review == nil && draft.reply == nil &&
-                controls.map { [0, 1, 2, 4].contains($0.page) } == true &&
-                Set(links.map(\.paragraph)).count == links.count &&
-                links.allSatisfy { reader.indices.contains($0.paragraph) &&
-                    !reader[$0.paragraph].text.isEmpty && !$0.label.isEmpty }
+            if review != nil && links?.isEmpty == false { return false }
+            let actions = readerActions
+            guard !actions.isEmpty else { return true }
+            guard connected, draft.reply == nil, Set(actions.map(\.paragraph)).count == actions.count,
+                  actions.allSatisfy({ reader.indices.contains($0.paragraph) &&
+                      !reader[$0.paragraph].text.isEmpty && !$0.label.isEmpty }) else { return false }
+            if let review {
+                return !review.editing && Set(actions.compactMap(\.choice)).count == actions.count &&
+                    actions.allSatisfy { action in
+                        guard let choice = action.choice else { return false }
+                        return review.options.indices.contains(choice) && choice != review.picked
+                    }
+            }
+            return controls.map { [0, 1, 2, 4].contains($0.page) } == true &&
+                actions.allSatisfy { $0.choice == nil }
         }
 
         var reading: String? {
@@ -184,6 +206,7 @@ struct DesktopPacket: Decodable {
         let ready, complete: Bool
         let through: Int
         let options: [String]
+        let choices: [ReaderLink]?
         let picked: Int?
         let multiple, writing, written: Bool?
         let selected: [Int]?
@@ -479,6 +502,21 @@ final class DesktopModel {
         return true
     }
 
+    var canPin: Bool {
+        canChooseSession && !unsaved && waiting == nil && queue.isEmpty &&
+            packet?.overview?.pinnable == true && packet?.overview?.reading != nil
+    }
+
+    func pin() {
+        guard canPin, let packet else { return }
+        request(["op": "pin", "frame": packet.frame])
+    }
+
+    func unpin(_ source: UInt64) {
+        guard packet?.overview?.reference?.source == source else { return }
+        request(["op": "unpin", "source": source])
+    }
+
     var canChooseSession: Bool {
         guard let view = packet?.overview else { return false }
         return !refused && !switching && !pendingSearch && view.review == nil && view.draft.reply == nil
@@ -578,6 +616,13 @@ final class DesktopModel {
               packet.epoch == epoch, packet.frame == frame,
               packet.overview?.delivery?.waiting == false else { return }
         request(["op": "dismiss_delivery", "frame": frame])
+    }
+
+    func chooseInline(epoch: String, frame: UInt64, index: Int) {
+        guard let packet, packet.epoch == epoch, packet.frame == frame,
+              let panel = packet.overview?.review, let actions = panel.choices,
+              actions.indices.contains(index), let choice = actions[index].choice else { return }
+        choose(choice)
     }
 
     func choose(_ index: Int) {

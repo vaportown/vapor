@@ -55,6 +55,12 @@ enum Intent {
     DismissDelivery {
         frame: u64,
     },
+    Pin {
+        frame: u64,
+    },
+    Unpin {
+        source: u64,
+    },
     Visible {
         active: bool,
     },
@@ -450,8 +456,39 @@ fn reading(
     rows
 }
 
+/// Keep this on Screen, which sees every transition in a batch of events.
+#[derive(Debug)]
+pub(super) struct Pin {
+    source: u64,
+    id: String,
+    started: u64,
+}
+
+impl Pin {
+    fn ordinary(home: &Home, s: &Session) -> bool {
+        crate::sessions::own(home, s) && s.state != SessionState::Closed
+    }
+
+    pub(super) fn session<'a>(&self, home: &'a Home) -> Option<&'a Session> {
+        home.session(&self.id)
+            .filter(|s| s.started == self.started && Self::ordinary(home, s))
+    }
+}
+
+/// Only the host holds the immutable text from the acknowledged frame.
+/// Home supplies identity and live status, without a second input channel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct Reference {
+    source: u64,
+    session: String,
+    title: String,
+    status: &'static str,
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    reference: Option<Reference>,
+    pinnable: bool,
     layout: presentation::Layout,
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
@@ -802,7 +839,33 @@ impl Screen {
             .as_ref()
             .filter(|_| review.is_none() && draft.reply.is_none())
             .map(|ticket| ticket.notice(&rows));
+        // [screen.guard] The comparison belongs to Home. Filtering the
+        // sidebar never changes its target. Removing the session does.
+        let prior = self
+            .desktop_pin
+            .as_ref()
+            .and_then(|pin| pin.session(home).map(|s| (pin.source, s)));
+        let current = selected_session.filter(|s| Pin::ordinary(home, s));
+        let (keep, pinnable) = presentation::reference([
+            connected,
+            prior.is_some(),
+            current.is_some(),
+            review.is_some(),
+            current.is_some_and(|s| {
+                s.state == SessionState::NeedsYou || tiles::need(s, home).is_some()
+            }),
+            draft.reply.is_some(),
+            !draft.editable || delivery.is_some(),
+        ]);
+        let reference = prior.filter(|_| keep).map(|(source, s)| Reference {
+            source,
+            session: s.id.clone(),
+            title: s.title.clone(),
+            status: pages::session_status(s),
+        });
         Some(Overview {
+            reference,
+            pinnable,
             delivery,
             layout,
             requests,
@@ -975,6 +1038,7 @@ impl State {
                     | Intent::Resize { .. }
                     | Intent::Visible { .. }
                     | Intent::Presented { .. }
+                    | Intent::Unpin { .. }
                     | Intent::Terminal { .. }
             )
         {
@@ -1272,6 +1336,23 @@ impl State {
                 screen.last_key = screen.ms;
                 screen.stale = true;
             }
+            Intent::Pin { frame } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.pinnable {
+                    return Err("unavailable");
+                }
+                let id = view.selected.as_ref().ok_or("missing")?;
+                let s = screen.home.session(id).ok_or("missing")?;
+                screen.desktop_pin = Some(Pin {
+                    source: frame,
+                    id: id.clone(),
+                    started: s.started,
+                });
+            }
+            Intent::Unpin { source } => {
+                // A closing window cannot remove a newer reference.
+                screen.desktop_pin.take_if(|pin| pin.source == source);
+            }
             Intent::Read { frame, session } => {
                 let view = self.check_frame(screen, frame)?;
                 if let Some(id) = &session
@@ -1470,6 +1551,9 @@ impl State {
         } else {
             None
         };
+        if next.as_ref().is_none_or(|v| v.reference.is_none()) {
+            screen.desktop_pin = None;
+        }
         if next.as_ref().is_none_or(|v| v.reveal.is_none()) {
             self.reveal = None;
         }
@@ -1616,6 +1700,7 @@ mod tests {
     mod conversation;
     mod questions;
     mod receipts;
+    mod reference;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);

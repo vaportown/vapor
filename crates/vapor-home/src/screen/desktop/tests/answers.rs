@@ -162,6 +162,23 @@ fn multiple_choices_toggle_and_are_submitted_in_display_order() {
         let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
         assert!(panel.multiple && !panel.ready && panel.picked.is_none());
         assert_eq!(panel.selected, expected);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.links.is_empty());
+        assert_eq!(panel.choices.len(), 3);
+        for (i, action) in panel.choices.iter().enumerate() {
+            let verb = if expected.contains(&i) {
+                "Remove"
+            } else {
+                "Select"
+            };
+            assert_eq!(action.choice, i);
+            assert_eq!(action.label, format!("{verb} {}", i + 1));
+            assert!(
+                view.reader[action.paragraph]
+                    .text
+                    .ends_with(&panel.options[i])
+            );
+        }
         read_all(&mut screen, &mut state, &key);
         no_writes(&mut screen);
     }
@@ -185,8 +202,33 @@ fn other_opens_the_editor_and_the_review_names_every_chosen_option() {
         });
         state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
-        state.choose(&mut screen, state.frame, &key, 3).unwrap();
+        let choices = &state
+            .view
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .choices;
+        assert_eq!(choices.iter().any(|c| c.choice == 1), multiple);
+        let other = choices.last().unwrap();
+        assert_eq!(other.label, "Write…");
+        state
+            .choose(&mut screen, state.frame, &key, other.choice)
+            .unwrap();
         state.update(&mut screen);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .choices
+                .is_empty()
+        );
+        no_writes(&mut screen);
         assert!(
             state
                 .view

@@ -1134,7 +1134,22 @@ def native(binary, role="history"):
             home = app.home
             home.read_session(home.packet["epoch"], home.packet["frame"], "s5")
 
+        def pin(app):
+            home = app.home
+            assert home.view.get("pinnable")
+            assert home.shortcut(None, Gdk.KEY_p, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+
         def read_activity(app):
+            home = app.home
+            reference = home.reference
+            assert not reference.reader.get_editable()
+            assert host["text_of"](reference.reader.get_buffer()) == host["text_of"](home.reader.get_buffer())
+            assert reference.shortcut(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+            assert reference.find.bar.get_visible()
+            reference.find.close()
+            focus(app)
+
+        def switch_page(app):
             home = app.home
             home.browse(None, home.packet["frame"], 2)
 
@@ -1166,12 +1181,35 @@ def native(binary, role="history"):
             home = app.home
             assert home.selected_block() == original
             assert home.view["style"][1] > sizes[0]
+            assert home.reference is not None
+            assert "Failed  No preview" not in host["text_of"](home.reference.reader.get_buffer())
+            assert home.can_pin_reader()
+            app.window.set_default_size(550, 460)
+
+        def hide_article(app):
+            home = app.home
+            home.sessions()
+            assert not home.can_pin_reader()
+            home.pin()
+            assert not any(i and i["op"] == "pin" for i in [home.waiting, *home.queue])
+            assert home.reference is not None
+            home.reference.window.close()
+
+        def unpinned(app, _):
+            return not app.home.reference and not app.home.view["reference"] and not app.home.waiting
+
+        def done(app):
+            assert app.home.selected_block() == original
             app.quit()
 
         journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
                 [(lambda app, _: app.window.get_mapped(), focus), (ready_to_type, open_article),
-                 (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, read_activity),
-                 (formatted, inspect), (formatted, enlarged)])
+                 (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, pin),
+                 (lambda app, _: app.home.reference and app.home.reference.window.get_mapped(), read_activity),
+                 (lambda app, _: app.window.is_active() and not app.home.waiting and not app.home.queue, switch_page),
+                 (formatted, inspect), (formatted, enlarged),
+                 (lambda app, text: formatted(app, text) and app.home.view["style"][6] == 0, hide_article),
+                 (unpinned, done)])
         return
 
     if role in ("writing", "several", "other"):
@@ -1201,8 +1239,40 @@ def native(binary, role="history"):
                 picker.field.emit("activate")
             return click
 
+        old_choices = []
+
+        def inline(label):
+            def click(app):
+                home = app.home
+                assert not home.covered() and not home.switching()
+                for retired in old_choices:
+                    retired.emit("clicked")
+                    assert not home.switching()
+                # Select each whole answer and its last character, including
+                # after several inline buttons. Count the button, never copy it.
+                if role == "several":
+                    buf = home.reader.get_buffer()
+                    for index, anchor in home.reader_anchors:
+                        paragraph = home.view["review"]["choices"][index]["paragraph"]
+                        expected = home.view["reader"][paragraph]["text"]
+                        end = buf.get_iter_at_child_anchor(anchor)
+                        for length in (len(expected), 1):
+                            buf.select_range(end, buf.get_iter_at_offset(end.get_offset() - length))
+                            assert home.selected_block() == expected
+                        buf.select_range(end, buf.get_iter_at_offset(end.get_offset() + 1))
+                        assert home.selected_block() is None
+                    buf.place_cursor(buf.get_start_iter())
+                choice, = [b for b in home.reader_buttons if b.get_label() == label]
+                assert Gtk.test_accessible_has_property(choice, Gtk.AccessibleProperty.LABEL)
+                assert not effects.exists() or not effects.read_text()
+                old_choices.append(choice)
+                choice.emit("clicked")
+                assert home.switching()
+            return click
+
         def insert(app):
             home = app.home
+            assert not home.reader_buttons
             assert home.view["draft"]["answer"] == home.review_key
             assert home.editor.has_focus() and home.editor.get_editable()
             assert not home.review.get_sensitive()
@@ -1267,10 +1337,11 @@ def native(binary, role="history"):
                  (ready_to_type, paste(prompt)),
                  (has_text(prompt), lambda app: app.home.navigate("requests"))]
         if role == "several":
-            steps.extend((received, choose(label)) for label in ("In memory", "Postgres", "Redis", "Postgres"))
+            steps.extend((received, action) for action in (inline("Select 3"), choose("Postgres"),
+                                                            inline("Select 1"), inline("Remove 2")))
         else:
             if role == "other":
-                steps.extend([(received, choose("Postgres")), (received, choose("Other"))])
+                steps.extend([(received, choose("Postgres")), (received, inline("Write…"))])
             steps.extend([(lambda app, text: received(app, text) and ready_to_type(app, text), insert),
                           (has_text(words), lambda app: history(app, False)),
                           (has_text(""), lambda app: history(app, True)),
@@ -1340,7 +1411,15 @@ def native(binary, role="history"):
                      "through": 0, "options": ["Alpha", "Beta"], "picked": None}
             layout = {key: {**mode, "list": False, "reader": True, "editor": False}
                       for key, mode in home.view["layout"].items()}
-            home.receive({**current, "overview": {**home.view, "review": panel, "layout": layout}})
+            # Like Home, replace the page's reader and links together.
+            # Leaving overview links on a question is an invalid frame.
+            reader = [{"role": 1, "gap": 4, "text": value} for value in panel["options"]]
+            panel["choices"] = [{"paragraph": i, "choice": i, "label": f"Choose {i + 1}"}
+                                for i in range(len(reader))]
+            page = {**home.view, "review": panel, "layout": layout, "reader": reader, "links": []}
+            home.receive({**current, "overview": page})
+            inline = home.reader_buttons[0]
+            assert inline.get_label() == "Choose 1"
             home.answers.popup()
             picker = home.answers.get_popover().get_child()
             picker.field.grab_focus()
@@ -1356,6 +1435,8 @@ def native(binary, role="history"):
             assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
             picker.field.emit("stop-search")
             assert not home.picker and home.editor.get_editable() and not effects.exists()
+            inline.emit("clicked")
+            assert not any(i and i["op"] == "choose" for i in [home.waiting, *home.queue])
 
         def jump(app):
             home = app.home
