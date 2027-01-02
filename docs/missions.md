@@ -63,13 +63,15 @@ Run `vapor mission list --summary` to find scalable missions. Open a mission to 
 
 For example, a manager can offer to test different saved cases against the same baseline. Give each worker a separate case and a clear stopping point. Keep external reads on schedule. A mission with one worker can make an earlier pass when the worker finishes. With separate checkouts and room under the mission’s worker limit, Vapor can run tasks in parallel.
 
+Vapor has no fixed total for extra workers across missions. Several workers can share a subscription. Each mission still sets its own limit for ordinary and extra workers together. The default is four workers. Check `max_workers` with `vapor mission show ID --json`. To allow up to eight workers on one mission, run `vapor mission edit ID --workers 8` in your terminal. The range is 1 to 16. Raising the limit alone starts nothing.
+
 Vapor checks for spare usage throughout the week. Regular sessions and scheduled work go first. Each start needs all of the following.
 
 - The overall forecast and the client forecast both predict unused quota. The selected login must also have quota left at its own reset. Vapor uses the faster of its recent and usual spending rates.
 - The login has room under its weekly limit and any five-hour or model limits. A weekly limit alone suffices only when the provider confirms that plan. The subscription must include the chosen model. Vapor cannot substitute a paid or separate login.
 - The machine has spare processor time and memory. The mission has a free slot, a suitable checkout and fuel. Pauses and requests for your input take priority.
 
-Vapor estimates what each extra worker will use. It counts reservations across missions, including workers that are starting. Completed work counts until a newer usage reading arrives. A larger surplus supports more workers and shorter waits between starts. If regular work could use the balance or the readings go stale, extra starts stop.
+Vapor estimates what each extra worker will use. It counts reservations across missions, including workers that are starting. If the cost estimate rises, Vapor checks that all the workers still fit before starting another. Completed work counts until a newer usage reading arrives. A larger surplus supports more workers and shorter waits between starts. If regular work could use the balance or the readings go stale, extra starts stop.
 
 Run `vapor settings mission-scaling` to check the switch. It defaults to on after you confirm Settings. In your own terminal, run `vapor settings mission-scaling off` to stop extra starts or `vapor settings mission-scaling on` to allow them again. Your regular schedule stays in place.
 

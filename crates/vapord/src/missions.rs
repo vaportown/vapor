@@ -53,6 +53,10 @@ pub(crate) struct Spare {
     pub spacing: u64,
     pub required: vapor_core::missions::scaling::Debit,
     pub cost: vapor_core::missions::scaling::Debit,
+    /// Load these from the original quote after the provider probe. Do
+    /// not put other enrollment IDs in a task or read them from one.
+    #[serde(skip)]
+    pub priced_peers: Vec<String>,
     pub until: u64,
     pub brief_revision: u64,
 }
@@ -74,6 +78,11 @@ impl Spare {
     ) -> bool {
         now < self.until
             && self.login == account.id
+            && usage
+                .logins
+                .iter()
+                .find(|l| l.id == self.login.0)
+                .is_some_and(|l| l.covered_by(&self.priced_peers))
             && vapor_core::missions::scaling::capacity(usage, account, self.family, windows, now)
                 .is_some_and(|c| {
                     c.expires == self.reset
@@ -162,6 +171,8 @@ pub(crate) async fn closed_to(
                 {
                     return None;
                 }
+                let mut pass = pass;
+                pass.priced_peers = manager.scaling.priced_peers()?.to_vec();
                 Some(WorkerLogins::One(pass, Box::new(usage)))
             };
             current().unwrap_or(WorkerLogins::None)

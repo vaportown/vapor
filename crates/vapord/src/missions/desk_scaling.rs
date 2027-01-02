@@ -21,10 +21,14 @@ pub(super) struct Offers {
 }
 
 impl Offers {
+    pub(super) fn account(&mut self, manager: &Manager, now: Secs) {
+        self.running += manager.scaling.running();
+        self.charges.extend(manager.reservations(now));
+    }
+
     pub(super) fn observe(&mut self, view: View<'_>, held: bool) {
         let served = view.manager.scaling.last_at();
-        self.running += view.manager.scaling.running();
-        self.charges.extend(view.reservations());
+        self.account(view.manager, view.now);
         let Some(at) = view.offered_at() else { return };
         let m = view.mission;
         let why = if held {
@@ -75,11 +79,18 @@ impl Offers {
             .iter()
             .filter(|entry| entry.ids.iter().any(|id| ids.contains(&id.as_str())))
         {
-            if now < entry.at.saturating_add(space.spacing) {
+            // A later launch must not pass a checkout whose final price
+            // check cannot yet see that later debit.
+            if entry.opening || now < entry.at.saturating_add(space.spacing) {
                 return None;
             }
             if entry.finished.is_none_or(|at| at >= space.read) {
-                used = used.plus(entry.cost);
+                // A burst raises the estimate for *all* unfinished work.
+                // A quieter reading cannot discount the original debit.
+                used = used.plus(Debit {
+                    week: entry.cost.week.max(space.cost.week),
+                    short: entry.cost.short.max(space.cost.short),
+                });
             }
         }
         space.reserve(used)
@@ -162,13 +173,12 @@ impl Desk {
         if !quiet {
             offers.explain(ScaleWait::Regular);
         } else if !offers.waiting.is_empty() {
-            if offers.running >= self.state.mission_memory().extra_slots() {
-                offers.explain(ScaleWait::Machine);
-            } else {
-                match self.room_for_extra() {
-                    Ok(usage) => self.try_offer(&mut offers, &usage, clock),
-                    Err(reason) => offers.explain(reason),
+            match self.room_for_extra() {
+                Err(reason) => offers.explain(reason),
+                Ok(_) if offers.running >= self.state.mission_memory().extra_slots() => {
+                    offers.explain(ScaleWait::Machine)
                 }
+                Ok(usage) => self.try_offer(&mut offers, &usage, clock),
             }
         }
         self.state
@@ -260,12 +270,13 @@ impl Desk {
         let view = known.view(clock);
         let login = view.extra_login(&worker.name)?;
         let (id, space) = included(&usage, &accounts, rows, start, clock.now, |row, space| {
-            (login == row.id && view.manager.scaling.still_fits(space)).then_some(space)
+            (login == row.id && view.manager.scaling.still_fits(space, row)).then_some(space)
         })?;
         let (required, cost) = view.manager.scaling.debit()?;
         Some(super::super::Spare {
             required,
             cost,
+            priced_peers: view.manager.scaling.priced_peers()?.to_vec(),
             login: AccountId(id.id.clone()),
             family: start.family,
             reset: space.expires,
@@ -315,10 +326,22 @@ fn new_missions_get_a_turn_and_debits_wait_for_a_fresh_reading() {
         assert_eq!(reserved.committed.week, i as u16 * 200);
         offers.charges.push(Charge {
             ids: vec!["a".into(), "twin".into()],
+            opening: true,
             at: now,
             finished: None,
             cost,
         });
+        assert!(offers.room(["twin"], pace, now + pace.spacing).is_none());
+        offers.charges.last_mut().unwrap().opening = false;
+        if i == 1 {
+            let higher = Capacity {
+                cost: Debit { week: 300, ..cost },
+                ..pace
+            };
+            // Two old prices plus one new would fit. Three current
+            // estimates would not, even after the spacing interval.
+            assert!(offers.room(["a"], higher, now + pace.spacing).is_none());
+        }
         assert!(offers.room(["a"], pace, now + pace.spacing - 1).is_none());
         assert!(offers.room(["b"], pace, now).is_some());
     }

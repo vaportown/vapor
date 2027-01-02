@@ -45,9 +45,15 @@ impl Extra {
         self.last.is_some() || !self.earlier.is_empty()
     }
 
-    pub fn still_fits(&self, capacity: Capacity) -> bool {
+    pub fn priced_peers(&self) -> Option<&[String]> {
+        self.last.as_ref().map(|g| g.peers.as_slice())
+    }
+
+    pub fn still_fits(&self, capacity: Capacity, current: &vapor_proto::home::Login) -> bool {
         self.last.as_ref().is_some_and(|g| {
-            g.reset == capacity.expires
+            current.id == g.login
+                && current.covered_by(&g.peers)
+                && g.reset == capacity.expires
                 && capacity.spacing <= g.spacing
                 && capacity.covers(g.required, g.cost)
         })
@@ -91,6 +97,10 @@ pub struct Offer {
     brief_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     releasing: Option<String>,
+    /// When making room for one worker, only that opening has a short
+    /// deadline. Later assignments keep the manager's original deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_until: Option<Secs>,
 }
 
 impl Offer {
@@ -329,6 +339,7 @@ impl Work<'_> {
             first: job,
             more: Vec::new(),
             releasing: None,
+            batch_until: None,
             at: self.view.now,
             until: self.view.now.saturating_add(DAY),
             revision: 0,
@@ -437,19 +448,19 @@ impl Work<'_> {
 /// Count a subscription once even if multiple local IDs refer to it.
 pub struct Charge {
     pub ids: Vec<String>,
+    pub opening: bool,
     pub at: Secs,
     pub finished: Option<Secs>,
     pub cost: Debit,
 }
 
-impl<'a> View<'a> {
+impl Manager {
     /// Pending work counts before the first session exists. Keep a
     /// finished debit until usage catches up, even across a restart.
-    pub fn reservations(self) -> impl Iterator<Item = Charge> {
-        self.manager
-            .scaling
+    pub fn reservations(&self, now: Secs) -> impl Iterator<Item = Charge> {
+        self.scaling
             .grants()
-            .filter(move |g| g.outstanding(self.now))
+            .filter(move |g| g.outstanding(now))
             .map(|g| {
                 let cost = if g.cost == Debit::default() {
                     Debit::FULL
@@ -459,13 +470,18 @@ impl<'a> View<'a> {
                 let ids = std::iter::once(&g.login).chain(&g.peers).cloned().collect();
                 Charge {
                     ids,
+                    opening: g.finished.is_none()
+                        && g.worker(&self.workers)
+                            .is_some_and(|w| self.optional_start(w) && !w.ended()),
                     at: g.at,
                     finished: g.finished,
                     cost,
                 }
             })
     }
+}
 
+impl<'a> View<'a> {
     fn headroom(self, by: ScaleBy, pending: Option<&str>) -> bool {
         let View {
             manager,
@@ -523,7 +539,14 @@ impl<'a> View<'a> {
             stop::worker_busy(w, w.observed_session().and_then(|id| seen.sessions.get(id)))
         });
         match by {
-            ScaleBy::Parallel => m.max_workers > 1 && matches!(seen.folder, Folder::Own),
+            ScaleBy::Parallel => {
+                m.max_workers > 1
+                    && matches!(seen.folder, Folder::Own)
+                    && !manager
+                        .scaling
+                        .grants()
+                        .any(|g| g.by == ScaleBy::Earlier && g.finished.is_none())
+            }
             ScaleBy::Earlier => !busy,
         }
     }
@@ -591,6 +614,7 @@ impl<'a> View<'a> {
             let name = work.step.manager.workers[i].name.clone();
             let offer = work.step.manager.scaling.offer.as_mut()?;
             offer.releasing = Some(name);
+            offer.batch_until = Some(offer.until);
             offer.until = offer.until.min(self.now.saturating_add(OPENING));
             work.end(i, Why::MadeRoom);
             return work.finish();
@@ -621,6 +645,9 @@ impl<'a> View<'a> {
         }
         if let Some(batch) = &mut extra.offer {
             batch.releasing = None;
+            if let Some(expires) = batch.batch_until.take() {
+                batch.until = expires;
+            }
         }
         if let Some(previous) = extra.last.take() {
             extra.earlier.push(previous);

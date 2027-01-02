@@ -374,7 +374,12 @@ fn several_independent_assignments_survive_receipts_and_respect_the_worker_limit
             b.view().extra().is_none(),
             "one outstanding opening per mission"
         );
+        assert_eq!(
+            b.manager.reservations(b.now).filter(|g| g.opening).count(),
+            1
+        );
         b.open(&format!("w{n}"));
+        assert!(!b.manager.reservations(b.now).any(|g| g.opening));
         assert_eq!(b.mission.check_at, normal);
         assert_eq!(b.manager.hired, n);
         assert!(b.manager.turn.is_none());
@@ -467,7 +472,7 @@ fn out_of_order_results_preserve_the_other_workers_on_the_wire() {
         }
         let session = b.worker(&format!("w{first}")).session.clone().unwrap();
         b.finishes(&session, "answer", "Compared one saved example.");
-        b.look();
+        b.wait(REST);
         let summary = summary(&b.mission, &b.manager, MissionState::Working, false, &[]);
         assert!(matches!(
             summary.scalable,
@@ -491,12 +496,12 @@ fn a_finished_assignment_keeps_its_interval_after_the_meter_catches_up() {
         b.open(&format!("w{}", i + 1));
     }
     b.finishes(W1, "answer", "Finished one.");
-    b.look();
+    b.wait(REST);
     b.now += 11 * MINUTE;
     b.look();
     assert!(
-        b.view()
-            .reservations()
+        b.manager
+            .reservations(b.now)
             .any(|g| g.ids == ["one"] && g.finished.is_some())
     );
 }
@@ -516,4 +521,82 @@ fn a_silent_worker_returns_the_batch_to_the_manager() {
     assert!(b.worker("w1").silent);
     assert!(b.view().extra().is_none());
     assert_eq!(b.manager.hired, 1);
+}
+
+// [missions.reserve] "Earlier" requires an idle mission for this pass.
+// A later job may use a separate directory but cannot break that condition.
+#[test]
+fn an_earlier_pass_is_exclusive_until_its_result() {
+    let mut b = Bed::new();
+    b.wait(120);
+    let mut parallel = offer(ScaleBy::Parallel);
+    if let Act::Scale { brief, .. } = &mut parallel {
+        *brief = "Compare the second set of saved examples.".into();
+    }
+    b.answer(T0 + DAY, false, vec![offer(ScaleBy::Earlier), parallel]);
+    let step = b.view().scale("included", space()).unwrap();
+    b.store(step);
+    b.look();
+    b.open("w1");
+    assert!(b.view().extra().is_none());
+    assert!(matches!(
+        label(&b),
+        Some(Scaling::Working {
+            running: 1,
+            offered: 1,
+            ..
+        })
+    ));
+}
+
+// [missions.reserve] Only the assignment using the newly released place
+// is subject to the short checkout deadline.
+#[test]
+fn making_room_for_one_worker_keeps_the_deadline_for_the_rest() {
+    let mut b = Bed::checked();
+    b.mission.max_workers = 1;
+    b.hire();
+    b.finishes(W1, "first", "Compared.");
+    b.wait(30);
+    let mut next = offer(ScaleBy::Earlier);
+    if let Act::Scale { brief, .. } = &mut next {
+        *brief = "Check the remaining local examples.".into();
+    }
+    b.answer(b.now + DAY, false, vec![offer(ScaleBy::Earlier), next]);
+    let at = b.view().offered_at().unwrap();
+    let release = b.view().scale("included", space()).unwrap();
+    b.store(release);
+    assert_eq!(b.todo(), [close(W1)]);
+    b.does(W1, Doing::Closed(How::Person));
+    b.look();
+    let start = b.view().scale("included", space()).unwrap();
+    b.store(start);
+    b.look();
+    b.open("w2");
+    b.wait(OPENING + 1);
+    assert_eq!(b.view().offered_at(), Some(at));
+    assert!(b.view().extra().is_none());
+}
+
+// [missions.reserve] The scheduler can price a later assignment first.
+// Picking it must not skip or repeat either of its neighbors.
+#[test]
+fn accepting_a_later_offer_preserves_the_order_of_the_rest() {
+    let mut b = chapters(3);
+    for (index, chapter) in [(1, 1), (0, 0), (0, 2)] {
+        let step = b
+            .view()
+            .scale_assignment(index, "included", &[], space())
+            .unwrap();
+        b.store(step);
+        b.look();
+        let name = format!("w{}", b.manager.hired);
+        assert!(
+            b.worker(&name)
+                .brief
+                .contains(&format!("chapter {chapter} "))
+        );
+        b.open(&name);
+    }
+    assert!(b.view().offered_at().is_none());
 }

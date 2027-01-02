@@ -1633,6 +1633,14 @@ pub struct Login {
 }
 
 impl Login {
+    /// [missions.reserve] A newly recognized enrollment can have its own
+    /// reservations. Reprice the subscription on a later scheduler pass.
+    pub fn covered_by(&self, charged_peers: &[String]) -> bool {
+        self.same_login_as
+            .iter()
+            .all(|id| charged_peers.contains(id))
+    }
+
     /// Older daemons reported only the number of open sessions.
     pub fn agents(&self) -> u32 {
         self.agents.unwrap_or(self.sessions)

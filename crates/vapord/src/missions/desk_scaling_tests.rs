@@ -360,6 +360,7 @@ fn admitting_a_pass_survives_restart_and_keeps_the_login_schedule_and_prompt() {
     let u = spare(Client::Claude, bed.now());
     let space = capacity(&u, &a, Family::Opus, Windows::SessionAndWeek, bed.now()).unwrap();
     let pass = crate::missions::Spare {
+        priced_peers: Vec::new(),
         login: a.id.clone(),
         family: Family::Opus,
         reset: space.expires,
@@ -386,7 +387,7 @@ fn admitting_a_pass_survives_restart_and_keeps_the_login_schedule_and_prompt() {
 // asking Rex. A missed start can never turn into a regular queued retry.
 #[test]
 fn new_demand_or_a_refusal_cancels_the_offer_and_nothing_else() {
-    for change in 0..15 {
+    for change in 0..16 {
         let (mut bed, id) = waiting();
         let task = reserve(&bed, &id);
         let account = bed.stand.logins().remove(0);
@@ -413,6 +414,9 @@ fn new_demand_or_a_refusal_cancels_the_offer_and_nothing_else() {
                 .note_mission_meter(&account, false, None),
             12 => w.meter.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(2001),
             13 => bed.stand.state.mission_memory().set_extra_slots(0),
+            14 => w.spare.as_mut().unwrap().logins[0]
+                .same_login_as
+                .push("claude:b".into()),
             _ => w.spare.as_mut().unwrap().logins[0].trouble = Some("No reading.".into()),
         }
         drop(w);
@@ -496,6 +500,10 @@ fn the_first_lease_checks_the_pending_worker_before_the_session_exists() {
     };
     assert_eq!(pass.login.0, LOGIN);
     assert_eq!(pass.family, Family::Opus);
+    let (mut newer, row) = allowed(&bed);
+    assert!(pass.fits(&row, &newer, Windows::SessionAndWeek, bed.now()));
+    newer.logins[0].same_login_as.push("claude:b".into());
+    assert!(!pass.fits(&row, &newer, Windows::SessionAndWeek, bed.now()));
     assert!(matches!(request("missing"), WorkerLogins::None));
     bed.desk.hear(receipt, bed.clock());
     assert!(matches!(request(&key), WorkerLogins::One(..)));

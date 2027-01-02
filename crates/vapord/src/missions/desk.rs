@@ -260,6 +260,13 @@ impl Desk {
         let mut offers = scaling::Offers::default();
         for managed in db.managed_with_problems(&mut problems)? {
             if disabled_shepherds.contains(&managed.mission.id) {
+                // Disabling a job cannot return its outstanding quota.
+                match Manager::decode(&managed.manager) {
+                    Ok(manager) => offers.account(&manager, clock.now),
+                    Err(why) => {
+                        problems.insert(managed.mission.id, why.into());
+                    }
+                }
                 continue;
             }
             let mut known = match self.try_know(managed, clock) {
