@@ -61,6 +61,18 @@ pub const CLAUDE_ADDED_FOLDER_QUESTION: &str = concat!(
     " ❯ No, start without it\r\n   Yes, add it\r\n\r\n enter to confirm · esc to exit"
 );
 
+/// [approvals.judge] Codex 0.180 confirming a ChatGPT sign-in on
+/// the primary screen, after any sign-in choice.
+pub const CODEX_CHATGPT_RECEIPT: &str = concat!(
+    "\x1b[2J\x1b[H\x1b[?25l  Welcome to Codex, OpenAI's command-line coding agent\r\n\r\n",
+    "✓ Signed in with your ChatGPT account\r\n\r\n",
+    "  You're in control\r\n  Learn about permissions and approvals in the Codex docs\r\n\r\n",
+    "  Codex can make mistakes\r\n  Review the code it writes and commands it runs\r\n\r\n",
+    "  Included with your ChatGPT plan\r\n",
+    "  Your plan's rate limits and training data preferences apply\r\n\r\n",
+    "  Press enter to continue",
+);
+
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
