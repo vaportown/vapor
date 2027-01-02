@@ -74,6 +74,52 @@ impl Link for StandIn {
             role => {
                 let home = match role.split_once(' ') {
                     #[cfg(feature = "desktop")]
+                    _ if role == "history" => {
+                        // [missions.list] The scan finished answering issues.
+                        // The repairs still need an owner.
+                        let mut home = sample::busy();
+                        home.missions[2]
+                            .findings
+                            .push(vapor_proto::home::FindingLine {
+                                text: "Current findings · 4 unassigned · 4 P1 pending".into(),
+                                mission: None,
+                                repair_status: Some("4 P1 unassigned".into()),
+                            });
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
+                    _ if role == "refresh" => {
+                        let mut home = sample::busy();
+                        home.usage.logins.truncate(1);
+                        let login = &mut home.usage.logins[0];
+                        login.id = "only-recipient".into();
+                        login.name = "Synthetic reading".into();
+                        login.state = vapor_proto::home::LoginState::Unknown;
+                        login.antigravity = None;
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
+                    _ if role == "setting" => {
+                        use vapor_proto::settings::{Row, Setting};
+                        let mut home = sample::busy();
+                        home.settings.confirmed = true;
+                        home.settings.rows = vec![
+                            Row {
+                                setting: Setting::ContinueTurns,
+                                on: true,
+                                note: None,
+                                fixed: None,
+                            },
+                            Row {
+                                setting: Setting::ApprovePermissions,
+                                on: false,
+                                note: None,
+                                fixed: Some("Managed".into()),
+                            },
+                        ];
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
                     _ if matches!(role, "reply" | "queue" | "steer") => {
                         let mut home = sample::busy();
                         home.needs.clear();
@@ -86,6 +132,17 @@ impl Link for StandIn {
                             SessionState::Working
                         };
                         session.archive_revision = idle.then_some(7);
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
+                    _ if role == "permission" => {
+                        let mut home = sample::busy();
+                        let mut need = home.needs.remove(0);
+                        need.care = true;
+                        need.unchecked = true;
+                        need.held = None;
+                        need.text = "make **check**\nverify 'café'".into();
+                        home.needs = vec![need];
                         home
                     }
                     #[cfg(feature = "desktop")]
@@ -166,7 +223,16 @@ impl Link for StandIn {
         #[cfg(feature = "desktop")]
         if matches!(
             self.role.as_str(),
-            "review" | "reply" | "queue" | "steer" | "writing" | "several" | "other"
+            "review"
+                | "permission"
+                | "reply"
+                | "queue"
+                | "steer"
+                | "writing"
+                | "several"
+                | "other"
+                | "setting"
+                | "refresh"
         ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
             use vapor_proto::session_approval::Subject;
@@ -219,6 +285,20 @@ impl Link for StandIn {
                         _ => "unexpected",
                     }
                 }
+                HomeRequest::Login {
+                    id,
+                    act: vapor_proto::home::LoginAct::ReadAgain,
+                } if self.role == "refresh" && id == "only-recipient" => "refresh",
+                HomeRequest::Set {
+                    to,
+                    confirm: false,
+                    quality: None,
+                    local_model: None,
+                } if self.role == "setting"
+                    && to == [(vapor_proto::settings::Setting::ContinueTurns, false)].into() =>
+                {
+                    "setting"
+                }
                 HomeRequest::Start { key, prompt, .. }
                     if !key.is_empty() && prompt == "Collect the notes\nfor the café" =>
                 {
@@ -230,6 +310,13 @@ impl Link for StandIn {
                     seen,
                     given: Given::One(answer),
                 } if need == "need-s2" && !seen.is_empty() && answer == "1" => "question",
+                HomeRequest::Answer {
+                    need,
+                    seen,
+                    given: Given::One(answer),
+                } if need == "need-s1" && !seen.is_empty() && answer == "reject_once" => {
+                    "permission"
+                }
                 HomeRequest::Answer {
                     need,
                     seen,

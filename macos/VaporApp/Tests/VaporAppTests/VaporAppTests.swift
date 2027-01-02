@@ -6,6 +6,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import GhosttyVt
+import UserNotifications
 import XCTest
 @testable import VaporAppCore
 
@@ -318,21 +319,49 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(banner.subtitle, "Needs an answer")
     }
 
-    func testReportsFlattenMarkdownInBannersAndPermissionsStayLiteral() {
-        let text = "**Passed** on `main`.\n[Details](https://example.org/report)"
-        func banner(_ kind: NeedKind, seen: String = "1", care: Bool = false, unchecked: Bool = false) -> NotificationPayload {
-            let need = Need(id: "report", kind: kind, from: "Build", mission: "m", text: text,
-                            care: care, unchecked: unchecked, seen: seen)
-            return NotificationCoordinator.makePayload(for: need)
+    // [queue.changed] No user text belongs in a locked-screen notification.
+    func testTheSystemSeesCategoriesAndOpaqueHandlesOnly() {
+        let routes = BannerRoutes()
+        for kind in [NeedKind.permission, .question, .checkSession, .usage, .signIn, .review, .missionResult, .unknown] {
+            let need = Need(id: "secret.id", kind: kind, from: "secret.title", session: "secret.session",
+                            mission: "secret.mission", text: "**secret.command**", detail: "secret.detail",
+                            held: "secret.held", care: true, unchecked: true, seen: "secret.version")
+            let payload = NotificationCoordinator.makePayload(for: need)
+            let request = routes.request(payload)
+            let content = request.content
+            XCTAssertEqual(content.title, "Vapor")
+            XCTAssertFalse(content.body.isEmpty || content.subtitle.isEmpty)
+            for field in [content.title, content.body, content.subtitle, request.identifier,
+                          content.threadIdentifier, String(describing: content.userInfo)] {
+                XCTAssertFalse(field.contains("secret"))
+            }
+            XCTAssertEqual(content.userInfo.count, 1)
+            XCTAssertEqual(routes.destination(identifier: request.identifier,
+                                               occurrence: content.userInfo["occurrence"] as? String), payload)
         }
-        let result = banner(.missionResult)
-        XCTAssertEqual(result.body, "Passed on main. Details")
-        XCTAssertEqual(result.target, "m")
-        XCTAssertEqual(banner(.missionResult, seen: "question-private").body, "Mission result")
-        XCTAssertEqual(banner(.permission).body, text.replacingOccurrences(of: "\n", with: " "))
-        XCTAssertEqual(banner(.review).body, "Passed on main. Details")
-        XCTAssertEqual(banner(.review, unchecked: true).body, banner(.permission).body)
-        XCTAssertEqual(banner(.review, care: true).body, banner(.permission).body)
+    }
+
+    // [queue.changed] A replacement retires its predecessor even when the text is identical.
+    func testOnlyTheLiveOccurrenceOfABannerCanLocateAnything() throws {
+        let routes = BannerRoutes()
+        func banner(_ seen: String) -> NotificationPayload {
+            NotificationCoordinator.makePayload(for: Need(id: "p", kind: .permission, from: "Build",
+                session: "s", text: "Run tests", seen: seen))
+        }
+        let first = routes.request(banner("1"))
+        let old = try XCTUnwrap(first.content.userInfo["occurrence"] as? String)
+        let newer = routes.request(banner("2"))
+        let current = try XCTUnwrap(newer.content.userInfo["occurrence"] as? String)
+        XCTAssertEqual(newer.identifier, first.identifier)
+        XCTAssertNotEqual(old, current)
+        XCTAssertNil(routes.destination(identifier: first.identifier, occurrence: old))
+        XCTAssertNil(routes.destination(identifier: newer.identifier, occurrence: nil))
+        XCTAssertNil(routes.destination(identifier: "wrong", occurrence: current))
+        XCTAssertNil(BannerRoutes().destination(identifier: newer.identifier, occurrence: current))
+        XCTAssertEqual(routes.destination(identifier: newer.identifier, occurrence: current), banner("2"))
+        XCTAssertEqual(routes.remove([banner("2").identifier]), [newer.identifier])
+        XCTAssertNil(routes.destination(identifier: newer.identifier, occurrence: current))
+        XCTAssertTrue(routes.remove([banner("2").identifier]).isEmpty)
     }
 
     // [queue.changed] Losing a form and waiting for a receipt both retire its banner.
@@ -424,7 +453,8 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(deliverer.delivered.count, 1)
         show([command(2)])
         XCTAssertEqual(deliverer.delivered.map(\.subtitle), ["Needs permission", "Needs permission"])
-        XCTAssertEqual(deliverer.delivered.last?.body, "Run cargo build")
+        XCTAssertEqual(deliverer.delivered.last?.seen, "permission-instance-2")
+        XCTAssertFalse(deliverer.delivered.last?.body.contains("cargo") == true)
     }
 
     // [queue.changed] On a broken feed the watcher can supply its previous snapshot.
@@ -542,7 +572,7 @@ final class VaporAppTests: XCTestCase {
             show(pending)
             show(pending, quiet: true)
             show(pending)
-            XCTAssertEqual(deliverer.delivered.map(\.body), ["Choose two"])
+            XCTAssertEqual(deliverer.delivered.map(\.seen), ["two"])
             show([])
             XCTAssertEqual(deliverer.removed, [["vapor.need.q"]])
         }
@@ -626,7 +656,7 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(deliverer.delivered.count, 1)
         XCTAssertEqual(deliverer.delivered[0].subtitle, "Needs permission")
         XCTAssertEqual(deliverer.delivered[0].target, "s-2")
-        XCTAssertTrue(deliverer.delivered[0].body.contains("Run cargo test"))
+        XCTAssertFalse(deliverer.delivered[0].body.contains("Run cargo test"))
 
         // Duplicate snapshot does not re-notify.
         _ = coordinator.process(

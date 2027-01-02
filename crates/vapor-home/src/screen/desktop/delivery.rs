@@ -6,13 +6,23 @@
 use super::{Row, Screen, Which};
 use serde::Serialize;
 use vapor_core::presentation::{Delivery, DeliveryEvent};
-use vapor_proto::home::{HomeReply, HomeRequest, Refusal};
+use vapor_proto::home::{HomeReply, HomeRequest, LoginAct, Refusal};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Start,
+    Answer,
+    Setting,
+    Reading,
+    SignIn,
+}
 
 pub(in crate::screen) struct Ticket {
     number: u64,
     // Only an existing list row can disclose this session ID to a host.
     start: Option<String>,
     phase: Delivery,
+    purpose: Purpose,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -26,13 +36,24 @@ pub(super) struct Notice {
 
 impl Ticket {
     pub(super) fn new(number: u64, request: &HomeRequest) -> Option<Self> {
-        let start = match request {
-            HomeRequest::Start { key, .. } => Some(key.clone()),
-            HomeRequest::Answer { .. } => None,
+        let (purpose, start) = match request {
+            HomeRequest::Start { key, .. } => (Purpose::Start, Some(key.clone())),
+            HomeRequest::Answer { .. } => (Purpose::Answer, None),
+            HomeRequest::Set { confirm: false, .. } => (Purpose::Setting, None),
+            HomeRequest::Login {
+                act: LoginAct::ReadAgain,
+                ..
+            } => (Purpose::Reading, None),
+            HomeRequest::Login {
+                act: LoginAct::SignIn | LoginAct::SignInPrivately,
+                ..
+            }
+            | HomeRequest::AddLogin { .. } => (Purpose::SignIn, None),
             _ => return None,
         };
         Some(Self {
             number,
+            purpose,
             phase: Delivery::Idle.after(start.is_some(), DeliveryEvent::Sent),
             start,
         })
@@ -90,13 +111,36 @@ impl Ticket {
     }
 
     pub(super) fn notice(&self, rows: &[Row]) -> Notice {
-        let launch = self.start.is_some();
-        let (title, detail) = match (launch, self.phase) {
-            (true, Delivery::Waiting) => (
+        use Purpose::{Answer, Reading, Setting, SignIn, Start};
+        let (title, detail) = match (self.purpose, self.phase) {
+            (Reading, Delivery::Waiting) => (
+                "Checking usage…",
+                "Waiting for the local clients to report.",
+            ),
+            (SignIn, Delivery::Waiting) => {
+                ("Opening sign-in…", "Waiting for Rex to open the pane.")
+            }
+            (Reading, Delivery::Confirmed) => (
+                "Usage check finished",
+                "Check the time shown beside the latest reading.",
+            ),
+            (SignIn, Delivery::Confirmed) => (
+                "Sign-in opened",
+                "Finish in the Rex pane, then return to Usage.",
+            ),
+            (Reading | SignIn, Delivery::Changed | Delivery::Declined) => (
+                "Check the login",
+                "The action was declined. Open Terminal for details.",
+            ),
+            (Start, Delivery::Waiting) => (
                 "Starting session…",
                 "Waiting for Home to confirm the start.",
             ),
-            (false, Delivery::Waiting) => (
+            (Setting, Delivery::Waiting) => (
+                "Saving setting…",
+                "Waiting for Home to confirm your change.",
+            ),
+            (Answer, Delivery::Waiting) => (
                 "Sending answer…",
                 "Waiting for Home to confirm your answer.",
             ),
@@ -104,35 +148,55 @@ impl Ticket {
                 "Waiting for confirmation",
                 "The connection dropped. Check the result before trying again.",
             ),
-            (true, Delivery::Confirmed) => (
+            (Start, Delivery::Confirmed) => (
                 "Session started",
                 "You can open the session or keep working here.",
             ),
-            (false, Delivery::Confirmed) => (
+            (Setting, Delivery::Confirmed) => (
+                "Setting saved",
+                "The new value will appear when Settings refreshes.",
+            ),
+            (Answer, Delivery::Confirmed) => (
                 "Answer accepted",
                 "Your new-session prompt is still separate.",
             ),
-            (true, Delivery::Changed) => (
+            (Start, Delivery::Changed) => (
                 "Start options changed",
                 "Check the model and login before reviewing the prompt again.",
             ),
-            (false, Delivery::Changed) => (
+            (Setting, Delivery::Changed | Delivery::Declined) => (
+                "Setting unchanged",
+                "Check the current setting or open Terminal for details.",
+            ),
+            (Answer, Delivery::Changed) => (
                 "Question changed or closed",
                 "Check Needs you for the current question.",
             ),
-            (true, Delivery::Declined) => (
+            (Start, Delivery::Declined) => (
                 "Start declined",
                 "Review your prompt and login. Terminal has more details.",
             ),
-            (false, Delivery::Declined) => (
+            (Answer, Delivery::Declined) => (
                 "Answer declined",
                 "Check Needs you or open Terminal for details.",
             ),
-            (true, _) => (
+            (SignIn, _) => (
+                "Sign-in unconfirmed",
+                "Check Rex and Needs you before opening another pane.",
+            ),
+            (Reading, _) => (
+                "Usage check unconfirmed",
+                "Check the time of the last reading before trying again.",
+            ),
+            (Start, _) => (
                 "Start unconfirmed",
                 "Check Sessions before trying again. Vapor will not resend the prompt automatically.",
             ),
-            (false, _) => (
+            (Setting, _) => (
+                "Save unconfirmed",
+                "Check Settings before trying again. Vapor will not repeat this change.",
+            ),
+            (Answer, _) => (
                 "Answer unconfirmed",
                 "Check Needs you before trying again. Vapor will not resend the answer automatically.",
             ),
@@ -140,9 +204,7 @@ impl Ticket {
         let session = self
             .start
             .as_ref()
-            .filter(|id| {
-                launch && self.phase == Delivery::Confirmed && rows.iter().any(|r| &r.id == *id)
-            })
+            .filter(|id| self.phase == Delivery::Confirmed && rows.iter().any(|r| &r.id == *id))
             .cloned();
         Notice {
             title,

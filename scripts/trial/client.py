@@ -366,7 +366,7 @@ def grok():
         return 1
     elif ARGS in (["--model", model, "usage", "--json"] for model in ("grok-4.7", "grok-5-beta")):
         out({"status": "ok", "plan": "Pro", "period": "weekly", "usedPercent": used("week"), "resetsAt": stamp(reset("week", 604800)),
-             "payAsYouGo": {"mode": LOGIN.get("extra", "disabled")}, "partialFailure": None})
+             "payAsYouGo": LOGIN.get("extra", {"mode": "disabled"}), "partialFailure": None})
     elif ARGS == ["models"]:
         print("Available models:")
         for model in LOGIN.get("offers", ["grok-4.7", "grok-4.6"]):

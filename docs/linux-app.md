@@ -2,6 +2,8 @@
 
 Run `vapor desktop` in a graphical session. The window uses GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`.
 
+Vapor uses your desktop fonts. If you see boxes in place of Chinese, Japanese, or Korean text or emoji, install fonts for those characters and reopen Vapor. On Ubuntu the packages are `fonts-noto-cjk` and `fonts-noto-color-emoji`.
+
 ## Ask your agent
 
 > Check whether this Linux machine has Vapor’s native overview, GTK 4, and VTE for GTK 4. Tell me what’s missing and how to add Vapor to Applications.
@@ -51,9 +53,29 @@ In a wide window, use the buttons at the top to change sections or switch betwee
 | Undo or redo a prompt edit | Ctrl+Z or Ctrl+Shift+Z |
 | Copy a whole paragraph | Select part of it and press Ctrl+Alt+C |
 
+When two sessions have the same title, look under it for the folder or branch. To compare a reply with other work, open **Latest answer** or **Activity** and press Ctrl+Shift+P when available. The second window keeps a read-only copy of the text you opened. Its status follows the original session. Press the shortcut in the main window again to replace the copy.
+
 While writing a reply or reviewing a message, Ctrl+F and the Find button search the reader too. Press Esc once to close Find. The session search stays in place.
 
-Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. In **Needs you**, choose **Requests** to switch questions. If Vapor offers **Review in terminal**, finish there.
+Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. If Vapor offers **Review in terminal**, finish there.
+
+In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response.
+
+For a permission, choose **Review permission** when available. Check the sender and full request. Select a decision and check whether it also applies to future requests. **Send decision** becomes available after you’ve seen the complete review. Choosing another option starts the review again. **Cancel** leaves the request open. Some clients require you to finish in **Terminal**.
+
+After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
+
+## Check a reading or sign in
+
+Open **Usage** and check the time next to the login. **Review refresh** lets you check which login you selected. Choose **Read again** to ask local clients for new readings. They may contact their services. After **Usage check finished**, check the time again. A client can still show an old reading.
+
+If you see **Review sign-in**, check the login, choose **Open sign-in** and finish in the Rex pane. **Open private sign-in** uses a separate Antigravity folder and keeps the shared sign-in available. Return to **Usage** to check the result. If the connection drops, look for the pane before you try again.
+
+Choose **Cancel** to go back without changing anything. If the login or reading changes while you’re reviewing it, open the review again. For account changes such as sharing or removal, use **Terminal**.
+
+## Review a setting
+
+Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
 
 ## Use the terminal
 

@@ -74,9 +74,9 @@ fn parse(args: &[String]) -> Result<(Action, bool), String> {
         ["show", id] => Action::Read(Some((*id).into())),
         ["default", id] => Action::Default((*id).into()),
         ["forget", name] => Action::Forget(
-            CLIENTS
+            CONNECTION_CLIENTS
                 .into_iter()
-                .find(|&client| client_key(client) == *name)
+                .find(|&client| client.command() == *name)
                 .ok_or("Use `vapor connections forget` with codex, claude, or agy.")?,
         ),
         ["remove", id] => Action::Change(Box::new(Edit::Remove((*id).into()))),
@@ -105,18 +105,13 @@ struct Entry<'a> {
     projects: Option<Vec<&'a Path>>,
 }
 
-const CLIENTS: [ProviderKind; 3] = [
+// Grok supports subscription starts. Only clients that can use an API
+// or cloud connection have a connection default to keep or forget.
+const CONNECTION_CLIENTS: [ProviderKind; 3] = [
     ProviderKind::Codex,
     ProviderKind::Claude,
     ProviderKind::Antigravity,
 ];
-
-fn client_key(client: ProviderKind) -> &'static str {
-    match client {
-        ProviderKind::Antigravity => "agy",
-        _ => client.as_str(),
-    }
-}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,10 +152,6 @@ impl Entry<'_> {
     }
 }
 
-fn client_name(client: ProviderKind) -> &'static str {
-    client.product_name()
-}
-
 fn launch(client: ProviderKind) -> &'static str {
     match client {
         ProviderKind::Claude => "vapor claude",
@@ -187,7 +178,7 @@ fn starts(
     models: &Models<'_>,
 ) -> Result<BTreeMap<&'static str, Start>, String> {
     let mut clients = BTreeMap::new();
-    for client in CLIENTS {
+    for client in ProviderKind::ALL {
         let (route, connection) = match required {
             Some(bound) if bound.connection.source.provider() == client => {
                 (Route::Folder, Some(Entry::new(catalog, bound)))
@@ -215,7 +206,7 @@ fn starts(
         let subscription = (required.is_none() && !catalog.policy.connections_only)
             .then(|| models.preview(vapor_providers::model_cache::client(client)));
         clients.insert(
-            client_key(client),
+            client.command(),
             Start {
                 route,
                 connection,
@@ -240,8 +231,8 @@ fn policy_note(catalog: &Catalog) -> String {
 fn stale_message(client: ProviderKind) -> String {
     format!(
         "Your {} default changed or is unavailable. Review the list or run `vapor connections forget {}`.",
-        client_name(client),
-        client_key(client)
+        client.product_name(),
+        client.command()
     )
 }
 
@@ -270,8 +261,8 @@ fn here(
         } else {
             "This folder has no required connection."
         });
-        for client in CLIENTS {
-            let start = &clients[client_key(client)];
+        for client in ProviderKind::ALL {
+            let start = &clients[client.command()];
             let _ = write!(output, "\n  {}  ", launch(client));
             match &start.connection {
                 Some(entry) => {
@@ -342,7 +333,7 @@ fn here(
     let _ = writeln!(
         output,
         "This folder requires {id} for new sessions.\n  {} · {} · Payer label {} · No automatic switching",
-        client_name(client),
+        client.product_name(),
         connection.model,
         connection.payer
     );
@@ -396,7 +387,7 @@ fn preview(
             ..Entry::new(catalog, bound)
         };
         if !json {
-            let client = client_name(entry.client);
+            let client = entry.client.product_name();
             let source = json!(connection.source);
             let _ = writeln!(
                 output,
@@ -416,7 +407,7 @@ fn preview(
                     let _ = writeln!(
                         output,
                         "  Your {client} default. To undo, run `vapor connections forget {}`.",
-                        client_key(entry.client)
+                        entry.client.command()
                     );
                 }
             }
@@ -466,7 +457,7 @@ fn preview(
             "Unknown connection. Run `vapor connections list` to see the available names.".into(),
         );
     }
-    let stale: Vec<_> = CLIENTS
+    let stale: Vec<_> = CONNECTION_CLIENTS
         .into_iter()
         .filter(|client| {
             catalog.policy.defaults.get(client).is_some_and(|d| d.stale)
@@ -474,7 +465,7 @@ fn preview(
         })
         .collect();
     if json {
-        let stale: Vec<_> = stale.into_iter().map(client_key).collect();
+        let stale: Vec<_> = stale.into_iter().map(ProviderKind::command).collect();
         return Ok(if id.is_some() {
             json!({
                 "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
@@ -538,28 +529,28 @@ fn execute(
             let client = selected.source.provider();
             if json {
                 return Ok(json!({
-                    "changed": true, "client": client_key(client), "selection": selected, "scope": "personal",
+                    "changed": true, "client": client.command(), "selection": selected, "scope": "personal",
                 }).to_string());
             }
             Ok(format!(
                 "Your {} default is {id}. Model {}. Payer label {}.\n`{}` uses it for new sessions in folders without a required connection.\nTo undo, run `vapor connections forget {}`.",
-                client_name(client),
+                client.product_name(),
                 selected.model,
                 selected.payer,
                 launch(client),
-                client_key(client)
+                client.command()
             ))
         }
         Action::Forget(client) => {
             connections::forget_default(home, client)?;
             if json {
                 return Ok(json!({
-                    "changed": true, "client": client_key(client), "selection": null, "scope": "personal",
+                    "changed": true, "client": client.command(), "selection": null, "scope": "personal",
                 }).to_string());
             }
             Ok(format!(
                 "Forgot your {} default. Connections and folder rules are unchanged.\nRun `vapor connections here` to check what starts next.",
-                client_name(client)
+                client.product_name()
             ))
         }
         Action::Setup => {
@@ -599,7 +590,7 @@ fn execute(
                 let next = if adding {
                     format!(
                         "For one session, run `{command} --connection {id}`. Folder settings are unchanged.\nTo remember it for {}, run `vapor connections default {id}`.",
-                        client_name(selection.source.provider())
+                        selection.source.provider().product_name()
                     )
                 } else {
                     format!(

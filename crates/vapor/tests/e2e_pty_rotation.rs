@@ -655,9 +655,12 @@ case "$*" in
 "--model grok-5-beta usage --json"|"--model grok-4.7 usage --json")
     echo "$2" > "$GROK_HOME/asked"
     if test -f "$GROK_HOME/api-key"; then echo '{"status":"apiKey"}'; exit 0; fi
-    mode=disabled
-    if test -f "$GROK_HOME/paid"; then mode=unlimited; fi
-    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"%s"},"partialFailure":null}\n' "$mode"
+    extra='{"mode":"disabled"}'
+    used=3
+    if test -f "$GROK_HOME/cap"; then extra=$(printf '{"mode":"limited","usedCents":0,"limitCents":%s}' "$(cat "$GROK_HOME/cap")"); fi
+    if test -f "$GROK_HOME/full"; then used=100; fi
+    if test -f "$GROK_HOME/paid"; then extra='{"mode":"unlimited"}'; fi
+    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":%s,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":%s,"partialFailure":null}\n' "$used" "$extra"
     exit 0 ;;
 models)
     printf 'Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n'
@@ -1193,7 +1196,26 @@ perl -0777 -e '
                 .nth(1)
                 .is_some_and(vapor_providers::trail::uuid)
         );
+        // [usage.actions] A low additional-usage limit permits a start
+        // with room. Never count the limit as more included quota.
+        fs::write(profile.join("cap"), "100").unwrap();
+        fs::write(profile.join("four"), "").unwrap();
+        let capped = launch(&["--", "included request"]);
+        assert!(
+            capped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&capped.stderr)
+        );
         let before = read();
+        assert!(before.contains("--model\ngrok-4.7\n"), "{before}");
+        fs::write(profile.join("full"), "").unwrap();
+        assert!(!launch(&["--", "over quota"]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("full")).unwrap();
+        fs::write(profile.join("cap"), "101").unwrap();
+        assert!(!launch(&["--", "higher cap"]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("cap")).unwrap();
         fs::write(profile.join("api-key"), "").unwrap();
         assert!(!launch(&[]).status.success());
         assert_eq!(read(), before);
@@ -2535,6 +2557,18 @@ esac
             b"go\r",
             &samples::antigravity_pro_picker(),
         );
+    }
+
+    // [limit.switch] [limit.safe] Both copies of the upgrade offer and the mode hint wrap.
+    fn real_pty_antigravity_rotates_at_the_wrapped_pro_upgrade_menu() {
+        let menu = samples::ANTIGRAVITY_PRO_UPGRADE_MENU
+            .replace("limit. Resets", "limit.\r\nResets")
+            .replace("plan to receive", "plan to\r\nreceive")
+            .replace("=argon", "=\r\nargon")
+            .replace(&"─".repeat(80), &"─".repeat(54))
+            .replace(" (shift+tab", "\r\n  (shift+tab")
+            .replace(&" ".repeat(52), "  ");
+        agy_notice_to_codex(AgyTurn::Interrupted, b"go\r", &menu);
     }
 
     fn real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original() {
@@ -7524,6 +7558,22 @@ perl -0777 -MIO::Select -e '
         );
     }
 
+    // [approvals.judge] With --no-alt-screen, the subscription receipt
+    // and the worker's folder each take one Enter on the primary screen.
+    fn real_pty_codex_worker_confirms_its_sign_in_then_its_folder() {
+        let dir = unique_temp_dir("launch-codex-receipt");
+        let (root, _, tree) = repository(&dir);
+        answers_mission_question(
+            &dir,
+            &tree,
+            &root,
+            ProviderKind::Codex,
+            200,
+            &[(samples::CODEX_CHATGPT_RECEIPT, "\r")],
+            &codex_repository_question(&root, &tree),
+        );
+    }
+
     // [approvals.judge] The native notice has no path. The menu that follows
     // it wraps the worker's path in a narrow pane.
     fn real_pty_answers_antigravitys_wrapped_mission_folder_once() {
@@ -7561,6 +7611,9 @@ perl -0777 -MIO::Select -e '
             include_str!("../../vapor-vt/tests/fixtures/antigravity-tall-request-80x24.raw");
         let mut pages =
             recording[recording.find("\x1b[?1049h").unwrap()..].split_inclusive("\x1b[?2026l");
+        // Wait for a capability reply so that the login and setup reports
+        // cannot reach the wrapper in the same terminal read.
+        let signing_in = "Signing in...\x1b]7501;state=working:app=antigravity\x07\x1b]7501;?\x07";
         let theme = format!(
             "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07{}",
             pages.next().unwrap()
@@ -7572,10 +7625,11 @@ perl -0777 -MIO::Select -e '
             ProviderKind::Antigravity,
             80,
             &[
-                (&theme, "0d"),
-                (pages.next().unwrap(), "1b5b42"),
-                (pages.next().unwrap(), "1b5b43"),
-                (pages.next().unwrap(), "0d"),
+                (signing_in, vapor_vt::CAPABILITY_REPLY),
+                (&theme, "\r"),
+                (pages.next().unwrap(), "\x1b[B"),
+                (pages.next().unwrap(), "\x1b[C"),
+                (pages.next().unwrap(), "\r"),
             ],
             &samples::ANTIGRAVITY_FOLDER_QUESTION.replace(samples::FOLDER, tree.to_str().unwrap()),
         );
@@ -7597,9 +7651,9 @@ perl -0777 -MIO::Select -e '
         for (i, (page, expected)) in setup.iter().enumerate() {
             before.push_str(&format!(
                 "cat '{}'\n\
-                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 [ \"$key\" = '{expected}' ] || exit {}\n",
+                 dd bs=128 count=1 2>/dev/null | cmp -s - '{}' || exit {}\n",
                 frame_file(dir, &format!("page-{i}"), page),
+                frame_file(dir, &format!("reply-{i}"), expected),
                 10 + i,
             ));
         }
@@ -7621,6 +7675,7 @@ perl -0777 -MIO::Select -e '
         config.mission = true;
         config.mission_folder = Some(mission.to_string_lossy().into_owned());
         config.cols = cols;
+        config.answer_status_query = true;
         config.primer = false;
         config.pace = fast_pace();
         let (events, sink) = event_log();
@@ -20638,6 +20693,7 @@ exec perl -e '
         real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_a_mission_worktree,
         real_pty_answers_codex_when_the_mission_and_worker_are_sibling_worktrees,
+        real_pty_codex_worker_confirms_its_sign_in_then_its_folder,
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_answers_antigravitys_wrapped_mission_folder_once,
         real_pty_antigravity_worker_finishes_setup_without_sharing,
@@ -20859,6 +20915,7 @@ exec perl -e '
         real_pty_antigravity_pro_quota_continues_once_on_codex,
         real_pty_antigravity_continues_after_a_dated_pro_quota_notice,
         real_pty_antigravity_rotates_without_answering_the_pro_quota_picker,
+        real_pty_antigravity_rotates_at_the_wrapped_pro_upgrade_menu,
         real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,

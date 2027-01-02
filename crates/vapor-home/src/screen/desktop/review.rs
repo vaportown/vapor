@@ -5,6 +5,8 @@
 //! Neither a label nor an index supplied by the host is an operation.
 use super::super::detail::Message;
 use super::{Draft, Screen, State, Which};
+use crate::settings::Preference;
+use crate::usage::{Recovery, RecoveryKey};
 use crate::{
     cursor::Field,
     queue::{desktop_form, desktop_given},
@@ -13,16 +15,23 @@ use serde::{Deserialize, Serialize};
 use vapor_core::presentation::{
     AnswerAction, AnswerStage, AnswerState, Control, HOLD_MS, Paragraph, held, read_to,
 };
-use vapor_proto::home::{Choice, Given, LoginState, Need, Reply, Target};
+use vapor_proto::home::{Choice, Given, LoginState, Need, NeedKind, Reply, Target};
 use vapor_proto::session_input::Timing;
+use vapor_proto::settings::Setting;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Prompt,
     Question,
+    Permission,
     Reply,
     Steer,
+    // Only a frame-bound link can supply a setting.
+    #[serde(skip)]
+    Preference(Setting),
+    #[serde(skip)]
+    Recovery(RecoveryKey),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,12 +45,17 @@ enum Offer {
     },
     Answer(Box<Need>),
     Message(Box<Message>),
+    Preference(Box<Preference>),
+    Recovery(Box<Recovery>),
 }
 
 impl Offer {
     fn kind(&self) -> Kind {
         match self {
             Offer::Launch { .. } => Kind::Prompt,
+            Offer::Recovery(recovery) => Kind::Recovery(recovery.key),
+            Offer::Preference(preference) => Kind::Preference(preference.key),
+            Offer::Answer(need) if need.kind == NeedKind::Permission => Kind::Permission,
             Offer::Answer(_) => Kind::Question,
             Offer::Message(message) if message.timing == Timing::Steer => Kind::Steer,
             Offer::Message(_) => Kind::Reply,
@@ -90,6 +104,7 @@ pub(super) struct AnswerLink {
 pub(super) struct Panel {
     pub(super) key: String,
     pub(super) options: Vec<String>,
+    pub(super) permission: bool,
     /// Only selection changes can be activated from the question text.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) choices: Vec<AnswerLink>,
@@ -105,7 +120,22 @@ pub(super) struct Panel {
 }
 
 impl Screen {
-    fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
+    pub(super) fn recovery_menu(&self, draft: &Draft) -> Option<crate::usage::RecoveryMenu<'_>> {
+        self.check_review(draft)?;
+        if draft.reply.is_some() {
+            return None;
+        }
+        self.parts[Which::Usage as usize].desktop_recovery_menu(&self.home, self.now)
+    }
+
+    pub(super) fn preference(&self, key: Setting, draft: &Draft) -> Option<Box<Preference>> {
+        match self.desktop_offer(Kind::Preference(key), draft)? {
+            Offer::Preference(offer) => Some(offer),
+            _ => None,
+        }
+    }
+
+    fn check_review(&self, draft: &Draft) -> Option<()> {
         if !self.connected()
             || self.missed
             || !self.can_switch()
@@ -122,6 +152,11 @@ impl Screen {
         {
             return None;
         }
+        Some(())
+    }
+
+    fn desktop_offer(&self, kind: Kind, draft: &Draft) -> Option<Offer> {
+        self.check_review(draft)?;
         let home = &self.home;
         match kind {
             Kind::Reply | Kind::Steer => {
@@ -167,9 +202,24 @@ impl Screen {
                     prompt: draft.text.trim_end().trim_start_matches('\n').into(),
                 })
             }
-            Kind::Question => {
+            Kind::Recovery(key) => {
+                let offer = self.parts[Which::Usage as usize]
+                    .desktop_recovery_menu(home, self.now)?
+                    .offer(key)?;
+                Some(Offer::Recovery(Box::new(offer)))
+            }
+            Kind::Preference(key) => {
+                let offer = self.parts[Which::Usage as usize].desktop_preference(home, key)?;
+                Some(Offer::Preference(Box::new(offer)))
+            }
+            Kind::Question | Kind::Permission => {
                 let need = self.parts[Which::Queue as usize]
                     .desktop_question(home, &self.cx(Which::Queue))?;
+                // An older host, or an old button, cannot open a permission
+                // through the ordinary question route.
+                if (kind == Kind::Permission) != (need.kind == NeedKind::Permission) {
+                    return None;
+                }
                 Some(Offer::Answer(Box::new(need.clone())))
             }
         }
@@ -346,7 +396,34 @@ impl Review {
             .collect();
         let multiple =
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
+        let permission = self.offer.kind() == Kind::Permission;
         let confirm = match &self.offer {
+            Offer::Recovery(offer) => {
+                line(0, "Review login action".into());
+                line(2, offer.subject.clone());
+                line(1, offer.description.into());
+                line(4, "Your prompt and launch choices stay here.".into());
+                offer.action
+            }
+            Offer::Preference(offer) => {
+                line(0, "Review setting".into());
+                line(2, offer.key.label().into());
+                let (before, after, action) = if offer.item.on {
+                    ("On", "Off", "Turn off")
+                } else {
+                    ("Off", "On", "Turn on")
+                };
+                line(3, format!("Current · {before}"));
+                line(3, format!("After saving · {after}"));
+                for detail in &offer.explanation {
+                    line(1, detail.clone());
+                }
+                line(
+                    4,
+                    "This change takes effect immediately, including in open sessions.".into(),
+                );
+                action
+            }
             Offer::Launch {
                 title,
                 release,
@@ -402,7 +479,9 @@ impl Review {
             Offer::Answer(need) => {
                 line(
                     0,
-                    if self.writing() {
+                    if permission {
+                        "Review permission"
+                    } else if self.writing() {
                         "Write an answer"
                     } else {
                         "Review question"
@@ -410,11 +489,34 @@ impl Review {
                     .into(),
                 );
                 line(2, need.from.clone());
-                line(1, crate::queue::display_text(need).into());
+                if permission {
+                    if need.care {
+                        line(
+                            2,
+                            "High-risk permission. Check the effect before you decide.".into(),
+                        );
+                    }
+                    if need.unchecked {
+                        line(
+                            2,
+                            "An agent wrote this request. Vapor could not verify what it allows."
+                                .into(),
+                        );
+                    }
+                    line(3, "Full request".into());
+                    line(4, need.text.clone());
+                } else {
+                    line(1, crate::queue::display_text(need).into());
+                }
                 if let Some(detail) = &need.detail {
                     line(1, detail.clone());
                 }
-                if multiple {
+                if permission {
+                    line(
+                        2,
+                        "Select a decision, then review it before sending.".into(),
+                    );
+                } else if multiple {
                     line(3, "Choose one or more answers".into());
                 }
                 let form = desktop_form(need);
@@ -424,6 +526,13 @@ impl Review {
                     let number = n + 1;
                     // The number makes the paragraph nonempty even with a blank label.
                     let end = line(1, format!("{check}{number}. {option}"));
+                    if permission
+                        && let Reply::One { answers } = &need.reply
+                        && let Some(scope) = &answers[n].covers
+                    {
+                        line(3, "Applies to".into());
+                        line(4, scope.clone());
+                    }
                     if self.writing() || (!multiple && checked) {
                         continue;
                     }
@@ -453,12 +562,22 @@ impl Review {
                     }
                     Some(_) => {
                         for i in &selected {
-                            line(2, format!("Your answer · {}", options[*i]));
+                            if permission && let Reply::One { answers } = &need.reply {
+                                line(2, format!("Your decision · {}", options[*i]));
+                                if let Some(scope) = &answers[*i].covers {
+                                    line(2, "This choice applies to future requests for".into());
+                                    line(4, scope.clone());
+                                }
+                            } else {
+                                line(2, format!("Your answer · {}", options[*i]));
+                            }
                         }
                     }
                     _ => (),
                 }
-                if self.writing() {
+                if permission {
+                    "Send decision"
+                } else if self.writing() {
                     "Review answer…"
                 } else {
                     "Send answer"
@@ -467,6 +586,7 @@ impl Review {
         };
         Panel {
             key: self.key.clone(),
+            permission,
             options,
             choices,
             picked: if multiple {
@@ -506,6 +626,9 @@ impl State {
                 .desktop_selected(need)
                 .ok_or("answer")?;
             let form = desktop_form(need).ok_or("answer")?;
+            if kind == Kind::Permission && answer.selected != 0 {
+                return Err("changed");
+            }
             if form.choices == 0 {
                 answer.stage = AnswerStage::Write;
             }
@@ -620,6 +743,20 @@ impl State {
         }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
+            Offer::Recovery(offer) => {
+                let part = Which::Usage;
+                (
+                    part,
+                    screen.parts[part as usize].desktop_recover(&screen.home, screen.now, &offer),
+                )
+            }
+            Offer::Preference(offer) => {
+                let part = Which::Usage;
+                (
+                    part,
+                    screen.parts[part as usize].desktop_save(&screen.home, &offer),
+                )
+            }
             Offer::Message(message) => {
                 let shown = review.displayed.ok_or("not_ready")?;
                 if !screen.desktop_send(&message, shown) {

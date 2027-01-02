@@ -724,7 +724,7 @@ final class DesktopTests: XCTestCase {
 
     // [queue.answer-once] [queue.person-answers] [screen.select]
     func testNativeAnswersUseTheQueueWithoutReplacingThePrompt() throws {
-        for role in ["writing", "several", "other"] {
+        for role in ["writing", "several", "other", "permission"] {
             try followScreen(role: role)
         }
     }
@@ -885,14 +885,15 @@ final class DesktopTests: XCTestCase {
             XCTAssertEqual(owner.pty?.pid, pid)
             return
         }
-        if role == "writing" || role == "several" || role == "other" {
+        if ["writing", "several", "other", "permission"].contains(role) {
             let prompt = "Keep this prompt"
             let words = "SQLite\nfor the café"
             let written = role == "other" ? "Postgres\n" + words : words
             pasteboard.setString(prompt, forType: .string)
             desktop.editor.paste(nil)
             try wait("the prompt and the question") {
-                model.packet?.overview?.draft.text == prompt && model.packet?.overview?.question == true
+                guard let view = model.packet?.overview else { return false }
+                return view.draft.text == prompt && (role == "permission" ? view.permission : view.question) == true
             }
             func begin() throws {
                 model.beginReview(prompt: false, text: prompt)
@@ -924,7 +925,19 @@ final class DesktopTests: XCTestCase {
                 }
             }
             try begin()
-            if role == "several" {
+            if role == "permission" {
+                let panel = try XCTUnwrap(model.packet?.overview?.review)
+                XCTAssertEqual(panel.permission, true)
+                XCTAssertEqual(panel.confirm, "Send decision")
+                XCTAssertTrue(panel.checked.isEmpty)
+                XCTAssertFalse(panel.ready)
+                XCTAssertTrue(desktop.reader.string.contains("make **check**\nverify 'café'"))
+                XCTAssertTrue(desktop.reader.string.contains("could not verify"))
+                desktop.review()
+                try tapAnswer("Choose 1", selected: [0])
+                try pick(1, selected: [1])
+                XCTAssertTrue(desktop.reader.string.contains("Your decision · Reject"))
+            } else if role == "several" {
                 try tapAnswer("Select 3", selected: [2])
                 try pick(1, selected: [1, 2])
                 try tapAnswer("Select 1", selected: [0, 1, 2])
@@ -1226,9 +1239,45 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(model.packet?.overview?.review)
         XCTAssertTrue(desktop.reader.string.contains("Which store should hold the counters?"))
         try checkpoint("requests")
+        // [queue.changed] [settings.now] Follow the heading itself.
+        // A settings link can only open a preview. Cancel keeps the draft.
+        try follow("Select request")
+        try wait("return through the first heading") { model.packet?.overview?.currentRequest == 0 }
+        XCTAssertNil(model.packet?.overview?.review)
+        let updated = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: updated.frame, page: 6))
+        try wait("settings") { model.packet?.overview?.controls?.page == 6 }
+        XCTAssertTrue(model.packet?.overview?.links?.isEmpty == true)
+        try checkpoint("settings")
+        try follow("Review turning off…", after: "Continue incomplete turns")
+        try wait("review one change") { model.packet?.overview?.review?.confirm == "Turn off" }
+        XCTAssertTrue(desktop.reader.string.contains("Continue incomplete turns"))
+        XCTAssertTrue(desktop.reader.string.contains("After saving · Off"))
+        try checkpoint("setting-review")
+        model.cancelReview()
+        try wait("cancel the change") { model.packet?.overview?.review == nil }
+        XCTAssertEqual(model.packet?.overview?.controls?.page, 6)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        let currentPage = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: currentPage.frame, page: 5))
+        try wait("usage") { model.packet?.overview?.controls?.page == 5 }
+        try checkpoint("usage")
+        try follow("Review refresh…")
+        try wait("usage review") { model.packet?.overview?.review?.confirm == "Read again" }
+        XCTAssertTrue(desktop.reader.string.contains("local clients"))
+        try checkpoint("usage-review")
+        model.cancelReview()
+        try wait("cancel usage review") { model.packet?.overview?.review == nil }
+        XCTAssertEqual(model.packet?.overview?.controls?.page, 5)
+        XCTAssertEqual(desktop.editor.string, phrase)
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
+        let summaries = desktop.reader.string as NSString
+        let unassigned = summaries.range(of: "4 P1 unassigned")
+        let triage = summaries.range(of: "Six answered today")
+        XCTAssertLessThan(unassigned.location, triage.location)
+        XCTAssertNotEqual(triage.location, NSNotFound)
         try checkpoint("missions")
         try follow("Details")
         try wait("open the first mission") { model.packet?.overview?.mission == "m0" }
@@ -1242,6 +1291,7 @@ final class DesktopTests: XCTestCase {
         try follow("Details", after: "Answer new issues")
         try wait("read the latest worker reports") { model.packet?.overview?.mission == "m2" }
         let reports = desktop.reader.string as NSString
+        XCTAssertTrue(desktop.reader.string.contains("Current findings · 4 unassigned · 4 P1 pending"))
         let result = reports.range(of: "w1 result #4")
         let problem = reports.range(of: "w1 problem #3")
         let review = reports.range(of: "Status without these reports")

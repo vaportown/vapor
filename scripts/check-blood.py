@@ -14,10 +14,36 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[queue.person-answers] replay an approval with no refusal", "permission.blood",
+     "(seen & 3u32) != 3", "(seen & 1u32) != 1"),
+    ("[queue.person-answers] replay a repeated permission", "permission.blood",
+     "if (seen & bit) != 0", "if (seen & bit) == 99"),
+    ("replay a price wrapped under a menu choice", "limits.blood",
+     "if opened { 2u8 }", "if opened { 1u8 }"),
+    ("replay a local tracking restriction", "limits.blood",
+     "if (facts & 16u8) != 0", "if (facts & 16u8) == 0"),
+    ("replay an enabled install before the notice", "limits.blood",
+     "if (facts & 4u8) == 0 { return 5 }", "if (facts & 4u8) != 0 { return 5 }"),
+    ("replay the exact rollout cutoff", "limits.blood",
+     "bucket >= percent", "bucket > percent"),
+    ("replay a blocked emergency release", "limits.blood",
+     "if (facts & 4u8) != 0 { return 3 }", "if (facts & 4u8) == 0 { return 3 }"),
+    ("[usage.actions] replay a sign-in during a shared switch", "recovery.blood",
+     "if slot == 4 { 1u8 }", "if slot == 4 { 3u8 }"),
+    ("[usage.actions] replay a reset for a signed-out login", "recovery.blood",
+     "if credit && state != 2", "if credit && state != 3"),
+    ("replay a fork followed by a foreign answer and a total", "recording.blood",
+     "if facts == 3 { return state", "if facts == 2 { return state"),
+    ("replay every input token coming from the cache", "recording.blood",
+     "n[2] > n[0] - n[1]", "n[2] >= n[0] - n[1]"),
+    ("replay a repeated final answer and a real start", "recording.blood",
+     "if start || (replied", "if !start || (replied"),
     ("replay a skipped event after a full page", "events.blood",
      "if rows.len() == limit && cursor[0] != last", "if rows.len() > limit && cursor[0] != last"),
     ("replay a stalled page after host filtering", "events.blood",
      "if after < head && cursor[0] == after", "if after < head && cursor[0] < after"),
+    ("[settings.now] replay a single change without reaffirming its neighbors", "switches.blood",
+     "if setup || pick != 0", "if !setup || pick != 0"),
     ("replay a retained row inside an event gap", "events.blood",
      "if row <= last || row > head", "if row < last || row > head"),
     ("[screen.guard] replay a withdrawn reference during review", "reference.blood",
@@ -53,6 +79,15 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[queue.person-answers] one refusal and a visible duration",
+    "vaporpolicy.a menu is the last block with a pointer or a hint",
+    "vaporpolicy.only complete consent can enable a report",
+    "vaporpolicy.a block takes priority over a critical update",
+    "vaporpolicy.[usage.actions] review and recovery keep the terminal order",
+    "vaporpolicy.each Codex answer belongs to its thread and tier",
+    "vaporpolicy.invalid token counts are rejected without changing any bucket",
+    "vaporpolicy.recent activity retires stale replies and keeps repeated final answers",
+    "vaporpolicy.[settings.first-run] only setup includes an untouched switch",
     "vaporpolicy.event cursors follow a retained prefix and a filtered suffix",
     "vaporpolicy.event retention is monotone and bounded even at the last position",
     "vaporpolicy.[screen.guard] only an ordinary reading surface can start a reference",
@@ -134,6 +169,10 @@ def check_report(data, expected):
 def run(*args, cwd=POLICY, code=0):
     cmd = [os.environ.get("BLOOD", "blood"), "--frozen", "--json", *args]
     env = dict(os.environ, BLOOD_OFFLINE="1", BLOOD_TOOLCHAIN_AUTO="0", BLOOD_NO_VERDICT_CACHE="1")
+    if cwd != POLICY:
+        # Each mutated source tree has a unique compiler cache key. Drop
+        # that cache with its fixture after replay, including on failure.
+        env["XDG_CACHE_HOME"] = str(cwd.parent / "cache")
     result = subprocess.run(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, env=env, timeout=600)
     require(result.returncode == code, f"{args} exited {result.returncode}\n{result.stdout[-4000:]}")
     return result.stdout
@@ -164,16 +203,17 @@ def fault(path, name, *args):
 def exercise_faults(directory):
     for index, (title, filename, before, after) in enumerate(FAULTS):
         name = "vaporpolicy." + title
-        bad = directory / f"broken-{index}"
-        shutil.copytree(POLICY.parent, bad)
-        src = bad / "policy" / filename
-        text = src.read_text()
-        require(text.count(before) == 1, "apply fault exactly once for " + name)
-        src.write_text(text.replace(before, after))
-        obs = fault(bad, name, "-k", title, "--fuzz", "128")
-        token = obs["reduced"] or obs["original"]
-        require(token.startswith("bt1_") and name in token, "missing replay for " + name)
-        require(fault(bad, name, "--replay", token)["original"] == token, "wrong replay for " + name)
+        with tempfile.TemporaryDirectory(dir=directory) as run_dir:
+            bad = Path(run_dir) / f"broken-{index}"
+            shutil.copytree(POLICY.parent, bad)
+            src = bad / "policy" / filename
+            text = src.read_text()
+            require(text.count(before) == 1, "apply fault exactly once for " + name)
+            src.write_text(text.replace(before, after))
+            obs = fault(bad, name, "-k", title, "--fuzz", "128")
+            token = obs["reduced"] or obs["original"]
+            require(token.startswith("bt1_") and name in token, "missing replay for " + name)
+            require(fault(bad, name, "--replay", token)["original"] == token, "wrong replay for " + name)
         repaired = suite({name}, "--engine", "vm", "--replay", token)
         require(repaired["choices"][0]["observation"]["ran"] == 1, "missing repaired replay for " + name)
 

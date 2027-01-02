@@ -21,6 +21,8 @@ pub(super) struct Link {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Request((String, String)),
+    Preference(Box<crate::settings::Preference>),
+    Recovery(Box<crate::usage::Recovery>),
     Missions,
     Mission(String),
     ToggleLog,
@@ -44,6 +46,21 @@ impl Document {
     fn linked(&mut self, role: u8, text: impl Into<String>, label: &'static str, to: Target) {
         let paragraph = self.rows.len();
         self.rows.push(Paragraph::plain(role, text.into(), 6));
+        self.links.push(Link {
+            paragraph,
+            label,
+            to,
+        });
+    }
+
+    pub fn page_link(&mut self, paragraph: usize, to: Target) {
+        let label = match &to {
+            Target::Request(_) => "Select request",
+            Target::Recovery(offer) => offer.link(),
+            Target::Preference(offer) if offer.item.on => "Review turning off…",
+            Target::Preference(_) => "Review turning on…",
+            _ => return,
+        };
         self.links.push(Link {
             paragraph,
             label,

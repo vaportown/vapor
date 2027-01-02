@@ -244,6 +244,187 @@ fn the_reader_must_be_uncovered_before_opening_a_question() {
     )));
 }
 
+fn post(state: &mut State, screen: &mut Screen, intent: Intent) {
+    let receipt = matches!(intent, Intent::Presented { .. });
+    state.apply(
+        screen,
+        Request {
+            v: VERSION,
+            epoch: state.epoch.clone(),
+            id: if receipt { 0 } else { state.last_ack + 1 },
+            intent,
+        },
+    );
+}
+
+fn alert(frame: u64) -> Intent {
+    let item = queued();
+    Intent::Notice {
+        frame,
+        need: item.id,
+        seen: item.seen,
+    }
+}
+
+// [queue.changed] [queue.first] The host can write both messages before
+// the daemon next yields. A covered receipt, even a valid one, must not
+// open a question underneath another navigation in the same turn.
+#[test]
+fn only_the_next_visible_selection_can_open_a_question() {
+    for first in [true, false] {
+        for kind in 0..6 {
+            let (mut screen, mut state) = destination(true);
+            let frame = state.frame;
+            let old = presented(&state);
+            let click = match kind {
+                0 => alert(frame),
+                1 => alert(frame - 1),
+                2 => Intent::Request { frame, index: 0 },
+                3 => Intent::Request { frame, index: 1 },
+                4 => Intent::Follow { frame, index: 999 },
+                _ => Intent::Request { frame, index: 999 },
+            };
+            let (a, b) = if first { (old, click) } else { (click, old) };
+            post(&mut state, &mut screen, a);
+            post(&mut state, &mut screen, b);
+            state.update(&mut screen);
+            assert_eq!(state.error.is_some(), matches!(kind, 1 | 4 | 5));
+            assert!(state.frame > frame);
+            assert_eq!(
+                state.view.as_ref().unwrap().reveal,
+                (kind == 2).then_some(0)
+            );
+            no_writes(&mut screen);
+            let current = presented(&state);
+            post(&mut state, &mut screen, current);
+            state.update(&mut screen);
+            if kind == 2 {
+                assert_eq!(screen.effects().into_iter().filter(|e| matches!(e,
+                    Effect::Ask(_, HomeRequest::Answer { given: Given::One(id), .. }) if id == "reveal"
+                )).count(), 1);
+            } else {
+                no_writes(&mut screen);
+            }
+        }
+    }
+}
+
+// [queue.first] A window can cover a question or retire a click before
+// Home consumes either. Neither event can rearm the original shortcut.
+#[test]
+fn a_covered_or_displaced_receipt_never_operates_the_client() {
+    for displaced in [false, true] {
+        let (mut screen, mut state) = destination(true);
+        let frame = state.frame;
+        post(&mut state, &mut screen, receipt(frame, Some(0)));
+        if displaced {
+            post(&mut state, &mut screen, alert(frame));
+            post(&mut state, &mut screen, Intent::Visible { active: true });
+            post(&mut state, &mut screen, receipt(frame, Some(0)));
+        } else {
+            post(&mut state, &mut screen, receipt(frame, None));
+        }
+        state.update(&mut screen);
+        no_writes(&mut screen);
+        assert_eq!(
+            state.view.as_ref().unwrap().reveal,
+            (!displaced).then_some(0)
+        );
+    }
+}
+
+// [queue.next] [queue.changed] A preview lasts briefly after the live
+// queue loses a question. It stays readable but cannot satisfy a banner.
+#[test]
+fn an_opening_preview_is_never_proof_of_a_live_occurrence() {
+    for before in [true, false] {
+        for replacement in [true, false] {
+            let (mut screen, mut state) = destination(true);
+            present_question(&mut screen, &mut state);
+            state.update(&mut screen);
+            if before {
+                let frame = state.frame;
+                post(&mut state, &mut screen, alert(frame));
+                state.update(&mut screen);
+                assert!(state.opening.is_some());
+            }
+            let mut gap = sample::busy();
+            gap.needs = vec![gap.needs.remove(1)];
+            if replacement {
+                gap.needs.insert(0, withdrawn());
+            }
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(gap))), 1_000);
+            state.update(&mut screen);
+            if !before {
+                let frame = state.frame;
+                post(&mut state, &mut screen, alert(frame));
+                state.update(&mut screen);
+            }
+            assert!(state.opening.is_none());
+            assert_eq!(state.error, Some("missing_request"));
+            let view = state.view.as_ref().unwrap();
+            assert_eq!(view.controls.page, 3);
+            let selected = view.requests.iter().find(|r| r.selected).unwrap();
+            assert_eq!(selected.version, crate::queue::version(&queued()));
+            assert!(view.reveal.is_none() && !view.question);
+            no_writes(&mut screen);
+        }
+    }
+}
+
+// [queue.first] [queue.changed] A banner only selects an exact request.
+// Even a pending editor shortcut for the same version must retire.
+#[test]
+fn an_alert_never_opens_the_client_question() {
+    for first in [false, true] {
+        let (mut screen, mut state) = destination(first);
+        let stale = presented(&state);
+        let request = queued();
+        let frame = state.frame;
+        state.apply(
+            &mut screen,
+            Request {
+                v: VERSION,
+                epoch: state.epoch.clone(),
+                id: state.last_ack + 1,
+                intent: Intent::Notice {
+                    frame,
+                    need: request.id,
+                    seen: request.seen,
+                },
+            },
+        );
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        let index = usize::from(!first);
+        assert!(state.error.is_none() && state.frame > frame);
+        assert!(view.requests[index].selected && view.review.is_none() && view.reveal.is_none());
+        assert!(state.handle(&mut screen, stale).is_err());
+        assert!(
+            state
+                .handle(&mut screen, receipt(state.frame, Some(index)))
+                .is_err()
+        );
+        state.handle(&mut screen, presented(&state)).unwrap();
+        assert!(state.opening.is_none());
+        no_writes(&mut screen);
+
+        // A subsequent explicit selection still opens exactly this form.
+        state
+            .handle(
+                &mut screen,
+                Intent::Request {
+                    frame: state.frame,
+                    index,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        no_writes(&mut screen);
+        present_question(&mut screen, &mut state);
+    }
+}
+
 // [queue.first] [queue.person-answers] Opening Needs you or selecting
 // a row can show its editor. A selection can never confirm an answer.
 #[test]
@@ -491,5 +672,71 @@ fn the_desktop_list_keeps_the_opening_request_through_a_gap() {
             assert_eq!(Some(selected.version.clone()), peer);
         }
         no_writes(&mut screen);
+    }
+}
+
+// [queue.first] [queue.next] [queue.answer-once] The reader and review
+// must refer to the same live question even as another one moves up.
+#[test]
+fn every_client_keeps_the_selected_question_through_desktop_review() {
+    use crate::screen::whole::questions::clients::field;
+    use vapor_proto::home::Client;
+
+    for client in Client::ALL {
+        let (mut screen, mut state) = open();
+        let question = field(client);
+        let mut home = sample::busy();
+        home.needs = vec![question.clone(), home.needs.remove(1)];
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+            1_500,
+        );
+        state.update(&mut screen);
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page: 3 })
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.requests[0].selected && view.reveal.is_none() && view.question);
+        assert!(view.reader.iter().any(|p| p.text.contains("Which target?")));
+        state.handle(&mut screen, presented(&state)).unwrap();
+        no_writes(&mut screen);
+        home.needs.reverse();
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 2_000);
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(
+            view.requests[1].selected && view.reveal.is_none(),
+            "{client:?}"
+        );
+        state
+            .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        let panel = view.review.as_ref().unwrap();
+        let key = panel.key.clone();
+        assert_eq!(
+            view.reader
+                .iter()
+                .filter(|p| p.text.contains("Phone"))
+                .count(),
+            1,
+            "{client:?}"
+        );
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
+        state.update(&mut screen);
+        read_all(&mut screen, &mut state, &key);
+        no_writes(&mut screen);
+        state.confirm(&mut screen, state.frame, &key).unwrap();
+        let Reply::One { answers } = question.reply else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&screen.effects()[..], [Effect::Ask(_, HomeRequest::Answer {
+            need, seen, given: Given::One(pick)
+        })] if need == &question.id && seen == &question.seen && pick == &answers[1].id)
+        );
     }
 }

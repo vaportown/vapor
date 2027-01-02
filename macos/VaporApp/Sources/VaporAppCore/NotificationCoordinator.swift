@@ -8,6 +8,7 @@ import UserNotifications
 public struct NotificationPayload: Equatable, Sendable {
     public let identifier: String
     public let needID: String
+    let seen: String
     public let title: String
     public let subtitle: String
     public let body: String
@@ -21,10 +22,12 @@ public struct NotificationPayload: Equatable, Sendable {
         subtitle: String,
         body: String,
         target: String?,
-        isBlocking: Bool
+        isBlocking: Bool,
+        seen: String = ""
     ) {
         self.identifier = identifier
         self.needID = needID
+        self.seen = seen
         self.title = title
         self.subtitle = subtitle
         self.body = body
@@ -210,46 +213,53 @@ public final class NotificationCoordinator {
             subtitle = "Needs attention"
         }
 
-        let privatePrompt = need.kind == .checkSession || need.seen.hasPrefix("question-")
-        var summary: String
-        if privatePrompt {
-            summary = subtitle
-        } else if !need.care, !need.unchecked, need.kind == .missionResult || need.kind == .review {
-            summary = compactSingleLine(String(reportText(need.text).characters))
-        } else {
-            summary = compactSingleLine(need.text)
-        }
-        if let held = need.held?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !held.isEmpty,
-           !summary.localizedCaseInsensitiveContains(held)
-        {
-            summary = summary.isEmpty ? held : "\(summary) (\(held))"
-        }
-        if summary.count > 220 {
-            summary = String(summary.prefix(217)) + "..."
-        }
-        if summary.isEmpty {
-            summary = subtitle
-        }
-
+        // All banners can appear on the lock screen. Reveal the source,
+        // command, and any held work only after opening the live request.
         return NotificationPayload(
             identifier: "vapor.need.\(need.id)",
             needID: need.id,
-            title: need.from.isEmpty ? "Vapor" : need.from,
+            title: "Vapor",
             subtitle: subtitle,
-            body: summary,
+            body: need.isBlocking ? "Open Vapor to review the request." : "Open Vapor to read the result.",
             target: need.openTarget,
-            isBlocking: need.isBlocking
+            isBlocking: need.isBlocking,
+            seen: need.seen
         )
     }
+}
 
-    private static func compactSingleLine(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
+/// The OS receives an opaque identifier for replacement and a fresh
+/// occurrence for each banner. The destination lives only in this process.
+final class BannerRoutes {
+    private struct Route {
+        let identifier: String
+        let occurrence: String
+        let payload: NotificationPayload
+    }
+    private var active: [String: Route] = [:]
+
+    func request(_ payload: NotificationPayload) -> UNNotificationRequest {
+        let identifier = active[payload.identifier]?.identifier ?? "vapor." + UUID().uuidString
+        let occurrence = UUID().uuidString
+        active[payload.identifier] = Route(identifier: identifier, occurrence: occurrence, payload: payload)
+        let content = UNMutableNotificationContent()
+        content.title = payload.title
+        content.subtitle = payload.subtitle
+        content.body = payload.body
+        content.sound = .default
+        content.interruptionLevel = .active
+        content.threadIdentifier = payload.isBlocking ? "vapor.needs" : "vapor.missions"
+        content.userInfo = ["occurrence": occurrence]
+        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+    }
+
+    func destination(identifier: String, occurrence: String?) -> NotificationPayload? {
+        guard let occurrence else { return nil }
+        return active.values.first { $0.identifier == identifier && $0.occurrence == occurrence }?.payload
+    }
+
+    func remove(_ keys: [String]) -> [String] {
+        keys.compactMap { active.removeValue(forKey: $0)?.identifier }
     }
 }
 
@@ -319,16 +329,21 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
     let submissions = BannerSubmissions { retry in
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
     }
-    private let onActivateTarget: (String?) -> Void
+    private let routes = BannerRoutes()
+    private let onActivateRequest: (NotificationPayload?) -> Void
 
     public static var isAvailableInCurrentProcess: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
-    public init?(onActivateTarget: @escaping (String?) -> Void) {
+    public convenience init?(onActivateTarget: @escaping (String?) -> Void) {
+        self.init(onActivateRequest: { onActivateTarget($0?.target) })
+    }
+
+    init?(onActivateRequest: @escaping (NotificationPayload?) -> Void) {
         guard Self.isAvailableInCurrentProcess else { return nil }
         self.center = UNUserNotificationCenter.current()
-        self.onActivateTarget = onActivateTarget
+        self.onActivateRequest = onActivateRequest
         super.init()
         center.delegate = self
     }
@@ -338,24 +353,7 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
     }
 
     public func deliver(_ payload: NotificationPayload) {
-        let content = UNMutableNotificationContent()
-        content.title = payload.title
-        content.subtitle = payload.subtitle
-        content.body = payload.body
-        content.sound = .default
-        content.interruptionLevel = .active
-        content.threadIdentifier = payload.isBlocking ? "vapor.needs" : "vapor.missions"
-        var info: [String: Any] = ["needID": payload.needID]
-        if let target = payload.target {
-            info["target"] = target
-        }
-        content.userInfo = info
-
-        let request = UNNotificationRequest(
-            identifier: payload.identifier,
-            content: content,
-            trigger: nil
-        )
+        let request = routes.request(payload)
         submissions.send(request.identifier) { [center] finish in
             center.add(request) { error in
                 let result: BannerSubmissions.Result
@@ -370,6 +368,7 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
     }
 
     public func removeDelivered(identifiers: [String]) {
+        let identifiers = routes.remove(identifiers)
         guard !identifiers.isEmpty else { return }
         submissions.cancel(identifiers)
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
@@ -393,9 +392,11 @@ public final class MacUserNotificationDeliverer: NSObject, NotificationDeliverin
             completionHandler()
             return
         }
-        let target = response.notification.request.content.userInfo["target"] as? String
-        DispatchQueue.main.async { [onActivateTarget] in
-            onActivateTarget(target)
+        let request = response.notification.request
+        let id = request.identifier
+        let occurrence = request.content.userInfo["occurrence"] as? String
+        DispatchQueue.main.async { [routes, onActivateRequest] in
+            onActivateRequest(routes.destination(identifier: id, occurrence: occurrence))
         }
         completionHandler()
     }

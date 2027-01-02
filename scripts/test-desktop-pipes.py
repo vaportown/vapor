@@ -160,7 +160,7 @@ class Window:
             self.receive(lambda p: p["overview"] is not None)
         answering = kind in ("writing", "other", "several")
         replying = kind in ("reply", "queue", "steer")
-        if replying or answering:
+        if replying or answering or kind in ("setting", "refresh", "permission"):
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Keep this prompt", typing=False)
         if replying:
@@ -177,13 +177,50 @@ class Window:
         elif kind == "prompt":
             self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0,
                      insert="Collect the notes\nfor the café", typing=False)
-        if not replying:
+        if kind in ("setting", "refresh"):
+            self.ask("browse", frame=self.packet["frame"], page=6 if kind == "setting" else 5)
+        elif kind == "permission":
+            view = self.ask("browse", frame=self.packet["frame"], page=3)
+            assert view["permission"] and not view["question"] and view["controls"]["action"] == 3
+            self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"],
+                     kind="question", error="terminal")
+        elif not replying:
             assert self.packet["overview"]["launch" if kind == "prompt" else "question"]
 
         def offer():
+            if kind == "refresh":
+                page = self.packet["overview"]
+                assert page["controls"]["page"] == 5 and not page["links"]
+                link = page["actions"][0]
+                assert link["label"] == "Review refresh…"
+                assert "Synthetic reading" in page["reader"][link["paragraph"]]["text"]
+                assert "only-recipient" not in json.dumps(page["actions"])
+                view = self.ask("follow", frame=self.packet["frame"], index=0)
+                assert view["review"]["confirm"] == "Read again" and not view["review"]["ready"]
+                assert any("local clients" in p["text"] for p in view["reader"])
+                assert view["draft"]["text"] == "Keep this prompt"
+                return view["review"]["key"]
+            if kind == "setting":
+                page = self.packet["overview"]
+                assert page["controls"]["page"] == 6 and not page["links"]
+                link, = page["actions"]
+                assert link["label"] == "Review turning off…"
+                assert "Continue incomplete turns" in page["reader"][link["paragraph"]]["text"]
+                view = self.ask("follow", frame=self.packet["frame"], index=0)
+                assert view["review"]["confirm"] == "Turn off" and not view["review"]["ready"]
+                assert view["draft"]["text"] == "Keep this prompt"
+                assert any(p["text"] == "After saving · Off" for p in view["reader"])
+                return view["review"]["key"]
             name = "question" if answering else "reply" if kind == "queue" else kind
             view = self.ask("review", frame=self.packet["frame"], revision=self.packet["revision"], kind=name)
             assert not view["review"]["ready"] and view["review"]["picked"] is None
+            if kind == "permission":
+                panel = view["review"]
+                assert panel["permission"] and panel["confirm"] == "Send decision"
+                assert panel["options"] == ["Allow once", "Reject"] and not panel["selected"]
+                assert any(p["text"] == "make **check**\nverify 'café'" and p["role"] == 4
+                           and not p.get("runs") for p in view["reader"])
+                assert view["draft"]["text"] == "Keep this prompt"
             return view["review"]["key"]
 
         retired = offer()
@@ -198,7 +235,7 @@ class Window:
         if answering:
             key = self.answer(kind, offer, key)
         frame = self.packet["frame"]
-        if kind == "question":
+        if kind in ("question", "permission"):
             panel = self.ask("choose", frame=frame, key=key, index=1)["review"]
             assert not panel["ready"] and panel["picked"] == 1
             frame = self.packet["frame"]
@@ -239,9 +276,15 @@ class Window:
                     notice = pending["delivery"]
                 title = {"done": "Answer accepted", "started": "Session started",
                          "failed": "Start unconfirmed", "changed": "Question changed or closed"}
+                if kind == "setting":
+                    title = {"done": "Setting saved", "failed": "Save unconfirmed"}
+                    assert pending["draft"]["text"] == "Keep this prompt"
+                if kind == "refresh":
+                    title = {"done": "Usage check finished", "failed": "Usage check unconfirmed"}
+                    assert pending["draft"]["text"] == "Keep this prompt"
                 assert notice["title"] == title[self.receipt]
                 assert notice["problem"] == (self.receipt in ("failed", "changed"))
-                if self.receipt == "failed":
+                if self.receipt == "failed" and kind == "prompt":
                     assert pending["draft"]["text"] == "Collect the notes\nfor the café" and pending["launch"]
                 self.ask("dismiss_delivery", frame=confirmed, error="stale")
                 cleared = self.ask("dismiss_delivery", frame=self.packet["frame"])
@@ -264,7 +307,9 @@ class Window:
         assert page["controls"]["page"] == 4
         brief = "\n".join(p["text"] for p in page["reader"])
         assert brief.count("One worker is fixing two screen tests.") == 1
-        assert "Six answered today" in brief and "Status without these reports" not in brief
+        assert brief.count("4 P1 unassigned") == 1
+        assert brief.index("4 P1 unassigned") < brief.index("Six answered today")
+        assert "Status without these reports" not in brief
         index = next(i for i, link in enumerate(page["links"])
                      if link["label"] == "Details"
                      and "Answer new issues" in page["reader"][link["paragraph"]]["text"])
@@ -275,6 +320,7 @@ class Window:
         assert details.index("w1 problem #3") < details.index("Status without these reports")
         assert details.index("Status without these reports") < details.index("Six issues need a reply")
         assert details.count("Six answered today, none left.") == 1
+        assert details.count("Current findings · 4 unassigned · 4 P1 pending") == 1
         assert "Status without these reports · Six issues need a reply" in details
         assert any("w1 result #4" in p["text"] and "Six answered today" in p["text"] for p in page["reader"])
         assert "One worker is fixing two screen tests." not in details
@@ -324,6 +370,7 @@ class Window:
         assert sum("Needs you" in row["text"] for row in waiting["reader"]) == 1
         frame = self.packet["frame"]
         self.ask("follow", frame=frame, index=1, error="missing")
+        assert self.packet["frame"] == frame, "An invalid link retired the unchanged reader"
         request = self.ask("follow", frame=frame, index=0)
         assert request["controls"]["page"] == 3 and request["review"] is None
         assert "counters" in next(r["label"] for r in request["requests"] if r["selected"])
@@ -368,6 +415,15 @@ class Window:
         assert chosen["review"] is None and chosen["draft"] == resized["draft"]
         assert chosen["selected"] == item["id"] and chosen["query"] == "flaky"
         self.ask("request", frame=menu, index=0, error="stale")
+        # All unselected headings still target the original queue after
+        # the selected request has moved to the top of the reader.
+        assert not chosen["links"] and len(chosen["actions"]) == len(chosen["requests"]) - 1
+        other = chosen["actions"][-1]
+        number = int(chosen["reader"][other["paragraph"]]["text"].split(".", 1)[0])
+        self.ask("follow", frame=menu, index=0, error="stale")
+        selected = self.ask("follow", frame=self.packet["frame"], index=len(chosen["actions"]) - 1)
+        assert selected["requests"][number - 1]["selected"] and not selected["review"]
+        assert selected["draft"] == resized["draft"]
         missions = self.ask("browse", frame=self.packet["frame"], page=4)
         index = next(i for i, w in enumerate(missions["workers"]) if w["label"].startswith("Fix the resize test"))
         assert missions["worker"] is None
@@ -422,7 +478,7 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"Home passed at {columns} columns.")
-    for kind in ("question", "prompt", "reply", "queue", "steer"):
+    for kind in ("question", "prompt", "reply", "queue", "steer", "permission"):
         with tempfile.TemporaryDirectory() as profile:
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 144,
                             "review" if kind in ("question", "prompt") else kind)
@@ -449,7 +505,8 @@ if __name__ == "__main__":
                 window.close()
             print(f"Older host saw the {kind} handoff to the same Home.")
     for kind, result in (("prompt", "started"), ("prompt", "failed"), ("question", "done"),
-                         ("other", "changed"), ("writing", "done")):
+                         ("other", "changed"), ("writing", "done"), ("setting", "done"), ("setting", "failed"),
+                         ("refresh", "done"), ("refresh", "failed")):
         with tempfile.TemporaryDirectory() as profile:
             role = "review" if kind in ("prompt", "question") else kind
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, role, result)

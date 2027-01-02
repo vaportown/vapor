@@ -230,6 +230,44 @@ pub struct UsageSnapshot {
     pub earned_reset_available: bool,
 }
 
+/// Additional usage reported alongside a subscription. These amounts are
+/// never part of the quota used for routing or forecasts. [usage.actions]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum AdditionalUsage {
+    Disabled,
+    Limited {
+        limit_cents: Option<u64>,
+        used_cents: Option<u64>,
+    },
+    Unlimited,
+    NoPersonalLimit,
+}
+
+/// Details from the same model-specific read as the allowance. Never
+/// persist them as a standing permission to start a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub model: String,
+    pub additional_usage: AdditionalUsage,
+}
+
+/// A local refresh omits the old meter when the client couldn't supply
+/// a new one. A fresh meter can also explain why a login is blocked.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefreshedLogin {
+    pub account: AccountRecord,
+    pub details: Option<ModelUsage>,
+}
+
+impl RefreshedLogin {
+    pub const ROUTE: &str = "/v1/harnesses/refresh";
+}
+
 impl UsageSnapshot {
     /// Long and short limits for the forecast. A single monthly limit can occupy
     /// the same slot as a five-hour limit in the provider's reply.

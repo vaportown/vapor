@@ -61,6 +61,18 @@ pub const CLAUDE_ADDED_FOLDER_QUESTION: &str = concat!(
     " ❯ No, start without it\r\n   Yes, add it\r\n\r\n enter to confirm · esc to exit"
 );
 
+/// [approvals.judge] Codex 0.180 confirming a ChatGPT sign-in on
+/// the primary screen, after any sign-in choice.
+pub const CODEX_CHATGPT_RECEIPT: &str = concat!(
+    "\x1b[2J\x1b[H\x1b[?25l  Welcome to Codex, OpenAI's command-line coding agent\r\n\r\n",
+    "✓ Signed in with your ChatGPT account\r\n\r\n",
+    "  You're in control\r\n  Learn about permissions and approvals in the Codex docs\r\n\r\n",
+    "  Codex can make mistakes\r\n  Review the code it writes and commands it runs\r\n\r\n",
+    "  Included with your ChatGPT plan\r\n",
+    "  Your plan's rate limits and training data preferences apply\r\n\r\n",
+    "  Press enter to continue",
+);
+
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
@@ -183,6 +195,26 @@ pub fn antigravity_pro_picker() -> String {
         ),
     )
 }
+
+/// Google AI Pro with the upgrade explanation in both the refusal and the menu.
+pub const ANTIGRAVITY_PRO_UPGRADE_MENU: &str = concat!(
+    "\x1b[2J\x1b[H⚠ You've reached your Google AI Pro quota limit. Resets 9:05 PM.\r\n",
+    "You can upgrade to a Google AI Ultra plan to receive higher rate limits.\r\n",
+    "Upgrade to AI Ultra:\r\n",
+    "https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit\r\n",
+    "Error ID: 11111111-2222-4333-8444-555555555555-1234\r\n\r\n",
+    "────────────────────────────────────────────────────────────────────────────────\r\n",
+    "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n",
+    "────────────────────────────────────────────────────────────────────────────────\r\n",
+    "Antigravity CLI  quota limit reached\r\nQuota limit reached  (Google AI Pro)\r\n\r\n",
+    "> Upgrade to AI Ultra\r\n",
+    "  You can upgrade to a Google AI Ultra plan to receive higher rate limits.\r\n",
+    "  Add AI credits\r\n  Purchase top-up credits in your browser\r\n",
+    "  Switch model\r\n  Continue with another available model (/model)\r\n",
+    "  Not now\r\n  Wait until quota resets 9:05 PM\r\n\r\n",
+    "Keyboard: ↑/↓ navigate  enter select  esc close\r\n\r\n",
+    "                                                    auto · Gemini Neon · xhigh"
+);
 
 /// Antigravity with a turn in progress: `AntigravityState::Working`.
 pub const ANTIGRAVITY_WORKING: &str = "\x1b[2J\x1b[H⣷  Generating...\r\n────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\nesc to cancel         auto · Gemini 4 Carbon · medium";

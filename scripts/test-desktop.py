@@ -507,6 +507,40 @@ def check_menu_focus():
         home.waiting = None
 
 
+def check_inline_alignment(reader, anchors):
+    """The sample choices fit on one line. Their buttons must read on that line."""
+    buffer = reader.get_buffer()
+    assert anchors
+    for _, anchor in anchors:
+        pos = buffer.get_iter_at_child_anchor(anchor)
+        action = reader.get_iter_location(pos)
+        assert pos.backward_char()
+        words = reader.get_iter_location(pos)
+        center = words.y + words.height / 2
+        other = action.y + action.height / 2
+        assert action.height > 0 and words.height > 0 and abs(center - other) <= 4, (center, other)
+
+
+def native_checkpoint(app, name):
+    """Render the synthetic test window alone. Nothing reads a display or the clipboard."""
+    folder = os.environ.get("VAPOR_GTK_TEST_SNAPSHOTS")
+    if not folder:
+        return
+    window = app.window
+    assert window.get_mapped() and app.home.visible
+    width, height = window.get_width(), window.get_height()
+    assert 0 < width <= 4096 and 0 < height <= 4096
+    gtk = host["Gtk"]
+    snapshot = gtk.Snapshot.new()
+    gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
+    node = snapshot.to_node()
+    assert node is not None, name
+    texture = window.get_renderer().render_texture(node, None)
+    data = texture.save_to_png_bytes().get_data()
+    with (Path(folder) / (name + ".png")).open("xb") as out:
+        out.write(data)
+
+
 def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
@@ -733,6 +767,7 @@ def native(binary, role="history"):
                 and not home.waiting and not home.queue)
 
     def paste_text(app):
+        native_checkpoint(app, "overview")
         home = app.home
         for name in ("find", "list", "reader", "editor"):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
@@ -802,6 +837,9 @@ def native(binary, role="history"):
 
     def widen(app):
         home = app.home
+        layout = home.editor.create_pango_layout(snippet)
+        assert layout.get_unknown_glyphs_count() == 0, "Check CJK and emoji font coverage in the draft"
+        native_checkpoint(app, "compact-list")
         assert app.window.get_width() <= 550
         assert home.filter.get_label() == "Filter"
         assert "Claude" in home.info.get_text(), home.info.get_text()
@@ -961,6 +999,49 @@ def native(binary, role="history"):
         assert picker.list.get_selected_row().get_index() == 1
         picker.field.emit("activate")
 
+    def select_heading(app):
+        home = app.home
+        assert not home.view["links"] and len(home.view["actions"]) == 3
+        assert home.reader_buttons[0].get_label() == "Select request"
+        home.reader_buttons[0].emit("clicked")
+
+    def review_usage(app):
+        home = app.home
+        assert not home.view["links"]
+        button = next(b for b in home.reader_buttons if b.get_label() == "Review refresh…")
+        assert button.get_focusable()
+        button.emit("clicked")
+        assert any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+
+    def cancel_usage(app):
+        native_checkpoint(app, "usage-review")
+        home = app.home
+        assert home.view["review"]["confirm"] == "Read again"
+        assert "local clients" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet
+        home.cancel_review()
+
+    def review_setting(app):
+        home = app.home
+        assert not home.view["links"]
+        index = next(i for i, action in enumerate(home.view["actions"])
+                     if "Continue incomplete turns" in home.view["reader"][action["paragraph"]]["text"])
+        assert home.reader_buttons[index].get_label() == "Review turning off…"
+        assert home.editor.get_editable()
+        home.reader_buttons[index].emit("clicked")
+        # No GLib turn or reply from Home between the click and typing.
+        assert home.switching() and not home.editor.get_editable()
+        assert not home.editor.get_buffer().insert_interactive_at_cursor("!", -1, home.editor.get_editable())
+        assert host["text_of"](home.editor.get_buffer()) == snippet
+
+    def cancel_setting(app):
+        native_checkpoint(app, "setting-review")
+        home = app.home
+        assert home.view["review"]["confirm"] == "Turn off"
+        assert "After saving · Off" in host["text_of"](home.reader.get_buffer())
+        assert home.view["draft"]["text"] == snippet
+        home.cancel_review()
+
     def open_missions(app):
         home = app.home
         assert home.view["selected"] == home.rows[0]["id"]
@@ -975,6 +1056,10 @@ def native(binary, role="history"):
 
     def open_mission_detail(app):
         home = app.home
+        text = host["text_of"](home.reader.get_buffer())
+        assert text.count("4 P1 unassigned") == 1
+        assert text.index("4 P1 unassigned") < text.index("Six answered today")
+        native_checkpoint(app, "missions")
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
         details = next(button for button in home.reader_buttons if button.get_label() == "Details")
         assert details.get_parent() == home.reader and details.get_focusable()
@@ -1017,6 +1102,7 @@ def native(binary, role="history"):
         text = host["text_of"](home.reader.get_buffer())
         assert text.index("w1 result #4") < text.index("w1 problem #3")
         assert text.count("Six answered today, none left.") == 1
+        assert text.count("Current findings · 4 unassigned · 4 P1 pending") == 1
         assert "Status without these reports · Six issues need a reply" in text
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
@@ -1212,7 +1298,7 @@ def native(binary, role="history"):
                  (unpinned, done)])
         return
 
-    if role in ("writing", "several", "other"):
+    if role in ("writing", "several", "other", "permission"):
         prompt = "Keep this prompt"
         words = "SQLite\nfor the café"
         effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
@@ -1291,9 +1377,12 @@ def native(binary, role="history"):
 
         def check(app):
             home = app.home
+            if role == "several":
+                check_inline_alignment(home.reader, home.reader_anchors)
+            native_checkpoint(app, role + "-review")
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
-            assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1]}[role]
+            assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1], "permission": [1]}[role]
             # Hold the acknowledgment. An old editor or menu must not send
             # an intent while Home is still calculating the new frame.
             home.waiting = {"op": "resize"}
@@ -1303,7 +1392,13 @@ def native(binary, role="history"):
                 assert not home.queue and not home.picker
             finally:
                 home.waiting = None
-            if role != "several":
+            if role == "permission":
+                assert panel["permission"] and not panel["written"]
+                source = host["text_of"](home.reader.get_buffer())
+                assert "make **check**\nverify 'café'" in source
+                assert "could not verify" in source and "Your decision · Reject" in source
+                assert home.review.get_label() == "Send decision"
+            elif role != "several":
                 assert panel["written"]
                 expect = "Postgres\n" + words if role == "other" else words
                 assert expect in host["text_of"](home.reader.get_buffer())
@@ -1336,7 +1431,9 @@ def native(binary, role="history"):
         steps = [(lambda app, _: app.window.get_mapped(), focus),
                  (ready_to_type, paste(prompt)),
                  (has_text(prompt), lambda app: app.home.navigate("requests"))]
-        if role == "several":
+        if role == "permission":
+            steps.extend((received, action) for action in (inline("Choose 1"), choose("Reject")))
+        elif role == "several":
             steps.extend((received, action) for action in (inline("Select 3"), choose("Postgres"),
                                                             inline("Select 1"), inline("Remove 2")))
         else:
@@ -1551,9 +1648,16 @@ def native(binary, role="history"):
             (lambda app, _: app.home.view["controls"]["page"] == 2, jump_to_session),
             (lambda app, _: app.home.view["controls"]["page"] == 1, use_link(0)),
             (lambda app, _: app.home.view["controls"]["page"] == 0, use_link(5)),
-            (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
+            (lambda app, _: app.home.view["controls"]["page"] == 5, review_usage),
+            (lambda app, _: app.home.view["review"], cancel_usage),
+            (lambda app, _: not app.home.view["review"] and not app.home.covered(), use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
-            (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
+            (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), select_heading),
+            (lambda app, _: app.home.view["requests"][0]["selected"] and not app.home.covered(),
+             lambda app: app.home.browse(None, app.home.packet["frame"], 6)),
+            (lambda app, _: app.home.view["controls"]["page"] == 6, review_setting),
+            (lambda app, _: app.home.view["review"], cancel_setting),
+            (lambda app, _: not app.home.view["review"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_mission_detail),
             (lambda app, _: app.home.view.get("mission") == "m0", close_mission_detail),
             (lambda app, _: not app.home.view.get("mission"), open_report),
@@ -1592,9 +1696,9 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            for role in ("review", "writing", "several", "other", "article"):
+            for role in ("review", "writing", "several", "other", "article", "permission"):
                 subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
-        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article"):
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other", "--native-article", "--native-permission"):
             native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))

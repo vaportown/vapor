@@ -424,6 +424,18 @@ def reader_styles(buffer, sizes):
     }
 
 
+def page_actions(view):
+    links = view.get("links", [])
+    page = view.get("controls", {}).get("page")
+    if "actions" not in view:
+        if links and page not in (0, 1, 2, 4):
+            raise ValueError("unexpected reader links")
+        return links
+    if links or page not in (3, 5, 6):
+        raise ValueError("unexpected page actions")
+    return view["actions"]
+
+
 def reader_block(paragraphs, start, end, links=()):
     """Count GTK's child anchors and paragraph breaks without copying them."""
     linked = {link["paragraph"] for link in links}
@@ -482,7 +494,21 @@ def text_points(size):
     return size * 72 / 96
 
 
-def reader_document(view, links=()):
+INLINE_PADDING = 3
+
+
+def inline_rise(reader, body):
+    # A text anchor places the widget's bottom on the baseline. Move
+    # it down by its font's descent and the button's lower padding.
+    sample = reader.create_pango_layout("Ag")
+    face = reader.get_pango_context().get_font_description().copy()
+    face.set_size(round(text_points(body) * Pango.SCALE))
+    face.set_weight(Pango.Weight.SEMIBOLD)
+    sample.set_font_description(face)
+    return sample.get_baseline() - sample.get_size()[1] - INLINE_PADDING * Pango.SCALE
+
+
+def reader_document(view, links=(), *, reader=None):
     buffer = Gtk.TextBuffer()
     heading, body, title, small, code = view["style"][:5]
     weight = (600, 400, 600, 500, 400)
@@ -498,6 +524,7 @@ def reader_document(view, links=()):
     if (len(actions) != len(links) or any(not 0 <= i < len(view["reader"]) for i in actions)
             or any(not link["label"] for link in links)):
         raise ValueError("unknown reader link")
+    alignment = buffer.create_tag(None, rise=inline_rise(reader, body)) if links else None
     anchors = []
     for number, paragraph in enumerate(view["reader"]):
         role, gap = paragraph["role"], paragraph["gap"]
@@ -509,7 +536,9 @@ def reader_document(view, links=()):
         formats.extend((start + a, start + b, style) for a, b, style in reader_runs(paragraph))
         buffer.insert_with_tags(buffer.get_end_iter(), paragraph["text"], tags[role])
         if number in actions:
+            offset = buffer.get_char_count()
             anchors.append((actions[number], buffer.create_child_anchor(buffer.get_end_iter())))
+            buffer.apply_tag(alignment, buffer.get_iter_at_offset(offset), buffer.get_end_iter())
         last = buffer.get_end_iter()
         last.set_line_offset(0)
         line = last.get_offset()
@@ -893,7 +922,8 @@ class Overview:
             self.fit_prompt()
         return True
 
-    SWITCH = ("compose", "review", "terminal", "choose", "preview", "cancel")
+    # A reader link can start a review and replace the editor.
+    SWITCH = ("compose", "review", "follow", "terminal", "choose", "preview", "cancel")
 
     @staticmethod
     def destination_key(view):
@@ -1555,10 +1585,13 @@ class Overview:
         if not self.view or self.marked or self.refused or self.switching() or self.view.get("review") or self.replying():
             return
         self.finish_edit()
-        offered = {"prompt": "launch", "requests": "question"}.get(route)
+        if self.view.get("question") and self.view.get("permission"):
+            return
+        request = "permission" if self.view.get("permission") else "question"
+        offered = {"prompt": "launch", "requests": request}.get(route)
         if offered and self.view.get(offered) and not self.editing():
             if text_of(self.editor.get_buffer()) == self.view["draft"]["text"]:
-                self.enqueue({"op": "review", "kind": "prompt" if route == "prompt" else "question",
+                self.enqueue({"op": "review", "kind": "prompt" if route == "prompt" else request,
                               "frame": self.packet["frame"], "revision": self.packet["revision"]})
             return
         self.terminal(route)
@@ -1660,7 +1693,8 @@ class Overview:
 
         self.review.set_sensitive(False)
         self.schedule_report()
-        self.show_choices(popover, "Change answers" if panel.get("multiple") else "Choose an answer", choices, pick)
+        title = "Change answers" if panel.get("multiple") else "Choose an answer"
+        self.show_choices(popover, "Choose a decision" if panel.get("permission") else title, choices, pick)
 
     def show_terminal(self):
         if not self.view:
@@ -1799,8 +1833,7 @@ class Overview:
     # [queue.changed] Only follow links in the view that supplied the button.
     def follow(self, _, epoch, frame, index):
         if (not self.current_results() or self.packet["epoch"] != epoch or self.packet["frame"] != frame
-                or not self.view["connected"] or self.view.get("controls", {}).get("page") not in (0, 1, 2, 4)
-                or not 0 <= index < len(self.view.get("links", []))):
+                or not self.view["connected"] or not 0 <= index < len(page_actions(self.view))):
             return
         self.open_reader({"op": "follow", "frame": frame, "index": index})
 
@@ -2249,6 +2282,7 @@ class Overview:
             button = Gtk.Button(label=links[index]["label"], margin_start=8)
             button.add_css_class("flat")
             button.add_css_class("link")
+            button.add_css_class("reader-action")
             if self.review_key:
                 option = self.view["review"]["options"][links[index]["choice"]]
                 button.update_property([Gtk.AccessibleProperty.LABEL], [f"{links[index]['label']} · {option}"])
@@ -2269,10 +2303,14 @@ class Overview:
         request = next((i for i, item in enumerate(view.get("requests", [])) if item["selected"]), None)
         selected = ((self.review_key, bool(view["review"].get("writing"))) if self.review_key else
                     (section, view.get("mission"), self.reading_session(), request))
-        links = view.get("links", [])
+        links = page_actions(view)
         if self.review_key:
             panel = view["review"]
             choices = panel.get("choices", [])
+            if panel.get("permission") and (
+                    not 2 <= len(panel["options"]) <= 4 or panel.get("multiple") or panel.get("written")
+                    or panel.get("writing") or panel["confirm"] != "Send decision"):
+                raise ValueError("invalid permission review")
             if (links or (choices and panel.get("writing"))
                     or len({link["choice"] for link in choices}) != len(choices)
                     or any(not 0 <= link["choice"] < len(panel["options"])
@@ -2296,7 +2334,7 @@ class Overview:
         old = self.reader.get_buffer()
         scroll = self.transcript.get_vadjustment()
         offset = scroll.get_value() if same else 0
-        buffer, anchors = reader_document(view, links)
+        buffer, anchors = reader_document(view, links, reader=self.reader)
         bounds = old.get_selection_bounds()
         if same and bounds:
             part = old.get_slice(*bounds, True)
@@ -2336,7 +2374,9 @@ class Overview:
                                         ["Review before sending" if panel else "Session reader"])
         if panel and panel["options"]:
             n = panel["picked"]
-            if panel.get("multiple"):
+            if panel.get("permission"):
+                self.answers.set_label("Choose a decision" if n is None else panel["options"][n])
+            elif panel.get("multiple"):
                 count = len(panel["selected"])
                 self.answers.set_label(f"Change answers… ({count} selected)" if count else "Choose answers…")
             else:
@@ -2424,6 +2464,9 @@ class Overview:
                 .vapor-home .session-title.attention, .vapor-home .session-title.balance {{ font-weight: 600; }}
                 .vapor-home .session-meta {{ font-size: {text_points(meta)}pt; }}
                 .vapor-home .composer {{ font-size: {text_points(body)}pt; }}
+                .vapor-home button.reader-action {{ min-height: 0; min-width: 0; border: 0;
+                    margin: 0; padding: {INLINE_PADDING}px 4px; font-weight: 600;
+                    font-size: {text_points(body)}pt; }}
                 .vapor-home .draft {{ border: 2px solid alpha(@theme_fg_color, 0.22); border-radius: 8px; }}
                 .vapor-home .draft:focus-within {{ border-color: @theme_selected_bg_color; }}
                 """
@@ -2512,6 +2555,8 @@ class Overview:
             self.review.set_sensitive(self.refused or (available and enabled and (preview or (not panel and can_review))))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
                      4: "Open in terminal"}.get(action, "Review prompt…")
+            if action == 3 and view.get("permission"):
+                label = "Review permission…"
             if replying:
                 label = "Review queue…" if buttons["queue"] else "Review reply…"
                 if not draft["editable"]:

@@ -276,7 +276,7 @@ pub(super) fn wait_for_replacement_admission(
                 return AdmissionResult::Unwanted;
             }
             if policy.known
-                && !setup.answering(now)
+                && !setup.handling_page(now)
                 && !rep.looks.folder()
                 && rep.output_current()
                 && pending_output.is_none()

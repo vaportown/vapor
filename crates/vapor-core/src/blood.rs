@@ -22,6 +22,15 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_menu_v1(rows: *mut u8, len: usize) -> u8;
+    fn vapor_consent_v1(facts: u8) -> u8;
+    fn vapor_rollout_v1(facts: u8, bucket: u8, percent: u8) -> u8;
+    fn vapor_counts_v1(layout: u8, values: *mut u64, len: usize) -> u8;
+    fn vapor_record_v1(state: u8, kind: u8, facts: u8) -> u8;
+    fn vapor_recent_v1(flags: u8) -> u8;
+    fn vapor_recovery_v1(state: u8, slot: u8, files: u8, flags: u8, out: *mut u8, len: usize)
+    -> u8;
+    fn vapor_switch_v1(flags: u8, pick: u8) -> u8;
     fn vapor_reference_v1(flags: u8) -> u8;
     fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
     fn vapor_path_tail_v1(
@@ -69,6 +78,7 @@ unsafe extern "C" {
     fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_delivery_v1(launch: u8, phase: u8, event: u8) -> u8;
+    fn vapor_permission_v1(items: *const u8, len: usize) -> u8;
     fn vapor_answer_v1(count: u8, caps: u8, stage: u8, selected: u16, action: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_typeset_v1(source: *const u8, source_len: usize, out: *mut u64, out_len: usize)
@@ -198,6 +208,169 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+pub(crate) fn menu(rows: &mut [u8]) -> bool {
+    // SAFETY: This unique slice is borrowed for the call only. The host
+    // checks the shape of every returned range before reading its text.
+    let result = unsafe {
+        (
+            vapor_menu_v1(rows.as_mut_ptr(), rows.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    result == (1, 0)
+}
+
+pub(crate) fn consent(facts: u8) -> Option<u8> {
+    // SAFETY: Scalar input only. A trap never grants permission to report.
+    let (tag, trap) = unsafe { (vapor_consent_v1(facts), vaporpolicy_rt_last_trap_code()) };
+    (trap == 0 && (1..=6).contains(&tag)).then_some(tag)
+}
+
+pub(crate) fn rollout(facts: u8, bucket: u8, percent: u8) -> Option<u8> {
+    // SAFETY: Only the version comparison flags and rollout numbers cross.
+    let (tag, trap) = unsafe {
+        (
+            vapor_rollout_v1(facts, bucket, percent),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && (1..=6).contains(&tag)).then_some(tag)
+}
+
+pub(crate) fn counts(layout: u8, mut values: [u64; 5]) -> Option<[u64; 5]> {
+    // SAFETY: This stack copy is the sole owner. The export borrows it for this call only.
+    let (ok, trap) = unsafe {
+        (
+            vapor_counts_v1(layout, values.as_mut_ptr(), values.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && ok == 1).then_some(values)
+}
+
+pub(crate) fn record(state: u8, kind: u8, facts: u8) -> Option<u8> {
+    // SAFETY: Only scalar tags cross the synchronous boundary.
+    let (bits, trap) = unsafe {
+        (
+            vapor_record_v1(state, kind, facts),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && matches!(bits, 0..=3 | 5 | 7 | 8 | 10)).then_some(bits)
+}
+
+pub(crate) fn recent(flags: u8) -> Option<u8> {
+    // SAFETY: The export accepts only scalar flags.
+    let (bits, trap) = unsafe { (vapor_recent_v1(flags), vaporpolicy_rt_last_trap_code()) };
+    (trap == 0 && matches!(bits, 0..=3 | 6 | 7)).then_some(bits)
+}
+
+/// [usage.actions] Menu choices are distinct from executable login
+/// requests. Removal, separation, sharing and claiming a reset all need a
+/// second decision. The native review handles only the first three cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginOption {
+    Read,
+    Private,
+    SignIn,
+    Resume,
+    Activate,
+    ReviewReset,
+    Start,
+    SetDefault,
+    ReviewSeparation,
+    ReviewSharing,
+    ReviewRemoval,
+}
+
+pub fn login_menu(
+    login: &vapor_proto::home::Login,
+    late: bool,
+) -> Option<impl Iterator<Item = LoginOption>> {
+    use LoginOption::*;
+    use vapor_proto::ExclusiveSlotState as Slot;
+    use vapor_proto::home::{Files, LoginState};
+    let state = match login.state {
+        LoginState::Ready => 0,
+        LoginState::Empty => 1,
+        LoginState::SignedOut => 2,
+        LoginState::OnHold { .. } => 3,
+        LoginState::Parked => 4,
+        LoginState::Kept => 5,
+        LoginState::Unknown => 6,
+    };
+    let slot = match login.antigravity.map(|a| a.slot) {
+        None => 0,
+        Some(None) => 1,
+        Some(Some(Slot::Active)) => 2,
+        Some(Some(Slot::Parked)) => 3,
+        Some(Some(Slot::Switching)) => 4,
+    };
+    let files = match login.uses.as_ref().map(|u| u.files) {
+        None => 0,
+        Some(Files::Own) => 1,
+        Some(Files::Shared) => 2,
+        Some(Files::Separate) => 3,
+    };
+    let flags = u8::from(login.antigravity.is_some_and(|a| !a.default))
+        | u8::from(login.trouble.is_some()) << 1
+        | u8::from(login.to_claim > 0) << 2
+        | u8::from(login.by_name) << 3
+        | u8::from(late) << 4
+        | u8::from(login.sign_in_expires.is_some()) << 5
+        | u8::from(login.uses.as_ref().is_some_and(|u| u.first.is_some())) << 6;
+    const CHOICES: [LoginOption; 11] = [
+        Read,
+        Private,
+        SignIn,
+        Resume,
+        Activate,
+        ReviewReset,
+        Start,
+        SetDefault,
+        ReviewSeparation,
+        ReviewSharing,
+        ReviewRemoval,
+    ];
+    let mut out = [0_u8; 10];
+    // SAFETY: The call receives only scalar facts and exclusive access
+    // to this fixed buffer. The export doesn't retain the pointer.
+    let (n, trap) = unsafe {
+        (
+            vapor_recovery_v1(state, slot, files, flags, out.as_mut_ptr(), out.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    let n = usize::from(n);
+    let ids = out.get(..n)?;
+    if trap != 0
+        || ids.last() != Some(&11)
+        || !ids.contains(&1)
+        || ids
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| !(1..=11).contains(&id) || ids[..i].contains(&id))
+    {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .take(n)
+            .map(|id| CHOICES[usize::from(id - 1)]),
+    )
+}
+
+pub(crate) fn switch(flags: u8, pick: u8) -> Option<u8> {
+    // SAFETY: Only two bounded scalars cross this synchronous call.
+    let (bits, trap) = unsafe {
+        (
+            vapor_switch_v1(flags, pick),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (trap == 0 && bits < 8).then_some(bits)
 }
 
 /// A reference can keep a live status and can be replaced from the
@@ -651,6 +824,41 @@ pub struct AnswerForm {
     pub writable: bool,
 }
 
+/// A decision to *show* a fixed menu, never to act on it. Only the
+/// existing client wording maps to these choices. Any lasting choice
+/// has to disclose its scope in the same review as the command.
+pub fn permission_menu(items: &[vapor_proto::home::Answer]) -> bool {
+    let mut tags = [0u8; 4];
+    let Some(tags) = tags.get_mut(..items.len()) else {
+        return false;
+    };
+    let mut scoped = false;
+    for (tag, item) in tags.iter_mut().zip(items) {
+        if item.opens {
+            return false;
+        }
+        let scope = item.covers.as_deref();
+        *tag = match (item.id.as_str(), item.label.as_str(), scope) {
+            ("allow_once", "Allow once", None) => 1,
+            ("reject_once", "Reject", None) => 2,
+            ("allow_always", "Always allow", Some(s)) if !s.trim().is_empty() => 3,
+            ("reject_always", "Always reject", Some(s)) if !s.trim().is_empty() => 4,
+            ("approve", "Approve", None) => 5,
+            ("decline", "Decline", None) => 6,
+            _ => return false,
+        };
+        scoped |= scope.is_some();
+    }
+    // SAFETY: A bounded slice of local option tags, borrowed for this call only.
+    let result = unsafe {
+        (
+            vapor_permission_v1(tags.as_ptr(), tags.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    result == (if scoped { 2 } else { 1 }, 0)
+}
+
 impl AnswerForm {
     /// Home supplies the current text and exposure. A stale or invalid selection never sends.
     pub fn advance(
@@ -926,6 +1134,7 @@ impl Paragraph {
 /// is untrusted and several items can have the same title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderItem {
+    Heading(usize),
     Passage(usize),
     Mission(usize),
     Request(usize),
@@ -999,6 +1208,7 @@ impl Reader<'_> {
             let text = self.field(word as u8, at)?;
             if !text.is_empty() {
                 match word as u8 {
+                    5 => item(paragraphs.len(), ReaderItem::Heading(at)),
                     6 => item(paragraphs.len(), ReaderItem::Passage(at)),
                     14 => item(paragraphs.len(), ReaderItem::Mission(at)),
                     17 => item(paragraphs.len(), ReaderItem::Request(at)),

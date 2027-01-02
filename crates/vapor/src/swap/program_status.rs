@@ -34,7 +34,6 @@ struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
-    finish_setup: bool,
     named_question: bool,
     // Supervision also treats errors and answered questions as idle.
     claude_state: Option<ProgramStatus>,
@@ -57,10 +56,72 @@ fn own(id: Option<&str>) -> bool {
     id.is_none_or(|id| id.starts_with("startup/"))
 }
 
+/// [approvals.judge] A single terminal read can replace a sign-in request
+/// with an idle report or a setup notice. Remember interruptions at each
+/// report, before the active records lose that information.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SetupReports {
+    #[default]
+    Quiet,
+    ClaudeDialog,
+    AntigravityStarting,
+    FinishSetup,
+    Interrupted,
+}
+
+impl SetupReports {
+    fn observe(&mut self, report: &StatusReport, modal_dialog: bool) {
+        use SetupReports::*;
+        if *self == Interrupted {
+            return;
+        }
+        if !matches!(
+            report.state,
+            ProgramStatus::Working | ProgramStatus::Blocked
+        ) {
+            if report.id.is_none() {
+                self.end_notice();
+            }
+            return;
+        }
+        let agy = report.app == "antigravity"
+            && report.id.is_none()
+            && report.title.is_none()
+            && report.progress.is_none();
+        *self = match *self {
+            Quiet | ClaudeDialog if modal_dialog => ClaudeDialog,
+            Quiet | AntigravityStarting
+                if agy
+                    && report.state == ProgramStatus::Working
+                    && report.kind.is_none()
+                    && report.message.is_none() =>
+            {
+                AntigravityStarting
+            }
+            Quiet | AntigravityStarting | FinishSetup
+                if agy
+                    && report.state == ProgramStatus::Blocked
+                    && report.kind == Some(BlockedKind::Question)
+                    && report.message.as_deref() == Some("Finish setup") =>
+            {
+                FinishSetup
+            }
+            _ => Interrupted,
+        };
+    }
+
+    fn end_notice(&mut self) {
+        if matches!(self, Self::AntigravityStarting | Self::FinishSetup) {
+            *self = Self::Interrupted;
+        }
+    }
+}
+
 /// OSC 7501 records belong to this PTY. Keep them in update order for bounded eviction.
 #[derive(Default)]
 pub(super) struct ReportedStatuses {
     records: VecDeque<ReportedRecord>,
+    setup: SetupReports,
     /// How often the client's own state changed. Its background work has records of its own.
     pub(super) changes: u64,
     /// How often the client itself said that it waits for the person.
@@ -75,12 +136,7 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
-        let finish_setup = report.app == "antigravity"
-            && report.state == ProgramStatus::Blocked
-            && report.kind == Some(BlockedKind::Question)
-            && report.id.is_none()
-            && report.title.is_none()
-            && report.message.as_deref() == Some("Finish setup");
+        self.setup.observe(&report, modal_dialog);
         let named_question = report.kind == Some(BlockedKind::Question)
             && matches!(&status.attention, Some((AttentionKind::Question, text)) if text != vapor_proto::CLIENT_QUESTION);
         let known = self.records.iter().position(|r| r.id == report.id);
@@ -101,7 +157,6 @@ impl ReportedStatuses {
             id: report.id,
             status,
             modal_dialog,
-            finish_setup,
             named_question,
             claude_state: (report.app == "claude-code").then_some(report.state),
         });
@@ -118,10 +173,12 @@ impl ReportedStatuses {
             });
         } else {
             self.records.clear();
+            self.setup.end_notice();
         }
     }
 
     pub(super) fn shell_prompt(&mut self) {
+        self.setup.end_notice();
         // Native done, error and idle records all have idle supervision and survive a prompt.
         self.records
             .retain(|record| record.status.activity == SessionActivity::Idle);
@@ -139,11 +196,24 @@ impl ReportedStatuses {
     /// [approvals.judge] The terminal can name a new question before it
     /// redraws. The visible setup page must agree with every active report.
     pub(super) fn allows_setup(&self, provider: ProviderKind) -> bool {
-        self.records.iter().all(|record| {
-            record.status.activity == SessionActivity::Idle
-                || provider == ProviderKind::Claude && record.modal_dialog
-                || provider == ProviderKind::Antigravity && record.finish_setup
-        })
+        match self.setup {
+            SetupReports::Quiet => true,
+            SetupReports::ClaudeDialog => provider == ProviderKind::Claude,
+            SetupReports::FinishSetup => provider == ProviderKind::Antigravity,
+            SetupReports::AntigravityStarting | SetupReports::Interrupted => false,
+        }
+    }
+
+    /// [approvals.judge] Antigravity can report work while restoring a
+    /// login. Only its bare foreground report permits waiting for setup.
+    pub(super) fn antigravity_starting(&self) -> bool {
+        self.setup == SetupReports::AntigravityStarting
+    }
+
+    /// [approvals.judge] Only the client's own setup notice, with no
+    /// competing work or request, can stand in for a missing title.
+    pub(super) fn finishing_setup(&self) -> bool {
+        self.setup == SetupReports::FinishSetup
     }
 
     /// Whether the client itself waits at a dialog that it doesn't name.
@@ -199,6 +269,7 @@ impl ReportedStatuses {
 
     /// The client's own question is over. Its background work asks for itself.
     pub(super) fn end_question(&mut self) {
+        self.setup.end_notice();
         for record in self.records.iter_mut().filter(|record| record.asks()) {
             record.status = Status::idle();
             record.modal_dialog = false;

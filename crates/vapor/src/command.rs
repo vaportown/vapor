@@ -29,6 +29,7 @@ mod agent;
 mod connection_session;
 mod connections;
 mod harness_login;
+mod harness_refresh;
 mod local;
 mod opencode;
 pub use opencode::{SummaryRoute, opencode_data};
@@ -117,6 +118,10 @@ enum Command {
     },
     PoolImport,
     PoolStatus,
+    PoolRefresh {
+        provider: ProviderKind,
+        json: bool,
+    },
     PoolHealth {
         json: bool,
         provider: Option<ProviderKind>,
@@ -239,6 +244,7 @@ impl Command {
             Self::PoolAdd { .. } => "harness add",
             Self::PoolImport => "harness import",
             Self::PoolStatus => "harness status",
+            Self::PoolRefresh { .. } => "harness refresh",
             Self::PoolHealth { .. } => "harness health",
             Self::PoolResets { .. } => "harness resets",
             Self::PoolSwitch { .. } => "harness switch",
@@ -521,17 +527,27 @@ fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    const COMMANDS: &str = "ls, add, import, status, refresh, health, resets, switch, unhold, rm, claim-reset, renew, login";
     let Some(sub) = iter.next() else {
-        return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, unhold, rm, claim-reset, renew, login)"
-                .to_string(),
-        );
+        return Err(format!(
+            "missing `harness` subcommand (expected: {COMMANDS})"
+        ));
     };
 
     match sub.as_str() {
         "ls" | "list" => alone(iter, Command::PoolLs, "harness ls"),
         "import" => alone(iter, Command::PoolImport, "harness import"),
         "status" => alone(iter, Command::PoolStatus, "harness status"),
+        "refresh" => {
+            const USAGE: &str = "usage: vapor harness refresh <claude|codex|agy|grok> [--json]";
+            let provider = parse_provider(&iter.next().ok_or(USAGE)?)?;
+            let json = match iter.next().as_deref() {
+                None => false,
+                Some("--json") if iter.next().is_none() => true,
+                _ => return Err(USAGE.into()),
+            };
+            Ok(Command::PoolRefresh { provider, json })
+        }
         "health" => {
             let mut json = false;
             let mut provider: Option<ProviderKind> = None;
@@ -691,7 +707,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, unhold, rm, claim-reset, renew, login)"
+            "unknown `harness` subcommand `{other}` (expected: {COMMANDS})"
         )),
     }
 }
@@ -1982,6 +1998,7 @@ https://vapor.town/docs/grid#host
             Ok(0)
         }
         Command::DaemonStatus => status_daemon().await,
+        Command::PoolRefresh { provider, json } => harness_refresh::run(provider, json).await,
         Command::PoolStatus => {
             let client = VaporClient::from_env()?;
             let daemon_healthy = client.health().await.unwrap_or(false);
@@ -3939,6 +3956,7 @@ mod tests {
             (&["guide"], "guide"),
             (&["agent", "setup"], "agent setup"),
             (&["harness", "health"], "harness health"),
+            (&["harness", "refresh", "grok", "--json"], "harness refresh"),
             (&["trail", "session-waits"], "trail session-waits"),
         ] {
             assert_eq!(parse_args(vec_s(words)).unwrap().label(), label);
@@ -4203,6 +4221,38 @@ mod tests {
             &["local", "use"],
         ] {
             assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    // [usage.actions] A refresh never guesses which client should run.
+    #[test]
+    fn refresh_requires_one_subscription_client() {
+        for kind in ProviderKind::ALL {
+            for (name, json) in [(kind.command(), false), (kind.as_str(), true)] {
+                let mut args = vec_s(&["harness", "refresh", name]);
+                if json {
+                    args.push("--json".into());
+                }
+                assert_eq!(
+                    parse_args(args).unwrap(),
+                    Command::PoolRefresh {
+                        provider: kind,
+                        json
+                    }
+                );
+            }
+        }
+        for tail in [
+            &[][..],
+            &["--json"],
+            &["opencode"],
+            &["grok", "agy"],
+            &["grok", "--yes"],
+            &["grok", "--json", "--json"],
+        ] {
+            let mut args = vec_s(&["harness", "refresh"]);
+            args.extend(vec_s(tail));
+            assert!(parse_args(args).is_err());
         }
     }
 

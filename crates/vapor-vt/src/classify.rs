@@ -159,7 +159,7 @@ const PAID_USAGE_STEMS: [&str; 13] = [
 ];
 
 /// Rows above the screen's last row searched for the menu.
-const PAID_MENU_REACH: usize = 18;
+const PAID_MENU_REACH: usize = vapor_core::limits::MENU_ROWS - 1;
 
 /// Marks a client draws in front of the highlighted (or every) choice of a menu.
 const CHOICE_MARKS: [char; 10] = ['❯', '›', '>', '▶', '→', '*', '●', '◉', '○', '◯'];
@@ -216,14 +216,15 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };
-    let rows: Vec<&str> = lines[last.saturating_sub(PAID_MENU_REACH)..=last]
-        .iter()
-        .map(|line| {
-            line.trim()
-                .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
-                .trim()
-        })
-        .collect();
+    let rows = lines[..=last].iter().map(|line| {
+        line.trim()
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '|'))
+            .trim()
+    });
+    if antigravity_screen::limit_menu(rows.clone()) {
+        return true;
+    }
+    let rows: Vec<_> = rows.skip(last.saturating_sub(PAID_MENU_REACH)).collect();
 
     let numbered = |text: &str| {
         text.split_once(['.', ')']).is_some_and(|(digits, rest)| {
@@ -240,33 +241,70 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
-    if antigravity_screen::limit_menu(&rows) {
+    use vapor_core::limits::{MENU_ROWS, MenuRow, menu_items};
+    let mut facts = [MenuRow::Blank; MENU_ROWS];
+    for (tag, &row) in facts.iter_mut().zip(&rows) {
+        *tag = if row.is_empty() {
+            MenuRow::Blank
+        } else if hint(row) {
+            MenuRow::Hint
+        } else if let Some(rest) = marked(row) {
+            if numbered(rest) {
+                MenuRow::PointedNumber
+            } else {
+                MenuRow::Item
+            }
+        } else if numbered(row) {
+            MenuRow::Item
+        } else {
+            MenuRow::Text
+        };
+    }
+    let Some(items) = menu_items(&facts[..rows.len()]) else {
+        // Keep automatic keys out of an unreadable menu.
         return true;
-    }
-    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
-    if !pointed_number && !rows.iter().any(|row| hint(row)) {
-        return false;
-    }
+    };
+    items.into_iter().any(|span| paid_choice(&rows[span]))
+}
 
-    // Each choice with the rows a narrow terminal wrapped it onto.
-    let mut choices: Vec<String> = Vec::new();
-    let mut open = false;
-    for row in &rows {
-        if row.is_empty() || hint(row) {
-            open = false;
-            continue;
+/// Only join rows from a single choice. A line break may split a word
+/// or stand for a space. Preserve ordinary spaces within each row.
+fn paid_choice(rows: &[&str]) -> bool {
+    let mut item = String::new();
+    for (line, row) in rows.iter().enumerate() {
+        if line != 0 {
+            item.push('\n');
         }
-        if numbered(row) || marked(row).is_some() {
-            choices.push(row.to_lowercase());
-            open = true;
-        } else if open && let Some(choice) = choices.last_mut() {
-            choice.push(' ');
-            choice.push_str(&row.to_lowercase());
+        for (at, word) in row.split_whitespace().enumerate() {
+            if at != 0 {
+                item.push(' ');
+            }
+            item.push_str(word);
         }
     }
-    choices.iter().any(|choice| {
-        let compact = choice.split_whitespace().collect::<Vec<_>>().join(" ") + " ";
-        PAID_USAGE_STEMS.iter().any(|stem| compact.contains(stem))
+    item.make_ascii_lowercase();
+    item.push(' ');
+    PAID_USAGE_STEMS.iter().any(|stem| {
+        if rows.len() == 1 {
+            return item.contains(stem);
+        }
+        // All stems start with an ASCII letter. At each occurrence a
+        // soft wrap consumes the next space, or no character at all.
+        item.match_indices(&stem[..1]).any(|(start, _)| {
+            let mut want = stem.bytes().peekable();
+            for ch in item[start..].bytes() {
+                if ch == b'\n' && want.peek() != Some(&b' ') {
+                    continue;
+                }
+                if want.next() != Some(if ch == b'\n' { b' ' } else { ch }) {
+                    return false;
+                }
+                if want.peek().is_none() {
+                    return true;
+                }
+            }
+            false
+        })
     })
 }
 
@@ -800,7 +838,7 @@ pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> b
         .enumerate()
         .rev()
         .skip_while(|(_, row)| row.is_empty())
-        .take(32)
+        .take(antigravity_screen::LIMIT_ROWS)
         .find(|(_, row)| {
             row.starts_with('⚠')
                 && antigravity_screen::limit_openings().any(|prefix| {
@@ -1474,6 +1512,60 @@ mod tests {
                 None,
                 "{other:?}"
             );
+        }
+    }
+
+    // [limit.switch] [limit.safe]
+    #[test]
+    fn pro_upgrade_menu_confirms_a_limit_only_with_an_untouched_prompt() {
+        let frame = crate::samples::ANTIGRAVITY_PRO_UPGRADE_MENU;
+        let hint = " Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let id = "11111111-2222-4333-8444-555555555555-1234";
+        // Stretch the caption until the warning reaches the input guard's first row.
+        let tall = frame.replace(
+            "  You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+            "  You can\r\nupgrade to\r\na Google\r\nAI Ultra\r\nplan to\r\nreceive\r\nhigher\r\nrate\r\nlimits.",
+        );
+        assert_eq!(tall.lines().count(), antigravity_screen::LIMIT_ROWS);
+        for text in [frame.replace(hint, ""), frame.to_owned(), tall.clone()] {
+            let mut screen = feed_screen(40, 164, &format!("\x1b[?2026h{text}"));
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[?2026l");
+            assert!(offers_paid_usage(&screen));
+            assert_eq!(antigravity_gemini_editor(&screen), None);
+            assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
+            assert!(screen.antigravity_limit().is_some());
+            assert!(antigravity_retry_interrupted(&screen, id));
+        }
+        let (notice, _) = frame.split_once("Antigravity CLI").unwrap();
+        let dismissed = format!("{notice}? for shortcuts     auto · Gemini Neon · xhigh");
+        let screen = feed_screen(40, 80, &dismissed);
+        assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
+        assert!(!offers_paid_usage(&screen));
+
+        for other in [
+            tall.replace("upgrade to\r\na Google", "upgrade\r\nto\r\na Google"),
+            frame.replace(hint, " draft"),
+            frame.replace("to cycle)", "to cycle) draft"),
+            frame.replace("to cycle)", "to cycle)\r\n"),
+            frame.replace("auto · Gemini", "esc to cancel   auto · Gemini"),
+            frame.replace("resets 9:05", "resets 9:06"),
+            frame.replace("(Google AI Pro)", "(Google AI Plus)"),
+            frame.replace("> Upgrade to AI Ultra", "> Upgrade to AI Plus"),
+            frame.replacen("higher rate limits.", "other benefits.", 1),
+            frame.replace("  You can upgrade", "  You could upgrade"),
+            frame.replace(
+                "  You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+                "  Higher rate limits and faster quota refreshes",
+            ),
+            frame.replace("Error ID:", "Example:"),
+            frame
+                .replace("> Upgrade", "  Upgrade")
+                .replace("  Switch model", "> Switch model"),
+        ] {
+            let screen = feed_screen(40, 164, &other);
+            assert_eq!(antigravity_limit_id(&screen), None, "{other}");
+            assert!(offers_paid_usage(&screen));
         }
     }
 
@@ -2672,6 +2764,35 @@ mod tests {
             &feed_screen(12, 80, "RECEIVED: hi")
         ));
     }
+    #[test]
+    fn soft_wraps_are_optional_spaces_only_within_one_paid_choice() {
+        let menu = |rows: &[&str]| {
+            let mut lines: Vec<_> = rows.iter().map(|r| r.to_string()).collect();
+            lines.push("Enter to confirm · Esc to cancel".into());
+            offers_paid_usage_lines(&lines)
+        };
+        for stem in PAID_USAGE_STEMS {
+            let text = format!("{} today", stem.trim_end().to_ascii_uppercase());
+            for at in 1..text.len() {
+                let (left, right) = text.split_at(at);
+                assert!(
+                    menu(&[&format!("❯ 1. Switch to {left}"), right]),
+                    "{stem} {at}"
+                );
+            }
+        }
+        assert!(menu(&["❯ 1. Switch to usage cre", "dits"]));
+        assert!(menu(&["❯ 1. Use mon", "thly", "sp", "end lim", "it"]));
+        assert!(menu(&["│ ❯ 2. Use pay-as- │", "│ you-g │", "│ o │"]));
+        assert!(!menu(&["❯ 1. Switch to usage cre", "2. dits"]));
+        assert!(!menu(&["❯ 1. Pay as", "○ you go"]));
+        assert!(!menu(&["❯ 1. cre dits", "   2. Wait"]));
+        assert!(!offers_paid_usage_lines(&[
+            "A warning about cre".into(),
+            "dits".into()
+        ]));
+    }
+
     #[test]
     fn a_paid_usage_choice_in_a_menu_is_seen() {
         use crate::samples::CLAUDE_LIMIT_MENU;

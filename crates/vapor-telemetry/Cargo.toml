@@ -9,6 +9,7 @@ repository.workspace = true
 
 # The consent file, spool, and state files are local I/O; sending happens in vapord.
 [dependencies]
+vapor-core = { workspace = true }
 vapor-os = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
