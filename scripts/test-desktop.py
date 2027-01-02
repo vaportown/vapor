@@ -78,7 +78,12 @@ def journey(command, steps):
                     ready[0] = GLib.get_monotonic_time() + 1000 * steps[0][2]
                 if GLib.get_monotonic_time() < ready[0]:
                     return True
-                ready[0] = 0
+            # A mapped window can still be waiting for its first paint.
+            # Recheck the current step without consuming it or acting twice.
+            capture = getattr(step, "checkpoint", None)
+            if capture and not native_checkpoint(app, capture):
+                return True
+            ready[0] = 0
             steps.pop(0)
             step(app)
             if not steps:
@@ -94,6 +99,8 @@ def journey(command, steps):
     def fail():
         result.append("No response from the window")
         left = f"{len(steps)} steps left, next {steps[0][0]}" if steps else "no steps left"
+        if steps and (name := getattr(steps[0][1], "checkpoint", None)):
+            left += f", waiting for {name}"
         print(f"{result[-1]}, {left}:\n{last[0][-220:]}", file=sys.stderr, flush=True)
         home = app.home
         if home.view and home.root:
@@ -521,11 +528,18 @@ def check_inline_alignment(reader, anchors):
         assert action.height > 0 and words.height > 0 and abs(center - other) <= 4, (center, other)
 
 
+def before_action(name):
+    def remember(action):
+        action.checkpoint = name
+        return action
+    return remember
+
+
 def native_checkpoint(app, name):
     """Render the synthetic test window alone. Nothing reads a display or the clipboard."""
     folder = os.environ.get("VAPOR_GTK_TEST_SNAPSHOTS")
     if not folder:
-        return
+        return True
     window = app.window
     assert window.get_mapped() and app.home.visible
     width, height = window.get_width(), window.get_height()
@@ -534,11 +548,14 @@ def native_checkpoint(app, name):
     snapshot = gtk.Snapshot.new()
     gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
     node = snapshot.to_node()
-    assert node is not None, name
+    if node is None:
+        window.queue_draw()
+        return False
     texture = window.get_renderer().render_texture(node, None)
     data = texture.save_to_png_bytes().get_data()
     with (Path(folder) / (name + ".png")).open("xb") as out:
         out.write(data)
+    return True
 
 
 def native(binary, role="history"):
@@ -766,8 +783,8 @@ def native(binary, role="history"):
                 and home.width == app.window.get_width() > 0 and home.editor.get_width() > 0
                 and not home.waiting and not home.queue)
 
+    @before_action("overview")
     def paste_text(app):
-        native_checkpoint(app, "overview")
         home = app.home
         for name in ("find", "list", "reader", "editor"):
             assert Gtk.test_accessible_has_property(getattr(home, name), Gtk.AccessibleProperty.LABEL), name
@@ -835,11 +852,11 @@ def native(binary, role="history"):
         assert minimum <= 550, minimum
         app.window.set_default_size(550, 460)
 
+    @before_action("compact-list")
     def widen(app):
         home = app.home
         layout = home.editor.create_pango_layout(snippet)
         assert layout.get_unknown_glyphs_count() == 0, "Check CJK and emoji font coverage in the draft"
-        native_checkpoint(app, "compact-list")
         assert app.window.get_width() <= 550
         assert home.filter.get_label() == "Filter"
         assert "Claude" in home.info.get_text(), home.info.get_text()
@@ -1013,16 +1030,40 @@ def native(binary, role="history"):
         button.emit("clicked")
         assert any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
 
+    @before_action("usage-review")
     def cancel_usage(app):
-        native_checkpoint(app, "usage-review")
         home = app.home
         assert home.view["review"]["confirm"] == "Read again"
         assert "local clients" in host["text_of"](home.reader.get_buffer())
         assert home.view["draft"]["text"] == snippet
         home.cancel_review()
 
+    previous_buttons = []
+
+    def settings_back(app):
+        home = app.home
+        assert home.visit_bar.get_visible()
+        previous_buttons.append((home.visit_bar.get_first_child(), home.view["visits"]["current"]))
+        assert previous_buttons[0][0].get_sensitive()
+        home.marked = True
+        assert not home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+        home.marked = False
+        assert home.shortcut(None, Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK)
+
+    def request_forward(app):
+        home = app.home
+        assert home.view["requests"][0]["selected"] and not home.view.get("review")
+        assert home.view["draft"]["text"] == snippet
+        previous_buttons[0][0].emit("clicked")
+        assert not home.waiting and not home.queue
+        button = home.visit_bar.get_last_child()
+        assert button.get_sensitive()
+        button.emit("clicked")
+
     def review_setting(app):
         home = app.home
+        assert home.view["visits"]["current"] == previous_buttons[0][1]
+        assert not home.travel(True)
         assert not home.view["links"]
         index = next(i for i, action in enumerate(home.view["actions"])
                      if "Continue incomplete turns" in home.view["reader"][action["paragraph"]]["text"])
@@ -1034,9 +1075,10 @@ def native(binary, role="history"):
         assert not home.editor.get_buffer().insert_interactive_at_cursor("!", -1, home.editor.get_editable())
         assert host["text_of"](home.editor.get_buffer()) == snippet
 
+    @before_action("setting-review")
     def cancel_setting(app):
-        native_checkpoint(app, "setting-review")
         home = app.home
+        assert not home.travel(False)
         assert home.view["review"]["confirm"] == "Turn off"
         assert "After saving · Off" in host["text_of"](home.reader.get_buffer())
         assert home.view["draft"]["text"] == snippet
@@ -1054,8 +1096,8 @@ def native(binary, role="history"):
         assert home.find.get_text() == "flaky"
         picker.field.emit("activate")
 
+    @before_action("missions")
     def open_mission_detail(app):
-        native_checkpoint(app, "missions")
         home = app.home
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
         details = next(button for button in home.reader_buttons if button.get_label() == "Details")
@@ -1412,11 +1454,11 @@ def native(binary, role="history"):
             assert home.shortcut(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
             assert not home.editor.get_editable()
 
+        @before_action(role + "-review")
         def check(app):
             home = app.home
             if role == "several":
                 check_inline_alignment(home.reader, home.reader_anchors)
-            native_checkpoint(app, role + "-review")
             assert not home.compose.get_visible() and not home.editor.get_editable()
             panel = home.view["review"]
             assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1], "permission": [1]}[role]
@@ -1692,7 +1734,9 @@ def native(binary, role="history"):
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), select_heading),
             (lambda app, _: app.home.view["requests"][0]["selected"] and not app.home.covered(),
              lambda app: app.home.browse(None, app.home.packet["frame"], 6)),
-            (lambda app, _: app.home.view["controls"]["page"] == 6, review_setting),
+            (lambda app, _: app.home.view["controls"]["page"] == 6 and app.home.can_travel(False), settings_back),
+            (lambda app, _: app.home.view["controls"]["page"] == 3 and app.home.can_travel(True), request_forward),
+            (lambda app, _: app.home.view["controls"]["page"] == 6 and app.home.can_travel(False), review_setting),
             (lambda app, _: app.home.view["review"], cancel_setting),
             (lambda app, _: not app.home.view["review"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_mission_detail),

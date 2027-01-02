@@ -9,6 +9,7 @@ pub(super) mod delivery;
 mod pages;
 mod reader;
 mod review;
+pub(super) mod visits;
 use super::{InView, Screen, Since, Which};
 use crate::find::{Excerpt, Marked};
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
@@ -86,6 +87,10 @@ enum Intent {
     Worker {
         frame: u64,
         index: usize,
+    },
+    Travel {
+        frame: u64,
+        forward: bool,
     },
     Browse {
         frame: u64,
@@ -492,6 +497,7 @@ struct Reference {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    visits: visits::Buttons,
     reference: Option<Reference>,
     pinnable: bool,
     layout: presentation::Layout,
@@ -929,7 +935,8 @@ impl Screen {
         } else {
             (doc.links, Vec::new())
         };
-        Some(Overview {
+        let mut view = Overview {
+            visits: Default::default(),
             reference,
             pinnable,
             delivery,
@@ -961,7 +968,9 @@ impl Screen {
             total,
             selected,
             reader,
-        })
+        };
+        view.visits = self.desktop_visits.offer(self, &view);
+        Some(view)
     }
 
     fn watch_desktop(&mut self, mut rows: Vec<String>, reader: Option<String>) {
@@ -1129,7 +1138,7 @@ impl State {
         Ok(())
     }
 
-    fn handle(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
+    fn perform(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
         if self.review.is_some()
             && !(self.review.as_ref().is_some_and(review::Review::writing)
                 && matches!(
@@ -1155,6 +1164,7 @@ impl State {
             && matches!(
                 intent,
                 Intent::Browse { .. }
+                    | Intent::Travel { .. }
                     | Intent::Request { .. }
                     | Intent::Notice { .. }
                     | Intent::Follow { .. }
@@ -1314,6 +1324,7 @@ impl State {
                 }
                 self.worker = Some(view.workers.get(index).ok_or("missing")?.worker.clone());
             }
+            Intent::Travel { frame, forward } => self.travel(screen, frame, forward)?,
             Intent::Browse { frame, page } => {
                 let view = self.check_frame(screen, frame)?;
                 if !view.controls.choices.iter().any(|item| item.page == page) {
@@ -1770,6 +1781,7 @@ impl State {
             }
         }
         let next = if can_present {
+            screen.desktop_visits.begin(self.frame + 1);
             let projection = screen.desktop_overview(self);
             if projection.is_none() {
                 self.requested = false;
@@ -1782,6 +1794,9 @@ impl State {
         } else {
             None
         };
+        if next.is_none() {
+            screen.desktop_visits = Default::default();
+        }
         if next.as_ref().is_none_or(|v| v.reference.is_none()) {
             screen.desktop_pin = None;
         }
@@ -1938,6 +1953,7 @@ mod tests {
     mod receipts;
     mod recovery;
     mod reference;
+    mod visits;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);

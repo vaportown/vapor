@@ -7,6 +7,39 @@ import AppKit
 /// Copying a block keeps internal newlines and spaces, including in a command.
 @MainActor
 final class DesktopReader: NSTextView {
+    /// A line in the live document, independent of the text size and
+    /// window width. No reader or selected text is retained.
+    struct Position {
+        let character: Int
+        let inset: CGFloat
+    }
+
+    private func lineTop(at character: Int) -> CGFloat? {
+        guard let manager = layoutManager, let container = textContainer,
+              character >= 0, character < (textStorage?.length ?? 0) else { return nil }
+        manager.ensureLayout(for: container)
+        let glyph = manager.glyphIndexForCharacter(at: character)
+        guard glyph < manager.numberOfGlyphs else { return nil }
+        return textContainerOrigin.y + manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+    }
+
+    func readingPosition() -> Position? {
+        let y = visibleRect.minY
+        guard y > 0 else { return nil }
+        let character = characterIndexForInsertion(at: NSPoint(x: textContainerOrigin.x + 1, y: y + 1))
+        guard let top = lineTop(at: character) else { return nil }
+        return Position(character: character, inset: y - top)
+    }
+
+    func restore(_ position: Position) {
+        guard let scroll = enclosingScrollView, let top = lineTop(at: position.character) else { return }
+        let clip = scroll.contentView
+        var bounds = clip.bounds
+        bounds.origin.y = max(0, top + position.inset)
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+    }
+
     struct Block {
         fileprivate let version: UInt64
         fileprivate let range: NSRange

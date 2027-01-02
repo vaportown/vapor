@@ -14,6 +14,10 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[screen.guard] replay a retired visit before a live one", "visits.blood",
+     "let steps = 1u16", "let steps = if (mask & 1u16) == 0 { 0u16 } else { 1u16 }"),
+    ("[screen.guard] replay back during review", "visits.blood",
+     "if flags != 3", "if flags != 3 && flags != 7"),
     ("[settings.first-run] replay a sign-in starting the service", "setup.blood",
      "if inspected && install && !starting", "if inspected && install && (!starting || login)"),
     ("[settings.first-run] replay a review during a reconnect", "setup.blood",
@@ -83,6 +87,7 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[screen.guard] the nearest available reader in each direction",
     "vaporpolicy.[queue.person-answers] one refusal and a visible duration",
     "vaporpolicy.a menu is the last block with a pointer or a hint",
     "vaporpolicy.only complete consent can enable a report",
