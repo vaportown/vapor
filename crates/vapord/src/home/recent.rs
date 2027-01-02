@@ -698,6 +698,40 @@ impl Place {
     }
 }
 
+/// [sessions.open] Share the live reader's checks on ownership and login.
+/// A profile switch during the read invalidates all replies from this source.
+pub(super) fn replies(
+    state: &DaemonState,
+    session: &str,
+    provider: ProviderKind,
+    native: &str,
+    files: &mut vapor_providers::recent::replies::Reader,
+) -> Option<vapor_providers::recent::replies::History> {
+    let place = Place::at(state, session)?;
+    if place.client != provider || place.id != native {
+        return None;
+    }
+    let home = state.effective_home_dir();
+    let history = if place.opencode.is_some() {
+        opencode::replies(&home, &place)?
+    } else {
+        let login = place.account(state)?;
+        if !crate::trail::local_enrollment(&login, state.host_id()) {
+            return None;
+        }
+        let result =
+            vapor_providers::recent::replies::read(files, &login, &home, &place.folder, &place.id)?;
+        let current = place.account(state)?;
+        if login.config_dir != current.config_dir
+            || !crate::trail::local_enrollment(&current, state.host_id())
+        {
+            return None;
+        }
+        result
+    };
+    place.current(state, session).then_some(history)
+}
+
 /// What the person asked first in the conversation that this session has.
 pub(super) fn first_request(state: &DaemonState, session: &str, source: &str) -> Option<String> {
     let place = Place::at(state, session)?;

@@ -15,9 +15,18 @@ use base64::engine::general_purpose::STANDARD;
 use std::fmt::Write;
 use vapor_proto::home::Client;
 
+mod preview;
+pub use preview::Preview;
+
 /// What a picture shows. Equal ones have the same pixels, so one of them serves every row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Picture {
+    /// A decision image, fitted to the visible cells of its panel.
+    Preview {
+        preview: Preview,
+        cells: u16,
+        rows: u16,
+    },
     /// The round end of a pill.
     Cap {
         right: bool,
@@ -66,9 +75,10 @@ pub const CLEAR: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 pub const CELL: (u16, u16) = (20, 40);
 
 impl Picture {
-    /// Cells from left to right. Every picture is one row high.
+    /// Cells from left to right.
     pub const fn cells(&self) -> u16 {
         match self {
+            Self::Preview { cells, .. } => *cells,
             Self::Cap { .. } => 1,
             Self::Bar { cells, .. } => *cells,
             Self::Curve { slice, .. } => slice.cells,
@@ -90,6 +100,7 @@ impl Picture {
         );
         let (width, height) = (size.0 as f32, size.1 as f32);
         match *self {
+            Self::Preview { ref preview, .. } => preview.image().clone(),
             Self::Curve { ref slice, colors } => slice.draw(cell, colors),
             Self::Cap { right, color } => {
                 // Half a circle, or half an oval where a cell is narrower than that.
@@ -200,7 +211,20 @@ impl Picture {
 
     /// Writes the commands that give the terminal this picture under a number.
     pub(crate) fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
-        transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
+        let more = format!("i={id}");
+        if let Self::Preview { preview, .. } = self {
+            chunks(out, "a=t", &more, preview.png());
+        } else {
+            transmit(out, "a=t", &more, &self.draw(cell));
+        }
+    }
+
+    /// Geometry changes a preview's placement without changing its pixels.
+    fn same_pixels(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Preview { preview: a, .. }, Self::Preview { preview: b, .. }) => a.same_image(b),
+            _ => self == other,
+        }
     }
 }
 
@@ -413,14 +437,21 @@ impl Image {
 /// Sends pixels as PNG, in pieces of the size that the protocol allows. The terminal is asked
 /// not to answer, so that no reply mixes with what the person types.
 pub(crate) fn transmit(out: &mut String, action: &str, more: &str, image: &Image) {
-    let data = STANDARD.encode(image.png());
-    let (mut rest, mut first) = (data.as_str(), true);
+    chunks(out, action, more, &STANDARD.encode(image.png()));
+}
+
+fn chunks(out: &mut String, action: &str, more: &str, data: &str) {
+    let (mut rest, mut first) = (data, true);
     while !rest.is_empty() {
         let (part, after) = rest.split_at(rest.len().min(4096));
         rest = after;
-        let _ = write!(out, "\x1b_G{action},");
+        out.push_str("\x1b_G");
         if first {
-            let _ = write!(out, "{more},f=100,q=2,");
+            let _ = write!(out, "{action},{more},f=100,q=2,");
+        } else if action == "a=f" {
+            // Kitty continues a still image with m alone. Only frames
+            // repeat their action on each chunk.
+            out.push_str("a=f,");
         }
         let _ = write!(out, "m={};{part}\x1b\\", u8::from(!rest.is_empty()));
         first = false;
@@ -433,6 +464,21 @@ pub struct Shown {
     pub x: u16,
     pub y: u16,
     pub picture: Picture,
+}
+
+impl Shown {
+    /// The picture's top-left cell and size in cells, after fitting its pixels.
+    pub fn placement(&self, cell: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+        let at = (self.x, self.y);
+        match &self.picture {
+            Picture::Preview {
+                preview,
+                cells,
+                rows,
+            } => preview.fit(cell, at, (*cells, *rows)),
+            picture => (at, (picture.cells(), 1)),
+        }
+    }
 }
 
 /// More pictures than one screen needs. Beyond this, those that aren't on it are dropped.
@@ -475,7 +521,7 @@ impl Album {
             if self.shown.iter().any(|(_, _, shown)| shown == want) {
                 continue;
             }
-            let known = self.sent.iter().find(|(p, _)| *p == want.picture);
+            let known = self.sent.iter().find(|(p, _)| p.same_pixels(&want.picture));
             let id = match known {
                 Some(&(_, id)) => id,
                 None => {
@@ -491,22 +537,28 @@ impl Album {
                 Some(at) => free.swap_remove(at).1,
                 None => self.number(),
             };
-            place(out, (id, copy), (want.x, want.y), (want.picture.cells(), 1));
+            let (at, size) = want.placement(cell);
+            place(out, (id, copy), at, size);
             self.shown.push((id, copy, want.clone()));
         }
         for (id, copy, _) in free {
             let _ = write!(out, "\x1b_Ga=d,d=i,i={id},p={copy},q=2\x1b\\");
         }
-        if self.sent.len() > MANY {
-            let shown = &self.shown;
-            self.sent.retain(|(_, id)| {
-                let used = shown.iter().any(|(of, _, _)| of == id);
-                if !used {
-                    drop_image(out, *id);
-                }
-                used
-            });
-        }
+        let full = self.sent.len() > MANY;
+        self.sent.retain(|(picture, id)| {
+            let keep = match picture {
+                // [queue.show-all] Keep the other side for inspection only while
+                // this pair is on screen. Discard both as soon as it closes.
+                Picture::Preview { preview, .. } => wanted.iter().any(|shown| {
+                    matches!(&shown.picture, Picture::Preview { preview: p, .. } if preview.same_pair(p))
+                }),
+                _ => !full || self.shown.iter().any(|(of, _, _)| of == id),
+            };
+            if !keep {
+                drop_image(out, *id);
+            }
+            keep
+        });
     }
 }
 
@@ -660,6 +712,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Wall {
         images: Vec<u32>,
+        /// Only an animation frame repeats its action on later chunks.
+        continuation: Option<&'static str>,
         /// The place and width of each copy, by its picture and its own number.
         copies: BTreeMap<(u32, u32), (u16, u16, u16)>,
         pub(crate) sent: usize,
@@ -687,13 +741,29 @@ pub(crate) mod tests {
                     self.command(command, at);
                 }
             }
+            assert!(self.continuation.is_none(), "incomplete image transmission");
         }
 
         fn command(&mut self, command: &str, at: (u16, u16)) {
             let (keys, data) = command.split_once(';').unwrap_or((command, ""));
             assert!(data.len() <= 4096);
+            if let Some(prefix) = self.continuation {
+                let more = keys.strip_prefix(prefix).expect("wrong continuation keys");
+                assert!(matches!(more, "1" | "0"));
+                if more == "0" {
+                    self.continuation = None;
+                }
+                return;
+            }
             let keys: BTreeMap<&str, &str> =
                 keys.split(',').filter_map(|k| k.split_once('=')).collect();
+            if keys.get("m") == Some(&"1") {
+                self.continuation = Some(match keys["a"] {
+                    "t" => "m=",
+                    "f" => "a=f,m=",
+                    other => panic!("unexpected chunked action {other}"),
+                });
+            }
             let number = |name| keys.get(name).map(|v| v.parse::<u32>().unwrap());
             let (id, copy) = (number("i"), number("p"));
             match (keys["a"], id) {
@@ -722,8 +792,6 @@ pub(crate) mod tests {
                     self.copies.retain(|(of, _), _| *of != id);
                 }
                 ("f" | "a", Some(id)) => assert!(self.images.contains(&id)),
-                // The rest of a picture that didn't fit into one command.
-                ("t" | "f", None) => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -734,6 +802,17 @@ pub(crate) mod tests {
             places.sort_unstable();
             places
         }
+    }
+
+    #[test]
+    fn only_animation_frames_repeat_the_action_after_the_first_chunk() {
+        let mut out = String::new();
+        let data = "AAAA".repeat(2049);
+        chunks(&mut out, "a=t", "i=7", &data);
+        chunks(&mut out, "a=f", "i=7,z=10", &data);
+        Wall::default().play(&out);
+        assert_eq!(out.matches("\x1b_Gm=").count(), 2);
+        assert_eq!(out.matches("\x1b_Ga=f,m=").count(), 2);
     }
 
     #[test]
@@ -761,6 +840,126 @@ pub(crate) mod tests {
         let (bytes, _, copies) = show(&[]);
         assert_eq!((bytes.matches("a=d").count(), copies), (2, 0));
         assert_eq!(show(&[at(5, 50)]).1, 2, "the terminal has it already");
+    }
+
+    fn preview(before: String) -> Option<Preview> {
+        let after = STANDARD.encode(Image::empty((16, 12)).png());
+        Preview::pair(vapor_proto::home::Comparison { before, after }).map(|[first, _]| first)
+    }
+
+    // [queue.show-all] Only the normalized static image can reach Kitty.
+    #[test]
+    fn a_preview_rejects_unreadable_images_extra_bytes_and_oversized_sides() {
+        let bytes = Image::empty((48, 32)).png();
+        let load = |bytes: &[u8]| preview(STANDARD.encode(bytes));
+        assert!(preview("https://example.invalid/image.png".into()).is_none());
+        assert!(preview("\x1b_Ga=d,d=A".into()).is_none());
+        assert!(load(&bytes[..bytes.len() - 1]).is_none());
+        assert!(load(&[bytes.as_slice(), b"extra"].concat()).is_none());
+        assert!(load(&Image::empty((4097, 1)).png()).is_none());
+        let mut broken = bytes.clone();
+        broken[43] ^= 1;
+        assert!(load(&broken).is_none());
+        let good = load(&bytes).unwrap();
+        assert_eq!(good.size(), (48, 32));
+        assert!(!format!("{good:?}").contains("iVBOR"));
+    }
+
+    // [queue.show-all] Inspection reuses the upload. Closing releases its terminal data.
+    #[test]
+    fn preview_is_centered_at_the_cell_ratio_and_removed_on_exit() {
+        let mut image = Image::empty((80, 40));
+        let mut seed = 1_u32;
+        for byte in &mut image.bytes {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+        let png = STANDARD.encode(image.png());
+        assert!(png.len() > 4096);
+        let preview = preview(png.clone()).unwrap();
+        let mut album = Album::default();
+        let mut wall = Wall::default();
+        let at = |cells, rows| Shown {
+            x: 4,
+            y: 1,
+            picture: Picture::Preview {
+                preview: preview.clone(),
+                cells,
+                rows,
+            },
+        };
+        let mut show = |wanted: &[Shown]| {
+            let mut out = String::new();
+            album.changes(wanted, (10, 20), &mut out);
+            wall.play(&out);
+            (out, wall.sent, wall.places(), wall.images.len())
+        };
+        let (out, sent, places, _) = show(&[at(40, 16)]);
+        let chunks: String = out
+            .split("\x1b_G")
+            .skip(1)
+            .filter_map(|part| part.split_once("\x1b\\").unwrap().0.split_once(';'))
+            .map(|(_, data)| data)
+            .collect();
+        assert_eq!(chunks, png);
+        assert_eq!((sent, places), (1, vec![(4, 4, 40)]));
+        assert!(out.contains(",c=40,r=10,"));
+        assert_eq!(show(&[at(40, 16)]).0, "");
+        let (out, sent, places, _) = show(&[at(60, 12)]);
+        assert_eq!((sent, places), (1, vec![(10, 1, 48)]));
+        assert!(out.contains(",c=48,r=12,"));
+        assert_eq!(show(&[]).3, 0);
+    }
+
+    // [queue.show-all] A size change must stay visible at the same magnification.
+    #[test]
+    fn unequal_images_share_a_scale_until_inspected_on_their_own() {
+        let image = |size| STANDARD.encode(Image::empty(size).png());
+        let [before, after] = Preview::pair(vapor_proto::home::Comparison {
+            before: image((120, 40)),
+            after: image((60, 80)),
+        })
+        .unwrap();
+        let at = |preview: Preview, x, rows| Shown {
+            x,
+            y: 2,
+            picture: Picture::Preview {
+                preview,
+                cells: 36,
+                rows,
+            },
+        };
+        let both = |a, b| {
+            let mut images = [
+                at(before.paired((36, 24)), 1, a),
+                at(after.paired((36, 24)), 40, b),
+            ];
+            Preview::align(&mut images);
+            images
+        };
+        let [left, right] = both(24, 24);
+        let tall = (10, 20);
+        assert_eq!(left.placement(tall), ((1, 11), (36, 6)));
+        assert_eq!(right.placement(tall), ((49, 8), (18, 12)));
+        let wide = (15, 10);
+        assert_eq!(left.placement(wide), ((7, 8), (24, 12)));
+        assert_eq!(right.placement(wide), ((52, 2), (12, 24)));
+        // Clipping the shorter source to four rows still leaves eight
+        // for the taller one. Either side can constrain the shared scale.
+        let [left, right] = both(4, 24);
+        assert_eq!(left.placement(tall), ((7, 2), (24, 4)));
+        assert_eq!(right.placement(tall), ((52, 10), (12, 8)));
+        let [left, right] = both(24, 4);
+        assert_eq!(left.placement(tall), ((13, 13), (12, 2)));
+        assert_eq!(right.placement(tall), ((55, 2), (6, 4)));
+        assert_eq!(at(before, 1, 24).placement(wide), ((1, 5), (36, 18)));
+        assert_eq!(at(after, 1, 24).placement(tall), ((1, 2), (36, 24)));
+        let plain = Shown {
+            x: 7,
+            y: 10,
+            picture: bar(30),
+        };
+        assert_eq!(plain.placement(wide), ((7, 10), (plain.picture.cells(), 1)));
     }
 
     #[test]

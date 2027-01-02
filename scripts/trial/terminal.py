@@ -30,6 +30,7 @@ class Screen:
         self.sync, self.images, self.placed, self.odd = False, {}, {}, {}
         self.modes, self.rest = set(), ""
         self.shots = 0
+        self.needs_alerts = 0
 
     def clear(self):
         self.grid = [[(" ", self.plain)] * self.cols for _ in range(self.rows)]
@@ -243,6 +244,10 @@ class Screen:
                 self.cursor_color = value
             elif value == "?" or code in ("7", "8", "9", "22", "104", "110", "111", "112", "133", "7501"):
                 self.modes.add(f"OSC {body[:60]}")
+                if code == "7501":
+                    fields = value.partition(";")[0].split(":")
+                    if "state=blocked" in fields and "id=vapor-needs" in fields:
+                        self.needs_alerts += 1
             else:
                 self.miss("OSC", body[:60])
             return

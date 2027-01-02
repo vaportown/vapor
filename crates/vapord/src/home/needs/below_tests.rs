@@ -1184,3 +1184,60 @@ async fn a_pane_draft_keeps_the_review_and_rejects_ambiguous_revisions() {
     advance(GAP).await;
     assert!(below.original(&field.id, next.seen).is_err());
 }
+
+// [queue.person-answers] A wrapper can answer the displayed question. It cannot
+// solicit evidence or confirm a stale choice after the person did so on Home.
+#[tokio::test]
+async fn only_the_person_can_request_evidence_and_it_withdraws_the_pane_choices() {
+    let state = state();
+    let one = Session::new(&state, "s1").await;
+    let request = json!({
+        "request_id":"ask", "title":"Which layout?", "key":"layout",
+        "decision":{"choices":["List","Grid"],"recommend":"Grid","consequence":"Fits eight rows."}
+    });
+    let route = "/v2/notifications/decision";
+    let (status, _) = post(&state, wrapper(), &one.agent, route, &request).await;
+    assert_eq!(status, StatusCode::OK);
+    let question = one.read(None, None).await.needs.remove(0);
+    assert!(question.decision.is_some());
+    // The pane's draft can be copied without changing what the person reviews.
+    let mut report = json!(one.says(None, Some(&question.id)));
+    report["writing"] = json!([{"need":question.id, "seen":question.seen, "revision":7}]);
+    one.send(READ, &report).await.unwrap();
+    let reviewing = queue(&state).remove(0);
+    assert_ne!(reviewing.seen, question.seen);
+    assert!(matches!(&reviewing.reply, wire::Reply::One { answers }
+        if answers.last().is_some_and(|a| a.id == wire::EDIT_DRAFT)));
+    assert_eq!(json!(reviewing.decision)["original"], question.seen);
+    let choice = answers(&question, Given::One("1".into()));
+    let more = HomeRequest::RequestInfo {
+        need: question.id.clone(),
+        seen: question.seen.clone(),
+        text: vapor_proto::home::AnswerDraft("At 80 columns?".into()),
+    };
+    let compare = HomeRequest::Compare {
+        need: question.id.clone(),
+        seen: question.seen.clone(),
+    };
+    for act in [compare, more.clone()] {
+        assert_eq!(one.act(act.clone()).await, Err(StatusCode::FORBIDDEN));
+        for token in [one.agent.as_str(), one.token.as_str(), "person"] {
+            assert_eq!(
+                post(&state, wrapper(), token, wire::ACT, &act).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    let (status, result) = post(&state, OUTSIDE, "person", wire::ACT, &more).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<HomeReply>(&result).unwrap(),
+        HomeReply::Done
+    );
+    assert!(one.read(None, None).await.needs.is_empty());
+    assert_eq!(one.act(choice).await, Err(StatusCode::FORBIDDEN));
+    let polled = one.hears(&question.id).await;
+    assert_eq!(polled["info_requested"], true);
+    assert!(polled["resolution"].is_null());
+    assert!(queue(&state)[0].waiting_for_info());
+}

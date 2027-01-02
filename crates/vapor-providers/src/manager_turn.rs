@@ -854,7 +854,7 @@ fn answer(message: &str) -> Result<(ManagerAnswer, Secs), String> {
 }
 
 /// The folder in which a login's client keeps its files.
-fn own_folder(login: &AccountRecord, home: &Path) -> PathBuf {
+pub(crate) fn own_folder(login: &AccountRecord, home: &Path) -> PathBuf {
     let own = login.config_dir.as_deref().filter(|dir| !dir.is_empty());
     own.map(PathBuf::from)
         .unwrap_or_else(|| home.join(crate::installation(login.provider).folder))
@@ -875,7 +875,7 @@ impl Transcripts {
         cwd: &str,
         id: &str,
     ) -> Option<PathBuf> {
-        find_transcript(login, home, cwd, id, |folder, matches| {
+        find_transcript(login, home, cwd, id, false, |folder, matches| {
             let by_id = self.days.entry(folder).or_insert_with_key(|day| {
                 let mut names = HashMap::<String, Vec<PathBuf>>::new();
                 for file in std::fs::read_dir(day).into_iter().flatten().flatten() {
@@ -903,7 +903,7 @@ impl Transcripts {
 
 /// The file in which a login's client keeps the conversation `id` that it had in `cwd`.
 pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<PathBuf> {
-    find_transcript(login, home, cwd, id, |folder, matches| {
+    find_transcript(login, home, cwd, id, false, |folder, matches| {
         let end = format!("-{id}.jsonl");
         for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             if file.file_name().to_string_lossy().ends_with(&end) {
@@ -913,11 +913,12 @@ pub fn transcript(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Op
     })
 }
 
-fn find_transcript(
+pub(crate) fn find_transcript(
     login: &AccountRecord,
     home: &Path,
     cwd: &str,
     id: &str,
+    exact_project: bool,
     mut codex: impl FnMut(PathBuf, &mut Vec<PathBuf>),
 ) -> Option<PathBuf> {
     // An ID becomes part of a path.
@@ -931,6 +932,9 @@ fn find_transcript(
             let usual = projects.join(slug_for_cwd(cwd)).join(&name);
             if usual.is_file() {
                 return Some(usual);
+            }
+            if exact_project {
+                return None;
             }
             let mut others = std::fs::read_dir(projects).ok()?.flatten();
             others.find_map(|at| Some(at.path().join(&name)).filter(|path| path.is_file()))

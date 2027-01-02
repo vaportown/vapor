@@ -58,7 +58,7 @@ pub(crate) fn agy_written(step: &Value) -> Option<&str> {
 
 /// Whether the client shortened `whole` to `short`. It takes out the middle of a long text and
 /// says in a line of its own how much that was.
-fn agy_shortened(short: &str, whole: &str) -> bool {
+pub(crate) fn agy_shortened(short: &str, whole: &str) -> bool {
     short.match_indices("\n<truncated ").any(|(at, mark)| {
         let (before, rest) = (&short[..at], &short[at + mark.len()..]);
         rest.split_once(" bytes>\n").is_some_and(|(bytes, after)| {

@@ -382,7 +382,7 @@ fn the_highlight_stays_at_its_place_when_a_session_ends() {
     assert_eq!(part.at, Item::Session("s2".into()));
     // The pane became small, so there is only the heading.
     assert!(part.lines(&home, &with(0)).is_empty());
-    let counts = "◎ Sessions · 3 need you · 3 idle · 5 working  / find";
+    let counts = "◎ Sessions · 3 need you · 3 idle · 5 working  F6 Replies · / find";
     assert_eq!(head(&part, &home, 75), counts);
 }
 

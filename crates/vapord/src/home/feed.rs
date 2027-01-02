@@ -733,6 +733,7 @@ mod tests {
     fn menu_feed_recovers_a_gap_and_distinguishes_an_omitted_list() {
         use vapor_proto::home::{Need, NeedKind, Reply, Rex};
         let need = |name: &str| Need {
+            decision: None,
             id: name.into(),
             kind: NeedKind::Question,
             from: "Example".into(),

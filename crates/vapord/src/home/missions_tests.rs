@@ -1222,6 +1222,20 @@ async fn a_worker_dialog_identifies_its_mission_without_claiming_an_answer() {
         pane_home.needs = vec![question.clone()];
         pane_home.needs[0].kind = NeedKind::Review;
         assert!(!project(&pane_home).mission_needs_you);
+        // [queue.person-answers] The worker owes the next response.
+        let mut waiting = question.clone();
+        waiting.kind = NeedKind::Question;
+        waiting.decision = Some(vapor_proto::home::Decision {
+            comparison: true,
+            original: None,
+            requested: true,
+        });
+        assert!(waiting.waiting_for_info());
+        pane_home.needs = vec![waiting];
+        assert!(!project(&pane_home).mission_needs_you);
+        pane_home.needs.push(question.clone());
+        assert!(project(&pane_home).mission_needs_you);
+        pane_home.needs.truncate(1);
         pane_home.needs[0] = question.clone();
         pane_home.needs[0].mission = Some("other".into());
         assert!(!project(&pane_home).mission_needs_you);

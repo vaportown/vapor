@@ -601,6 +601,7 @@ fn a_session_in_the_queue_waits_for_the_person() {
     use vapor_proto::home::{NeedKind as Asks, SessionState as Is};
     let after = |kind, was| {
         let need = |session: &str, since| Need {
+            decision: None,
             id: session.into(),
             kind,
             from: String::new(),

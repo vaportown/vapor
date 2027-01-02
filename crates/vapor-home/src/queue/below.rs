@@ -342,6 +342,7 @@ impl Below {
             let of = version(need);
             let field = self.queue.written.get(&of)?;
             (need.kind == vapor_proto::home::NeedKind::Question
+                && !need.waiting_for_info()
                 && !self.queue.sent.iter().any(|s| s.version == of)
                 && vapor_core::question::shareable(field.text()))
             .then(|| (need, field.text(), self.queue.ticks(need)))

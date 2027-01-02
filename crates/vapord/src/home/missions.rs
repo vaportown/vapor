@@ -397,9 +397,11 @@ fn open_workers(
 }
 
 fn has_open_request(mission: &MissionRecord, needs: &[Need]) -> bool {
-    needs
-        .iter()
-        .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id))
+    needs.iter().any(|n| {
+        n.kind.waits_for_person()
+            && !n.waiting_for_info()
+            && n.mission.as_ref() == Some(&mission.id)
+    })
 }
 
 /// What a worker waits for that isn't open, such as `waits for w1`.

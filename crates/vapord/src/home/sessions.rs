@@ -1122,7 +1122,10 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
 /// and shows the same time.
 fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
     // Finished work can wait, and a session without usage already says so.
-    for need in needs.iter().filter(|need| need.kind.waits_for_person()) {
+    for need in needs
+        .iter()
+        .filter(|need| need.kind.waits_for_person() && !need.waiting_for_info())
+    {
         let asks = |session: &&mut Session| need.session.as_ref() == Some(&session.id);
         if let Some(session) = sessions.iter_mut().find(asks) {
             session.state = SessionState::NeedsYou;

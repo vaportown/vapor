@@ -120,6 +120,7 @@ impl Screen {
             && !self.selection.reads()
             && self.help.is_none()
             && self.links.is_none()
+            && self.inbox.is_none()
             && !self.replies.open()
             && !self.quitting
             && (self.focus == Which::Queue
