@@ -4719,3 +4719,61 @@ fn the_subscription_hint_never_promises_a_substitute_for_a_saved_model() {
         }
     }
 }
+
+// [usage.actions] Compare the actual ABI with the compiler-free terminal,
+// including contradictory reports from a login that is changing state.
+#[cfg(feature = "desktop")]
+#[test]
+fn every_login_menu_keeps_its_first_action_and_review_steps() {
+    use vapor_proto::home::AntigravityLogin;
+    let mut login = busy().usage.logins.remove(0);
+    for state in [
+        LoginState::Ready,
+        LoginState::Empty,
+        LoginState::SignedOut,
+        LoginState::OnHold {
+            until: None,
+            reason: "test".into(),
+        },
+        LoginState::Parked,
+        LoginState::Kept,
+        LoginState::Unknown,
+    ] {
+        login.state = state;
+        for slot in [
+            None,
+            Some(None),
+            Some(Some(ExclusiveSlotState::Active)),
+            Some(Some(ExclusiveSlotState::Parked)),
+            Some(Some(ExclusiveSlotState::Switching)),
+        ] {
+            for files in [
+                None,
+                Some(Files::Own),
+                Some(Files::Shared),
+                Some(Files::Separate),
+            ] {
+                for flags in 0_u8..128 {
+                    login.antigravity = slot.map(|slot| AntigravityLogin {
+                        slot,
+                        default: flags & 1 == 0,
+                    });
+                    login.trouble = (flags & 2 != 0).then(|| "read failed".into());
+                    login.to_claim = u32::from(flags & 4 != 0);
+                    login.by_name = flags & 8 != 0;
+                    login.read = Some(if flags & 16 != 0 { 0 } else { NOW });
+                    login.sign_in_expires = (flags & 32 != 0).then_some(NOW);
+                    login.uses = files.map(|files| Uses {
+                        files,
+                        first: (flags & 64 != 0).then(|| "first".into()),
+                        waits: false,
+                    });
+                    assert_eq!(
+                        projected_menu(&login, NOW).unwrap(),
+                        source_menu(&login, NOW)
+                    );
+                }
+            }
+        }
+    }
+}

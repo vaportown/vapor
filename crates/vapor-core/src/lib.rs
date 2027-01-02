@@ -34,6 +34,7 @@ pub mod project;
 pub mod question;
 pub mod quota_history;
 pub mod ranking;
+pub mod recording;
 pub mod rotation;
 pub mod script;
 pub mod secrets;

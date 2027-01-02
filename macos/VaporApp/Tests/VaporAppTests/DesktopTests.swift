@@ -1245,6 +1245,18 @@ final class DesktopTests: XCTestCase {
         try wait("cancel the change") { model.packet?.overview?.review == nil }
         XCTAssertEqual(model.packet?.overview?.controls?.page, 6)
         XCTAssertEqual(desktop.editor.string, phrase)
+        let currentPage = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: currentPage.frame, page: 5))
+        try wait("usage") { model.packet?.overview?.controls?.page == 5 }
+        try checkpoint("usage")
+        try follow("Review refresh…")
+        try wait("usage review") { model.packet?.overview?.review?.confirm == "Read again" }
+        XCTAssertTrue(desktop.reader.string.contains("local clients"))
+        try checkpoint("usage-review")
+        model.cancelReview()
+        try wait("cancel usage review") { model.packet?.overview?.review == nil }
+        XCTAssertEqual(model.packet?.overview?.controls?.page, 5)
+        XCTAssertEqual(desktop.editor.string, phrase)
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }

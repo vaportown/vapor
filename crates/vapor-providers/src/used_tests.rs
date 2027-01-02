@@ -345,6 +345,70 @@ fn a_forked_rollout_counts_its_own_answers_and_no_running_total() {
     assert_eq!(answers[0].model, "gpt-6.3-astra");
 }
 
+// [usage.line] The two facts carried by the cursor must survive a restart
+// at any boundary, including before a split or malformed record.
+#[test]
+fn a_foreign_or_broken_row_cannot_change_the_price_or_tier_after_reopening() {
+    let tier = |thread: &str, speed: &str| {
+        json!({
+            "type": "event_msg", "timestamp": NOON, "payload": {
+                "type": "thread_settings_applied", "thread_id": thread,
+                "thread_settings": {"service_tier": speed}
+            }
+        })
+    };
+    let mut late = codex_record(OWN, "late", 6, 3, 2);
+    late["timestamp"] = json!("not a timestamp");
+    let mut bad = codex_record(OWN, "broken", 9, 9, 3);
+    bad["payload"]["usage"]["cache_write_input_tokens"] = json!(u64::MAX);
+    let rows = [
+        codex_meta(OWN, Some("parent")),
+        codex_total(400),
+        tier(OWN, "priority"),
+        tier("parent", "standard"),
+        codex_record("parent", "foreign", 50, 2, 1),
+        codex_record(OWN, "", 8, 1, 2),
+        late,
+        codex_record(OWN, "first", 10, 7, 8),
+        tier(OWN, "standard"),
+        bad,
+        codex_total(900),
+    ];
+    let expected = read(Writer::Codex, &rows);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(
+        expected[0].tokens,
+        Some(Tokens {
+            input: 3,
+            cache_read: 7,
+            output: 8,
+            ..Tokens::default()
+        })
+    );
+    assert_eq!(expected[1].tokens, None);
+    assert_ne!(expected[1].id, expected[0].id);
+    assert_eq!(expected[2].id, id("codex", "broken"));
+    assert_eq!(expected[2].tokens, None);
+    for split in 0..=rows.len() {
+        let mut memory = Memory::default();
+        let mut answers = Vec::new();
+        for part in [&rows[..split], &rows[split..]] {
+            for row in part {
+                answers.extend(Writer::Codex.read(row.to_string().as_bytes(), OWN, &mut memory));
+            }
+            let before = memory.clone();
+            assert!(
+                Writer::Codex
+                    .read(br#"{"type":"token_usage_record""#, OWN, &mut memory)
+                    .is_empty()
+            );
+            assert_eq!(memory, before);
+            memory = serde_json::from_slice(&serde_json::to_vec(&memory).unwrap()).unwrap();
+        }
+        assert_eq!(answers, expected, "reopened after {split} lines");
+    }
+}
+
 #[test]
 fn a_codex_that_only_writes_totals_leaves_one_gap() {
     let answers = read(

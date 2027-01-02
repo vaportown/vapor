@@ -94,6 +94,14 @@ After you send, wait for confirmation from Home. If the connection drops and the
 
 If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
 
+## Check a reading or sign in
+
+Open **Usage** and check the time next to the login. **Review refresh** lets you check which login you selected. Choose **Read again** to ask local clients for new readings. They may contact their services. After **Usage check finished**, check the time again. A client can still show an old reading.
+
+If you see **Review sign-in**, check the login, choose **Open sign-in** and finish in the Rex pane. **Open private sign-in** uses a separate Antigravity folder and keeps the shared sign-in available. Return to **Usage** to check the result. If the connection drops, look for the pane before you try again.
+
+Choose **Cancel** to go back without changing anything. If the login or reading changes while you’re reviewing it, open the review again. For account changes such as sharing or removal, use **Terminal**.
+
 ## Review a setting
 
 Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
