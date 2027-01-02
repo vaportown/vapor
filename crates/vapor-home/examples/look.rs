@@ -51,7 +51,7 @@ const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--frame N] [--state busy|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|grok|awake|unlocked|low]
-     [--state careful|queue|needs|mission-result|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
+     [--state careful|queue|needs|mission-report|mission-result|dialog|twenty|long-request|spoken|download|offline|prompt|fuel|packed]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -345,6 +345,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("missions", "busy", "", "", ""),
         ("missions-all", "busy", "5 active", "", ""),
         ("missions-details", "busy", "5 active", "home enter", ""),
+        ("mission-report", "mission-report", "Review upload", "", ""),
         ("missions-rough", "rough", "5 active", "", ""),
         ("missions-uncounted", "uncounted", "5 active", "", ""),
     ];
@@ -623,6 +624,7 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
+            "mission-report" => (sample::mission_report(), ""),
             "mission-result" => (sample::mission_result(), ""),
             "dialog" => (dialog(), ""),
             "twenty" => (twenty(), ""),
@@ -805,7 +807,7 @@ impl Shot {
         // Follow the bottom tabs before looking for a row. Login codes also
         // occur in the prompt and in session rows.
         let tab = match self.tap.as_str() {
-            "5 active" => Some("Missions"),
+            "5 active" | "Review upload" => Some("Missions"),
             "Settings" | "Add a login" | "2×0" | "3×0" => Some("Usage"),
             word if word.starts_with('@') => Some("Usage"),
             _ => None,

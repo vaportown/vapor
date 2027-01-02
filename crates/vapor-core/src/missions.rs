@@ -740,7 +740,7 @@ pub struct Question {
     pub expires: Option<Secs>,
 }
 
-/// A mission lifecycle notice in Needs You (finished work or failed stop).
+/// A mission report or a notice about a failed stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub key: String,
@@ -1216,7 +1216,9 @@ pub fn check_in(shown: &vapor_proto::missions::Shown) -> vapor_proto::missions::
         None
     } else if progress("stop").is_some_and(|s| s["outcome"] == "failed") {
         Some(PauseReason::Failed)
-    } else if shown.state == MissionState::Done {
+    } else if shown.state == MissionState::Done
+        || (m.done && progress("stop").is_some_and(|s| s["outcome"] == "finished"))
+    {
         Some(PauseReason::Complete)
     } else if paused_for_report_at.is_some() {
         Some(PauseReason::Report)
@@ -1392,12 +1394,17 @@ pub fn shown(
     session: impl Fn(&str) -> Option<SessionState>,
 ) -> MissionState {
     match mission.status {
-        // [missions.stop] The person can remove the policy before the manager
-        // withdraws its question. Leave Resume available during that interval.
-        Status::Paused if mission.auto_stop.is_some() && manager.stop.asked.is_some() => {
+        // [missions.stop] The mailbox can close before the manager reads
+        // the answer. A later edit can also need approval on a stopped brief.
+        Status::Paused
+            if asked
+                && mission.auto_stop.is_some()
+                && (manager.stop.asked.is_some()
+                    || manager.stop.outcome == Some(StopOutcome::Finished)) =>
+        {
             return MissionState::NeedsYou;
         }
-        Status::Paused if finished_with_sessions(mission, manager, &session) => {
+        Status::Paused if !asked && finished_with_sessions(mission, manager, &session) => {
             return MissionState::Done;
         }
         Status::Paused => return MissionState::Paused,

@@ -251,7 +251,9 @@ Scroll **Missions** without moving **Sessions**. New missions join the end of th
 
 The project name sits beside the client icon. A text terminal shows `Cld` for Claude Code, `Cdx` for Codex, `Agy` for Antigravity, `Grk` for Grok Build, or `Opn` for OpenCode. If open workers use different clients, the card omits the icon or abbreviation. When no workers are open, the card uses the chat’s client if available. Once a mission reaches 80% of [its limit](#see-what-a-mission-used), the card shows the percentage used.
 
-A mission can meet its brief and keep checking. Look for the next check before deciding to archive it. A completed mission with no next check has stopped. A pause at report time can leave work unfinished.
+A mission can meet its brief and keep checking. Look for the next check. With `--until-done`, scheduled checks stop and the report stays in **Missions**. You can leave it there. Vapor clears earlier requests to archive completed briefs and keeps the tabs open. A pause at report time can leave work unfinished.
+
+If the mission needs a decision, select **Review request** or press Ctrl+G in its details. You can answer a question or review a proposed edit even after checks stop. The terminal offers **Archive** again after you answer.
 
 While a mission waits, **landing** means an idle session has a live pull request watch. **Manager follow-up** means the remaining objectives need investigation or verification and no worker is handling them. A scheduled time tells you when Vapor checks again. A question or work in progress takes priority.
 
@@ -291,7 +293,7 @@ Tap a mission or select it with the arrow keys and press Enter to read its brief
 
 ## Follow a finding from report to repair
 
-A completed audit can leave repairs unassigned. With `--until-done`, the manager marks the brief complete and Vapor stops scheduled checks. In `vapor mission show REPORT_ID --json`, `state` can be `done` while the schedule’s `status` is `paused`. Check `findings` for the work that remains.
+A completed audit can leave repairs unassigned. Open the report to see up to two unassigned findings, highest priority first. Choose **Open chat** to discuss which repairs to make. In `vapor mission show REPORT_ID --json`, `state` can be `done` while the schedule’s `status` is `paused`. Check `findings` for the work that remains.
 
 For example, record a failed upload in the audit. If a second mission has permission to fix it, accept the finding there. Replace both IDs with the ones from `vapor mission list`.
 
@@ -357,7 +359,7 @@ vapor work --mission ID
 
 A mission can’t finish while it has an open request. Inspect each blocker with `vapor work show` followed by the request number. [Resolve or transfer the request](work.md) before moving the mission to another folder. A check required for one request travels with it. A requirement set on the mission stays with the mission.
 
-A worker says the fix is ready, but the branch changed after the tests ran. Add `--require-checks` to keep the mission open until [Vapor Field](field.md) has a passing result for the current commit. Add `--until-done` if you also want Vapor to stop the mission and notify you when the manager finds the brief met and workers finish.
+A worker says the fix is ready, but the branch changed after the tests ran. Add `--require-checks` to keep the mission open until [Vapor Field](field.md) has a passing result for the current commit. Add `--until-done` to stop scheduled checks when the manager finds the brief met and workers finish. Read the result in **Missions**.
 
 Use matching [source builds](../README.md#build-from-source) of `vapor` and `vapord`. Run these commands from your own terminal outside a session. The example uses a clean checkout of [Vapor’s project checks](../.vapor/checks.json).
 

@@ -1233,7 +1233,9 @@ fn state(shown: &MissionCheckIn, now: Secs, offset: i32) -> String {
         None if shown.pause == Some(PauseReason::StopLimit) => {
             ("paused at a stop limit".into(), "check")
         }
-        None if shown.state == MissionState::Done && shown.check_at.is_none() => {
+        None if shown.pause == Some(PauseReason::Complete)
+            || (shown.state == MissionState::Done && shown.check_at.is_none()) =>
+        {
             ("brief complete, scheduled checks stopped".into(), "check")
         }
         None if needs_you => (
