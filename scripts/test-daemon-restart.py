@@ -7,6 +7,7 @@ Usage: test-daemon-restart.py <folder with vapor and vapord>
 The client in the session is a stand-in. Everything it needs is in a temporary folder.
 """
 import contextlib
+import fcntl
 import json
 import http.client
 import os
@@ -16,9 +17,11 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 programs = Path(sys.argv[1]).resolve(strict=True)
@@ -285,6 +288,29 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             needs = json.loads(response.readline())["all"]["needs"]
             return next((n for n in needs if n["seen"].startswith("question-")), None)
 
+    def open_question():
+        # [queue.first] Start Home in a second terminal. No input should
+        # be necessary to show the editor, and Home must not answer it.
+        reader, screen = pty.fork()
+        if reader == 0:
+            os.chdir(home / "work")
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 80, 0, 0))
+            os.execve(programs / "vapor", ["vapor", "--here"], env)
+
+        def editor():
+            if select.select([screen], [], [], 0)[0]:
+                assert os.read(screen, 65536), "Home exited before the editor opened"
+            n = question_item()
+            return n and n["reply"]["with"] == "text" and "Which name?" in n["text"] and n
+
+        try:
+            return until("revealed editor", editor)
+        finally:
+            os.close(screen)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(reader, signal.SIGTERM)
+            os.waitpid(reader, 0)
+
     def back_at_prompt(command):
         # [queue.changed] Losing a poll can withdraw the choices while the
         # child is in raw mode. Its reply follows stty restoring line input.
@@ -375,10 +401,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", early)["result"] == "refused"
             # [queue.changed] A reveal and the new form can share a
             # delivery. A local paste must retire that form immediately.
-            show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
-            assert ask("POST", "/v1/home/act", show)["result"] == "done"
-            offered = until("revealed editor", lambda: (n := question_item()) and n["reply"]["with"] == "text"
-                            and "Which name?" in n["text"] and n)
+            offered = open_question()
             assert offered["seen"] != hidden["seen"]
             assert (home / "show").read_bytes() == b"\x1b[1;2D"
             says("private")
@@ -419,6 +442,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 if old_pick:
                     assert ask("POST", "/v1/home/act", old_pick)["result"] == "refused"
                 choice = next(a["id"] for a in item["reply"]["answers"] if a["label"] == action)
+                # [queue.next] Only the final option submits an answer.
+                if action == "Show question":
+                    assert item["seen"].startswith("question-queued-")
+                elif action == "Choose option 1":
+                    assert item["seen"].startswith("question-menu-1-")
+                else:
+                    assert item["seen"].startswith("question-menu-0-")
                 old_pick = dict(do="answer", need=item["id"], seen=item["seen"], given=dict(one=choice))
                 assert ask("POST", "/v1/home/act", old_pick)["result"] == "done", action
             for step, expected in [("reveal", b"\x1b[1;2D"), ("cancel", b"\x1b"),
@@ -432,6 +462,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             narrow = until("a wrapped answer", question_item)
             assert "North" not in str(narrow) and "wind" not in str(narrow)
             assert [a["label"] for a in narrow["reply"]["answers"]] == ["Phone", "Desktop", "Expand question"]
+            assert narrow["seen"].startswith("question-menu-2-")
             expand = dict(do="answer", need=narrow["id"], seen=narrow["seen"], given=dict(one="pick-3"))
             assert ask("POST", "/v1/home/act", expand)["result"] == "done"
             unfinished = until("an unfinished answer", lambda: (n := question_item()) and

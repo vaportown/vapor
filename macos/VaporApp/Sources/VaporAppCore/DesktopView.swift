@@ -348,7 +348,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private var previousReader: String?
     private var style: [CGFloat] = [21, 15, 14, 12, 13, 4, 315, 30]
     private var lastWidth = 0
-    private var receipt: (UInt64, [String], String?)?
+    private var receipt: (UInt64, [String], String?, Int?)?
     private var zoom = 100
     private var compact = true
     private let defaults: UserDefaults
@@ -1349,8 +1349,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 }
                 action.isEnabled = false
             }
-            if receipt?.0 != packet.frame || receipt?.1.isEmpty == false || receipt?.2 != nil {
-                receipt = (packet.frame, [], nil)
+            if receipt?.0 != packet.frame || receipt?.1.isEmpty == false || receipt?.2 != nil || receipt?.3 != nil {
+                receipt = (packet.frame, [], nil, nil)
                 model.presented(frame: packet.frame, rows: [], reader: nil)
             }
             return
@@ -1382,9 +1382,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             ids = rows[range.location..<NSMaxRange(range)].prefix(512).map(\.id)
         }
         let selected = transcript.isHidden ? nil : view.reading
-        if let old = receipt, old.0 == packet.frame, old.1 == ids, old.2 == selected { return }
-        receipt = (packet.frame, ids, selected)
-        model.presented(frame: packet.frame, rows: ids, reader: selected)
+        let request = transcript.isHidden || transcript.visibleRect.isEmpty ? nil : view.reveal
+        if let old = receipt, old.0 == packet.frame, old.1 == ids, old.2 == selected, old.3 == request { return }
+        receipt = (packet.frame, ids, selected, request)
+        model.presented(frame: packet.frame, rows: ids, reader: selected, request: request)
     }
 
     func controlTextDidChange(_ obj: Notification) {

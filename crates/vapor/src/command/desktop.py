@@ -2583,11 +2583,16 @@ class Overview:
                     break
                 if area.y + area.height > lo:
                     seen.append(data["id"])
-        reader = self.reading_session() if not self.covered() and self.transcript.get_mapped() else None
-        receipt = (self.packet["frame"], seen, reader)
+        reading = not self.covered() and self.transcript.get_mapped()
+        reader = self.reading_session() if reading else None
+        request = self.view.get("reveal") if reading and not panel and self.transcript.get_height() > 0 else None
+        receipt = (self.packet["frame"], seen, reader, request)
         if self.receipt != receipt:
             self.receipt = receipt
-            self.write(0, {"op": "presented", "frame": receipt[0], "rows": seen, "reader": reader})
+            message = {"op": "presented", "frame": receipt[0], "rows": seen, "reader": reader}
+            if request is not None:
+                message["request"] = request
+            self.write(0, message)
         return False
 
 

@@ -660,7 +660,7 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             let Some(need) = need(session, home) else {
                 return plain(report(session, home.recent(&session.id)));
             };
-            let text = &need.text;
+            let text = queue::display_text(need);
             text.split_whitespace().collect::<Vec<_>>().join(" ")
         }
         SessionState::WaitingForUsage { until } => match until.filter(|at| *at > cx.now) {

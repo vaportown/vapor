@@ -603,6 +603,42 @@ fn async_hints(binding: &str) -> bool {
     )
 }
 
+/// [queue.show-all] Return the question above a complete set of identical
+/// buttons. A description, continued label, or unfamiliar key row keeps
+/// the full text. This only affects display, never panel recognition.
+pub fn prompt_above_buttons<'a, 'b>(
+    original: &'a str,
+    labels: impl DoubleEndedIterator<Item = &'b str> + ExactSizeIterator,
+) -> Option<&'a str> {
+    let (body, keys) = original.trim_end().rsplit_once('\n')?;
+    let (kind, _, true) = footer(&[keys])? else {
+        return None;
+    };
+    match kind {
+        Kind::Request => {}
+        Kind::Async if async_hints(&keys.split_whitespace().collect::<Vec<_>>().join(" ")) => {}
+        _ => return None,
+    }
+    let mut prompt = body.trim_end();
+    let mut pointer = false;
+    for (index, label) in labels.enumerate().rev() {
+        let (above, mut row) = prompt.rsplit_once('\n')?;
+        if let Some(pointed) = row.strip_prefix("› ") {
+            if pointer {
+                return None;
+            }
+            pointer = true;
+            row = pointed;
+        }
+        if option(row)? != (index + 1, label) {
+            return None;
+        }
+        prompt = above;
+    }
+    let prompt = prompt.trim_end();
+    (pointer && !prompt.is_empty()).then_some(prompt)
+}
+
 // Match the final control cluster. A later editor, search, or status line ends it.
 fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
     for start in (rows.len().saturating_sub(5)..rows.len()).rev() {

@@ -68,6 +68,7 @@ enum Intent {
         frame: u64,
         rows: Vec<String>,
         reader: Option<String>,
+        request: Option<usize>,
     },
     Request {
         frame: u64,
@@ -492,6 +493,10 @@ struct Overview {
     controls: pages::Controls,
     balances: Vec<pages::Balance>,
     requests: Vec<pages::RequestChoice>,
+    /// Ask for the index only after navigation. Including it in the
+    /// frame also refreshes a selection that did not change the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reveal: Option<usize>,
     workers: Vec<pages::WorkerChoice>,
     worker: Option<pages::Worker>,
     mission: Option<String>,
@@ -561,6 +566,9 @@ struct State {
     changed: bool,
     view: Option<Overview>,
     review: Option<review::Review>,
+    /// The version chosen by a navigation gesture, until the native
+    /// window confirms it presented that request.
+    reveal: Option<(String, String)>,
 }
 
 impl Screen {
@@ -670,6 +678,7 @@ impl Screen {
             .clone()
             .filter(|key| rows.iter().any(|r| &r.id == key));
         let connected = self.connected() && !self.missed;
+        let can_reveal = connected && state.review.is_none() && draft.text.is_empty();
         let launch = state.review.is_none() && self.eligible(review::Kind::Prompt, &draft);
         let question = state.review.is_none() && self.eligible(review::Kind::Question, &draft);
         let controls = pages::Controls::new(
@@ -726,7 +735,7 @@ impl Screen {
             self.session_document(active, None, controls.page == 2, connected, previous)?
         } else if controls.page >= 3 {
             reader::Document {
-                rows: self.desktop_page(controls.page, connected, &mut requests)?,
+                rows: self.desktop_page(controls.page, connected, can_reveal, &mut requests)?,
                 ..Default::default()
             }
         } else {
@@ -808,13 +817,21 @@ impl Screen {
             } else {
                 Vec::new()
             };
+        let queued = requests.iter().position(|item| {
+            item.selected
+                && home.needs.iter().any(|n| {
+                    queue::is(n, &item.version) && queue::reveal_button(n, self.now).is_some()
+                })
+        });
+        let reveal =
+            queued.filter(|&i| can_reveal && state.reveal.as_ref() == Some(&requests[i].version));
         let layout = presentation::layout([
             state.style[6] > 0,
             review.is_some() && draft.answer.is_none(),
             draft.reply.is_some() || draft.answer.is_some(),
             conversation.enter,
             !workers.is_empty(),
-            requests.len() > 1,
+            requests.len() > 1 || queued.is_some(),
             !balances.is_empty(),
         ])?;
         let delivery = self
@@ -852,6 +869,7 @@ impl Screen {
             delivery,
             layout,
             requests,
+            reveal,
             workers,
             worker,
             mission: mission.map(|m| m.id.clone()),
@@ -914,6 +932,7 @@ impl Screen {
         self.by_daemon = true;
         self.stale = true;
         self.idle.cancel();
+        self.reveal.cancel();
         self.prompt_returned = self.prompt_returned.map(|_| Since::Pending);
         self.came_back = self.came_back.map(|_| Since::Pending);
         self.unread = self.unread.map(|_| Since::Pending);
@@ -1040,6 +1059,22 @@ impl State {
         {
             return Err("destination");
         }
+        // [queue.first] A window update does not move the selection.
+        // The current frame must still show the same request, and hiding
+        // Home cancels the pending shortcut even if it returns unchanged.
+        let keep_request = matches!(
+            intent,
+            Intent::Presented { .. }
+                | Intent::Unpin { .. }
+                | Intent::Resize { .. }
+                | Intent::DismissDelivery { .. }
+                | Intent::Visible { active: true }
+        );
+        let explicit = matches!(intent, Intent::Request { .. });
+        let selecting = matches!(
+            intent,
+            Intent::Browse { page: 3, .. } | Intent::Request { .. } | Intent::Follow { .. }
+        );
         match intent {
             Intent::Compose {
                 frame,
@@ -1264,9 +1299,11 @@ impl State {
                 frame,
                 rows,
                 reader,
+                request,
             } => {
                 let view = self.check_frame(screen, frame)?;
                 if rows.len() > 512
+                    || (request.is_some() && request != view.reveal)
                     || (view.review.is_some() && !rows.is_empty())
                     || (!rows.is_empty()
                         && !view
@@ -1276,6 +1313,13 @@ impl State {
                     || (reader.is_some() && reader.as_deref() != view.reading())
                 {
                     return Err("viewport");
+                }
+                // [queue.first] A covered reader or an older host can
+                // report the session viewport without showing a request.
+                if request.is_some()
+                    && let Some(version) = self.reveal.take()
+                {
+                    screen.open_question(&version);
                 }
                 screen.watch_desktop(rows, reader);
             }
@@ -1454,6 +1498,21 @@ impl State {
                 self.acknowledged = false;
             }
         }
+        if !keep_request {
+            self.reveal = None;
+        }
+        if selecting && self.page == 3 && screen.connected() && !screen.missed {
+            let cx = screen.cx(Which::Queue);
+            let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
+            if inbox.can_select
+                && let Some(need) = inbox.items.get(inbox.selected)
+                && !matches!(inbox.question, Some(queue::QuestionStatus::Opening))
+                && (explicit || !screen.reveal.tried(need))
+                && queue::reveal_button(need, screen.now).is_some()
+            {
+                self.reveal = Some(queue::version(need));
+            }
+        }
         Ok(())
     }
 
@@ -1504,6 +1563,9 @@ impl State {
         };
         if next.as_ref().is_none_or(|v| v.reference.is_none()) {
             screen.desktop_pin = None;
+        }
+        if next.as_ref().is_none_or(|v| v.reveal.is_none()) {
+            self.reveal = None;
         }
         if self.view != next || self.frame == 0 {
             if self.view.as_ref().map(|v| &v.draft) != next.as_ref().map(|v| &v.draft) {
@@ -1646,6 +1708,7 @@ mod tests {
 
     mod answers;
     mod conversation;
+    mod questions;
     mod receipts;
     mod reference;
 
@@ -1706,7 +1769,7 @@ mod tests {
                 .rows
         } else {
             screen
-                .desktop_page(section, connected, &mut Vec::new())
+                .desktop_page(section, connected, false, &mut Vec::new())
                 .unwrap()
         };
         paragraphs
@@ -2204,6 +2267,7 @@ mod tests {
             frame,
             rows: Vec::new(),
             reader: Some(id.into()),
+            request: None,
         };
         assert!(
             state
@@ -3152,6 +3216,7 @@ mod tests {
             frame,
             rows,
             reader: Some(id.clone()),
+            request: None,
         };
         assert!(state.handle(&mut screen, presented(frame, vec![])).is_err());
         assert!(
@@ -3255,6 +3320,7 @@ mod tests {
             frame,
             rows: Vec::new(),
             reader: Some(id.clone()),
+            request: None,
         };
         state
             .handle(

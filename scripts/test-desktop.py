@@ -220,6 +220,23 @@ def slow_manager():
     x11.XSync(display, 0)
 
 
+# [queue.first] The compact reader can have no visible session rows
+# both before and after a menu covers it. Only the reader shows the request.
+def check_request_receipts():
+    sent = []
+    pane = SimpleNamespace(get_mapped=lambda: True, get_height=lambda: 160)
+    home = SimpleNamespace(
+        visible=True, root=pane, transcript=pane, sidebar=SimpleNamespace(get_mapped=lambda: False),
+        view={"connected": True, "reveal": 0}, packet={"frame": 20}, receipt=None,
+        reading_session=lambda: None, write=lambda ident, message: sent.append(message),
+    )
+    for covered in (True, False, False, True):
+        home.covered = lambda: covered
+        host["Overview"].report(home)
+    assert [m.get("request") for m in sent] == [None, 0, None]
+    assert all(m["op"] == "presented" and m["frame"] == 20 and not m["rows"] for m in sent)
+
+
 def check_host():
     # [screen.fast] A setting changes twice without adding any bytes to input.
     # [screen.select] A copy reaches the clipboard, also right before the screen ends.
@@ -1571,6 +1588,7 @@ if __name__ == "__main__":
         sys.exit(0)
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home
+        check_request_receipts()
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
