@@ -1,0 +1,27 @@
+7[r8[?25h[?25l[?2004h[?2031h[?1004h[38;2;215;119;87mWelcome[9Gto[12GClaude[19GCode[24G[38;2;168;168;168mv2.1.358[39m
+
+[2GLet's[8Gget[12Gstarted.
+
+[2G[1mChoose[9Gthe[13Gtext[18Gstyle[24Gthat[29Glooks[35Gbest[22m
+[2G[1mwith[7Gyour[12Gterminal[22m
+[2G[38;2;168;168;168mTo[5Gchange[12Gthis[17Glater,[24Grun[28G/theme[39m
+
+[2G[38;2;177;185;249m❯[4G[38;2;78;186;101m✔[6G[38;2;177;185;249mAuto[11G(match[18Gterminal)[39m
+[6GDark[11Gmode
+[6GLight[12Gmode
+[6GDark[11Gmode[16G(colorblind-friendly)
+[6GLight[12Gmode[17G(colorblind-friendly)
+[6GDark[11Gmode[16G(ANSI[22Gcolors[29Gonly)
+[6GLight[12Gmode[17G(ANSI[23Gcolors[30Gonly)
+
+[2G[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[39m
+[2G[2m 1[6G[22m[38;2;102;217;239mfunction[15G[38;2;166;226;46mgreet[39m()[23G{
+[2G[38;2;225;115;115m[48;2;61;1;0m 2 -[38;2;248;248;242m  console.log("Hello, [48;2;92;2;0mWorld[48;2;61;1;0m!");[49m[39m
+[2G[38;2;120;225;120m[48;2;2;40;0m 2 +[38;2;248;248;242m  console.[38;2;166;226;46mlog[38;2;248;248;242m([38;2;230;219;116m"Hello, [48;2;4;71;0mClaude[48;2;2;40;0m!"[38;2;248;248;242m)[39m[49m
+[2G[38;2;120;225;120m[48;2;2;40;0m   +[38;2;248;248;242m;                              [39m[49m
+[2G[2m 3[6G[22m}
+[2G[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[39m
+
+[2G[38;2;168;168;168menter[8Gto[11Gcontinue[20G·[22Gctrl+t[29Gto[32Gdisable[39m
+[2G[38;2;168;168;168mhighlighting[39m
+[1C[18A]11;?[c[>0q[?u]7501;?[c[1D[18B[2K[1A[2K[1A[2K[1A[2K[1A[2K[1A[2K[1A[2K[1A[2K[1A[2K[1A[2K[G[1A[1C[14A[1mSecurity notes:[22m[K[1C[2B[38;2;168;168;168m1.[39m Claude can make mistakes.[K[1C[1B   [38;2;168;168;168mYou're responsible for Claude's [1C[1B[39m   [38;2;168;168;168mactions and[17Gshould[24Galways[39m[K[4C[1B[38;2;168;168;168mreview them, especially when [1C[1B[39m [4G [38;2;168;168;168mrunning code.[39m[K[5C[1B[K[1C[1B[38;2;168;168;168m2.[5G[39mDue to[12Gprompt[19Ginjection[29Grisks,[36Gonly[4C[1Buse it with [19Gde you trust[K[4C[1B[38;2;168;168;168mLearn more: ]8;id=zaxmda;https://code.claude.com/docs/en/securityhttps://code.claude.com]8;;[4C[1B]8;id=zaxmda;https://code.claude.com/docs/en/security/docs/en/security[39m]8;;[K[5C[1B[K[1C[1B[38;2;177;185;249mPress [1mEnter[22m to continue[1B[39m[K[1B[K[1B[K[1B[K[1B[K[1B[K[1B[K[1B[K[1B[K[1B[K[9A

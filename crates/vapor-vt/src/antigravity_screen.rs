@@ -503,7 +503,7 @@ fn answer_field(
             2,
             &parts,
             &mut text,
-            screen.cursor_shown,
+            screen.cursor_shown(),
         )?;
         // [queue.unsure] A full third row may have scrolled earlier
         // text away. A soft wrap can also hide spaces. Only a wider
