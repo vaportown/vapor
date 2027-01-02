@@ -206,7 +206,9 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                                   + "\x1b[10;3H")
     (home / "localedit").write_text(queued + "  1 of 2\r\n  Which name?\r\n\r\n"
                                   "  \x1b[2mType your answer\x1b[22m\r\n\r\n" + submit + "   ⇧← next question")
-    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  \x1b[1m› 1. Desktop\x1b[22m\r\n"
+    # [queue.first] Codex renders the examples above its own numbered answers.
+    (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  1. Read the file\r\n  2. Compare it\r\n\r\n"
+                                   "  \x1b[1m› 1. Desktop\x1b[22m\r\n"
                                    "    2. Phone\r\n    3. Other\r\n\r\n" + submit)
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
     (home / "text").write_text(text.format("\x1b[2mType your answer (optional)\x1b[22m"))
@@ -409,6 +411,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             says("remaining")
             last = until("choices after local input", lambda: (n := question_item())
                          and "Which target?" in n["text"] and n)
+            assert "Read the file" in last["text"] and "Compare it" in last["text"], last
             assert [a["label"] for a in last["reply"]["answers"]][:2] == ["Desktop", "Phone"], last
             says("idle")
             until("the local queue closed", lambda: not question_item())

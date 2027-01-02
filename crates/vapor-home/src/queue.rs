@@ -1026,12 +1026,15 @@ fn peek(need: &Need, home: &Home, cx: &Cx, below: bool) -> Line {
     let rest = first.strip_prefix(&*need.from);
     let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
     let first = rest.map_or(first, str::trim_start);
-    // [queue.first] Keep the sender first. Reserve space for the
-    // question before a long session title takes the remaining cells.
-    let (name, preview, rank) = if client_form(need) && !first.is_empty() {
-        let room = title_room(need, cx);
-        let name = need.from.width().min(8).min(room);
-        let preview = room.saturating_sub(name + 3);
+    // [queue.first] Reserve room beside a long session title for
+    // both a stored vapor ask and a question in the client.
+    let question = need.kind == NeedKind::Question || client_form(need);
+    let (name, preview, rank) = if question && !first.is_empty() {
+        // Split the space left after the separator. A short name
+        // leaves more for the question. The title gets any spare cells.
+        let room = title_room(need, cx).saturating_sub(3);
+        let name = need.from.width().min((room / 2).clamp(8, TITLE)).min(room);
+        let preview = room.saturating_sub(name);
         // Shorten the account badge before dropping the question.
         (name, preview.clamp(4, TITLE), 7)
     } else {

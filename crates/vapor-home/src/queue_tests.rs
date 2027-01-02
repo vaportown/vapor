@@ -189,10 +189,14 @@ fn compact_questions_show_the_prompt_for_every_client() {
 #[test]
 fn short_questions_keep_their_distinguishing_words_beside_a_long_title() {
     for client in Client::ALL {
+        let mut home = sample::busy();
+        home.usage.logins[0].client = client;
+        home.sessions[0].client = client;
+        home.sessions[0].login = Some(home.usage.logins[0].id.clone());
         for prompt in ["Which target?", "Which targets?", "どの地域ですか？"] {
-            let item = Need {
+            let direct = Need {
                 client: Some(client),
-                seen: "question-1".into(),
+                session: Some(home.sessions[0].id.clone()),
                 until: Some(NOW + 240),
                 ..need(
                     "build",
@@ -201,16 +205,39 @@ fn short_questions_keep_their_distinguishing_words_beside_a_long_title() {
                     Reply::Text,
                 )
             };
-            for width in [PHONE, 54, 55, WIDE] {
-                let row = drawn(vec![peek(&item, &Home::empty(), &cx(width), false)]);
-                let visible = if width == PHONE {
-                    prompt.chars().take(3).collect()
-                } else {
-                    prompt.to_owned()
-                };
-                assert!(row.contains(&visible), "{client:?} {width} {row}");
-                assert!(row.contains("Fixt") && row.contains("ends in"), "{row}");
+            let mut form = direct.clone();
+            sample::set_question(&mut form, client, prompt, None);
+            for item in [&direct, &form] {
+                for width in PHONE..=WIDE {
+                    let row = drawn(vec![peek(item, &home, &cx(width), false)]);
+                    let visible = if width < 54 {
+                        prompt.chars().take(3).collect()
+                    } else {
+                        prompt.to_owned()
+                    };
+                    assert!(row.contains(&visible), "{client:?} {width} {row}");
+                    assert!(row.contains("Fixt") && row.contains("ends in"), "{row}");
+                }
             }
+        }
+    }
+}
+
+// [queue.first] In a narrow column either half of a folded row may
+// be the only clue that distinguishes two otherwise similar requests.
+#[test]
+fn a_long_question_keeps_the_session_name_beside_it() {
+    for client in Client::ALL {
+        let mut direct = name();
+        direct.client = Some(client);
+        let mut form = direct.clone();
+        sample::set_question(&mut form, client, &direct.text, None);
+        for item in [&direct, &form] {
+            let row = drawn(vec![peek(item, &Home::empty(), &cx(48), false)]);
+            assert!(
+                row.contains(&item.from) && row.contains("What should"),
+                "{row}"
+            );
         }
     }
 }

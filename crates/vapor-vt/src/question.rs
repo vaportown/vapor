@@ -880,6 +880,47 @@ fn request_space(private: Vec<String>) -> Question {
     }
 }
 
+// [queue.first] Codex renders Markdown lists with the same numbers
+// as answers. Only a separate, final menu or empty editor can put
+// a list in the prompt. Check its actual pointer or dim hint below.
+fn after_examples(rows: &[String], kind: Kind) -> Option<usize> {
+    let last = rows.iter().rposition(|s| !s.trim().is_empty())?;
+    let gap = rows[..last].iter().rposition(|s| s.trim().is_empty())?;
+    let field = &rows[gap + 1..=last];
+    if !(field.len() == 1 && field[0] == "  Type your answer") {
+        let first = field[0]
+            .strip_prefix("  › ")
+            .or_else(|| field[0].strip_prefix("    "))?;
+        if option(first)?.0 != 1
+            || !field
+                .iter()
+                .any(|s| s.strip_prefix("  › ").and_then(option).is_some())
+        {
+            return None;
+        }
+    }
+    let mut example = false;
+    for row in &rows[..gap] {
+        if row.trim().is_empty() || prompt_line(row) {
+            continue;
+        }
+        // The numbered request leaves Markdown indentation intact.
+        if !(list_item(row) || kind == Kind::Request && option(row.trim_start()).is_some()) {
+            return None;
+        }
+        example = true;
+    }
+    (example && !rows[0].trim().is_empty()).then_some(gap + 1)
+}
+
+fn list_item(line: &str) -> bool {
+    // A sublist is indented again. Keep the unselected answer
+    // column out of the prompt, even if a redraw lost its pointer.
+    let item = line.trim_start();
+    line.starts_with("  ")
+        && (item.starts_with("• ") || indent(line) != 4 && option(item).is_some())
+}
+
 fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Question> {
     // Avoid allocating on the frequent editor redraw path.
     if !lines
@@ -1023,9 +1064,19 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             private: visible[head..].to_vec(),
         });
     }
-    let start = match (start, kind) {
-        (Some(start), _) => start,
-        (None, Kind::Async) => {
+    let listed = match (start, kind) {
+        (Some(i), Kind::Request) if binding.contains("tab to add notes ") => Some(i),
+        (Some(i), Kind::Async) => Some(i + 1),
+        (None, Kind::Async) if !navigation => queue.and_then(|head| {
+            (head + 2 < stop && visible[head + 1].trim().is_empty()).then_some(head + 2)
+        }),
+        _ => None,
+    }
+    .and_then(|i| after_examples(&visible[i..stop], kind).map(|field| i..i + field));
+    let start = match (start, kind, &listed) {
+        (Some(start), ..) => start,
+        (None, Kind::Async, Some(title)) => title.start,
+        (None, Kind::Async, None) => {
             // A single question has no counter. Without an enclosing queue
             // we know only the last paragraph belongs to this title.
             let last = visible[..stop].iter().rposition(|s| !s.trim().is_empty())?;
@@ -1199,6 +1250,11 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             }
         } else if kind == Kind::Async && row == "Type your answer" {
             text = true;
+        } else if listed
+            .as_ref()
+            .is_some_and(|title| title.contains(&(start + index)))
+        {
+            has_prompt |= !literal.is_empty();
         } else if let Some((n, label)) = option(literal).or_else(|| {
             if kind == Kind::Async && screen.is_some() && selected_row.is_some() && !pointed {
                 label_below_number(line, &region[index + 1..stop - start])
@@ -1301,7 +1357,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         let top = bottom - visible.len();
         drawn_choice = screen.bold_pointer(top + start + row);
         let submit_row = visible[stop..].iter().position(|s| !s.trim().is_empty())?;
-        if !drawn_choice && screen.bold_lead(top + stop + submit_row) {
+        if !drawn_choice && (listed.is_some() || screen.bold_lead(top + stop + submit_row)) {
             return None;
         }
     }
@@ -1652,22 +1708,26 @@ fn queued_titles(rows: &[String], first: usize, count: u32) -> Option<String> {
             }
             options = true;
             extra_paragraph = false;
-        } else if options {
-            if blank {
-                return None;
-            }
+        } else if options && !blank {
             row.strip_prefix("    ")?;
         } else {
-            row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
-            // A redraw can leave a field here even without a blank line.
-            if !prompt_line(row) {
+            // A list in the prompt can have another paragraph after
+            // it. Only the full gap after a message can confirm that.
+            if options && !after_message {
+                return None;
+            }
+            options = false;
+            // A separate example or code block can have its own
+            // indentation. Never export it as a wrapped title.
+            extra_paragraph |= blank;
+            if !(prompt_line(row) || extra_paragraph && list_item(row)) {
                 return None;
             }
             // Codex can print another paragraph before the choices.
             // Only the opening paragraph has the question marker. Leave
             // the rest for the editor with its own verified boundary.
-            extra_paragraph |= blank;
             if !extra_paragraph {
+                row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
                 let title = titles.last_mut()?;
                 title.push('\n');
                 title.push_str(row);

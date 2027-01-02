@@ -133,6 +133,15 @@ CLIENTS = {
          "a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
             {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
             "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
+         # Codex formats lists in the prompt before it draws its own options or editor.
+         "a list before the answers": Dialog("Ask me", ("request_user_input_async", {"questions": [
+             {"title": PARSER["question"] + "\n\n1. Read it\n   - One file\n2. Compare it", "options": ["Old", "New"]}]}),
+             "queued Which parser should stay?", "vapor-vt/src/question.rs",
+             ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
+         "a list before a written answer": Dialog("Ask me", ("request_user_input_async", {"questions": [
+             {"title": PARSER["question"] + "\n\n* Previous\n* Proposed\n\nExplain why."}]}),
+             "queued Which parser should stay?", "vapor-vt/src/question.rs",
+             ("\x1b[1;2D", "text Which parser should stay?")),
          # Up recalls these exact words in ordinary ink. The shortcut
          # belongs to the prompt until the person clears the draft.
          "a queue above recalled text": Dialog("Ask Codex to do anything",

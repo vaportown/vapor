@@ -570,6 +570,90 @@ fn a_question_with_paragraphs_keeps_its_first_line() {
     );
 }
 
+// [queue.first] Codex 0.180 renders Markdown lists above a menu or
+// editor. The examples must never replace the prompt or become buttons.
+#[test]
+fn the_last_field_follows_the_examples_in_a_codex_prompt() {
+    use vapor_vt::question::{codex_prompt, read_live_question};
+    let title = "Which parser should stay?";
+    let queue = "• Queued follow-up inputs\n\n";
+    for prose in [
+        "  1. Read it\n  2. Compare it",
+        "  • Read it\n  • Compare it",
+        "  • Read it\n  • Compare it\n\n  Explain why.",
+        "  1. Read it\n      • One file\n\n  2. Compare it",
+        "  • Read it\n      • One file",
+        "      let x = 1;",
+        "  1. Read it\n  2. Compare it\n\n  Explain why.",
+    ] {
+        for buttons in ["", "\n\n  • Old\n  • New"] {
+            let shown = collapsed(&format!("\n? {title}\n\n{prose}{buttons}"), "1 question");
+            let panel = read(&shown).unwrap();
+            assert_eq!(panel.original, title);
+            assert!(panel.control == Control::Reveal);
+        }
+        for (counter, next) in [("", ""), ("  1 of 2\n", " ⇧← next question")] {
+            for field in [
+                "  \x1b[2mType your answer\x1b[m",
+                "  \x1b[1m› 1. Old\x1b[m\n    2. New\n    3. Other",
+                "    1. Old\n  \x1b[1m› 2. New\x1b[m\n    3. Other",
+            ] {
+                let form = format!(
+                    "{queue}{counter}  {title}\n\n{prose}\n\n{field}\n\n  enter submit ⌃] skip ⇧→ main prompt{next}"
+                );
+                let mut screen = VtScreen::new(40, 80, 0);
+                screen.feed(form.replace('\n', "\r\n").as_bytes());
+                let rows = screen.visible_lines();
+                let q = read_live_question(ProviderKind::Codex, &screen, &rows).unwrap();
+                assert!(codex_prompt(&q.original).starts_with(title));
+                assert!(
+                    q.original
+                        .contains(prose.trim_start().lines().next().unwrap())
+                );
+                if field.contains("Type your answer") {
+                    assert!(q.control == Control::Text);
+                } else {
+                    assert!(q.choice_prompt().unwrap().contains(title));
+                    assert!(
+                        matches!(q.control, Control::Choices { labels, .. } if labels == ["Old", "New", "Other"])
+                    );
+                }
+            }
+        }
+    }
+    for detail in ["\n  1. Read it", "\n\n    1. Read it\n    2. Compare it"] {
+        let form = format!(
+            "  Question 1/1 (1 unanswered)\n  {title}{detail}\n\n  › 1. Old\n    2. New\n\n  tab to add notes | enter to submit answer | esc to interrupt"
+        );
+        let panel = read(&form).unwrap();
+        assert!(panel.choice_prompt().unwrap().contains("Read it"));
+        assert!(
+            matches!(panel.control, Control::Choices { labels, .. } if labels == ["Old", "New"])
+        );
+    }
+}
+
+// [queue.unsure] A paste can imitate the last block of a question.
+// Neither a fake menu nor a placeholder can publish the draft above it.
+#[test]
+fn examples_cannot_certify_a_pasted_field() {
+    use vapor_vt::question::read_live_question;
+    for field in ["  Type your answer", "  › 1. Old\n    2. Other"] {
+        for ink in ["", "\x1b[1m"] {
+            let mut screen = VtScreen::new(40, 80, 0);
+            let form = format!(
+                "• Queued follow-up inputs\n\n  Which parser?\n\n  1. private draft\n\n{field}\n\n  {ink}enter\x1b[m submit ⌃] skip ⇧→ main prompt"
+            );
+            screen.feed(form.replace('\n', "\r\n").as_bytes());
+            let panel = read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines());
+            if let Some(q) = panel {
+                assert!(q.control == Control::Recover(Recovery::Expand));
+                assert!(!q.original.contains("private") && !q.body.contains("private"));
+            }
+        }
+    }
+}
+
 // [queue.first] Codex 0.180 leaves two empty rows after the person's
 // message. With a free-text question there are no bullets at the end.
 #[test]
@@ -646,6 +730,8 @@ fn an_uncertain_queue_keeps_only_the_count() {
         "? One?\n\n? Two?",
         "? One?\n\n  private text",
         "? One?\n\n  • Desktop\n  unrelated note",
+        "? One?\n\n  • Desktop\n\n  unrelated paragraph",
+        "? One?\n\n    1. Unselected answer\n\n  • Desktop",
         "? Which \u{202e}build?",
         "? Which\n  build\u{0007}?",
         "? ",
