@@ -1166,6 +1166,16 @@ def native(binary, role="history"):
             assert home.view["style"][1] > sizes[0]
             assert home.reference is not None
             assert "Failed  No preview" not in host["text_of"](home.reference.reader.get_buffer())
+            assert home.can_pin_reader()
+            app.window.set_default_size(550, 460)
+
+        def hide_article(app):
+            home = app.home
+            home.sessions()
+            assert not home.can_pin_reader()
+            home.pin()
+            assert not any(i and i["op"] == "pin" for i in [home.waiting, *home.queue])
+            assert home.reference is not None
             home.reference.window.close()
 
         def unpinned(app, _):
@@ -1180,7 +1190,9 @@ def native(binary, role="history"):
                  (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, pin),
                  (lambda app, _: app.home.reference and app.home.reference.window.get_mapped(), read_activity),
                  (lambda app, _: app.window.is_active() and not app.home.waiting and not app.home.queue, switch_page),
-                 (formatted, inspect), (formatted, enlarged), (unpinned, done)])
+                 (formatted, inspect), (formatted, enlarged),
+                 (lambda app, text: formatted(app, text) and app.home.view["style"][6] == 0, hide_article),
+                 (unpinned, done)])
         return
 
     if role in ("writing", "several", "other"):
@@ -1219,6 +1231,20 @@ def native(binary, role="history"):
                 for retired in old_choices:
                     retired.emit("clicked")
                     assert not home.switching()
+                # Select each whole answer and its last character, including
+                # after several inline buttons. Count the button, never copy it.
+                if role == "several":
+                    buf = home.reader.get_buffer()
+                    for index, anchor in home.reader_anchors:
+                        paragraph = home.view["review"]["choices"][index]["paragraph"]
+                        expected = home.view["reader"][paragraph]["text"]
+                        end = buf.get_iter_at_child_anchor(anchor)
+                        for length in (len(expected), 1):
+                            buf.select_range(end, buf.get_iter_at_offset(end.get_offset() - length))
+                            assert home.selected_block() == expected
+                        buf.select_range(end, buf.get_iter_at_offset(end.get_offset() + 1))
+                        assert home.selected_block() is None
+                    buf.place_cursor(buf.get_start_iter())
                 choice, = [b for b in home.reader_buttons if b.get_label() == label]
                 assert Gtk.test_accessible_has_property(choice, Gtk.AccessibleProperty.LABEL)
                 assert not effects.exists() or not effects.read_text()

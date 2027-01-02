@@ -455,6 +455,25 @@ fn reading(
     rows
 }
 
+/// Keep this on Screen, which sees every transition in a batch of events.
+#[derive(Debug)]
+pub(super) struct Pin {
+    source: u64,
+    id: String,
+    started: u64,
+}
+
+impl Pin {
+    fn ordinary(home: &Home, s: &Session) -> bool {
+        crate::sessions::own(home, s) && s.state != SessionState::Closed
+    }
+
+    pub(super) fn session<'a>(&self, home: &'a Home) -> Option<&'a Session> {
+        home.session(&self.id)
+            .filter(|s| s.started == self.started && Self::ordinary(home, s))
+    }
+}
+
 /// Only the host holds the immutable text from the acknowledged frame.
 /// Home supplies identity and live status, without a second input channel.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -523,7 +542,6 @@ struct Packet<'a> {
 #[derive(Default)]
 struct State {
     epoch: String,
-    pin: Option<(u64, String)>,
     receipts: bool,
     requested: bool,
     visible: bool,
@@ -806,17 +824,15 @@ impl Screen {
             .map(|ticket| ticket.notice(&rows));
         // [screen.guard] The comparison belongs to Home. Filtering the
         // sidebar never changes its target. Removing the session does.
-        let ordinary =
-            |s: &&Session| crate::sessions::own(home, s) && s.state != SessionState::Closed;
-        let prior = state
-            .pin
+        let prior = self
+            .desktop_pin
             .as_ref()
-            .and_then(|(source, id)| home.session(id).filter(ordinary).map(|s| (*source, s)));
-        let current = selected_session.filter(ordinary);
+            .and_then(|pin| pin.session(home).map(|s| (pin.source, s)));
+        let current = selected_session.filter(|s| Pin::ordinary(home, s));
         let (keep, pinnable) = presentation::reference([
             connected,
             prior.is_some(),
-            current.is_some() && controls.page == 1,
+            current.is_some(),
             review.is_some(),
             current.is_some_and(|s| {
                 s.state == SessionState::NeedsYou || tiles::need(s, home).is_some()
@@ -1291,13 +1307,17 @@ impl State {
                 if !view.pinnable {
                     return Err("unavailable");
                 }
-                self.pin = Some((frame, view.selected.clone().ok_or("missing")?));
+                let id = view.selected.as_ref().ok_or("missing")?;
+                let s = screen.home.session(id).ok_or("missing")?;
+                screen.desktop_pin = Some(Pin {
+                    source: frame,
+                    id: id.clone(),
+                    started: s.started,
+                });
             }
             Intent::Unpin { source } => {
                 // A closing window cannot remove a newer reference.
-                if self.pin.as_ref().is_some_and(|(at, _)| *at == source) {
-                    self.pin = None;
-                }
+                screen.desktop_pin.take_if(|pin| pin.source == source);
             }
             Intent::Read { frame, session } => {
                 let view = self.check_frame(screen, frame)?;
@@ -1483,7 +1503,7 @@ impl State {
             None
         };
         if next.as_ref().is_none_or(|v| v.reference.is_none()) {
-            self.pin = None;
+            screen.desktop_pin = None;
         }
         if self.view != next || self.frame == 0 {
             if self.view.as_ref().map(|v| &v.draft) != next.as_ref().map(|v| &v.draft) {

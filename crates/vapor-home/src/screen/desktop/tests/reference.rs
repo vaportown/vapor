@@ -105,8 +105,61 @@ fn an_absent_session_or_a_feed_gap_dismisses_the_reference() {
             screen.home.sessions.retain(|s| s.id != id);
         }
         state.update(&mut screen);
-        assert!(state.pin.is_none());
+        assert!(screen.desktop_pin.is_none());
         assert!(state.view.as_ref().is_none_or(|v| v.reference.is_none()));
+    }
+}
+
+// [screen.guard] The loop may consume a feed gap, a session disappearing
+// or a replacement and the next complete snapshot before drawing one frame.
+#[test]
+fn a_snapshot_cannot_restore_an_interrupted_copy_between_frames() {
+    for disruption in 0..4 {
+        let (mut screen, mut state) = open();
+        let id = ordinary(&screen, &state)[0].clone();
+        select(&mut screen, &mut state, &id);
+        state
+            .handle(
+                &mut screen,
+                Intent::Browse {
+                    frame: state.frame,
+                    page: 2,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        assert_eq!(state.page, 2);
+        state
+            .handle(&mut screen, Intent::Pin { frame: state.frame })
+            .unwrap();
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().reference.is_some());
+        let home = screen.home.clone();
+        let snapshot = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        match disruption {
+            0 => screen.missed_feed(),
+            1 => screen.daemon(FromDaemon::Restart, screen.ms),
+            _ => {
+                let mut other = home.clone();
+                if disruption == 2 {
+                    other.sessions.retain(|s| s.id != id);
+                } else {
+                    other
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.id == id)
+                        .unwrap()
+                        .started += 1;
+                }
+                screen.daemon(snapshot(other), screen.ms);
+            }
+        }
+        screen.daemon(snapshot(home), screen.ms);
+        screen.settle(screen.ms + 1000);
+        assert!(screen.home.session(&id).is_some());
+        assert!(screen.desktop_pin.is_none());
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().reference.is_none());
     }
 }
 
@@ -123,5 +176,5 @@ fn pinning_a_session_with_a_question_is_refused() {
             .handle(&mut screen, Intent::Pin { frame: state.frame })
             .is_err()
     );
-    assert!(state.pin.is_none());
+    assert!(screen.desktop_pin.is_none());
 }

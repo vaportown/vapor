@@ -870,6 +870,14 @@ final class DesktopTests: XCTestCase {
             XCTAssertEqual(copy.reader.selectedRange(), marker)
             XCTAssertEqual(copy.reader.string, initial)
             XCTAssertTrue(copy === desktop.reference)
+            try wait("activity can replace the copy") { model.canPin && model.packet?.overview?.style[6] == 0 }
+            let menu = NSMenuItem(title: "", action: #selector(DesktopView.pinReader(_:)), keyEquivalent: "p")
+            XCTAssertTrue(desktop.validateMenuItem(menu))
+            desktop.showList()
+            XCTAssertTrue(reader.isHiddenOrHasHiddenAncestor)
+            XCTAssertFalse(desktop.validateMenuItem(menu))
+            desktop.pinReader(nil)
+            XCTAssertTrue(copy === desktop.reference)
             copy.window.close()
             try wait("release reference") { desktop.reference == nil && model.packet?.overview?.reference == nil }
             XCTAssertTrue(copy.reader.string.isEmpty)

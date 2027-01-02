@@ -904,7 +904,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                           selected: !returning && controls.page == entry.page, target: .section(entry.page))
         }
         var choices = pages + requestChoices(packet) + workerChoices(packet)
-        if model.canPin {
+        if canPinReader {
             choices.append(Choice(title: reference == nil ? "Open Reference Copy" : "Replace Reference Copy",
                                   group: "Read only · ⇧⌘P", selected: false, target: .reference))
         }
@@ -1008,8 +1008,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         if let block = currentBlock { reader.copyBlock(block) }
     }
 
+    private var canPinReader: Bool {
+        model.canPin && referenceSource != nil && !reader.isHiddenOrHasHiddenAncestor && !hasComposition
+    }
+
     @objc func pinReader(_ sender: Any?) {
-        guard !hasComposition, !isHidden, palette.isHidden, referenceSource != nil else { return }
+        guard canPinReader, palette.isHidden else { return }
         model.pin()
     }
 
@@ -1031,7 +1035,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         // Copy only the last displayed frame, before drawing the next one.
         let same = referenceSource?.frame == info.source && referenceSource?.session == info.session
         clearReference()
-        guard same else { return }
+        guard same, !reader.isHiddenOrHasHiddenAncestor else {
+            model.unpin(info.source)
+            return
+        }
         let copy = DesktopReference(info, copying: reader, beside: window)
         reference = copy
         copy.dismissed = { [weak self, weak copy] in
@@ -1102,7 +1109,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
         case #selector(pinReader(_:)):
             menuItem.title = reference == nil ? "Open Reference Copy" : "Replace Reference Copy"
-            return model.canPin && referenceSource != nil
+            return canPinReader
         case #selector(findInReader(_:)): return !reader.string.isEmpty
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
             return !findBar.isHidden && !findBar.field.stringValue.isEmpty

@@ -775,8 +775,11 @@ class Overview:
             old.clear()
             old.window.destroy()
 
+    def can_pin_reader(self):
+        return bool(self.view and self.view.get("pinnable") and self.reader.get_mapped())
+
     def pin(self):
-        if (self.view and self.view.get("pinnable") and not self.marked and not self.refused
+        if (self.can_pin_reader() and not self.marked and not self.refused
                 and not self.switching() and not self.waiting and not self.queue):
             self.enqueue({"op": "pin", "frame": self.packet["frame"]})
 
@@ -792,7 +795,10 @@ class Overview:
         previous = before.get("overview")
         if (previous and previous.get("pinnable") and info["source"] == before["frame"]
                 and info["session"] == previous.get("selected")):
-            self.reference = ReferenceWindow(self, info, previous)
+            if self.reader.get_mapped():
+                self.reference = ReferenceWindow(self, info, previous)
+            else:
+                self.enqueue({"op": "unpin", "source": info["source"]})
 
     def reset_reader(self):
         self.reader_key = self.reader_id = None
@@ -1883,7 +1889,7 @@ class Overview:
         for index, entry in enumerate(self.view.get("workers", [])):
             add(entry["label"], lambda i=index: self.inspect_worker(None, epoch, frame, i), "Worker")
         add("Find in reader…", self.find_in_reader)
-        if self.view.get("pinnable"):
+        if self.can_pin_reader():
             title = "Replace reference copy" if self.reference else "Open reference copy"
             add(title, self.pin, "Read only · Ctrl Shift P")
         if not self.view["style"][6]:
@@ -2196,13 +2202,15 @@ class Overview:
         self.list.select_row(row)
 
     def selected_block(self):
-        if not self.view:
+        if not self.view or not self.reader_key:
             return None
         bounds = self.reader.get_buffer().get_selection_bounds()
         if not bounds:
             return None
-        return reader_block(self.view["reader"], bounds[0].get_offset(), bounds[1].get_offset(),
-                            self.view.get("links", []))
+        # The displayed buffer includes one character per child anchor.
+        # Review buttons replace the ordinary links for this document.
+        _, _, paragraphs, links, _ = self.reader_key
+        return reader_block(paragraphs, bounds[0].get_offset(), bounds[1].get_offset(), links)
 
     def copy_selected_block(self, version):
         if version != self.reader_version or not self.reader.get_mapped():

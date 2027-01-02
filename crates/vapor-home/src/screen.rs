@@ -321,6 +321,8 @@ pub struct Screen {
     asked_so_far: u64,
     #[cfg(feature = "desktop")]
     desktop_delivery: Option<desktop::delivery::Ticket>,
+    #[cfg(feature = "desktop")]
+    desktop_pin: Option<desktop::Pin>,
     effects: Vec<Effect>,
 
     tab: Option<Which>,
@@ -440,6 +442,8 @@ impl Screen {
             asked_so_far: 0,
             #[cfg(feature = "desktop")]
             desktop_delivery: None,
+            #[cfg(feature = "desktop")]
+            desktop_pin: None,
             effects: Vec::new(),
             tab: None,
             folds: [false; 6],
@@ -3200,8 +3204,11 @@ impl Screen {
 
     fn lost_feed(&mut self) {
         #[cfg(feature = "desktop")]
-        if let Some(ticket) = &mut self.desktop_delivery {
-            ticket.interrupt();
+        {
+            self.desktop_pin = None;
+            if let Some(ticket) = &mut self.desktop_delivery {
+                ticket.interrupt();
+            }
         }
         self.said.take_if(|said| said.window.is_some());
         self.activity = activity::Activity::default();
@@ -3238,6 +3245,10 @@ impl Screen {
                 });
             }
             FromDaemon::Restart => {
+                #[cfg(feature = "desktop")]
+                {
+                    self.desktop_pin = None;
+                }
                 // The feed has stopped trying. Clear even a notice still waiting
                 // for the person to stop typing.
                 self.held
@@ -3359,6 +3370,11 @@ impl Screen {
                 }
             }
         }
+        // A later snapshot may arrive before the next desktop projection.
+        // Withdraw the copy as soon as the original session goes away.
+        #[cfg(feature = "desktop")]
+        self.desktop_pin
+            .take_if(|pin| pin.session(&self.home).is_none());
         self.dismiss_old_window_hint();
         self.pin_finished();
         if self.home.update != previous {
