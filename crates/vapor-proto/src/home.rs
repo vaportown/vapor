@@ -28,6 +28,11 @@ pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
 /// An answer control that requests the active draft without sending it.
 pub const EDIT_DRAFT: &str = "edit-draft";
+/// The only control available on a collapsed Codex queue. The wrapper
+/// checks the same offer again before it can open the editor.
+pub const REVEAL_QUESTION: &str = "reveal";
+const QUEUED: &str = "question-queued-";
+const MENU: &str = "question-menu-";
 /// A request may name the process that sends it, so that the daemon needn't search all of
 /// them. It is a hint: the daemon checks that this process holds the connection.
 pub const PROCESS: &str = "x-vapor-process";
@@ -1243,6 +1248,50 @@ pub struct Need {
     pub until: Option<Secs>,
     /// Names what the person saw. An answer to anything newer is refused.
     pub seen: String,
+}
+
+// [queue.first] Bind the shortcut to the form that offers it. Older
+// daemons use the same button name but require an explicit selection.
+#[must_use]
+pub fn queued_version(nonce: u128, form: u64) -> String {
+    format!("{QUEUED}{nonce:032x}-{form}")
+}
+
+/// [queue.next] Bind the boundary between answers and editor controls
+/// to the same version the daemon verifies before dispatch.
+#[must_use]
+pub fn menu_version(nonce: u128, form: u64, answers: usize) -> String {
+    format!("{MENU}{answers}-{nonce:032x}-{form}")
+}
+
+/// A named answer can have exactly the same label as a control.
+#[must_use]
+pub fn question_control(seen: &str, id: &str) -> bool {
+    if id == REVEAL_QUESTION {
+        return seen.starts_with("question-");
+    }
+    let Some((count, _)) = seen.strip_prefix(MENU).and_then(|s| s.split_once('-')) else {
+        return false;
+    };
+    let Some(pick) = id.strip_prefix("pick-") else {
+        return false;
+    };
+    matches!((count.parse::<usize>(), pick.parse::<usize>()), (Ok(n), Ok(i)) if i > n)
+}
+
+impl Need {
+    #[must_use]
+    pub fn queued_question(&self) -> bool {
+        self.kind == NeedKind::Question
+            && self.client == Some(Client::Codex)
+            && self.session.is_some()
+            && self.seen.starts_with(QUEUED)
+    }
+
+    #[must_use]
+    pub fn question_menu(&self) -> bool {
+        self.seen.starts_with(MENU)
+    }
 }
 
 // ---- Missions ----

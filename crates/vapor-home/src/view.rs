@@ -806,7 +806,7 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
-    fn desktop_inbox<'a>(&self, _home: &'a Home, _cx: &Cx) -> DesktopInbox<'a> {
+    fn desktop_inbox<'a>(&'a self, _home: &'a Home, _cx: &Cx) -> DesktopInbox<'a> {
         DesktopInbox::default()
     }
 
@@ -832,6 +832,16 @@ pub trait Part {
         _need: &vapor_proto::home::Need,
         _index: usize,
     ) -> Option<Did> {
+        None
+    }
+
+    /// [queue.first] Open the selected client's question without choosing an answer.
+    fn reveal_question(
+        &mut self,
+        _version: &(String, String),
+        _home: &Home,
+        _cx: &Cx,
+    ) -> Option<HomeRequest> {
         None
     }
 

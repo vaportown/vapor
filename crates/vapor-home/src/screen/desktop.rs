@@ -468,6 +468,9 @@ struct State {
     changed: bool,
     view: Option<Overview>,
     review: Option<review::Review>,
+    /// The version chosen by a navigation gesture, until the native
+    /// window confirms it presented that request.
+    reveal: Option<(String, String)>,
 }
 
 impl Screen {
@@ -770,6 +773,7 @@ impl Screen {
         self.by_daemon = true;
         self.stale = true;
         self.idle.cancel();
+        self.reveal.cancel();
         self.prompt_returned = self.prompt_returned.map(|_| Since::Pending);
         self.came_back = self.came_back.map(|_| Since::Pending);
         self.unread = self.unread.map(|_| Since::Pending);
@@ -884,6 +888,13 @@ impl State {
         {
             return Err("destination");
         }
+        if !matches!(intent, Intent::Presented { .. }) {
+            self.reveal = None;
+        }
+        let selecting = matches!(
+            intent,
+            Intent::Browse { page: 3, .. } | Intent::Request { .. } | Intent::Follow { .. }
+        );
         match intent {
             Intent::Compose {
                 frame,
@@ -1097,6 +1108,21 @@ impl State {
                 {
                     return Err("viewport");
                 }
+                // [queue.first] A background update, covered terminal,
+                // or replaced request cannot start an editor.
+                let selected = view.controls.page == 3
+                    && view.connected
+                    && view.review.is_none()
+                    && view.draft.text.is_empty()
+                    && view
+                        .requests
+                        .iter()
+                        .any(|item| item.selected && Some(&item.version) == self.reveal.as_ref());
+                if let Some(version) = self.reveal.take()
+                    && selected
+                {
+                    screen.open_question(&version);
+                }
                 screen.watch_desktop(rows, reader);
             }
             Intent::Filter { frame, section } => {
@@ -1229,6 +1255,17 @@ impl State {
                 }
                 self.requested = false;
                 self.acknowledged = false;
+            }
+        }
+        if selecting && self.page == 3 && screen.connected() && !screen.missed {
+            let cx = screen.cx(Which::Queue);
+            let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
+            if inbox.can_select
+                && let Some(need) = inbox.items.get(inbox.selected)
+                && !screen.reveal.tried(need)
+                && queue::reveal_button(need, screen.now).is_some()
+            {
+                self.reveal = Some(queue::version(need));
             }
         }
         Ok(())
@@ -1411,6 +1448,7 @@ mod tests {
     use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest, MissionState};
 
     mod conversation;
+    mod questions;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);

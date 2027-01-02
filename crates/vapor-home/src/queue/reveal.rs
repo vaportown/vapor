@@ -1,0 +1,219 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! [queue.next] Opening an editor keeps the current place in the list.
+//! Codex can withdraw the preview and publish a new item for the editor.
+
+use super::*;
+use vapor_proto::home::REVEAL_QUESTION;
+
+pub(super) const OPENING: &str = "Opening question…";
+
+pub(crate) fn codex_question(need: &Need) -> bool {
+    (need.kind == NeedKind::Question || suspended_form(need))
+        && need.client == Some(vapor_proto::home::Client::Codex)
+        && need.seen.starts_with("question-")
+        && !need.care
+        && !need.unchecked
+}
+
+// [queue.show-all] The terminal's numbered choices look tappable.
+// Show the buttons alone when they carry every word of the choices.
+pub(crate) fn display_text(need: &Need) -> &str {
+    if codex_question(need)
+        && let Reply::One { answers } = &need.reply
+        && !answers.is_empty()
+        && answers
+            .iter()
+            .all(|a| !a.opens && a.covers.is_none() && (a.id.starts_with("pick-") || a.id == OTHER))
+    {
+        let labels = answers
+            .iter()
+            .map(|a| if a.id == OTHER { "Other" } else { &a.label });
+        if let Some(prompt) = vapor_vt::question::prompt_above_buttons(&need.text, labels) {
+            return prompt;
+        }
+    }
+    &need.text
+}
+
+#[derive(Debug)]
+pub(super) struct Revealing {
+    preview: Box<Need>,
+    pub(super) until: Secs,
+}
+
+impl Revealing {
+    fn matches(&self, n: &Need) -> bool {
+        self.preview.id == n.id && self.preview.seen == n.seen
+    }
+}
+
+// [queue.person-answers] An answer can also say "Show question".
+// Only the dedicated shortcut on a live queue can open an editor.
+pub(crate) fn reveal_button(need: &Need, now: Secs) -> Option<Tap> {
+    let Reply::One { answers } = &need.reply else {
+        return None;
+    };
+    let [button] = answers.as_slice() else {
+        return None;
+    };
+    (need.queued_question()
+        && !need.care
+        && !need.unchecked
+        && !need.failed
+        && need.held.is_none()
+        && need.until.is_none_or(|until| now < until)
+        && button.id == REVEAL_QUESTION
+        && button.covers.is_none()
+        && !button.opens)
+        .then(|| Tap(target(Choice::Answer(0), need)))
+}
+
+impl Queue {
+    pub(super) fn revealing(&self, cx: &Cx) -> Option<&Revealing> {
+        self.revealing.as_ref().filter(|r| cx.now < r.until)
+    }
+
+    pub(super) fn between_forms(&self, home: &Home, cx: &Cx) -> bool {
+        self.revealing(cx)
+            .is_some_and(|r| !home.needs.iter().any(|n| r.matches(n)))
+    }
+
+    // Keep the same title, place, and count while the preview is
+    // missing. Only the live list can accept a gesture.
+    pub(super) fn displayed<'a>(&'a self, home: &'a Home, cx: &Cx) -> (Vec<&'a Need>, usize) {
+        let mut items = self.items(home, cx);
+        let mut selected = self.current(&items);
+        if let Some(r) = self.revealing(cx)
+            && !items.iter().any(|n| r.matches(n))
+        {
+            selected = self.index.min(items.len());
+            items.insert(selected, &r.preview);
+        }
+        (items, selected)
+    }
+
+    pub(super) fn opening_rows(need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut lines = open_title(need, home, cx, 2);
+        lines[0].marked = cx.focused;
+        lines.extend(request_rows(need, cx.width.into()).into_iter().take(START));
+        lines.push(row(need, Piece::new(Tone::Dim, OPENING)));
+        for line in &mut lines {
+            line.tap = None;
+        }
+        lines
+    }
+
+    pub(super) fn opening_question(&self, need: &Need, cx: &Cx) -> bool {
+        self.revealing(cx).is_some_and(|r| r.matches(need))
+            || (need.queued_question() || need.kind == NeedKind::Question && need.question_menu())
+                && matches!(&need.reply, Reply::One { answers } if answers.is_empty())
+    }
+
+    pub(super) fn reveal(
+        &mut self,
+        version: &(String, String),
+        home: &Home,
+        cx: &Cx,
+    ) -> Option<HomeRequest> {
+        if self.below
+            || self.writing
+            || self.reading.is_some()
+            || self.finished().is_some()
+            || self.revealing(cx).is_some()
+            || self.is_busy()
+            || self.on.is_some()
+        {
+            return None;
+        }
+        let items = self.items(home, cx);
+        let index = self.current(&items);
+        let need = *items.get(index)?;
+        if !is(need, version) {
+            return None;
+        }
+        reveal_button(need, cx.now)?;
+        if !self.is_at(need) {
+            self.stand(index, home, cx);
+        }
+        self.open_question(need, REVEAL_QUESTION, cx)
+    }
+
+    pub(super) fn open_question(
+        &mut self,
+        need: &Need,
+        control: &str,
+        cx: &Cx,
+    ) -> Option<HomeRequest> {
+        if self.opening_question(need, cx) || need.session.is_none() {
+            return None;
+        }
+        // Keep a read-only copy across a gap in the feed. There must
+        // never be an actionable shortcut on a retired version.
+        let mut preview = Box::new(need.clone());
+        preview.reply = Reply::One { answers: vec![] };
+        self.revealing = Some(Revealing {
+            preview,
+            until: cx.now + HIDE,
+        });
+        self.on = None;
+        self.neutral = Some(version(need));
+        Some(HomeRequest::Answer {
+            need: need.id.clone(),
+            seen: need.seen.clone(),
+            given: Given::One(control.into()),
+        })
+    }
+
+    // [queue.changed] Only the highlight follows the unique live
+    // form in that session. Never carry a choice or a draft with it.
+    pub(super) fn follow_question(&mut self, items: &[&Need], home: &Home, cx: &Cx) -> bool {
+        let Some(r) = self.revealing(cx) else {
+            self.revealing = None;
+            return false;
+        };
+        if let Some(index) = items.iter().position(|n| r.matches(n)) {
+            self.index = index;
+            return true;
+        }
+        // A clipped prompt can come back as a pane-only preview.
+        // Its Open button is the way to finish in that session.
+        let mut editors = items
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.session == r.preview.session && codex_question(n));
+        if let Some((index, _)) = editors.next()
+            && editors.next().is_none()
+        {
+            self.stand(index, home, cx);
+            self.neutral = self.at.clone();
+            self.writing = false;
+        } else {
+            // On a timeout or refusal this item will come forward
+            // without an explicit move. Enter must not choose for it.
+            self.neutral = items.get(self.current(items)).map(|n| version(n));
+        }
+        true
+    }
+
+    pub(super) fn reveal_reply(&mut self, need: &str, seen: &str, reply: &HomeReply) -> Did {
+        let current = self
+            .revealing
+            .as_ref()
+            .is_some_and(|r| r.preview.id == need && r.preview.seen == seen);
+        if current && let HomeReply::Refused { .. } = reply {
+            let menu = self
+                .revealing
+                .take()
+                .is_some_and(|r| r.preview.question_menu());
+            let message = if menu {
+                "The question didn’t update. Choose Open to check the session."
+            } else {
+                "Couldn’t open the question. Choose Show question to retry or Open to check the session."
+            };
+            return Did::And(Then::Say(message.into()));
+        }
+        Did::Done
+    }
+}

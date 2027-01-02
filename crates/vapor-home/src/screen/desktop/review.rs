@@ -285,7 +285,7 @@ impl Review {
             Offer::Answer(need) => {
                 line(0, "Review question".into());
                 line(2, need.from.clone());
-                line(1, need.text.clone());
+                line(1, crate::queue::display_text(need).into());
                 if let Some(detail) = &need.detail {
                     line(1, detail.clone());
                 }

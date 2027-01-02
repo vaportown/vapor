@@ -22,6 +22,35 @@ fn multiple_and_async_questions_are_not_permissions() {
 
 use vapor_vt::question::{Control, Kind, Recovery, read_question};
 
+proptest::proptest! {
+    // [queue.show-all] Elision must preserve the full prompt and match
+    // the visible options in order, regardless of the pointer's row.
+    #[test]
+    fn buttons_only_replace_a_complete_copy_of_the_choices(
+        prompt in "[^\\p{C}]{1,24}\\n[^\\p{C}]{1,24}\\?",
+        labels in proptest::collection::vec("[a-zA-Z]{1,24}", 1..=8),
+        cursor in 0..8usize,
+        extra in proptest::prelude::any::<String>(),
+    ) {
+        use vapor_vt::question::prompt_above_buttons;
+        let keys = "tab to add notes | enter to submit answer | esc to interrupt";
+        let mut panel = format!("{prompt}\n");
+        for (n, label) in labels.iter().enumerate() {
+            let pointer = if n == cursor % labels.len() { "› " } else { "" };
+            panel.push_str(&format!("\n{pointer}{}. {label}", n + 1));
+        }
+        let buttons = || labels.iter().map(String::as_str);
+        let text = format!("{panel}\n\n{keys}");
+        proptest::prop_assert_eq!(prompt_above_buttons(&text, buttons()), Some(prompt.as_str()));
+        proptest::prop_assert!(prompt_above_buttons(&text, buttons().skip(1)).is_none());
+        let changed = format!("{panel}\nMore information\n{keys}");
+        proptest::prop_assert!(prompt_above_buttons(&changed, buttons()).is_none());
+        if let Some(short) = prompt_above_buttons(&extra, buttons()) {
+            proptest::prop_assert!(!short.is_empty() && extra.starts_with(short));
+        }
+    }
+}
+
 fn read(panel: &str) -> Option<vapor_vt::question::Question> {
     read_question(
         ProviderKind::Codex,

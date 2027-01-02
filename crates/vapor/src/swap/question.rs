@@ -151,29 +151,44 @@ impl Questions {
                 Control::Draft { labels, .. } if can_widen_draft(panel, size) => {
                     let mut actions = labels.clone();
                     actions.push("Expand question".into());
-                    Input::Choices(actions)
+                    Input::Menu {
+                        answers: labels.len(),
+                        labels: actions,
+                    }
+                }
+                Control::Choices { labels, .. }
+                    if panel.kind == Kind::Confirm && labels == &["Submit", "Go back"] =>
+                {
+                    Input::Menu {
+                        answers: 1,
+                        labels: labels.clone(),
+                    }
                 }
                 Control::Choices { labels, .. } | Control::Draft { labels, .. } => {
                     Input::Choices(labels.clone())
                 }
-                Control::Window { selected, total } => Input::Choices(
-                    window(panel, *selected, *total)
-                        .into_iter()
-                        .map(|(label, _)| label)
-                        .collect(),
-                ),
+                Control::Window { selected, total } => {
+                    let actions = window(panel, *selected, *total);
+                    Input::Menu {
+                        answers: usize::from(matches!(actions.first(), Some((_, Step::Enter)))),
+                        labels: actions.into_iter().map(|(label, _)| label).collect(),
+                    }
+                }
                 Control::Notes { selected } => {
                     Input::WithOther(vec![format!("Choose option {selected} without notes")])
                 }
-                Control::Recover(action) => Input::Choices(vec![
-                    match action {
-                        Recovery::Expand => "Expand question",
-                        Recovery::BackToChoices { .. } => "Back to choices",
-                        Recovery::LeaveSearch => "Close history search",
-                        Recovery::ClearLine => "Clear draft to cursor",
-                    }
-                    .into(),
-                ]),
+                Control::Recover(action) => Input::Menu {
+                    answers: 0,
+                    labels: vec![
+                        match action {
+                            Recovery::Expand => "Expand question",
+                            Recovery::BackToChoices { .. } => "Back to choices",
+                            Recovery::LeaveSearch => "Close history search",
+                            Recovery::ClearLine => "Clear draft to cursor",
+                        }
+                        .into(),
+                    ],
+                },
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
                 Control::Preview => Input::Preview,
@@ -202,7 +217,7 @@ impl Questions {
                 form.original = queue_label(panel.pending?);
             }
         } else if hides(&form.original)
-            || matches!(&form.input, Input::Choices(labels) | Input::WithDraft { labels, .. }
+            || matches!(&form.input, Input::Choices(labels) | Input::Menu { labels, .. } | Input::WithDraft { labels, .. }
                 | Input::WithOther(labels) if labels.iter().any(|s| hides(s)))
         {
             form.original = "Hidden because this question may contain a secret.".into();
@@ -1075,7 +1090,7 @@ mod tests {
         live.owner.size = (24, 80);
         live.panel = codex_menu(3, "Unsent\r\n       second line");
         let form = Questions::form(1, live.owner.size, &live.panel).unwrap();
-        assert!(matches!(&form.input, Input::Choices(labels)
+        assert!(matches!(&form.input, Input::Menu { labels, answers: 2 }
             if labels == &["Use the original size", "Fit the window", "Expand question"]));
         assert!(!form.accepts(&Value::ReadDraft));
         assert!(matches!(
@@ -1391,6 +1406,9 @@ mod tests {
         let q = "2 of 2\nPick a color\n› 1. Red\n  2. Blue\nf9 submit ⌃] skip option 1/4 ⇧→ prev question";
         let live = offer(q, Value::Choice(2));
         assert!(live.panel.submit == Submit::F9);
+        let form = Questions::form(1, (24, 80), &live.panel).unwrap();
+        assert!(matches!(&form.input, Input::Menu { labels, answers: 1 }
+            if labels == &["Choose option 1", "Next option"]));
         assert!(matches!(
             live.step(Some(&live.panel), Codex, &[]),
             Step::Scroll(FolderStep::MoveDown, 2)

@@ -9,6 +9,9 @@
 //! them in the preview. The selected action works from any page.
 
 pub mod below;
+mod reveal;
+use reveal::{OPENING, Revealing};
+pub(crate) use reveal::{codex_question, display_text, reveal_button};
 
 use crate::controls::{ChoiceRows, PageFocus, Pages, page_key};
 use crate::cursor::{Field, Typed};
@@ -24,8 +27,9 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
-    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
-    Refusal, Reply, Secs, Session, SessionSection, SessionState,
+    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind,
+    REVEAL_QUESTION, Recent, Refusal, Reply, Secs, Session, SessionSection, SessionState,
+    question_control,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -81,6 +85,7 @@ pub struct Queue {
     on: Option<Choice>,
     /// A request that came forward by itself takes no default answer.
     neutral: Option<(String, String)>,
+    revealing: Option<Revealing>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself.
@@ -343,7 +348,7 @@ fn details(need: &Need, width: usize, tone: Tone) -> Vec<Line> {
 fn request(need: &Need, width: usize) -> Vec<(Piece, Join)> {
     let mut rows = Vec::new();
     let asks = need.kind == NeedKind::Permission;
-    for line in need.text.lines() {
+    for line in display_text(need).lines() {
         let line = line.replace('\t', "    ");
         let tone = if asks { changed(&line) } else { Tone::Text };
         let mut add = |text: &str, hang, first| {
@@ -1161,6 +1166,7 @@ impl Queue {
 
     /// Moves the highlight to the item at this place.
     fn stand(&mut self, index: usize, home: &Home, cx: &Cx) {
+        self.revealing = None;
         let items = self.items(home, cx);
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
@@ -1217,6 +1223,11 @@ impl Queue {
             choices: choices(need, None, home, cx),
             on: None,
         };
+        let opening = self.opening_question(need, cx);
+        if opening {
+            shown.choices.retain(|c| !matches!(c, Choice::Answer(_)));
+            shown.text.push(row(need, Piece::new(Tone::Dim, OPENING)));
+        }
         let mut resume = draft(need).is_some();
         // Keep Other as the way back into the editor. A second tap on
         // that same button must never submit the draft.
@@ -1276,7 +1287,7 @@ impl Queue {
         let on = self.on.and_then(|on| places.position(|c| c.is(on)));
         // A mission or session can leave the feed while its button has the highlight.
         // Never let Enter answer the question in its place.
-        shown.on = if matches!(self.on, Some(Choice::Open | Choice::Read)) {
+        shown.on = if opening || matches!(self.on, Some(Choice::Open | Choice::Read)) {
             on
         } else {
             on.or(first)
@@ -1421,6 +1432,14 @@ impl Queue {
     /// [queue.show-all] Once the person chooses an answer, its target is the
     /// request version. Paging through the text is independent of sending.
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
+        if !self.below
+            && let Given::One(id) = &given
+            && question_control(&shown.need.seen, id)
+        {
+            return self
+                .open_question(shown.need, id, cx)
+                .map_or(Did::Done, ask);
+        }
         let need = shown.need;
         let opens = opens(need, &given);
         if opens && self.is_sent(need, true, cx) {
@@ -1475,6 +1494,9 @@ impl Queue {
     }
 
     fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
+        if shown.choice().is_none() && self.opening_question(shown.need, cx) {
+            return Did::Done;
+        }
         if self.enter_reads(shown) {
             return self.perform(Choice::ShowAll(shown.text.len()), shown, home, cx);
         }
@@ -1838,10 +1860,10 @@ impl Queue {
 
 impl Part for Queue {
     #[cfg(feature = "desktop")]
-    fn desktop_inbox<'a>(&self, home: &'a Home, cx: &Cx) -> crate::view::DesktopInbox<'a> {
-        let items = self.items(home, cx);
+    fn desktop_inbox<'a>(&'a self, home: &'a Home, cx: &Cx) -> crate::view::DesktopInbox<'a> {
+        let (items, selected) = self.displayed(home, cx);
         crate::view::DesktopInbox {
-            selected: self.current(&items),
+            selected,
             items,
             can_select: !self.open
                 && self.page.is_none()
@@ -1859,16 +1881,30 @@ impl Part for Queue {
         if !inbox.can_select || index >= inbox.items.len() {
             return false;
         }
-        // Moving the highlight never taps a response or opens a form.
-        if !self.is_at(inbox.items[index]) {
-            self.stand(index, home, cx);
+        // A read-only preview can occupy one row during a redraw.
+        // Resolve a deliberate move in the live list before standing.
+        let selected = inbox.items[index];
+        if !self.is_at(selected) {
+            let Some(at) = self
+                .items(home, cx)
+                .iter()
+                .position(|n| n.id == selected.id)
+            else {
+                return false;
+            };
+            self.stand(at, home, cx);
         }
         true
     }
 
     #[cfg(feature = "desktop")]
     fn desktop_question<'a>(&self, home: &'a Home, cx: &Cx) -> Option<&'a Need> {
-        if self.writing || self.open || self.page.is_some() || self.asks() {
+        if self.writing
+            || self.open
+            || self.page.is_some()
+            || self.asks()
+            || self.revealing(cx).is_some()
+        {
             return None;
         }
         let items = self.items(home, cx);
@@ -1895,6 +1931,7 @@ impl Part for Queue {
                     || a.covers.is_some()
                     || a.opens
                     || a.id == OTHER
+                    || question_control(&need.seen, &a.id)
                     || a.label.chars().any(char::is_control)
                     || answers
                         .iter()
@@ -1910,7 +1947,7 @@ impl Part for Queue {
         // lines and choices, then must report complete, unclipped exposure.
         let detail = need.detail.as_deref().unwrap_or_default();
         let options = choices(need, None, home, cx);
-        if need.text.lines().count() + detail.lines().count() > SHORT
+        if display_text(need).lines().count() + detail.lines().count() > SHORT
             || need.text.len() + detail.len() > 1024
             || !(0..answers.len()).all(|i| options.contains(&Choice::Answer(i)))
         {
@@ -2006,8 +2043,8 @@ impl Part for Queue {
             }
             return lines;
         }
-        let items = self.items(home, cx);
-        let at = self.current(&items);
+        let (items, at) = self.displayed(home, cx);
+        let waiting = self.between_forms(home, cx);
         let Some(need) = items.get(at) else {
             // What stands below moves up only once, together with these words.
             let row = Line {
@@ -2017,11 +2054,15 @@ impl Part for Queue {
             };
             return vec![row; self.clear(cx).unwrap_or(0)];
         };
-        if self.page.is_some() {
+        if self.page.is_some() && !waiting {
             return self.alone(need, home, cx);
         }
         let shown = self.shown(need, home, cx);
-        let mut open = self.full(&shown, cx.focused, home, cx);
+        let mut open = if waiting {
+            Self::opening_rows(need, home, cx)
+        } else {
+            self.full(&shown, cx.focused, home, cx)
+        };
         let view = self.view(items.len(), at, open.len(), cx);
         let mut lines = Vec::new();
         for n in view.clone() {
@@ -2034,7 +2075,7 @@ impl Part for Queue {
                 continue;
             }
             lines.append(&mut open);
-            if cx.tall && at + 1 < view.end {
+            if !waiting && cx.tall && at + 1 < view.end {
                 let arrows = [Code::Up, Code::Down];
                 let keys = match arrows.map(|code| self.arrow(&shown, code, cx).is_some()) {
                     [true, true] => "↑↓ choose · L later",
@@ -2049,7 +2090,7 @@ impl Part for Queue {
     }
 
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
-        let items = self.items(home, cx);
+        let (items, _) = self.displayed(home, cx);
         let head = Head::of(Which::Queue);
         // An answer to an earlier question is still there, and closes before anything else.
         let ended = self.finished().is_some();
@@ -2107,6 +2148,19 @@ impl Part for Queue {
         } else if self.finished().is_some() {
             return ends("Esc close");
         }
+        if self.between_forms(home, cx) {
+            return ends(
+                match (
+                    self.index > 0 && !items.is_empty(),
+                    self.index < items.len(),
+                ) {
+                    (true, true) => "↑↓ switch",
+                    (true, false) => "↑ previous",
+                    (false, true) => "↓ next",
+                    _ => "",
+                },
+            );
+        }
         let Some(need) = items.get(self.current(&items)) else {
             return Foot::default();
         };
@@ -2136,6 +2190,8 @@ impl Part for Queue {
                 };
                 let enter = match answer.opens {
                     true => "↵ open",
+                    false if answer.id == REVEAL_QUESTION => "↵ show",
+                    false if question_control(&need.seen, &answer.id) => "↵ use",
                     false if ticks(need, n) => "↵ choose",
                     false => "↵ send",
                 };
@@ -2162,6 +2218,7 @@ impl Part for Queue {
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
+            None if self.opening_question(need, cx) => (OPENING.into(), self.first(&shown, cx).0),
             None if shown.inline.is_some() => (line_count(all), "↵ read"),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
@@ -2208,6 +2265,9 @@ impl Part for Queue {
     }
 
     fn preview_head(&self, name: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        if self.between_forms(home, cx) {
+            return None;
+        }
         let need = home.needs.iter().find(|need| has(need, name))?;
         let least = need.from.width().min(headroom(need, cx.width, cx.now));
         let title = Token::title(Tone::Title, &need.from, least);
@@ -2218,6 +2278,9 @@ impl Part for Queue {
     }
 
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        if self.between_forms(home, cx) {
+            return Vec::new();
+        }
         let mut items = self.items(home, cx).into_iter();
         let Some(need) = items.find(|need| has(need, name)) else {
             return Vec::new();
@@ -2228,6 +2291,9 @@ impl Part for Queue {
         // Otherwise the person reads it in the queue, page by page.
         let mut choices = choices(need, (!fits).then_some(0), home, &cx);
         choices.retain(|choice| !matches!(choice, Choice::ShowAll(_)));
+        if self.opening_question(need, &cx) {
+            choices.retain(|c| !matches!(c, Choice::Answer(_)));
+        }
         let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
         if need.reply == Reply::Text && choices.contains(&Choice::Write) {
             hint(&mut answers, need, cx.width);
@@ -2306,6 +2372,18 @@ impl Part for Queue {
             return Did::Done;
         }
         let items = self.items(home, cx);
+        if cx.focused && self.between_forms(home, cx) {
+            // The read-only preview isn't in the live list. Its next
+            // neighbor has moved up to the place it held.
+            let at = self.index.min(items.len());
+            match key.code {
+                Code::Up if at > 0 => self.stand(at - 1, home, cx),
+                Code::Down if at < items.len() => self.stand(at, home, cx),
+                Code::Enter => return Did::Done,
+                _ => return Did::Pass,
+            }
+            return Did::Done;
+        }
         let index = self.current(&items);
         let Some(need) = items.get(index).copied() else {
             return Did::Pass;
@@ -2691,7 +2769,12 @@ impl Part for Queue {
     }
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
-        if self.finished().is_some() {
+        // Home can be showing the editor that replaced a queued
+        // question while the keyboard stayed in the prompt.
+        if self.finished().is_some()
+            || self.revealing(cx).is_some()
+            || from == From::Above && self.at.is_some() && self.at == self.neutral
+        {
             return;
         }
         let cx = &under(cx);
@@ -2702,6 +2785,7 @@ impl Part for Queue {
 
     fn leave(&mut self) {
         self.stop();
+        self.revealing = None;
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -2774,6 +2858,15 @@ impl Part for Queue {
 
     fn misheard(&mut self) -> bool {
         std::mem::take(&mut self.misheard)
+    }
+
+    fn reveal_question(
+        &mut self,
+        version: &(String, String),
+        home: &Home,
+        cx: &Cx,
+    ) -> Option<HomeRequest> {
+        self.reveal(version, home, cx)
     }
 
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
@@ -2918,7 +3011,7 @@ impl Part for Queue {
         }
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         self.draft_room.retain(|v, _| self.written.contains_key(v));
-        if self.finished().is_some() {
+        if self.finished().is_some() || self.follow_question(&items, home, cx) {
             return;
         }
         if let Some(index) = same {
@@ -2937,6 +3030,7 @@ impl Part for Queue {
     /// asker stops waiting shows minutes, and seconds once less than one is left.
     fn changes_at(&self, now: Secs) -> Option<Secs> {
         let back = self.sent.iter().map(|sent| sent.until);
+        let back = back.chain(self.revealing.as_ref().map(|r| r.until));
         let ends = self.ends.iter().filter(|end| **end > now);
         let ends = ends.map(|end| match end - now {
             0..60 => now + 1,
@@ -2947,6 +3041,16 @@ impl Part for Queue {
     }
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        if !self.below
+            && let HomeRequest::Answer {
+                need,
+                seen,
+                given: Given::One(id),
+            } = to
+            && question_control(seen, id)
+        {
+            return self.reveal_reply(need, seen, &reply);
+        }
         if let HomeRequest::ReadAnswer { need, seen } = to {
             let revision = (need.clone(), seen.clone());
             let Some(pending) = self.reading.take_if(|r| r.version == revision) else {

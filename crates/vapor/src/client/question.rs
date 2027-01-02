@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use vapor_notify::{
     menu::Took,
-    question::{Answer, Draft, Form, PATH, Reply, Report},
+    question::{Answer, Draft, Form, Input, PATH, Reply, Report},
 };
 
 impl VaporClient {
@@ -190,6 +190,62 @@ fn a_question_only_returns_the_requested_draft_once() {
     assert!(link.take_draft(Some(&next)).is_none());
 }
 
+// [queue.changed] A daemon from before menus rejects the report
+// before accepting a poll. The same numbered buttons work there.
+// A receipt, draft, or interrupted request is never retried this way.
+fn legacy_menu(report: &mut Report, status: u16) -> bool {
+    if status == 400
+        && report.took.is_none()
+        && report.draft.is_none()
+        && let Some(form) = &mut report.form
+        && form.valid()
+        && let Input::Menu { labels, .. } = &mut form.input
+    {
+        form.input = Input::Choices(std::mem::take(labels));
+        return true;
+    }
+    false
+}
+
+#[test]
+fn a_rejected_menu_can_offer_the_same_buttons_once_to_an_older_daemon() {
+    let labels = vec!["Choose option 1".into(), "Next option".into()];
+    let mut report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 2,
+            original: "Which color?".into(),
+            input: Input::Menu {
+                labels: labels.clone(),
+                answers: 1,
+            },
+        }),
+        draft: None,
+        took: None,
+    };
+    for status in [200, 403, 404, 409, 500] {
+        assert!(!legacy_menu(&mut report, status));
+    }
+    report.took = Some(Took {
+        id: 1,
+        pressed: true,
+    });
+    assert!(!legacy_menu(&mut report, 400));
+    report.took = None;
+    report.draft = Some(Draft {
+        issued_ms: 1,
+        text: "Unsent".into(),
+    });
+    assert!(!legacy_menu(&mut report, 400));
+    report.draft = None;
+    assert!(legacy_menu(&mut report, 400));
+    assert!(!legacy_menu(&mut report, 400));
+    let form = report.form.unwrap();
+    assert_eq!(form.id, 2);
+    assert!(form.input == Input::Choices(labels));
+}
+
 pub(super) fn watch(
     client: VaporClient,
     endpoint: DaemonEndpoint,
@@ -220,7 +276,7 @@ pub(super) fn watch(
                 }
                 continue;
             }
-            let report = Report {
+            let mut report = Report {
                 session_id: session.clone(),
                 instance: instance.clone(),
                 draft: link.take_draft(form.as_ref()),
@@ -231,18 +287,23 @@ pub(super) fn watch(
             let generation = client.reports.wrapper_generation();
             let request = async {
                 let token = client.reports.session_approval_token(&session).await?;
-                let body = serde_json::to_vec(&report).ok()?;
-                let response = http_request_async_with_auth(
-                    &endpoint,
-                    "POST",
-                    PATH,
-                    Some(&body),
-                    Some(&token),
-                    Duration::from_secs(1),
-                    Duration::from_secs(25),
-                )
-                .await
-                .ok()?;
+                let response = loop {
+                    let body = serde_json::to_vec(&report).ok()?;
+                    let response = http_request_async_with_auth(
+                        &endpoint,
+                        "POST",
+                        PATH,
+                        Some(&body),
+                        Some(&token),
+                        Duration::from_secs(1),
+                        Duration::from_secs(25),
+                    )
+                    .await
+                    .ok()?;
+                    if !legacy_menu(&mut report, response.status) {
+                        break response;
+                    }
+                };
                 if response.status == 404 {
                     return Some(Err(Duration::from_secs(60)));
                 }

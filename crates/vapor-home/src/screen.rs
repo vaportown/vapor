@@ -36,6 +36,7 @@ mod help;
 mod idle;
 mod letters;
 mod links;
+mod question;
 mod reading;
 mod sections;
 pub(crate) mod selection;
@@ -361,6 +362,7 @@ pub struct Screen {
     /// The terminal lost the focus, and nothing that the person did has come since.
     elsewhere: bool,
     idle: idle::Idle,
+    reveal: question::Reveal,
 }
 
 #[derive(Debug)]
@@ -463,6 +465,7 @@ impl Screen {
             words_at: 0,
             words_due: None,
             elsewhere: false,
+            reveal: question::Reveal::default(),
             idle: idle::Idle::default(),
         };
         if screen.known && focus == Which::Queue {
@@ -509,6 +512,7 @@ impl Screen {
         self.scroll.free &= cols == self.cols || top;
         self.scroll.tapped = None;
         if (self.cols, self.rows) != (cols, rows) {
+            self.reveal.cancel();
             self.list_at = None;
             self.closed = None;
         }
@@ -554,6 +558,7 @@ impl Screen {
             daemon,
             self.side.feed.wake_at(),
             self.idle.wake_at(),
+            self.reveal.wake_at(),
             self.update_until,
             self.words_due.map(|due| due.max(self.still_until)),
             self.look.due,
@@ -886,6 +891,7 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.question_shown(ms);
         self.selection.shown(ms);
         // A resize or another page can interrupt the first 400 ms of reading.
         if let Some(mut since) = self.came_back
@@ -2066,6 +2072,12 @@ impl Screen {
             self.last_key = arrived;
         }
         self.idle.input(&input);
+        if matches!(
+            input,
+            Input::Focus(false) | Input::Key(_) | Input::Tap { .. } | Input::Paste(_)
+        ) {
+            self.reveal.cancel();
+        }
         if (self.links.is_some() || self.replies.open())
             && self.words_due.is_some()
             && matches!(
@@ -2084,8 +2096,17 @@ impl Screen {
         // Keys that arrive together each act on what the one before them did.
         self.catch_up();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
-        // Hover and scroll can reach an inactive window.
-        if !matches!(input, Input::Point { .. } | Input::Wheel { .. }) {
+        // Hover, scroll, and terminal capability reports can reach
+        // an inactive window. Only a gesture or focus report returns.
+        if matches!(
+            input,
+            Input::Focus(_)
+                | Input::Key(_)
+                | Input::Tap { .. }
+                | Input::Press { .. }
+                | Input::Paste(_)
+                | Input::PasteStopped(_)
+        ) {
             self.elsewhere = matches!(input, Input::Focus(false));
         }
         if self.elsewhere {
@@ -3141,6 +3162,7 @@ impl Screen {
         }
         self.poll_detail();
         self.try_show_need();
+        self.try_reveal();
         if self.prompt_due().is_some_and(|due| ms >= due) {
             // Something may be about to cover it.
             self.catch_up();
@@ -3185,6 +3207,7 @@ impl Screen {
         self.said.take_if(|said| said.window.is_some());
         self.activity = activity::Activity::default();
         self.live_needs = LiveNeeds::Waiting;
+        self.reveal.cancel();
         // [work.request] Only a live feed can say what to do next.
         self.home.work.clear();
         self.home.work_status = Default::default();
@@ -3339,6 +3362,7 @@ impl Screen {
             }
         }
         self.dismiss_old_window_hint();
+        self.reveal.retain(&self.home);
         self.pin_finished();
         if self.home.update != previous {
             self.update_until =
@@ -3477,6 +3501,9 @@ impl Screen {
     }
 
     fn ask(&mut self, part: Which, mut request: HomeRequest) {
+        if part == Which::Queue {
+            self.track_reveal(&request);
+        }
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }

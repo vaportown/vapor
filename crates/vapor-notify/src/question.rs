@@ -39,6 +39,12 @@ pub struct Form {
 #[serde(rename_all = "snake_case")]
 pub enum Input {
     Choices(Vec<String>),
+    /// The first `answers` buttons submit a choice. The rest change
+    /// the editor or page without submitting anything.
+    Menu {
+        labels: Vec<String>,
+        answers: usize,
+    },
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
     /// These choices stay available while the person edits the last row.
@@ -89,11 +95,13 @@ impl Form {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
+            && !matches!(&self.input, Input::Menu { labels, answers } if *answers > labels.len())
             && match &self.input {
                 Input::WithDraft {
                     room: (rows, cols), ..
                 } if !(1..=6).contains(rows) || !(8..=65_535).contains(cols) => false,
                 Input::Choices(labels)
+                | Input::Menu { labels, .. }
                 | Input::WithOther(labels)
                 | Input::WithDraft { labels, .. } => {
                     (1..=32).contains(&labels.len())
@@ -105,7 +113,10 @@ impl Form {
     pub fn accepts(&self, value: &Value) -> bool {
         match (&self.input, value) {
             (
-                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. },
+                Input::Choices(labels)
+                | Input::Menu { labels, .. }
+                | Input::WithOther(labels)
+                | Input::WithDraft { labels, .. },
                 Value::Choice(i),
             ) => (1..=labels.len()).contains(i),
             (Input::Reveal, Value::Reveal) | (Input::WithDraft { .. }, Value::ReadDraft) => true,
@@ -171,6 +182,32 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [queue.changed] A control can only use a numbered button of
+    // its own menu. The count cannot authorize a missing answer.
+    #[test]
+    fn a_menu_keeps_its_control_boundary_and_rejects_missing_buttons() {
+        for answers in [0, 1, 2, 3, usize::MAX] {
+            let menu = Form {
+                id: 1,
+                original: "Which option?".into(),
+                input: Input::Menu {
+                    labels: vec!["First".into(), "Next option".into()],
+                    answers,
+                },
+            };
+            let json = serde_json::to_vec(&menu).unwrap();
+            let copy: Form = serde_json::from_slice(&json).unwrap();
+            assert!(copy == menu);
+            assert_eq!(copy.valid(), answers <= 2);
+            assert!(!copy.accepts(&Value::Choice(0)));
+            assert!(copy.accepts(&Value::Choice(2)));
+            assert!(!copy.accepts(&Value::Choice(3)));
+            assert!(!copy.accepts(&Value::Text("Second".into())));
+            assert!(!copy.accepts(&Value::ReadDraft));
+            assert!(!copy.accepts(&Value::Reveal));
+        }
+    }
     // [queue.unsure] A write-in has a bounded editor, separate
     // from the numbered answers.
     #[test]

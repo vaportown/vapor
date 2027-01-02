@@ -43,12 +43,22 @@ struct Live {
     last: Instant,
     ready: PollReady,
     waiting: Option<oneshot::Sender<q::Answer>>,
-    sent: Option<oneshot::Sender<bool>>,
+    sent: Option<Sent>,
     reading: Option<(u64, oneshot::Sender<HomeReply>)>,
 }
+
+struct Sent {
+    done: oneshot::Sender<bool>,
+    control: bool,
+}
+
 impl Live {
     fn seen(&self) -> String {
-        format!("question-{:032x}-{}", self.revision, self.form.id)
+        match self.form.input {
+            Input::Reveal => wire::queued_version(self.revision, self.form.id),
+            Input::Menu { answers, .. } => wire::menu_version(self.revision, self.form.id, answers),
+            _ => format!("question-{:032x}-{}", self.revision, self.form.id),
+        }
     }
 
     fn dispatch(
@@ -142,7 +152,10 @@ impl Questions {
         // [queue.changed] A poll can time out before its renewal reaches us.
         // Retain only the version so the screen can keep a private draft.
         if !(live.ready.is_open() && live.waiting.is_some() && live.last.elapsed() < HOLD
-            || live.sent.as_ref().is_some_and(|sent| !sent.is_closed())
+            || live
+                .sent
+                .as_ref()
+                .is_some_and(|sent| !sent.done.is_closed())
             || live
                 .reading
                 .as_ref()
@@ -159,29 +172,35 @@ impl Questions {
             live.binding = Binding::Shown(need.id.clone());
         }
         need.seen = live.seen();
-        if live.sent.is_some() {
-            need.text = "Waiting for the client to confirm your answer.".into();
+        if let Some(sent) = &live.sent {
+            if sent.control {
+                need.text.clone_from(&live.form.original);
+                need.kind = NeedKind::Question;
+            } else {
+                need.text = "Waiting for the client to confirm your answer.".into();
+            }
             need.reply = wire::Reply::One { answers: vec![] };
             return;
         }
         need.text = live.form.original.clone();
         need.reply = match &live.form.input {
-            Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft { labels, .. } => {
-                wire::Reply::One {
-                    answers: labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
-                        .chain(match live.form.input {
-                            Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
-                            Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
-                            _ => None,
-                        })
-                        .collect(),
-                }
-            }
+            Input::Choices(labels)
+            | Input::Menu { labels, .. }
+            | Input::WithOther(labels)
+            | Input::WithDraft { labels, .. } => wire::Reply::One {
+                answers: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| say(&format!("pick-{}", i + 1), label))
+                    .chain(match live.form.input {
+                        Input::WithOther(_) => Some(say(OTHER, "Write an answer…")),
+                        Input::WithDraft { .. } => Some(say(wire::EDIT_DRAFT, "Edit draft…")),
+                        _ => None,
+                    })
+                    .collect(),
+            },
             Input::Reveal => wire::Reply::One {
-                answers: vec![say("reveal", "Show question")],
+                answers: vec![say(wire::REVEAL_QUESTION, "Show question")],
             },
             Input::Text => wire::Reply::Text,
             Input::Preview => {
@@ -221,9 +240,9 @@ impl Questions {
         if let Some(l) = previous {
             if let Some(receipt) = r.took
                 && l.form.id == receipt.id
-                && let Some(done) = l.sent.take()
+                && let Some(sent) = l.sent.take()
             {
-                let _ = done.send(receipt.pressed);
+                let _ = sent.done.send(receipt.pressed);
             }
             if let Some(form) = &r.form {
                 if form.id < l.form.id
@@ -310,8 +329,9 @@ impl Questions {
     ) -> Result<oneshot::Receiver<bool>, No> {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let live = table.get_mut(session).ok_or_else(changed)?;
+        let control = matches!(&answer, Given::One(id) if wire::question_control(seen, id));
         let value = match answer {
-            Given::One(s) if s == "reveal" => Value::Reveal,
+            Given::One(s) if s == wire::REVEAL_QUESTION => Value::Reveal,
             Given::One(s) => Value::Choice(
                 s.strip_prefix("pick-")
                     .and_then(|n| n.parse().ok())
@@ -321,8 +341,8 @@ impl Questions {
             _ => return Err(changed()),
         };
         live.dispatch(pid, request, seen, value)?;
-        let (sent, rx) = oneshot::channel();
-        live.sent = Some(sent);
+        let (done, rx) = oneshot::channel();
+        live.sent = Some(Sent { done, control });
         Ok(rx)
     }
 
@@ -666,4 +686,54 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     next.open();
     assert!(send().is_ok());
     drop((first, second));
+}
+
+// [queue.first] [queue.answer-once] Keep the prompt in place while
+// Codex opens the editor. The shortcut is unavailable until it replies.
+#[test]
+fn opening_a_queued_question_keeps_the_original_prompt() {
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"Open session",
+        "session":"s1", "client":"codex",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 1,
+            original: "Which target?".into(),
+            input: Input::Reveal,
+        }),
+        took: None,
+        draft: None,
+    };
+    let ready = PollReady::default();
+    ready.open();
+    let (_, poll) = questions.offer("s1", 7, report, ready).unwrap();
+    questions.show("s1", Some(7), &mut row);
+    assert!(row.queued_question());
+    let reveal = || {
+        questions.send(
+            "s1",
+            Some(7),
+            &row.id,
+            &row.seen,
+            Given::One("reveal".into()),
+        )
+    };
+    let _pending = reveal().unwrap();
+    assert!(matches!(
+        poll.unwrap().try_recv().unwrap().value,
+        Value::Reveal
+    ));
+    assert_eq!(reveal().unwrap_err(), changed());
+    row.kind = NeedKind::CheckSession;
+    row.text = "Open session".into();
+    questions.show("s1", Some(7), &mut row);
+    assert_eq!(row.text, "Which target?");
+    assert_eq!(row.kind, NeedKind::Question);
+    assert_eq!(row.reply, wire::Reply::One { answers: vec![] });
 }
