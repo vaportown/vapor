@@ -1,0 +1,43 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[sessions.search] only neighboring statuses in an unranked list get a divider" {
+    for prior in 0u8..7u8 {
+        for item in 1u8..7u8 {
+            for flags in 0u8..16u8 {
+                let hints = row_cues(prior, item, flags)
+                assert hints < 16
+                assert ((hints & 1u8) == 1) == (prior != 0 && prior != item && flags % 2 == 0)
+                assert ((hints & 2u8) != 0) == (item == 1)
+                assert ((hints & 4u8) != 0) == (flags >= 2)
+                assert ((hints & 8u8) != 0) == (flags % 8 >= 6)
+            }
+        }
+    }
+    assert row_cues(0, 0, 0) == 255
+    assert row_cues(7, 3, 0) == 255
+    assert row_cues(1, 7, 0) == 255
+    assert row_cues(2, 1, 16) == 255
+}
+
+test "[sessions.search] equal folder names keep the first different component" {
+    assert path_tail(std.bytes.of_str("/src/one/ios"), std.bytes.of_str("/src/two/ios")) == 5
+    assert path_tail(std.bytes.of_str("/src/one/ios/"), std.bytes.of_str("/src/two/ios")) == 5
+    assert path_tail(std.bytes.of_str("/src/one/ios"), std.bytes.of_str("/src/one/ios")) == 9
+    assert path_tail(std.bytes.of_str("/root/α/ios"), std.bytes.of_str("/root/β/ios")) == 6
+    assert path_tail(std.bytes.of_str("/root/α/ios"), std.bytes.of_str("/root/α/linux")) == 9
+    assert path_tail(std.bytes.of_str("/a/b"), std.bytes.of_str("b")) == 1
+    assert path_tail(std.bytes.of_str("/a/b"), std.bytes.of_str("/x/a/b")) == 0
+    assert path_tail(std.bytes.of_str(""), std.bytes.of_str("/x/a/b")) == 0
+    assert path_tail(std.bytes.of_str("/"), std.bytes.of_str("/")) == 0
+}
+
+test "[sessions.search] replay a search crossing a group boundary" (seed: u64, mut t: std.Tape) {
+    let prior = t.pick(6).to_u8() + 1
+    let flags = t.pick(4).to_u8() * 2 + 1
+    let item = if prior == 6 { 1u8 } else { prior + 1 }
+    let ranked = (row_cues(prior, item, flags) & 1u8) == 0
+    assert ranked == true
+}

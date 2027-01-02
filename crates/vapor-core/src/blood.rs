@@ -22,6 +22,13 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
+    fn vapor_path_tail_v1(
+        here: *const u8,
+        here_len: usize,
+        other: *const u8,
+        other_len: usize,
+    ) -> u64;
     fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
     fn vapor_mission_v1(flags: u8, now: u64, report: u64, poll: u64) -> u8;
     fn vapor_watch_v1(
@@ -60,8 +67,11 @@ unsafe extern "C" {
     fn vapor_panes_v1(flags: u8) -> u32;
     fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
+    fn vapor_delivery_v1(launch: u8, phase: u8, event: u8) -> u8;
     fn vapor_answer_v1(count: u8, caps: u8, stage: u8, selected: u16, action: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
+    fn vapor_typeset_v1(source: *const u8, source_len: usize, out: *mut u64, out_len: usize)
+    -> u64;
     fn vapor_reader_v1(
         flags: u8,
         asks: u32,
@@ -187,6 +197,34 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+/// Shared sidebar presentation. An unavailable rule can only remove
+/// decoration. It cannot suppress a session, identity label or excerpt.
+pub fn row_cues(previous: u8, current: u8, facts: u8) -> u8 {
+    // SAFETY: Three integers passed by value. The function retains no state.
+    let (bits, trap) = unsafe {
+        (
+            vapor_row_v1(previous, current, facts),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap == 0 && bits < 16 { bits } else { 0 }
+}
+
+/// A path fragment may only begin after a slash or at the start of the
+/// original string. On a trap or a split scalar, show the full path.
+pub fn path_tail(here: &str, other: &str) -> usize {
+    // SAFETY: Both non-mutating byte slices live for the whole call.
+    let (at, trap) = unsafe {
+        let offset = vapor_path_tail_v1(here.as_ptr(), here.len(), other.as_ptr(), other.len());
+        (offset, vaporpolicy_rt_last_trap_code())
+    };
+    if trap == 0 && at > 0 && at < here.len() as u64 && here.as_bytes()[at as usize - 1] == b'/' {
+        at as usize
+    } else {
+        0
+    }
 }
 
 /// Replace each section tag with a visibility bit. Counts include hidden
@@ -517,6 +555,53 @@ impl Availability {
     }
 }
 
+/// [queue.answer-once] Display state for an already submitted operation.
+/// The only input to this rule is a host-matched event. No event initiates
+/// a new request or allows a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Delivery {
+    Idle,
+    Waiting,
+    Interrupted,
+    Confirmed,
+    Changed,
+    Declined,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeliveryEvent {
+    Sent,
+    Disconnect,
+    Done,
+    Started,
+    Changed,
+    Declined,
+    Unknown,
+    Dismiss,
+}
+
+impl Delivery {
+    pub fn after(self, launch: bool, event: DeliveryEvent) -> Self {
+        // SAFETY: this export takes three integers by value and retains no state.
+        let (phase, trap) = unsafe {
+            let n = vapor_delivery_v1(u8::from(launch), self as u8, event as u8);
+            (n, vaporpolicy_rt_last_trap_code())
+        };
+        match (trap, phase) {
+            (0, 0) => Self::Idle,
+            (0, 1) => Self::Waiting,
+            (0, 2) => Self::Interrupted,
+            (0, 3) => Self::Confirmed,
+            (0, 4) => Self::Changed,
+            (0, 5) => Self::Declined,
+            _ => Self::Uncertain,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AnswerStage {
@@ -764,12 +849,67 @@ pub struct Paragraph {
     pub text: String,
     pub role: u8,
     pub gap: u8,
+    /// Non-overlapping UTF-8 ranges [start, end, style]. Hosts always display
+    /// the original text. The only actions are the Screen's separate links.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<[u32; 3]>,
 }
 
-/// [screen.tap] The source index of a displayed heading. The title itself
+impl Paragraph {
+    pub fn plain(role: u8, text: String, gap: u8) -> Self {
+        Self {
+            role,
+            text,
+            gap,
+            runs: Vec::new(),
+        }
+    }
+
+    /// Decoration is optional. A failed parse must not hide the answer or
+    /// change the reader's controls.
+    pub fn typeset(text: &str) -> Vec<[u32; 3]> {
+        if text.len() > 65536
+            || !text
+                .bytes()
+                .any(|b| matches!(b, b'#' | b'~' | b'`' | b'*' | b'|' | b'\n' | b'\r'))
+        {
+            return Vec::new();
+        }
+        let mut plan = [0u64; 256];
+        // SAFETY: source and output are disjoint and valid for this call.
+        // Validate every returned range before handing any to a renderer.
+        let (count, trap) = unsafe {
+            let n = vapor_typeset_v1(text.as_ptr(), text.len(), plan.as_mut_ptr(), plan.len());
+            (n, vaporpolicy_rt_last_trap_code())
+        };
+        if trap != 0 || count > plan.len() as u64 {
+            return Vec::new();
+        }
+        let mut runs = Vec::with_capacity(count as usize);
+        let mut last = 0;
+        for &word in &plan[..count as usize] {
+            let start = (word & 0xff_ffff) as u32;
+            let end = ((word >> 24) & 0xff_ffff) as u32;
+            let role = (word >> 48) as u32;
+            if start < last
+                || start >= end
+                || !(1..=5).contains(&role)
+                || text.get(start as usize..end as usize).is_none()
+            {
+                return Vec::new();
+            }
+            runs.push([start, end, role]);
+            last = end;
+        }
+        runs
+    }
+}
+
+/// [screen.tap] The source index of a displayed passage or heading. The text itself
 /// is untrusted and several items can have the same title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderItem {
+    Passage(usize),
     Mission(usize),
     Request(usize),
 }
@@ -842,15 +982,12 @@ impl Reader<'_> {
             let text = self.field(word as u8, at)?;
             if !text.is_empty() {
                 match word as u8 {
+                    6 => item(paragraphs.len(), ReaderItem::Passage(at)),
                     14 => item(paragraphs.len(), ReaderItem::Mission(at)),
                     17 => item(paragraphs.len(), ReaderItem::Request(at)),
                     _ => {}
                 }
-                paragraphs.push(Paragraph {
-                    text: text.to_owned(),
-                    role,
-                    gap,
-                });
+                paragraphs.push(Paragraph::plain(role, text.to_owned(), gap));
             }
         }
         Some(paragraphs)
@@ -873,6 +1010,29 @@ pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 10]> {
 mod tests {
     use super::*;
     use crate::{capacity, presentation};
+
+    // [screen.select]
+    #[test]
+    fn reading_marks_keep_source_bytes_and_have_a_bounded_plain_fallback() {
+        let text = "🍎\r\n# Read\r\n\r\n**Run** `cargo`\n\n~~~\n# Ignore\n~~~";
+        let runs = Paragraph::typeset(text);
+        let parts: Vec<_> = runs
+            .iter()
+            .map(|&[a, b, style]| (&text[a as usize..b as usize], style))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("# Read", 1),
+                ("**Run**", 5),
+                ("`cargo`", 4),
+                ("~~~\n# Ignore\n~~~", 3)
+            ]
+        );
+        assert!(Paragraph::typeset(&"# ".repeat(32769)).is_empty());
+        assert!(Paragraph::typeset(&"`x` ".repeat(257)).is_empty());
+        assert!(Paragraph::typeset("A [link](action:1) and <b>plain text</b>").is_empty());
+    }
 
     // [screen.widths]
     #[test]

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::screen::whole::questions::{editor, queued, withdrawn};
-use vapor_proto::home::{Answer, Given, Reply};
+use vapor_proto::home::{Answer, Given, HomeReply, Reply};
 
 // [queue.person-answers] Only the observed version says which rows
 // navigate the editor. A label alone cannot disqualify an answer.
@@ -66,13 +66,11 @@ fn a_revealed_form_can_take_a_native_write_in_after_a_reorder() {
     assert!(view.requests[1].selected && view.reveal.is_none());
     // The form can arrive first. A pending command blocks review
     // until the client confirms that it opened the editor.
-    assert!(!view.question);
-    screen.daemon(
-        FromDaemon::Reply(number, vapor_proto::home::HomeReply::Done),
-        2_100,
-    );
+    assert!(!view.question && view.delivery.is_none());
+    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 2_100);
     state.update(&mut screen);
-    assert!(state.view.as_ref().unwrap().question);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.question && view.delivery.is_none());
     state
         .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
         .unwrap();
@@ -103,11 +101,23 @@ fn a_revealed_form_can_take_a_native_write_in_after_a_reorder() {
     let frame = state.frame;
     state.confirm(&mut screen, frame, &key).unwrap();
     assert!(state.confirm(&mut screen, frame, &key).is_err());
+    let sent = screen.asked_so_far;
+    assert_ne!(number, sent);
     assert!(
-        matches!(&screen.effects()[..], [Effect::Ask(_, HomeRequest::Answer {
+        matches!(&screen.effects()[..], [Effect::Ask(id, HomeRequest::Answer {
         need, seen, given: Given::Text(text)
-    })] if *need == question.id && *seen == question.seen && text == "Watch")
+    })] if *id == sent && *need == question.id && *seen == question.seen && text == "Watch")
     );
+    // A second acknowledgment of the shortcut cannot confirm the answer.
+    screen.reply(number, HomeReply::Done);
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.delivery.as_ref().unwrap().waiting);
+    screen.reply(sent, HomeReply::Done);
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(view.delivery.as_ref().unwrap().title, "Answer accepted");
+    no_writes(&mut screen);
 }
 
 fn destination(first: bool) -> (Screen, State) {
@@ -232,7 +242,7 @@ fn the_visible_selected_request_opens_without_an_answer_review() {
 // to the page does not retry it, but selecting the request can.
 #[test]
 fn a_refusal_in_the_reader_waits_for_an_explicit_retry() {
-    use vapor_proto::home::{HomeReply, Refusal};
+    use vapor_proto::home::Refusal;
     let (mut screen, mut state) = destination(true);
     let has = |state: &State, word: &str| {
         state

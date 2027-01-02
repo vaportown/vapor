@@ -1,0 +1,72 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+@derive(Copy)
+pub struct OutcomeGraph { pub success: u8 }
+pub struct DeliveryHost { pub launch: u8, pub phase: u8 }
+
+impl verify.Named<u8> for OutcomeGraph {
+    fn action_name(_m: Self, e: u8) -> str {
+        match e {
+            0 => "submit", 1 => "disconnect", 2 => "done", 3 => "started",
+            4 => "changed", 5 => "declined", 6 => "uncertain", _ => "dismiss"
+        }
+    }
+}
+
+impl verify.Model<u8, u8> for OutcomeGraph {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0) }
+    fn actions(_m: Self, _s: u8, mut out: Vec<u8>) {
+        for i in 0u8..8u8 { out.push(i) }
+    }
+    fn step(m: Self, s: u8, e: u8) -> Option<u8> {
+        match e {
+            0 if s == 0 => .Some(1u8),
+            7 if s > 2 => .Some(0u8),
+            _ if s != 1 && s != 2 => .Some(s),
+            1 => .Some(2u8),
+            2 | 3 => .Some(if e == m.success { 3u8 } else { 6u8 }),
+            4 => .Some(4u8),
+            5 => .Some(5u8),
+            6 => .Some(6u8),
+            _ => .Some(s)
+        }
+    }
+    fn check(_m: Self, s: u8, mut _bad: Vec<verify.FailureId>) { assert s <= 6 }
+}
+
+impl verify.Sut<u8, u8> for DeliveryHost {
+    fn reset(mut r: Self) { r.phase = 0 }
+    fn apply(mut r: Self, event: u8) fails { verify.Refused } {
+        r.phase = delivery_step(r.launch, r.phase, event)
+    }
+    fn observe(r: Self) -> u8 { r.phase }
+}
+
+test "[queue.answer-once] only the right receipt can confirm a launch or answer" {
+    for kind in 0u8..2u8 {
+        let success = if kind == 0 { 2u8 } else { 3u8 }
+        let spec = verify.spec<OutcomeGraph, u8, u8>(OutcomeGraph { success })
+        let graph = spec.try_explore(.{ name: "outcome" })
+        graph.verdict.assert_proved()
+        let host = DeliveryHost { launch: kind, phase: 0 }
+        let check = spec.try_conform(graph.space, mut host, .{ name: "host" })
+        let assert .Proved { stats: .Graph { states, edges, .. } } = check
+        assert states == 7 && edges == 56
+    }
+    assert delivery(1, 7, 0) == 255
+    assert delivery(2, 0, 0) == 255
+    assert delivery(0, 0, 8) == 255
+}
+
+test "[queue.answer-once] replay a late result after a lost connection" (seed: u64, mut t: std.Tape) {
+    let launch = t.pick(2).to_u8()
+    let first = delivery(launch, 0, 0)
+    let interrupted = delivery(launch, first, 1)
+    let expected = if launch == 0 { 2u8 } else { 3u8 }
+    let answer = delivery(launch, interrupted, expected)
+    let stable = delivery(launch, answer, 6) == 3
+    assert stable == true
+}

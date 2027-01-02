@@ -320,6 +320,8 @@ pub struct Screen {
     missed: bool,
     asked: HashMap<u64, Asked>,
     asked_so_far: u64,
+    #[cfg(feature = "desktop")]
+    desktop_delivery: Option<desktop::delivery::Ticket>,
     effects: Vec<Effect>,
 
     tab: Option<Which>,
@@ -438,6 +440,8 @@ impl Screen {
             missed: false,
             asked: HashMap::new(),
             asked_so_far: 0,
+            #[cfg(feature = "desktop")]
+            desktop_delivery: None,
             effects: Vec::new(),
             tab: None,
             folds: [false; 6],
@@ -3217,6 +3221,10 @@ impl Screen {
     }
 
     fn lost_feed(&mut self) {
+        #[cfg(feature = "desktop")]
+        if let Some(ticket) = &mut self.desktop_delivery {
+            ticket.interrupt();
+        }
         self.said.take_if(|said| said.window.is_some());
         self.activity = activity::Activity::default();
         self.live_needs = LiveNeeds::Waiting;
@@ -3398,6 +3406,14 @@ impl Screen {
     fn reply(&mut self, number: u64, reply: HomeReply) {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
+        };
+        #[cfg(feature = "desktop")]
+        let reply = {
+            let mut reply = reply;
+            if let Some(ticket) = &mut self.desktop_delivery {
+                ticket.observe(number, &mut reply);
+            }
+            reply
         };
         if self.finished_reply(number, &reply) {
             return;

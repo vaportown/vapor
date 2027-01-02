@@ -16,6 +16,13 @@ struct DesktopPacket: Decodable {
         let label: String
     }
 
+    struct Delivery: Decodable {
+        let title, detail: String
+        let waiting, problem: Bool
+        let session: String?
+        var description: String { title + ". " + detail }
+    }
+
     struct Overview: Decodable {
         let style: [Int]
         let composer: [Int]?
@@ -39,6 +46,7 @@ struct DesktopPacket: Decodable {
         let controls: Controls?
         let destinations: [Destination]?
         let review: Review?
+        let delivery: Delivery?
         let conversation: Conversation?
         let balances: [Balance]?
         let layout: Layout?
@@ -216,8 +224,18 @@ struct DesktopPacket: Decodable {
 
     struct Row: Decodable, Equatable {
         let id, title, status, client, folder, summary: String
+        let cues: UInt8?
+        let context: String?
         let marks: [[Int]]?
         let excerpt: Excerpt?
+
+        var beginsGroup: Bool { (cues ?? 0) & 1 != 0 }
+        var attention: Bool { cues.map { $0 & 2 != 0 } ?? (status == "Needs you") }
+        var extraContext: Bool { excerpt != nil && context != nil }
+
+        func inline(compact: Bool) -> Bool {
+            compact && excerpt == nil && context == nil && (cues ?? 0) & 4 == 0
+        }
     }
 
     struct Excerpt: Decodable, Equatable {
@@ -240,6 +258,30 @@ struct DesktopPacket: Decodable {
     struct Paragraph: Decodable, Equatable {
         let text: String
         let role, gap: Int
+        let runs: [[Int]]?
+
+        /// Walk forward from the preceding boundary. A malformed plan
+        /// displays as plain text. Never split a composed character.
+        var typography: [(NSRange, Int)] {
+            guard let runs, !runs.isEmpty, runs.count <= 256, role == 1 || role == 4 else { return [] }
+            var result: [(NSRange, Int)] = []
+            let bytes = text.utf8, size = bytes.count
+            var offset = 0, units = 0, start = text.startIndex
+            for run in runs {
+                guard run.count == 3, run[0] >= offset, run[1] > run[0], run[1] <= size,
+                      (role == 1 ? 1...5 : 6...8).contains(run[2]),
+                      let a = String.Index(bytes.index(start, offsetBy: run[0] - offset), within: text),
+                      let b = String.Index(bytes.index(a, offsetBy: run[1] - run[0]), within: text)
+                else { return [] }
+                units += text[start..<a].utf16.count
+                let length = text[a..<b].utf16.count
+                result.append((NSRange(location: units, length: length), run[2]))
+                units += length
+                start = b
+                offset = run[1]
+            }
+            return result
+        }
     }
 }
 
@@ -529,6 +571,13 @@ final class DesktopModel {
         var intent: Intent = ["op": "exposed", "frame": packet.frame, "key": panel.key]
         if let area { intent["area"] = area.fields }
         write(intent, id: 0)
+    }
+
+    func dismissDelivery(epoch: String, frame: UInt64) {
+        guard canChooseSession, !resizing, !unsaved, let packet,
+              packet.epoch == epoch, packet.frame == frame,
+              packet.overview?.delivery?.waiting == false else { return }
+        request(["op": "dismiss_delivery", "frame": frame])
     }
 
     func choose(_ index: Int) {

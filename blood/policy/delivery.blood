@@ -1,0 +1,28 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [queue.answer-once] One outcome belongs to one numbered request.
+/// The host matches the request number. Only a matching result kind
+/// confirms a write. Neither losing the feed nor dismissing an old
+/// message is permission to repeat it.
+namespace vaporpolicy
+
+/// Phase: idle, waiting, interrupted, confirmed, changed, declined,
+/// uncertain. Event: submit, disconnect, done, started, changed, declined,
+/// unknown, dismiss. 255 rejects malformed tags.
+@budget(max_heap_allocs: 0)
+@export("vapor_delivery_v1")
+pub fn delivery(launch: u8, phase: u8, event: u8) -> u8 {
+    delivery_step(launch, phase, event)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn delivery_step(launch: u8, phase: u8, event: u8) -> u8 {
+    if launch > 1 || phase > 6 || event > 7 { return 255 }
+    if phase == 0 { return if event == 0 { 1u8 } else { 0u8 } }
+    if phase >= 3 { return if event == 7 { 0u8 } else { phase } }
+    if event == 0 || event == 7 { return phase }
+    if event == 1 { return 2 }
+    if event >= 4 { return event }
+    if event == 2u8 + launch { 3u8 } else { 6u8 }
+}
