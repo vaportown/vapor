@@ -555,7 +555,7 @@ impl Lists {
     ) -> Vec<Vec<AccountId>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for login in logins {
-            let Some(offer) = self.for_start(&login.id, started) else {
+            let Some((offer, listed_release)) = self.ranked_offer(&login.id, started) else {
                 continue;
             };
             let level = started
@@ -567,6 +567,7 @@ impl Lists {
             // A level above the wanted one means that the model has nothing lower.
             let rank = (
                 version(&offer.release),
+                listed_release,
                 level <= started.effort,
                 level,
                 switch,
@@ -581,6 +582,13 @@ impl Lists {
     /// The cache stores the newest release per login. For an explicit older
     /// release, the final live check verifies both access and effort. [prompt.models]
     pub fn for_start(&self, login: &AccountId, start: &Started) -> Option<Offer> {
+        self.ranked_offer(login, start).map(|(offer, _)| offer)
+    }
+
+    /// [prompt.models] The cache keeps one release per family. A login
+    /// listing a newer Grok may also have an older pin, but only try it
+    /// after the logins that listed that exact release.
+    fn ranked_offer(&self, login: &AccountId, start: &Started) -> Option<(Offer, bool)> {
         let mut offer = self.offer(login, start.family)?;
         if start.family == Family::Grok
             && let Some(id) = &start.release
@@ -592,9 +600,10 @@ impl Lists {
             if offer.release != *id {
                 offer.release.clone_from(id);
                 offer.efforts = release.efforts().to_vec();
+                return Some((offer, false));
             }
         }
-        Some(offer)
+        Some((offer, true))
     }
 
     /// The options for this start on a login.

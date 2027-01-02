@@ -23269,48 +23269,61 @@ esac
     // Prefer a known match before weighing the room on each login.
     #[test]
     fn direct_grok_commands_rank_the_offers_of_the_two_logins() {
-        let home = tempfile::tempdir().unwrap();
-        offers(
-            home.path(),
-            &[
-                ("grok:a", "grok", "grok-4.7", &["high", "xhigh"]),
-                ("grok:b", "grok", "grok-5-beta", &["high", "max"]),
-            ],
-        );
-        let mut before = availability::Snapshot::default();
-        before.models = model_cache::Lists::read(home.path());
-        for (id, used) in [("grok:a", 100), ("grok:b", 6500)] {
-            let profile = home.path().join(id.trim_start_matches("grok:"));
-            fs::create_dir(&profile).unwrap();
-            let mut login = codex_account(id, id, &profile, false);
-            login.provider = ProviderKind::Grok;
-            let key = vapor_providers::trail::account_key(login.provider, id);
-            vapor_providers::grok::bind(&mut login, &key);
-            login.usage.as_mut().unwrap().weekly = Some(window(used, None));
-            before.accounts.push(login);
-        }
-        for (command, want) in [
-            ("--model grok-5-beta", "grok:b"),
-            ("--reasoning-effort=max", "grok:b"),
-            ("--effort xhigh", "grok:a"),
-            ("-m grok-4.7", "grok:a"),
-            ("-- --model grok-4.7", "grok:b"),
-            ("", "grok:b"),
-        ] {
-            let store = LocalPoolStore::in_memory();
-            for login in &before.accounts {
-                store.upsert_account(login.clone()).unwrap();
+        for (four, beta) in [("grok:a", "grok:b"), ("grok:b", "grok:a")] {
+            let home = tempfile::tempdir().unwrap();
+            offers(
+                home.path(),
+                &[
+                    (four, "grok", "grok-4.7", &["high", "xhigh"]),
+                    (beta, "grok", "grok-5-beta", &["high", "max"]),
+                ],
+            );
+            let mut before = availability::Snapshot::default();
+            before.models = model_cache::Lists::read(home.path());
+            for (id, used) in [("grok:a", 100), ("grok:b", 6500)] {
+                let profile = home.path().join(id.trim_start_matches("grok:"));
+                fs::create_dir(&profile).unwrap();
+                let mut login = codex_account(id, id, &profile, false);
+                login.provider = ProviderKind::Grok;
+                let key = vapor_providers::trail::account_key(login.provider, id);
+                vapor_providers::grok::bind(&mut login, &key);
+                login.usage.as_mut().unwrap().weekly = Some(window(used, None));
+                before.accounts.push(login);
             }
-            let mut config = RunnerConfig::new(ProviderKind::Grok, home.path().to_string_lossy());
-            config.extra_args = command.split_whitespace().map(str::to_owned).collect();
-            let mut request = asks(&config);
-            request.allow_cross_provider = false;
-            let runner = PtySessionRunner::new(config, store);
-            let lease = runner
-                .acquire_provider_default(request, &before, &|| true)
-                .unwrap()
-                .unwrap();
-            assert_eq!(lease.account_id.0, want, "{command}");
+            // Home and the CLI can try the older pin on a beta login, but only
+            // after the login that listed it, regardless of the account order.
+            let mut pin =
+                vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Grok, None);
+            pin.release = Some("grok-4.7".into());
+            assert_eq!(
+                before.models.groups(before.accounts.iter(), &pin),
+                [vec![AccountId(four.into())], vec![AccountId(beta.into())]]
+            );
+            for (command, want) in [
+                ("--model grok-5-beta", beta),
+                ("--reasoning-effort=max", beta),
+                ("--effort xhigh", four),
+                ("-m grok-4.7", four),
+                ("-m grok-4.7 --effort xhigh", four),
+                ("-- --model grok-4.7", beta),
+                ("", beta),
+            ] {
+                let store = LocalPoolStore::in_memory();
+                for login in &before.accounts {
+                    store.upsert_account(login.clone()).unwrap();
+                }
+                let mut config =
+                    RunnerConfig::new(ProviderKind::Grok, home.path().to_string_lossy());
+                config.extra_args = command.split_whitespace().map(str::to_owned).collect();
+                let mut request = asks(&config);
+                request.allow_cross_provider = false;
+                let runner = PtySessionRunner::new(config, store);
+                let lease = runner
+                    .acquire_provider_default(request, &before, &|| true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lease.account_id.0, want, "{command} with beta on {beta}");
+            }
         }
     }
 
