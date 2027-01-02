@@ -158,7 +158,7 @@ pub(crate) async fn automatic(
         ["models"] => ("/v1/history/auto-summaries/models", None),
         _ => {
             let settings = summary_change(options).ok_or(if options.contains(&"--fallbacks") {
-                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. To allow backups, use --source all --model sonnet --effort low with a comma-separated subset of codex,agy,opencode,deepseek-flash-zdr in that order. opencode uses Ollama here. deepseek-flash-zdr sends session text to Cohere through OpenRouter and spends OpenCode credits."
+                "Check --if-host and --if-revision against status. Specify the model and effort with --fallbacks none to clear. For backups, use --model sonnet --effort low with --source all (Claude Code, Codex, and Antigravity) or --source including-grok (adds Grok Build). Choose a comma-separated subset of codex,agy,opencode,deepseek-flash-zdr in that order. opencode uses Ollama here. deepseek-flash-zdr sends session text to Cohere through OpenRouter and spends OpenCode credits."
             } else {
                 "Check the summary model, sources, and fuel limits."
             })?;
@@ -393,6 +393,16 @@ mod tests {
             invalid.extend(["--fallbacks", "codex"]);
             assert!(summary_change(&invalid).is_none());
         }
+        let with_grok = |writer| {
+            let mut selection = args.clone();
+            selection[2] = "including-grok";
+            selection.extend(["--fallbacks", writer]);
+            summary_change(&selection)
+        };
+        let selected = with_grok("codex").unwrap();
+        assert_eq!(selected["source"], "including-grok");
+        assert_eq!(selected["fallbacks"], serde_json::json!(["codex"]));
+        assert!(with_grok("grok").is_none());
         let clear = ["--fallbacks", "none"];
         for missing in [3, 5] {
             let mut incomplete = args.clone();

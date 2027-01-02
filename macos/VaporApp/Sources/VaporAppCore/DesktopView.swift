@@ -200,17 +200,24 @@ private final class SidebarDivider: NSView {
 private final class SessionCell: NSTableCellView {
     let title = NSTextField(labelWithString: "")
     let detail = NSTextField(labelWithString: "")
+    let origin = NSTextField(labelWithString: "")
+    let rule = NSBox()
     private let badge = NSImageView()
     private var tint: NSColor = .secondaryLabelColor
     var dense = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        for item in [title, detail] {
+        for item in [title, detail, origin] {
             item.lineBreakMode = .byTruncatingTail
             item.maximumNumberOfLines = 1
             addSubview(item)
         }
+        origin.lineBreakMode = .byTruncatingMiddle
+        origin.isHidden = true
+        rule.boxType = .separator
+        rule.setAccessibilityElement(false)
+        addSubview(rule)
         textField = title
         badge.setAccessibilityElement(false)
         addSubview(badge)
@@ -250,6 +257,7 @@ private final class SessionCell: NSTableCellView {
         let selected = backgroundStyle == .emphasized
         title.textColor = selected ? .alternateSelectedControlTextColor : .labelColor
         detail.textColor = selected ? .alternateSelectedControlTextColor : .vaporDetail
+        origin.textColor = detail.textColor
         badge.contentTintColor = selected ? .alternateSelectedControlTextColor : tint
     }
 
@@ -261,16 +269,19 @@ private final class SessionCell: NSTableCellView {
         badge.frame = NSRect(x: 9, y: (bounds.height-icon)/2, width: icon, height: icon)
         let left = badge.frame.maxX + 6
         let width = max(0, bounds.width - left - 10)
+        rule.frame = NSRect(x: 9, y: bounds.height - 1, width: max(0, bounds.width - 18), height: 1)
         if dense {
-            let tail = min(width * 0.42, ceil(detail.attributedStringValue.size().width) + 20)
+            let tail = min(width * 0.42, ceil(detail.attributedStringValue.size().width) + 7)
             detail.alignment = .right
             detail.frame = NSRect(x: left + width - tail, y: (bounds.height-second)/2, width: tail, height: second)
             title.frame = NSRect(x: left, y: (bounds.height-line)/2, width: max(0, width-tail-8), height: line)
         } else {
             detail.alignment = .natural
-            let pad = max(0, (bounds.height-line-second)/2)
-            title.frame = NSRect(x: left, y: pad+second, width: width, height: line)
-            detail.frame = NSRect(x: left, y: pad, width: width, height: second)
+            let last: CGFloat = origin.isHidden ? 0 : second
+            let pad = max(0, (bounds.height-line-second-last)/2)
+            title.frame = NSRect(x: left, y: pad+second+last, width: width, height: line)
+            detail.frame = NSRect(x: left, y: pad+last, width: width, height: second)
+            origin.frame = NSRect(x: left, y: pad, width: width, height: last)
         }
     }
 }
@@ -299,6 +310,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let compose = DesktopScrollView(frame: .zero)
     private let info = NSTextField(labelWithString: "")
     private let status = NSTextField(labelWithString: "")
+    private let result = NSTextField(labelWithString: "")
+    private let advice = NSTextField(labelWithString: "")
+    private let showStart = DesktopActionButton(title: "Show session", target: nil, action: nil)
+    private let dismissResult = DesktopActionButton(title: "Dismiss", target: nil, action: nil)
+    private var announced: String?
     let toolbar = DesktopSections()
     private let smaller = DesktopButton(title: "A−", target: nil, action: nil)
     private let larger = DesktopButton(title: "A+", target: nil, action: nil)
@@ -504,6 +520,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             (clearButton, #selector(clearResults), "Clear filter"),
             (density, #selector(toggleDensity), "Change row spacing"),
             (open, #selector(terminal), "Show terminal"),
+            (showStart, #selector(openStart), "Show the new session"),
+            (dismissResult, #selector(clearResult), "Dismiss delivery status"),
             (action, #selector(review), "Review the prompt"),
             (destination, #selector(chooseDestination), "Choose a model, effort, login, or folder"),
             (itemPicker, #selector(chooseItem), "Read a mission worker"),
@@ -518,6 +536,20 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             button.setAccessibilityLabel(label)
             button.toolTip = label
         }
+        for button in [showStart, dismissResult] {
+            button.current = { [weak self, weak button] in
+                guard let self, let button, active, !button.isHidden, button.isEnabled, palette.isHidden,
+                      let window, let packet = model.packet, let delivery = packet.overview?.delivery else { return nil }
+                let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+                return .init(epoch: packet.epoch, frame: packet.frame, key: delivery.session,
+                             label: delivery.title, bounds: rect, area: nil)
+            }
+        }
+        for field in [result, advice] {
+            field.lineBreakMode = .byTruncatingTail
+            field.maximumNumberOfLines = 1
+        }
+        advice.textColor = .secondaryLabelColor
         unread.isHidden = true
         action.current = { [weak self] in
             guard let self, active, palette.isHidden, action.isEnabled, let window, let packet = model.packet else { return nil }
@@ -556,6 +588,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.setAccessibilityLabel("Weekly usage remaining")
         for item: NSView in [sidebar, emptyList, clearButton, divider, collapse, balances, findBar, transcript, compose, search, filterButton, section, destination,
                             toolbar, smaller, larger, density,
+                            result, advice, showStart, dismissResult,
                             open, back, action, info, status, cancel, answers, respond, itemPicker, steer, unread] { addSubview(item) }
         palette.picked = { [weak self] source, choice in self?.pick(source, choice) }
         palette.changed = { [weak self] in
@@ -872,6 +905,19 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         offer("Go to", choices, packet)
     }
 
+    @objc private func openStart() {
+        guard showStart.stillCurrent, !hasComposition, palette.isHidden, !model.resizing,
+              let packet = model.packet, let delivery = packet.overview?.delivery,
+              !delivery.waiting, !delivery.problem, let id = delivery.session,
+              model.readSession(epoch: packet.epoch, frame: packet.frame, id: id) else { return }
+        showReader()
+    }
+
+    @objc private func clearResult() {
+        guard dismissResult.stillCurrent, !hasComposition, palette.isHidden, let packet = model.packet else { return }
+        model.dismissDelivery(epoch: packet.epoch, frame: packet.frame)
+    }
+
     private func showReader() {
         narrowReader = true
         needsLayout = true
@@ -1098,7 +1144,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let split = panes.map { $0.list && $0.reader } ?? (canSplit && !collapsed)
         let side = boundedWidth(preferredWidth ?? min(w * 0.46, style[6]))
         let pad = max(8, style[5])
-        let top: CGFloat = 42
+        let header: CGFloat = 42
+        let top = header + layoutDelivery(y: header, width: w, pad: pad)
         let hasChoices = !writing && (panel?.options.isEmpty == false || panel?.written == true)
         let contentWidth = split ? w-side : w
         let inset = NSSize(width: 10, height: h < 430 ? 3 : 8)
@@ -1155,7 +1202,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         toolbar.isHidden = toolbar.buttons.isEmpty || size.width <= 0 || size.width > last - first ||
             reviewing || replying || (!split && back.isHidden)
         if !toolbar.isHidden {
-            toolbar.frame = NSRect(x: floor(last - size.width), y: floor((top - size.height) / 2),
+            toolbar.frame = NSRect(x: floor(last - size.width), y: floor((header - size.height) / 2),
                                    width: size.width, height: size.height)
             if split { status.frame.size.width = max(0, toolbar.frame.minX - status.frame.minX - 8) }
         }
@@ -1310,10 +1357,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
-    // A summary needs a second line. A compact working row has only its title and state.
+    // A search excerpt must never displace a path that distinguishes two titles.
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard rows.indices.contains(row), rows[row].excerpt != nil else { return style[7] }
-        return max(style[7], ceil(1.35 * (style[2] + style[3])) + 6)
+        guard rows.indices.contains(row), !rows[row].inline(compact: compact) else { return style[7] }
+        let lines = rows[row].extraContext ? 2 : 1
+        return max(style[7], ceil(1.35 * (style[2] + CGFloat(lines) * style[3])) + 6)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -1323,13 +1371,19 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let cell = table.makeView(withIdentifier: name, owner: self) as? SessionCell ?? SessionCell(frame: .zero)
         cell.identifier = name
         cell.showState(item.status, size: style[3])
-        cell.dense = compact && item.excerpt == nil
+        cell.rule.isHidden = !item.beginsGroup
+        cell.dense = item.inline(compact: compact)
+        cell.origin.isHidden = !item.extraContext
+        cell.origin.font = .systemFont(ofSize: style[3])
+        cell.origin.stringValue = item.context ?? ""
+        cell.detail.lineBreakMode = item.context != nil && item.excerpt == nil ? .byTruncatingMiddle : .byTruncatingTail
         let title = DesktopPacket.Excerpt(text: item.title, ranges: item.marks ?? [])
         let detail = cell.dense ? item.status : "\(item.client)  ·  \(item.status)"
-        cell.highlight(title, in: cell.title, font: .systemFont(ofSize: style[2], weight: .medium))
-        let second = item.excerpt ?? DesktopPacket.Excerpt(text: detail, ranges: [])
+        let weight: NSFont.Weight = item.attention ? .semibold : .regular
+        cell.highlight(title, in: cell.title, font: .systemFont(ofSize: style[2], weight: weight))
+        let second = item.excerpt ?? DesktopPacket.Excerpt(text: item.context ?? detail, ranges: [])
         cell.highlight(second, in: cell.detail, font: .systemFont(ofSize: style[3]))
-        let description = [item.title, item.status, item.client, item.excerpt?.text].compactMap { $0 }
+        let description = [item.title, item.status, item.client, item.context, item.excerpt?.text].compactMap { $0 }
         cell.toolTip = (description + [item.folder, item.summary]).joined(separator: "\n")
         cell.setAccessibilityLabel(description.joined(separator: ", "))
         cell.needsLayout = true
@@ -1354,6 +1408,53 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         findBar.close()
         previousReader = nil
         readerEpoch = nil
+    }
+
+    private func layoutDelivery(y: CGFloat, width: CGFloat, pad: CGFloat) -> CGFloat {
+        guard !result.isHidden else { return 0 }
+        let height = max(30, ceil(result.intrinsicContentSize.height) + 6)
+        var trailing = width - pad
+        for (button, size) in [(dismissResult, 75.0 as CGFloat), (showStart, 111.0)] where !button.isHidden {
+            trailing -= size
+            button.frame = NSRect(x: trailing, y: y, width: size, height: height)
+            trailing -= 4
+        }
+        let labelHeight = ceil(result.intrinsicContentSize.height)
+        result.frame = NSRect(x: pad, y: y + floor((height-labelHeight)/2),
+                              width: max(1, trailing-pad), height: labelHeight)
+        if advice.isHidden { return height + 2 }
+        let help = ceil(advice.intrinsicContentSize.height)
+        advice.frame = NSRect(x: pad, y: y+height, width: width-pad*2, height: help)
+        return height + help + 6
+    }
+
+    private func showDelivery(_ packet: DesktopPacket) {
+        guard let view = packet.overview, let delivery = view.delivery, view.review == nil,
+              view.draft.reply == nil else {
+            for item in [result, advice, showStart, dismissResult] as [NSView] { item.isHidden = true }
+            announced = nil
+            return
+        }
+        let available = model.canChooseSession && !model.resizing && !model.unsaved
+        showStart.isHidden = delivery.waiting || delivery.problem || delivery.session == nil
+        showStart.isEnabled = available && view.connected
+        dismissResult.isHidden = delivery.waiting
+        dismissResult.isEnabled = available
+        result.isHidden = false
+        result.font = .systemFont(ofSize: style[2], weight: .semibold)
+        result.stringValue = delivery.title
+        result.toolTip = delivery.description
+        result.setAccessibilityHelp(delivery.detail)
+        advice.isHidden = !delivery.problem
+        advice.font = .systemFont(ofSize: style[3])
+        advice.stringValue = delivery.detail
+        advice.toolTip = delivery.detail
+        if announced != delivery.description, active, let window, window.isKeyWindow {
+            announced = delivery.description
+            NSAccessibility.post(element: window, notification: .announcementRequested,
+                                 userInfo: [.announcement: delivery.description,
+                                            .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
     }
 
     private func refresh() {
@@ -1385,6 +1486,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let newStyle = view.style.map { CGFloat($0) }
         let reflow = style != newStyle
         style = newStyle
+        showDelivery(packet)
         let draft = view.draft
         let changedDocument = document != draft.reply || answering != draft.answer
         let replying = draft.reply != nil
@@ -1593,18 +1695,35 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let small = NSFont.systemFont(ofSize: style[3], weight: .medium)
         let code = NSFont.monospacedSystemFont(ofSize: style[4], weight: .regular)
         let fonts = [heading, prose, label, small, code]
+        let strong = NSFont.systemFont(ofSize: style[1], weight: .semibold)
+        let subhead = NSFont.systemFont(ofSize: (style[0] + style[1]) / 2, weight: .semibold)
+        let ink = NSColor.labelColor
+        let formats: [[NSAttributedString.Key: Any]] = [
+            [.font: heading], [.font: subhead],
+            [.font: code, .backgroundColor: ink.withAlphaComponent(0.055)],
+            [.font: code, .backgroundColor: ink.withAlphaComponent(0.10)],
+            [.font: strong],
+            [.backgroundColor: NSColor.systemGreen.withAlphaComponent(0.16)],
+            [.backgroundColor: NSColor.systemRed.withAlphaComponent(0.14)],
+            [.font: NSFont.monospacedSystemFont(ofSize: style[4], weight: .semibold),
+             .backgroundColor: NSColor.systemOrange.withAlphaComponent(0.18)]
+        ]
         let links = Dictionary(uniqueKeysWithValues: (view.links ?? []).enumerated().map { ($1.paragraph, $0) })
         for (number, item) in view.reader.enumerated() where !item.text.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byWordWrapping
-            paragraph.paragraphSpacing = CGFloat(item.gap)
             paragraph.lineSpacing = 2
+            let start = body.length
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: fonts[item.role], .paragraphStyle: paragraph,
                 .foregroundColor: item.role == 3 ? NSColor.vaporDetail : NSColor.labelColor
             ]
             blocks.append(NSRange(location: body.length, length: item.text.utf16.count))
             body.append(NSAttributedString(string: item.text, attributes: attributes))
+            for (run, format) in item.typography {
+                let range = NSRange(location: start + run.location, length: run.length)
+                body.addAttributes(formats[format - 1], range: range)
+            }
             if let index = links[number], let link = view.links?[index], let packet = model.packet {
                 body.append(NSAttributedString(string: "   ", attributes: attributes))
                 body.append(NSAttributedString(string: link.label, attributes: [
@@ -1613,6 +1732,13 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 ]))
             }
             body.append(NSAttributedString(string: "\n", attributes: attributes))
+            // Home's gap separates messages, not every line of a listing.
+            let last = body.mutableString.paragraphRange(for: NSRange(location: body.length - 1, length: 1))
+            let tail = NSMutableParagraphStyle()
+            tail.lineBreakMode = .byWordWrapping
+            tail.lineSpacing = paragraph.lineSpacing
+            tail.paragraphSpacing = CGFloat(item.gap)
+            body.addAttribute(.paragraphStyle, value: tail, range: last)
         }
         let identity = view.review.map { $0.key + ($0.editing ? "/write" : "/read") } ?? "\(view.controls?.page ?? 0)/\(view.mission ?? "")/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
         let changed = previousReader != identity

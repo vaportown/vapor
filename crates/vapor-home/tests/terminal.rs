@@ -114,6 +114,21 @@ impl Link for StandIn {
                     }
                     _ if role == "many" => sample::many(40),
                     _ if role == "markdown" => sample::markdown(),
+                    #[cfg(feature = "desktop")]
+                    _ if role == "article" => {
+                        let mut home = sample::markdown();
+                        home.sessions[0].state = SessionState::Working;
+                        home.recent[0].moments = serde_json::from_value(serde_json::json!([
+                            {"at":sample::NOW,"kind":"said","text":"🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."},
+                            {"at":sample::NOW,"kind":"edited","text":"plan.md","lines":[
+                                {"kind":"removed","text":"DRAFT"},{"kind":"added","text":"REVIEW"}
+                            ]},
+                            {"at":sample::NOW,"kind":"ran","text":"# just a command","lines":[
+                                {"kind":"failed","text":"No preview found"}
+                            ]}
+                        ])).unwrap();
+                        home
+                    }
                     _ if role == "long-request" => {
                         let mut home = sample::busy();
                         let request = &mut home.needs[0];
@@ -156,6 +171,7 @@ impl Link for StandIn {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
             use vapor_proto::session_approval::Subject;
             use vapor_proto::session_input::{self, Availability, Timing};
+            let mut start_id = None;
             let effect = match _request {
                 HomeRequest::Look { .. } => return,
                 HomeRequest::Input {
@@ -206,6 +222,7 @@ impl Link for StandIn {
                 HomeRequest::Start { key, prompt, .. }
                     if !key.is_empty() && prompt == "Collect the notes\nfor the café" =>
                 {
+                    start_id = Some(key);
                     "prompt"
                 }
                 HomeRequest::Answer {
@@ -229,8 +246,8 @@ impl Link for StandIn {
                 },
                 _ => "unexpected",
             };
-            // The private test records only a fixed name. Withhold the
-            // reply to exercise the pending state and retry protection.
+            // Record only a fixed name. Unless explicitly asked, withhold
+            // the reply to exercise the pending state and retry protection.
             let path = PathBuf::from(std::env::var_os(SAVED).unwrap()).with_extension("effects");
             let mut log = std::fs::OpenOptions::new()
                 .create(true)
@@ -238,6 +255,25 @@ impl Link for StandIn {
                 .open(path)
                 .unwrap();
             writeln!(log, "{effect}").unwrap();
+            if let Ok(result) = std::env::var("VAPOR_HOME_TEST_RECEIPT") {
+                use vapor_proto::home::Refusal;
+                let reply = match result.as_str() {
+                    "done" => HomeReply::Done,
+                    "started" => HomeReply::Started {
+                        id: start_id.unwrap(),
+                    },
+                    "changed" => HomeReply::Refused {
+                        why: Refusal::Changed,
+                        say: "Question changed".into(),
+                    },
+                    "failed" => HomeReply::Refused {
+                        why: Refusal::Failed,
+                        say: "No response".into(),
+                    },
+                    _ => return,
+                };
+                _into.send(FromDaemon::Reply(_number, reply)).unwrap();
+            }
         }
     }
 }

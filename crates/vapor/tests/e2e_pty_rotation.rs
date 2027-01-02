@@ -720,6 +720,62 @@ esac
         path.to_string_lossy().into_owned()
     }
 
+    // [prompt.models] [usage.login] No client has received the prompt when a
+    // live model check contradicts what the login last offered.
+    fn real_pty_grok_finds_the_pin_on_another_login_before_sending_the_prompt() {
+        for (name, args, expected) in [
+            ("release", "--model grok-5-beta", Some("b")),
+            ("effort", "--effort max", Some("b")),
+            ("pinned", "--model grok-5-beta", None),
+            ("billing", "--model grok-5-beta", None),
+        ] {
+            let (dir, store, mut config) = grok_workspace();
+            config.pin_initial_provider = true;
+            config.initial_prompt = Some("One request".into());
+            config.extra_args = args.split_whitespace().map(str::to_owned).collect();
+            if name == "pinned" {
+                config.first_login = Some(AccountId("grok:a".into()));
+            }
+            let issue = if name == "billing" { "paid" } else { "four" };
+            fs::write(dir.join("a").join(issue), "").unwrap();
+            let body = r#"
+case "$*" in *'--model grok-5-beta'*'One request'*) ;; *) exit 3;; esac
+echo "$GROK_HOME" >> launched
+"#;
+            let first = grok_client(&dir, "a", body);
+            let second = grok_client(&dir, "b", body);
+            let result = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |login, mut spec| {
+                    spec.program = if login.id.0 == "grok:a" {
+                        first.clone()
+                    } else {
+                        second.clone()
+                    };
+                    spec
+                })
+                .run_with_writer(SharedBuf::default(), None);
+            let sent = dir.join("launched");
+            if let Some(profile) = expected {
+                let outcome = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(outcome.exit_code, 0);
+                assert_eq!(outcome.active_account_id.0, "grok:b");
+                assert_eq!(
+                    fs::read_to_string(sent).unwrap().trim(),
+                    dir.join(profile).to_string_lossy()
+                );
+            } else {
+                let why = result.expect_err("the launch must stop");
+                let reason = if name == "billing" {
+                    "pay-as-you-go"
+                } else {
+                    "5 Beta"
+                };
+                assert!(why.contains(reason), "{name}: {why}");
+                assert!(!sent.exists() && !dir.join("b/asked").exists());
+            }
+        }
+    }
+
     // [sessions.open]
     fn real_pty_grok_resumes_on_the_login_with_the_named_workspace() {
         let (dir, store, mut config) = grok_workspace();
@@ -20481,6 +20537,7 @@ exec perl -e '
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_grok_follows_the_catalog_across_cli_invocations,
         real_pty_grok_delivers_a_message_only_after_the_editor_echo,
+        real_pty_grok_finds_the_pin_on_another_login_before_sending_the_prompt,
         real_pty_grok_resumes_on_the_login_with_the_named_workspace,
         real_pty_grok_follows_a_new_tab_after_clear,
         real_pty_grok_moves_a_failed_request_without_copying_the_database,

@@ -274,11 +274,19 @@ impl Kept {
             .and_then(level)
     }
 
-    /// Grok has no later model report. Replace the cached prediction with
-    /// what actually ran, keeping the original effort for the next login.
+    /// Grok has no later model report. Keep the requested release and
+    /// effort for comparison, and report what the live check selected.
     pub(super) fn grok_launched(&mut self, actual: &Self) {
-        self.model.clone_from(&actual.model);
-        self.older = None;
+        use vapor_core::mission_routing::GrokRelease;
+
+        let wanted = self.model.as_deref().and_then(GrokRelease::parse);
+        let ran = actual.model.as_deref().and_then(GrokRelease::parse);
+        if wanted.zip(ran).is_some_and(|(want, got)| got < want) {
+            self.older.clone_from(&actual.model);
+        } else {
+            self.model.clone_from(&actual.model);
+            self.older = None;
+        }
         self.lower = actual
             .effort
             .clone()
@@ -575,14 +583,8 @@ impl Kept {
         wish: &Started,
         lists: &Lists,
     ) {
-        let newest = if kind == ProviderKind::Grok {
-            lists.for_start(login, wish)
-        } else {
-            lists
-                .newest(wish.family)
-                .cloned()
-                .or_else(|| lists.offer(login, wish.family))
-        };
+        let newest = lists.newest(wish.family).cloned();
+        let newest = newest.or_else(|| lists.offer(login, wish.family));
         let mut all = newest.map_or_else(Self::default, |mut offer| {
             if let Some(exact) = &wish.release {
                 offer.release.clone_from(exact);
@@ -801,6 +803,24 @@ mod tests {
     use super::*;
     use vapor_proto::home::Family;
 
+    // [prompt.newest] If access changes after the picker, name what
+    // launched, even when the requested effort stays the same.
+    #[test]
+    fn grok_reports_an_older_live_release_until_the_login_has_the_new_one_again() {
+        let release = |id: &str| Kept {
+            model: Some(id.to_owned()),
+            effort: Some("high".into()),
+            ..Kept::default()
+        };
+        let mut family = release("grok-5-beta");
+        family.grok_launched(&release("grok-4.7"));
+        assert_eq!(family.model(), Some("grok-4.7"));
+        assert_eq!(family.fallback().as_deref(), Some("grok-4.7"));
+        family.grok_launched(&release("grok-5-beta"));
+        assert_eq!(family.model(), Some("grok-5-beta"));
+        assert_eq!(family.fallback(), None);
+    }
+
     // [prompt.newest] The other login's newer release is never proof of access here.
     #[test]
     fn a_grok_family_choice_follows_one_login_at_a_time_and_a_pin_never_moves() {
@@ -831,8 +851,14 @@ mod tests {
         let four = "--model grok-4.7 --effort medium";
         let five = "--model grok-5-beta --effort high";
         assert_eq!(launch(&mut family, &old), four);
-        assert_eq!(family.fallback().as_deref(), Some("medium effort"));
+        family.grok_launched(&Kept::of(kind, &words(four)));
+        assert_eq!(
+            family.fallback().as_deref(),
+            Some("grok-4.7 at medium effort")
+        );
         assert_eq!(launch(&mut family, &new), five);
+        family.grok_launched(&Kept::of(kind, &words(five)));
+        assert_eq!(family.fallback(), None);
         assert_eq!(launch(&mut family, &old), four);
         assert_eq!(launch(&mut family, &new), five);
         let mut pinned = Kept::typed(kind, &words(five));

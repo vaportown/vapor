@@ -1,0 +1,53 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Pure event log decisions for the daemon and the CLI. Only sequence
+/// numbers cross the boundary, with the database snapshot still held.
+namespace vaporpolicy
+
+/// Bit zero declares a reported gap. Bit one asks to check a received
+/// cursor instead of computing the next one for a page read from SQLite.
+/// Header: after, head, first missing, last missing, requested limit.
+/// Never advance on a refusal. No sequence number is reserved for errors.
+@budget(max_heap_allocs: 0)
+@export("vapor_page_v1")
+pub fn event_page(mode: u8, bounds: [u64], rows: [u64], mut cursor: [u64]) -> u8 {
+    if mode > 3 || bounds.len() != 5 || cursor.len() != 1 { return 0 }
+    let after = bounds[0]
+    let head = bounds[1]
+    let limit = bounds[4]
+    if limit == 0 || limit > 500 || rows.len() > limit { return 0 }
+    let last = after
+    if (mode & 1u8) != 0 {
+        if after >= head || bounds[2] != after + 1 || bounds[3] < bounds[2] || bounds[3] > head { return 0 }
+        last = bounds[3]
+    }
+    for row in rows {
+        if row <= last || row > head { return 0 }
+        last = row
+    }
+    let end = if head > after { head } else { after }
+    if (mode & 2u8) != 0 {
+        if cursor[0] < last || cursor[0] > end { return 0 }
+        // A listener can withhold host-only events after the SQL read.
+        // Only a short page can have such a hidden suffix.
+        if rows.len() == limit && cursor[0] != last { return 0 }
+        if after < head && cursor[0] == after { return 0 }
+    } else {
+        // SQL has visited all remaining positions when a filtered
+        // page is short, including when it found no matching event.
+        cursor[0] = if rows.len() == limit { last } else { end }
+    }
+    1
+}
+
+/// The age and count limits each discard a contiguous prefix. A cursor
+/// below the removed range must receive one gap, even after a restart.
+@budget(max_heap_allocs: 0)
+@export("vapor_retained_v1")
+pub fn retained_prefix(aged: u64, head: u64, previous: u64, capacity: u64) -> u64 {
+    let row_limit = if head > capacity { head - capacity } else { 0u64 }
+    let boundary = if aged > row_limit { aged } else { row_limit }
+    if previous > boundary { boundary = previous }
+    if boundary > head { head } else { boundary }
+}

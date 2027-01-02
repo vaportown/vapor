@@ -9,11 +9,11 @@ mod session;
 mod writer;
 
 use crate::{
-    native_output,
+    LaunchError, native_output,
     stage::{self, HandoffAction, HandoffSource},
     trail,
 };
-pub use launch::{COMMANDS, can_switch_clients, conversation, replacement, resume_id};
+pub use launch::{COMMANDS, can_switch_clients, choice, conversation, replacement, resume_id};
 use serde::Deserialize;
 pub(crate) use session::{answers, completed, first_request, history, limit_digest, read_at, rows};
 pub use session::{failed_since, saved_turn, transcript, usage_path};
@@ -520,34 +520,31 @@ fn usage(bytes: &[u8], now: u64, email: String, release: GrokRelease) -> Result<
 
 /// Only the exact native id in a model row. An unauthenticated CLI can list
 /// custom models, even under the same name, so this is only one of the checks.
-fn listed(bytes: &[u8], requested: Option<GrokRelease>) -> Result<GrokRelease, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| MODELS)?;
+fn listed(bytes: &[u8], requested: Option<GrokRelease>) -> Result<GrokRelease, ProbeError> {
+    let invalid = || ProbeError::Unavailable(MODELS.into());
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     if text
         .lines()
         .any(|line| line.trim() == "You are not authenticated.")
     {
-        return Err(MODELS.into());
+        return Err(invalid());
     }
     let mut lines = text.lines();
     if !lines.any(|l| l.trim() == "Available models:") {
-        return Err(MODELS.into());
+        return Err(invalid());
     }
+    let mut saw_offer = false;
     let newest = lines
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map_while(|line| line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")))
         .filter_map(|id| GrokRelease::parse(id.strip_suffix(" (default)").unwrap_or(id)))
+        .inspect(|_| saw_offer = true)
         .filter(|release| requested.is_none_or(|want| want == *release))
         .max();
-    newest.ok_or_else(|| {
-        match requested {
-            Some(GrokRelease::FiveBeta) => BETA_UNLISTED,
-            Some(GrokRelease::FourSeven) => {
-                "This Grok login doesn't list Grok 4.7. Check grok models."
-            }
-            None => UNLISTED,
-        }
-        .into()
+    newest.ok_or_else(|| match requested {
+        Some(release) if saw_offer => ProbeError::NotListed(release),
+        _ => ProbeError::Unavailable(UNLISTED.into()),
     })
 }
 
@@ -556,6 +553,7 @@ fn listed(bytes: &[u8], requested: Option<GrokRelease>) -> Result<GrokRelease, S
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProbeError {
     SignedOut,
+    NotListed(GrokRelease),
     Unavailable(String),
 }
 
@@ -569,6 +567,10 @@ impl ProbeError {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::SignedOut => LOGIN,
+            Self::NotListed(GrokRelease::FiveBeta) => BETA_UNLISTED,
+            Self::NotListed(GrokRelease::FourSeven) => {
+                "This Grok login doesn't list Grok 4.7. Check grok models."
+            }
             Self::Unavailable(why) => access_issue(why).unwrap_or(UNVERIFIED),
         }
     }
@@ -607,18 +609,29 @@ fn probe_for(
             .ok_or(ProbeError::SignedOut)
     };
     let before = owner()?;
+    let recheck = || -> Result<(), ProbeError> {
+        if owner()? != before {
+            return Err(ProbeError::SignedOut);
+        }
+        subscription_profile(cli.profile)?;
+        Ok(())
+    };
     // Usage alone can succeed even for a model the login cannot start.
-    let release = listed(&cli.read(&["models"], MODELS)?, requested)?;
+    let release = match listed(&cli.read(&["models"], MODELS)?, requested) {
+        Err(missing @ ProbeError::NotListed(_)) => {
+            // A reply from a different owner cannot authorize trying another login.
+            recheck()?;
+            return Err(missing);
+        }
+        answer => answer?,
+    };
     let result = usage(
         &cli.read(&["--model", release.id(), "usage", "--json"], UNVERIFIED)?,
         now,
         before.email.clone(),
         release,
     )?;
-    if owner()? != before {
-        return Err(ProbeError::SignedOut);
-    }
-    subscription_profile(cli.profile)?;
+    recheck()?;
     Ok(result)
 }
 
@@ -664,7 +677,7 @@ pub(crate) fn prepare(
     account: &AccountRecord,
     argv: &mut Vec<String>,
     preferred: Option<Effort>,
-) -> Result<(), String> {
+) -> Result<(), LaunchError> {
     let (pin, effort) = launch::requested(argv)?;
     let found = probe_for(
         program,
@@ -674,11 +687,12 @@ pub(crate) fn prepare(
         pin,
     )
     .map_err(|err| match err {
-        ProbeError::SignedOut => LOGIN.to_owned(),
-        ProbeError::Unavailable(reason) => reason,
+        ProbeError::NotListed(_) => LaunchError::NotOffered(err.reason().into()),
+        ProbeError::SignedOut => LaunchError::Stop(LOGIN.into()),
+        ProbeError::Unavailable(reason) => LaunchError::Stop(reason),
     })?;
     if let Some(reason) = found.blocked {
-        return Err(reason.into());
+        return Err(LaunchError::Stop(reason.into()));
     }
     if found
         .usage
@@ -686,10 +700,12 @@ pub(crate) fn prepare(
         .as_ref()
         .is_none_or(|w| w.used == BasisPoints::FULL)
     {
-        return Err("This Grok login has used its allowance. Check grok usage --json.".into());
+        return Err(LaunchError::Stop(
+            "This Grok login has used its allowance. Check grok usage --json.".into(),
+        ));
     }
     if effort.is_some_and(|level| !found.efforts().iter().any(|e| e.name() == level)) {
-        return Err(format!(
+        return Err(LaunchError::NotOffered(format!(
             "{} on this login accepts {} effort. Omit --effort to use its default.",
             found.release.id(),
             found
@@ -698,7 +714,7 @@ pub(crate) fn prepare(
                 .map(|e| e.name())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
+        )));
     }
     if effort.is_none()
         && let Some(want) = preferred
@@ -963,6 +979,27 @@ mod tests {
         assert_eq!((w.used, w.window_secs), (BasisPoints::FULL, 2592000));
     }
 
+    // [prompt.models] A missing or unreadable catalog cannot authorize
+    // trying another login, even when the command names a release.
+    #[test]
+    fn a_broken_list_is_not_a_verified_model_mismatch() {
+        for catalog in [
+            "Available models:",
+            "Available models:\n-- request interrupted --",
+            "Available models:\n  - grok-5-beta-fast",
+            "Available models:\nCustom:\n  - grok-4.7",
+            "You are not authenticated.\nAvailable models:\n  * grok-4.7",
+        ] {
+            assert!(
+                matches!(
+                    listed(catalog.as_bytes(), Some(GrokRelease::FiveBeta)),
+                    Err(ProbeError::Unavailable(_))
+                ),
+                "{catalog}"
+            );
+        }
+    }
+
     #[test]
     fn the_catalog_requires_an_exact_model_row() {
         use GrokRelease::*;
@@ -971,7 +1008,10 @@ mod tests {
         assert_eq!(listed(old, None), Ok(FourSeven));
         assert_eq!(listed(both, None), Ok(FiveBeta));
         assert_eq!(listed(both, Some(FourSeven)), Ok(FourSeven));
-        assert!(listed(old, Some(FiveBeta)).unwrap_err().contains("5 Beta"));
+        assert_eq!(
+            listed(old, Some(FiveBeta)),
+            Err(ProbeError::NotListed(FiveBeta))
+        );
         assert_eq!(
             listed(b"Available models:\n  * grok-5-beta (default)\n", None),
             Ok(FiveBeta)

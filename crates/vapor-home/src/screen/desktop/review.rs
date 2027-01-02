@@ -325,7 +325,7 @@ impl Review {
         body.clear();
         let mut line = |role, text: String| {
             if !text.is_empty() {
-                body.push(Paragraph { role, text, gap: 7 });
+                body.push(Paragraph::plain(role, text, 7));
             }
         };
         let options = self.offer.options();
@@ -627,15 +627,26 @@ impl State {
             }
         };
         let did = did.ok_or("changed")?;
-        // Consume the offer before any effect escapes. Hand the existing Home
-        // its own Ask and let that same instance show pending, failure or reply.
-        screen.leave_surface();
-        self.requested = false;
-        self.acknowledged = false;
+        // Keep this Home and its existing write path. Observe only the
+        // matching numbered reply. Closing the window cannot repeat it.
+        if !self.receipts {
+            screen.leave_surface();
+            self.requested = false;
+            self.acknowledged = false;
+        }
+        let previous = screen.asked_so_far;
         if part == Which::Prompt {
             screen.move_to(part);
         }
         screen.done(part, did);
+        if self.receipts
+            && screen.asked_so_far != previous
+            && let Some(asked) = screen.asked.get(&screen.asked_so_far)
+        {
+            screen.desktop_delivery =
+                super::delivery::Ticket::new(screen.asked_so_far, &asked.request);
+        }
+        screen.stale = true;
         Ok(())
     }
 

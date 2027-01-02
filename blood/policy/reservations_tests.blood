@@ -1,0 +1,96 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [field.project] The state graph is independent of the production rule.
+/// Feed the actual batch decision every edge, including paired requests
+/// whose first path can succeed and whose second must fail.
+namespace vaporpolicy
+
+pub struct Claims { pub board: u8 }
+
+priv fn reservation_input(actual: u8, wanted: u8, peer: bool) -> u8 {
+    if actual == 0 { return 1 }
+    let flags = if peer { 2u8 } else { 6u8 }
+    if actual == wanted { flags + 8u8 } else { flags }
+}
+
+impl verify.Sut<u8, u8> for Claims {
+    fn reset(mut r: Self) { r.board = 4 }
+    fn apply(mut r: Self, op: u8) fails { verify.Refused } {
+        if op == 0 { r.board = 0; return }
+        let a = op / 3u8 % 3u8
+        let b = op % 3u8
+        let left = r.board / 3u8
+        let right = r.board % 3u8
+        let rows: [u8; 2] = [reservation_input(left, a, op >= 18), reservation_input(right, b, op >= 18)]
+        let start = if a == 0 { 1u64 } else { 0u64 }
+        let end = if b == 0 { 1u64 } else { 2u64 }
+        let renew = op % 18u8 >= 9
+        let mode = if renew { 1u8 } else { 2u8 }
+        let result = decide_reservations(mode, 1, mut rows[start..end])
+        let first = field_conflict(left, a, op >= 18)
+        let second = field_conflict(right, b, op >= 18)
+        let expected = if first == 0 && second == 0 { 1u8 } else { 2u8 }
+        if result != expected || (a != 0 && rows[0] != 128 + first) || (b != 0 && rows[1] != 128 + second) {
+            r.board = 9
+            return
+        }
+        if result == 1 {
+            let next = if renew { 2u8 } else { 0u8 }
+            if a != 0 { left = next }
+            if b != 0 { right = next }
+            r.board = 3u8 * left + right
+        }
+    }
+    fn observe(r: Self) -> u8 { r.board }
+}
+
+test "[field.project] production renewal and release match every reservation edge" {
+    let spec = verify.spec<Changes, u8, u8>(Changes {})
+    let graph = spec.try_explore(.{ name: "changes" })
+    graph.verdict.assert_proved()
+    let claims = Claims { board: 4 }
+    let check = spec.try_conform(graph.space, mut claims, .{ name: "decisions" })
+    let assert .Proved { stats: .Graph { states, edges, .. } } = check
+    assert states == 9 && edges == 207
+}
+
+test "[field.project] admission and release distinguish named writers and local people" {
+    let rows: [u8; 3] = [6, 2, 6]
+    assert reservations(0, 1, mut rows[0..0]) == 1
+    assert reservations(0, 1, mut rows[..]) == 2
+    assert rows[0] == 133 && rows[1] == 134 && rows[2] == 133
+    for op in 1u8..3u8 {
+        for named in 0u8..2u8 {
+            let changes: [u8; 6] = [0, 1, 2, 6, 10, 14]
+            assert reservations(op, named, mut changes[..]) == 2
+            let person = op == 2 && named == 0
+            assert changes[0] == 132 && changes[1] == 129
+            assert changes[2] == (if person { 131u8 } else { 130u8 })
+            assert changes[3] == 131
+            assert changes[4] == (if person { 128u8 } else { 130u8 })
+            assert changes[5] == 128
+        }
+    }
+    let invalid: [u8; 3] = [14, 14, 7]
+    assert reservations(1, 1, mut invalid[..]) == 0
+    assert invalid[0] == 14 && invalid[1] == 14
+    assert reservations(0, 1, mut invalid[..]) == 0
+    assert reservations(1, 1, mut invalid[0..0]) == 0
+    assert reservations(3, 1, mut invalid[0..1]) == 0
+    assert reservations(2, 2, mut invalid[0..1]) == 0
+}
+
+test "[field.project] replay one stale target in a valid batch" (seed: u64, mut t: std.Tape) {
+    let index = t.pick(32)
+    let rows: [u8; 33] = [14u8; 33]
+    rows[index] = 6
+    let op = if t.pick(2) == 1 { 1u8 } else { 2u8 }
+    assert reservations(op, 1, mut rows[..]) == 0
+    let refused = reservations(op, 1, mut rows[0..32]) == 2
+    assert refused == true
+    for i in 0u64..32u64 {
+        assert rows[i] == (if i == index { 131u8 } else { 128u8 })
+    }
+    assert rows[32] == 14
+}

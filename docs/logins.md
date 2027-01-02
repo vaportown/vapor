@@ -52,7 +52,7 @@ Leave out `--effort` to use the client’s default. To require one release, run 
 
 Vapor can show a weekly or monthly allowance while the login waits. To start a session, the same login must report `disabled` for `payAsYouGo.mode` in `grok usage --json`. If the field is missing or has any other value, including `unlimited`, Vapor stops before sending a prompt.
 
-Check [Grok billing](https://grok.com/dashboard/billing) for [additional usage or on-demand charges](https://docs.grok.com/build/agents-window/help/account-and-billing/overages). Turning off Auto Top-up can [leave prepaid credit available](https://docs.grok.com/x-subscription/prepaid-balance). After you turn off pay-as-you-go, check `vapor harness status` again.
+Check [Grok billing](https://grok.com/dashboard/billing) for [additional usage or on-demand charges](https://docs.grok.com/build/agents-window/help/account-and-billing/overages). Turning off Auto Top-up can [leave prepaid credit available](https://docs.grok.com/x-subscription/prepaid-balance). After you turn off pay-as-you-go, open **Usage** in Vapor, select your Grok login, and choose **Read again**. Run `vapor harness status` to see the latest reading.
 
 If your profile defines [custom models or request headers](https://docs.grok.com/build/settings/reference), keep those settings in a separate Grok profile. A custom model can use the same ID as a subscription model. Vapor checks the profile before it starts a session.
 

@@ -100,7 +100,7 @@ use vapor_providers::interrupted::{
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mode::Mode;
 use vapor_providers::{
-    SessionProgram, adapter_for, antigravity, claude, codex, model_cache, stage,
+    LaunchError, SessionProgram, adapter_for, antigravity, claude, codex, model_cache, stage,
 };
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
@@ -4212,11 +4212,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Ok(pty) => return Ok((lease, pty)),
                 Err(error) => error,
             };
-            let _ = self.transport.release_lease(lease.token);
+            self.transport.release_lease(lease.token)?;
+            // [prompt.models] A model list can change after the lease. Only a fresh,
+            // unassigned request can try another login, before any client starts.
+            let other = matches!(error, LaunchError::NotOffered(_))
+                && self.config.provider == ProviderKind::Grok
+                && lease.provider == self.config.provider
+                && self.starts_from().is_none()
+                && self.config.first_login.is_none()
+                && !self.config.worker
+                && self.restore.is_none()
+                && vapor_providers::grok::resume_id(&self.config.extra_args).is_none();
+            let error = error.message();
+            if other {
+                req.allow_cross_provider = false;
+            }
             // Not every conversation can go to another login. Such a one opens on its own,
             // even at its limit.
             let own = |from: ResumeConversation| from.account == lease.account_id;
-            if self.starts_from().is_none_or(own)
+            if (!other && self.starts_from().is_none_or(own))
                 || req.exclude_accounts.contains(&lease.account_id)
             {
                 return Err(error);
@@ -9095,6 +9109,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 self.replacement_settings.set(answer);
                                 self.launch_accounts.replace(Some(accounts));
                                 self.spawn_for_lease(&lease, false)
+                                    .map_err(LaunchError::message)
                             });
                             let accounts = self.launch_accounts.take().unwrap_or_default();
                             let mut rep = match spawned {
@@ -10040,7 +10055,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let lease = if at_limit {
                 self.acquire_at_limit(request, &before.accounts)?
             } else if initial {
-                self.acquire_provider_default(request, &before.accounts, &current)?
+                self.acquire_provider_default(request, before, &current)?
             } else {
                 (self.transport).acquire_next(request, use_reserve, at_work)?
             };
@@ -10152,9 +10167,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn acquire_provider_default(
         &self,
         req: AcquireLeaseRequest,
-        accounts: &[AccountRecord],
+        before: &availability::Snapshot,
         current: &impl Fn() -> bool,
     ) -> Result<Option<vapor_proto::Lease>, String> {
+        let accounts = &before.accounts;
         let acquire = |request| {
             if current() {
                 self.transport.acquire_lease(request)
@@ -10162,7 +10178,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Ok(None)
             }
         };
-        let Some(started) = self.picked() else {
+        let picked = self.picked();
+        let command = picked.is_none() && req.provider == ProviderKind::Grok;
+        let Some(started) = picked.or_else(|| {
+            if !command {
+                return None;
+            }
+            vapor_providers::grok::choice(self.config.model.as_deref(), &self.config.extra_args)
+        }) else {
             return self.acquire_with_room(req, accounts, acquire);
         };
         // Use the same family meters as the picker. A limit on another family
@@ -10170,10 +10193,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let logins = accounts.iter().filter(|a| {
             a.provider == self.config.provider && !req.exclude_accounts.contains(&a.id)
         });
-        let lists = self.lists();
+        let lists = &before.models;
         let mut groups = lists.takes(logins.clone(), &started, now_secs());
-        if let Some(kept) = self.kept.borrow().get(&self.config.provider) {
-            groups.sort_by_key(|group| !kept.fits(&group[0], &lists, &started));
+        if command {
+            // [prompt.models] Direct flags require the exact effort. Prefer a match,
+            // then let the live check try logins with stale or missing lists.
+            if let Some(want) = started.effort {
+                groups.retain(|group| {
+                    lists
+                        .for_start(&group[0], &started)
+                        .is_some_and(|offer| offer.efforts.contains(&want))
+                });
+            }
+            let rest: Vec<_> = logins
+                .clone()
+                .filter(|row| !groups.iter().any(|g| g.contains(&row.id)))
+                .map(|row| row.id.clone())
+                .collect();
+            if !rest.is_empty() {
+                groups.push(rest);
+            }
+        } else if let Some(kept) = self.kept.borrow().get(&self.config.provider) {
+            groups.sort_by_key(|group| !kept.fits(&group[0], lists, &started));
         }
         if req.allow_cross_provider {
             groups.push(Vec::new());
@@ -10269,7 +10310,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         lease: &vapor_proto::Lease,
         initial: bool,
-    ) -> Result<LivePty, String> {
+    ) -> Result<LivePty, LaunchError> {
         let account = self.find_account(&lease.account_id)?;
         if initial && let Some(item) = &self.restore {
             crate::rex::recovery::verify_account(item, &self.find_account(&item.account)?)?;
@@ -10279,7 +10320,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && self.config.pin_initial_provider
                 && lease.provider != self.config.provider)
         {
-            return Err("The harness does not match the selected provider. Run `vapor harness ls` and retry.".into());
+            return Err(LaunchError::Stop("The harness does not match the selected provider. Run `vapor harness ls` and retry.".into()));
         }
         // A conversation placed for a launch that never started is taken back.
         let spawned = self.spawn_placed(lease, account, initial);
@@ -10305,7 +10346,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         account: &AccountRecord,
         spec: &mut SpawnSpec,
-    ) -> Result<SessionProgram, String> {
+    ) -> Result<SessionProgram, LaunchError> {
         let preferred = self
             .kept
             .borrow()
@@ -10320,12 +10361,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         lease: &vapor_proto::Lease,
         account: AccountRecord,
         initial: bool,
-    ) -> Result<LivePty, String> {
+    ) -> Result<LivePty, LaunchError> {
         let (mut spec, review_route, launch_notice) =
             self.build_spawn_spec_with_hook(&account, initial)?;
-        let program = self.prepare_program(&account, &mut spec)?;
-        let login_bound = account.provider == ProviderKind::Grok
-            && !vapor_providers::grok::can_leave_login(&account, Path::new(&spec.cwd));
+        let restricted = |spec: &SpawnSpec| {
+            account.provider == ProviderKind::Grok
+                && !vapor_providers::grok::can_leave_login(&account, Path::new(&spec.cwd))
+        };
+        let program = self
+            .prepare_program(&account, &mut spec)
+            .map_err(|error| match error {
+                LaunchError::NotOffered(why) if restricted(&spec) => LaunchError::Stop(why),
+                error => error,
+            })?;
+        let login_bound = restricted(&spec);
         mark_session_lines(&mut spec, self.inbox.is_some());
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
@@ -22479,7 +22528,7 @@ esac
 
     // [prompt.newest] A login may gain beta access between Home and spawn.
     #[test]
-    #[ignore = "runs five launches against a Grok command fixture (scripts/long-tests.sh)"]
+    #[ignore = "runs six launches against a Grok command fixture (scripts/long-tests.sh)"]
     fn grok_launch_distinguishes_a_cached_family_from_an_exact_release() {
         use vapor_proto::{
             dispatch::Started,
@@ -22517,6 +22566,7 @@ esac
             (old, "  - grok-5-beta", None, Medium, beta, Medium),
             (old, both, None, Xhigh, beta, High),
             (beta, "  - grok-4.7", None, Max, old, Xhigh),
+            (beta, "  - grok-4.7", None, High, old, High),
             (beta, both, Some(old), Xhigh, old, Xhigh),
         ] {
             std::fs::write(
@@ -22556,7 +22606,15 @@ esac
             let launch = runs.launch.unwrap();
             assert_eq!(launch.model, expected);
             assert_eq!(launch.effort, Some(actual));
-            assert_eq!(launch.changed, effort != actual);
+            let older = pin.is_none() && cached == beta && expected == old;
+            assert_eq!(launch.changed, older || effort != actual);
+            let mut notice = Vec::new();
+            runner.report_first(&login, &mut notice);
+            if older {
+                assert!(String::from_utf8(notice).unwrap().contains(old));
+            } else if effort == actual {
+                assert!(notice.is_empty());
+            }
             assert!(
                 spec.argv
                     .windows(2)
@@ -23205,6 +23263,55 @@ esac
         assert_eq!(ran.effort, Some(Effort::High));
         assert!(ran.changed);
         assert!(String::from_utf8(tab).unwrap().contains("gpt-6.2-sol high"));
+    }
+
+    // [prompt.newest] [prompt.models] A direct command has no Home picker.
+    // Prefer a known match before weighing the room on each login.
+    #[test]
+    fn direct_grok_commands_rank_the_offers_of_the_two_logins() {
+        let home = tempfile::tempdir().unwrap();
+        offers(
+            home.path(),
+            &[
+                ("grok:a", "grok", "grok-4.7", &["high", "xhigh"]),
+                ("grok:b", "grok", "grok-5-beta", &["high", "max"]),
+            ],
+        );
+        let mut before = availability::Snapshot::default();
+        before.models = model_cache::Lists::read(home.path());
+        for (id, used) in [("grok:a", 100), ("grok:b", 6500)] {
+            let profile = home.path().join(id.trim_start_matches("grok:"));
+            fs::create_dir(&profile).unwrap();
+            let mut login = codex_account(id, id, &profile, false);
+            login.provider = ProviderKind::Grok;
+            let key = vapor_providers::trail::account_key(login.provider, id);
+            vapor_providers::grok::bind(&mut login, &key);
+            login.usage.as_mut().unwrap().weekly = Some(window(used, None));
+            before.accounts.push(login);
+        }
+        for (command, want) in [
+            ("--model grok-5-beta", "grok:b"),
+            ("--reasoning-effort=max", "grok:b"),
+            ("--effort xhigh", "grok:a"),
+            ("-m grok-4.7", "grok:a"),
+            ("-- --model grok-4.7", "grok:b"),
+            ("", "grok:b"),
+        ] {
+            let store = LocalPoolStore::in_memory();
+            for login in &before.accounts {
+                store.upsert_account(login.clone()).unwrap();
+            }
+            let mut config = RunnerConfig::new(ProviderKind::Grok, home.path().to_string_lossy());
+            config.extra_args = command.split_whitespace().map(str::to_owned).collect();
+            let mut request = asks(&config);
+            request.allow_cross_provider = false;
+            let runner = PtySessionRunner::new(config, store);
+            let lease = runner
+                .acquire_provider_default(request, &before, &|| true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.account_id.0, want, "{command}");
+        }
     }
 
     // [prompt.newest] [limit.switch]

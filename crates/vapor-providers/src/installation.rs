@@ -111,6 +111,28 @@ pub(crate) fn locate(name: &str, home: Option<&Path>) -> Option<PathBuf> {
         .find(|p| usable(p))
 }
 
+/// Only a verified mismatch before the client starts can move a fresh
+/// request to another login. Keep billing, identity, and spawn failures final.
+#[derive(Debug)]
+pub enum LaunchError {
+    NotOffered(String),
+    Stop(String),
+}
+
+impl LaunchError {
+    pub fn message(self) -> String {
+        match self {
+            Self::NotOffered(why) | Self::Stop(why) => why,
+        }
+    }
+}
+
+impl From<String> for LaunchError {
+    fn from(why: String) -> Self {
+        Self::Stop(why)
+    }
+}
+
 /// The program checked for one launch, together with the inherited settings
 /// to remove before applying its login. [sessions.by-hand]
 pub struct SessionProgram {
@@ -125,7 +147,7 @@ impl SessionProgram {
         account: &AccountRecord,
         spec: &mut vapor_core::SpawnSpec,
     ) -> Result<Self, String> {
-        Self::prepare_with_effort(account, spec, None)
+        Self::prepare_with_effort(account, spec, None).map_err(LaunchError::message)
     }
 
     /// A family preference can be fitted to a live offer. A level written
@@ -134,7 +156,7 @@ impl SessionProgram {
         account: &AccountRecord,
         spec: &mut vapor_core::SpawnSpec,
         preferred: Option<vapor_proto::home::Effort>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LaunchError> {
         let mut path = PathBuf::from(&spec.program);
         let remove_env: &'static [&'static str] = match account.provider {
             // The parent shell or session can name a different login.

@@ -175,6 +175,22 @@ pub(super) fn requested(args: &[String]) -> Result<(Option<GrokRelease>, Option<
     Ok((opts.pin, opts.level))
 }
 
+/// Rank the logins for a direct command with the same options that will
+/// reach the selected client. A literal prompt cannot choose a model.
+pub fn choice(model: Option<&str>, extra: &[String]) -> Option<vapor_proto::dispatch::Started> {
+    use vapor_proto::{
+        dispatch::Started,
+        home::{Effort, Family},
+    };
+    let opts = options(model, extra).ok()?;
+    let effort = opts
+        .level
+        .and_then(|word| Effort::ALL.into_iter().find(|level| level.name() == word));
+    let mut start = Started::new(Family::Grok, effort);
+    start.release = opts.pin.map(|release| release.id().to_owned());
+    Some(start)
+}
+
 /// Keep a session on Grok when another client could lose the person's
 /// instructions, sandbox or tool restrictions. A new Grok process receives
 /// those same arguments and environment. [limit.other-client]

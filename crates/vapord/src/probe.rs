@@ -448,12 +448,10 @@ pub(crate) async fn probe_observations(
                             }
                             account.readiness = match why {
                                 grok::ProbeError::SignedOut => AccountReadiness::SignedOut,
-                                grok::ProbeError::Unavailable(_)
-                                    if *before == AccountReadiness::SignedOut =>
-                                {
+                                _ if *before == AccountReadiness::SignedOut => {
                                     return None;
                                 }
-                                grok::ProbeError::Unavailable(_) => AccountReadiness::Limited {
+                                _ => AccountReadiness::Limited {
                                     reason: why.reason().into(),
                                     resets_at_secs: None,
                                 },

@@ -121,6 +121,7 @@ async fn read_again(state: &DaemonState, id: &AccountId) -> Result<(), No> {
 fn was_read(pass: io::Result<bool>, trouble: Option<String>) -> Result<(), No> {
     let say = match (pass, trouble) {
         (Ok(true), None) => return Ok(()),
+        (Ok(true), Some(why)) if why.ends_with(['.', '?', '!']) => why,
         (Ok(true), Some(why)) => format!("{why}."),
         (Ok(false), _) => "This takes a while. The row changes when it's done.".into(),
         (Err(error), _) => {
@@ -654,6 +655,12 @@ mod tests {
     fn a_reading_that_failed_says_why() {
         let slow = "Claude Code took more than 20 seconds";
         assert_eq!(was_read(Ok(true), None), Ok(()));
+        // [usage.login] A Grok billing explanation is already a full sentence.
+        let billing = vapor_providers::grok::PAYGO;
+        assert_eq!(
+            was_read(Ok(true), Some(billing.into())),
+            Err(No::new(Refusal::Failed, billing))
+        );
         for (pass, words) in [
             (Ok(true), "Claude Code took more than 20 seconds."),
             (

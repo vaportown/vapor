@@ -1936,13 +1936,37 @@ impl News {
 
 impl Part for Prompt {
     #[cfg(feature = "desktop")]
+    fn desktop_return(&mut self, key: &str, home: &Home, cx: &Cx) {
+        // A native prompt is independent of which rows fit in the hidden grid.
+        // Restore only this start, through the same history and key as the TUI.
+        if self.free()
+            && self.asks.is_empty()
+            && self.again.is_none()
+            && self
+                .unsent
+                .first()
+                .is_some_and(|(start, _)| start.key == key && !start.paid)
+        {
+            self.put_back(home, cx);
+        }
+    }
+
+    #[cfg(feature = "desktop")]
     fn desktop_prompt(&self) -> Option<&Field> {
         (self.review.is_none()
             && matches!(self.under, Under::Nothing)
             && !self.voice.is_open()
             && self.asks.is_empty()
             && self.unsent.is_empty()
-            && self.again.is_none()
+            && self.again.as_ref().is_none_or(|start| {
+                !start.paid
+                    && !start.key.is_empty()
+                    && start.route.is_none()
+                    && start.from.is_none()
+                    && start.instead_of.is_none()
+                    && matches!(start.choice.target, Target::Model(_))
+                    && start.choice.openrouter_model.is_none()
+            })
             && self.anyway.is_none()
             && self.wish.is_none())
         .then_some(&self.field)

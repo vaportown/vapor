@@ -22,6 +22,13 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_row_v1(previous: u8, current: u8, facts: u8) -> u8;
+    fn vapor_path_tail_v1(
+        here: *const u8,
+        here_len: usize,
+        other: *const u8,
+        other_len: usize,
+    ) -> u64;
     fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
     fn vapor_mission_v1(flags: u8, now: u64, report: u64, poll: u64) -> u8;
     fn vapor_watch_v1(
@@ -33,6 +40,17 @@ unsafe extern "C" {
     ) -> u8;
     fn vapor_forecast_v1(previous: u64, latest: u64, now: u64, resets: u8, back: u64) -> u8;
     fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
+    fn vapor_page_v1(
+        mode: u8,
+        bounds: *const u64,
+        count: usize,
+        rows: *const u64,
+        len: usize,
+        cursor: *mut u64,
+        slots: usize,
+    ) -> u8;
+    fn vapor_retained_v1(aged: u64, head: u64, previous: u64, capacity: u64) -> u64;
+    fn vapor_reservations_v1(op: u8, named: u8, rows: *mut u8, len: usize) -> u8;
     fn vapor_notice_v1(
         op: u8,
         flags: u8,
@@ -49,8 +67,11 @@ unsafe extern "C" {
     fn vapor_panes_v1(flags: u8) -> u32;
     fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
+    fn vapor_delivery_v1(launch: u8, phase: u8, event: u8) -> u8;
     fn vapor_answer_v1(count: u8, caps: u8, stage: u8, selected: u16, action: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
+    fn vapor_typeset_v1(source: *const u8, source_len: usize, out: *mut u64, out_len: usize)
+    -> u64;
     fn vapor_reader_v1(
         flags: u8,
         asks: u32,
@@ -178,6 +199,34 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
 }
 
+/// Shared sidebar presentation. An unavailable rule can only remove
+/// decoration. It cannot suppress a session, identity label or excerpt.
+pub fn row_cues(previous: u8, current: u8, facts: u8) -> u8 {
+    // SAFETY: Three integers passed by value. The function retains no state.
+    let (bits, trap) = unsafe {
+        (
+            vapor_row_v1(previous, current, facts),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap == 0 && bits < 16 { bits } else { 0 }
+}
+
+/// A path fragment may only begin after a slash or at the start of the
+/// original string. On a trap or a split scalar, show the full path.
+pub fn path_tail(here: &str, other: &str) -> usize {
+    // SAFETY: Both non-mutating byte slices live for the whole call.
+    let (at, trap) = unsafe {
+        let offset = vapor_path_tail_v1(here.as_ptr(), here.len(), other.as_ptr(), other.len());
+        (offset, vaporpolicy_rt_last_trap_code())
+    };
+    if trap == 0 && at > 0 && at < here.len() as u64 && here.as_bytes()[at as usize - 1] == b'/' {
+        at as usize
+    } else {
+        0
+    }
+}
+
 /// Replace each section tag with a visibility bit. Counts include hidden
 /// matches so a filter never shadows the other available sections.
 pub fn sections(filter: u8, rows: &mut [u8]) -> Option<[u32; 7]> {
@@ -276,6 +325,84 @@ pub(crate) fn focus(
     };
     let index = usize::try_from(n.checked_sub(1)?).ok()?;
     (trap == 0 && index < count.max(1)).then_some(index)
+}
+
+/// A supplied cursor is a claim from a peer. With no claim the daemon
+/// asks for the next cursor from the same ordered positions.
+pub fn event_cursor(
+    after: u64,
+    head: u64,
+    gap: Option<(u64, u64)>,
+    limit: usize,
+    rows: &[u64],
+    claimed: Option<u64>,
+) -> Option<u64> {
+    let mode = u8::from(gap.is_some()) + 2 * u8::from(claimed.is_some());
+    let (from, to) = gap.unwrap_or_default();
+    let bounds = [after, head, from, to, u64::try_from(limit).ok()?];
+    let mut next = claimed.unwrap_or(after);
+    // SAFETY: The caller owns all three disjoint slices. The library
+    // writes only the one cursor slot, retaining no references.
+    let (ok, trap) = unsafe {
+        (
+            vapor_page_v1(
+                mode,
+                bounds.as_ptr(),
+                bounds.len(),
+                rows.as_ptr(),
+                rows.len(),
+                &mut next,
+                1,
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (ok == 1
+        && trap == 0
+        && claimed.is_none_or(|n| next == n)
+        && (after..=head.max(after)).contains(&next))
+    .then_some(next)
+}
+
+/// An invalid retention result must not authorize removing another row.
+/// Only a cut required by age or row count may extend the previous one.
+pub fn retained_prefix(aged: u64, head: u64, previous: u64, capacity: u64) -> u64 {
+    // SAFETY: Four integers passed by value, without host state.
+    let (through, trap) = unsafe {
+        (
+            vapor_retained_v1(aged, head, previous, capacity),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap != 0
+        || through < previous
+        || through > head
+        || (through > previous && through > aged && head - through < capacity)
+    {
+        return previous.min(head);
+    }
+    through
+}
+
+/// A whole reservation batch under the store's write lock. A trap or
+/// incomplete output is never an invitation to try the write another way.
+pub fn reservation_batch(op: u8, named: bool, rows: &mut [u8]) -> Option<bool> {
+    // SAFETY: The exclusive slice stays live for the call. The library
+    // writes only this slice and retains no pointer or host capability.
+    let (result, trap) = unsafe {
+        (
+            vapor_reservations_v1(op, named.into(), rows.as_mut_ptr(), rows.len()),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    if trap != 0 || rows.iter().any(|row| !(128..=134).contains(row)) {
+        return None;
+    }
+    match result {
+        1 if rows.iter().all(|row| *row == 128) => Some(true),
+        2 if rows.iter().any(|row| *row != 128) => Some(false),
+        _ => None,
+    }
 }
 
 /// Scalar boundary used by vapor-notify. The caller owns the operation
@@ -425,6 +552,53 @@ impl Availability {
             (result, vaporpolicy_rt_last_trap_code())
         };
         result == (2, 0)
+    }
+}
+
+/// [queue.answer-once] Display state for an already submitted operation.
+/// The only input to this rule is a host-matched event. No event initiates
+/// a new request or allows a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Delivery {
+    Idle,
+    Waiting,
+    Interrupted,
+    Confirmed,
+    Changed,
+    Declined,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeliveryEvent {
+    Sent,
+    Disconnect,
+    Done,
+    Started,
+    Changed,
+    Declined,
+    Unknown,
+    Dismiss,
+}
+
+impl Delivery {
+    pub fn after(self, launch: bool, event: DeliveryEvent) -> Self {
+        // SAFETY: this export takes three integers by value and retains no state.
+        let (phase, trap) = unsafe {
+            let n = vapor_delivery_v1(u8::from(launch), self as u8, event as u8);
+            (n, vaporpolicy_rt_last_trap_code())
+        };
+        match (trap, phase) {
+            (0, 0) => Self::Idle,
+            (0, 1) => Self::Waiting,
+            (0, 2) => Self::Interrupted,
+            (0, 3) => Self::Confirmed,
+            (0, 4) => Self::Changed,
+            (0, 5) => Self::Declined,
+            _ => Self::Uncertain,
+        }
     }
 }
 
@@ -675,12 +849,67 @@ pub struct Paragraph {
     pub text: String,
     pub role: u8,
     pub gap: u8,
+    /// Non-overlapping UTF-8 ranges [start, end, style]. Hosts always display
+    /// the original text. The only actions are the Screen's separate links.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<[u32; 3]>,
 }
 
-/// [screen.tap] The source index of a displayed heading. The title itself
+impl Paragraph {
+    pub fn plain(role: u8, text: String, gap: u8) -> Self {
+        Self {
+            role,
+            text,
+            gap,
+            runs: Vec::new(),
+        }
+    }
+
+    /// Decoration is optional. A failed parse must not hide the answer or
+    /// change the reader's controls.
+    pub fn typeset(text: &str) -> Vec<[u32; 3]> {
+        if text.len() > 65536
+            || !text
+                .bytes()
+                .any(|b| matches!(b, b'#' | b'~' | b'`' | b'*' | b'|' | b'\n' | b'\r'))
+        {
+            return Vec::new();
+        }
+        let mut plan = [0u64; 256];
+        // SAFETY: source and output are disjoint and valid for this call.
+        // Validate every returned range before handing any to a renderer.
+        let (count, trap) = unsafe {
+            let n = vapor_typeset_v1(text.as_ptr(), text.len(), plan.as_mut_ptr(), plan.len());
+            (n, vaporpolicy_rt_last_trap_code())
+        };
+        if trap != 0 || count > plan.len() as u64 {
+            return Vec::new();
+        }
+        let mut runs = Vec::with_capacity(count as usize);
+        let mut last = 0;
+        for &word in &plan[..count as usize] {
+            let start = (word & 0xff_ffff) as u32;
+            let end = ((word >> 24) & 0xff_ffff) as u32;
+            let role = (word >> 48) as u32;
+            if start < last
+                || start >= end
+                || !(1..=5).contains(&role)
+                || text.get(start as usize..end as usize).is_none()
+            {
+                return Vec::new();
+            }
+            runs.push([start, end, role]);
+            last = end;
+        }
+        runs
+    }
+}
+
+/// [screen.tap] The source index of a displayed passage or heading. The text itself
 /// is untrusted and several items can have the same title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderItem {
+    Passage(usize),
     Mission(usize),
     Request(usize),
 }
@@ -753,15 +982,12 @@ impl Reader<'_> {
             let text = self.field(word as u8, at)?;
             if !text.is_empty() {
                 match word as u8 {
+                    6 => item(paragraphs.len(), ReaderItem::Passage(at)),
                     14 => item(paragraphs.len(), ReaderItem::Mission(at)),
                     17 => item(paragraphs.len(), ReaderItem::Request(at)),
                     _ => {}
                 }
-                paragraphs.push(Paragraph {
-                    text: text.to_owned(),
-                    role,
-                    gap,
-                });
+                paragraphs.push(Paragraph::plain(role, text.to_owned(), gap));
             }
         }
         Some(paragraphs)
@@ -784,6 +1010,29 @@ pub fn style(width: u32, zoom: u16, compact: bool) -> Option<[u16; 10]> {
 mod tests {
     use super::*;
     use crate::{capacity, presentation};
+
+    // [screen.select]
+    #[test]
+    fn reading_marks_keep_source_bytes_and_have_a_bounded_plain_fallback() {
+        let text = "🍎\r\n# Read\r\n\r\n**Run** `cargo`\n\n~~~\n# Ignore\n~~~";
+        let runs = Paragraph::typeset(text);
+        let parts: Vec<_> = runs
+            .iter()
+            .map(|&[a, b, style]| (&text[a as usize..b as usize], style))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("# Read", 1),
+                ("**Run**", 5),
+                ("`cargo`", 4),
+                ("~~~\n# Ignore\n~~~", 3)
+            ]
+        );
+        assert!(Paragraph::typeset(&"# ".repeat(32769)).is_empty());
+        assert!(Paragraph::typeset(&"`x` ".repeat(257)).is_empty());
+        assert!(Paragraph::typeset("A [link](action:1) and <b>plain text</b>").is_empty());
+    }
 
     // [screen.widths]
     #[test]
