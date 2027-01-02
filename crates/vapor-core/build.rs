@@ -92,6 +92,7 @@ fn build_policy() {
         "extern uint32_t vapor_panes_v1(uint8_t flags);",
         "extern uint8_t vapor_toolbar_v1(uint8_t page, uint8_t menu, uint8_t mode);",
         "extern uint32_t vapor_navigation_v1(uint8_t section, uint8_t caps);",
+        "extern uint8_t vapor_replacement_v1(uint8_t flags, uint64_t elapsed_ms);",
         "extern uint8_t vapor_held_v1(uint64_t first, uint64_t at);",
         "extern uint8_t vapor_observe_v1(uint8_t flags, uint64_t reserve, uint64_t recover, uint64_t prior, uint64_t current);",
         "extern int32_t vaporpolicy_rt_last_trap_code(void);",

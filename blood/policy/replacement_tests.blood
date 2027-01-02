@@ -1,0 +1,29 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[limit.safe] a replacement needs an uninterrupted empty frame" {
+    for code in 0u16..256u16 {
+        let flags = code.to_u8()
+        for ms in [0u64, 19u64, 20u64, 21u64, 199u64, 200u64, 201u64, 18446744073709551615u64] {
+            let step = replacement(flags, ms)
+            assert (step == 0) == (flags >= 64)
+            assert (step == 1) == (flags < 64 && flags != 31 && flags != 63)
+            assert (step == 2) == ((flags == 31 && ms < 20) || (flags == 63 && ms < 200))
+            assert (step == 3) == ((flags == 31 && ms >= 20) || (flags == 63 && ms >= 200))
+        }
+    }
+}
+
+test "[limit.safe] replay the prefix of a busy report" (seed: u64, mut t: std.Tape) {
+    let elapsed = 20u64 + t.pick(200)
+    let covered = replacement(23, elapsed) == 1
+    assert covered == true
+}
+
+test "[limit.safe] replay an editor that just appeared" (seed: u64, mut t: std.Tape) {
+    let elapsed = t.pick(20)
+    let early = replacement(31, elapsed) == 2
+    assert early == true
+}
