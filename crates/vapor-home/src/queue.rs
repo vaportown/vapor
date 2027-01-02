@@ -309,8 +309,34 @@ pub(crate) fn completed(need: &Need) -> bool {
     need.kind == NeedKind::MissionResult && !need.failed && !need.care && !need.unchecked
 }
 
+// [missions.stop] A short summary puts pending priorities on the first line.
+// Linked missions can then come before a separate line of resolved findings.
+fn same_counts(snapshot: &str, current: &str) -> bool {
+    if snapshot == current {
+        return true;
+    }
+    let mut lines = current.lines();
+    let first = lines.next().unwrap_or_default();
+    let (then, priorities) = snapshot.split_once(" · ").unwrap_or((snapshot, ""));
+    let (now, pending) = first.split_once(" · ").unwrap_or((first, ""));
+    // Older daemons also include the command for the full report.
+    let outcomes = lines
+        .take_while(|line| !line.starts_with("Details · vapor mission show "))
+        .filter(|line| {
+            !line.starts_with("Report ")
+                && !line.starts_with("Owner ")
+                && !line.starts_with("Sent to ")
+                && !line.ends_with(" more linked missions")
+        });
+    priorities == pending
+        && std::iter::once(now)
+            .chain(outcomes)
+            .flat_map(|line| line.split(", "))
+            .eq(then.split(", "))
+}
+
 /// [missions.stop] The dated counts are useful when ownership has changed.
-/// Compare the entire generated line. Leave the saved text and manager's words alone.
+/// Compare all the counts. Leave the saved text and manager's words alone.
 fn result_body(need: &Need) -> Option<&str> {
     use vapor_core::missions::stop::COMPLETION_TITLE;
     if !completed(need) {
@@ -326,14 +352,9 @@ fn result_body(need: &Need) -> Option<&str> {
             .detail
             .as_deref()
             .and_then(|s| s.strip_prefix("Current findings · "))
+        && same_counts(then, current)
     {
-        // Older daemons put outcomes and a CLI hint on separate lines.
-        let counts = current
-            .split_once("\nDetails · vapor mission show ")
-            .map_or(current, |(s, _)| s);
-        if then == counts || then == counts.replace('\n', ", ") {
-            return Some(report);
-        }
+        return Some(report);
     }
     Some(body)
 }

@@ -5443,6 +5443,33 @@ fn the_result_shows_matching_counts_once_and_preserves_a_different_snapshot() {
     assert!(updated.contains("Findings at completion · 2 unassigned, 2 verified"));
 }
 
+// [missions.stop] A repair can finish with a link back to the original report.
+#[test]
+fn a_linked_report_keeps_the_link_without_repeating_matching_counts() {
+    use vapor_core::missions::stop::COMPLETION_TITLE;
+    let mut result = sample::mission_result().needs.remove(0);
+    let link = "Report m-source · brief complete";
+    let mut body = |then: &str, current: &str| {
+        result.text =
+            format!("{COMPLETION_TITLE}\nFindings at completion · {then}\nKept the limit.");
+        result.detail = Some(format!("Current findings · {current}"));
+        result_body(&result).unwrap().to_owned()
+    };
+    let same = body("1 verified", &format!("1 verified\n{link}"));
+    assert_eq!(same, "Kept the limit.");
+    let pending = format!("1 unassigned · 1 P1 pending\n{link}\n1 verified");
+    let then = "1 unassigned, 1 verified · 1 P1 pending";
+    assert_eq!(body(then, &pending), "Kept the limit.");
+    let escalated = pending.replace("P1", "P0");
+    assert!(body(then, &escalated).contains("Findings at completion"));
+    let linked = format!("1 unassigned\n{link}\nOwner m-fix · working\n1 verified");
+    assert_eq!(body("1 unassigned, 1 verified", &linked), "Kept the limit.");
+    assert!(body("1 unassigned", &linked).contains("Findings at completion"));
+    assert!(body("2 verified", &linked).contains("Findings at completion"));
+    let detail = drawn(details(&result, WIDE.into(), Tone::Dim));
+    assert!(detail.contains(link) && detail.contains("Owner m-fix · working"));
+}
+
 // [missions.chat] [queue.first] [screen.widths] [screen.tap]
 #[test]
 fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
