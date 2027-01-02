@@ -32,6 +32,25 @@ pub struct Handoff {
     pub keys: Vec<String>,
 }
 
+fn saved_manager(conn: &SqliteConn, id: &str) -> Result<String, String> {
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
+        &[id.into()],
+    )?;
+    Ok(manager_text(rows.first().ok_or("The mission is missing.")?, 0).into())
+}
+
+enum Acceptance<'a> {
+    Manual {
+        by: Author,
+        replace: Option<&'a str>,
+    },
+    Route {
+        report: u64,
+        owner: u64,
+    },
+}
+
 impl VaporStore {
     /// The caller authenticates the person or the receiving mission's chat.
     /// Only the decision layer interprets the manager records.
@@ -48,21 +67,82 @@ impl VaporStore {
             Option<&str>,
         ) -> Result<Option<Handoff>, String>,
     ) -> Result<bool, String> {
+        self.accept_findings(
+            from,
+            to,
+            Acceptance::Manual {
+                by,
+                replace: replace_owner,
+            },
+            now,
+            apply,
+        )
+    }
+
+    /// [missions.stop] The daemon supplies the exact pair it checked
+    /// for disabled jobs and folder restrictions. Only the decision layer
+    /// can select findings covered by the current acceptance.
+    pub fn accept_routed_findings(
+        &self,
+        report: &MissionRecord,
+        owner: &MissionRecord,
+        now: Secs,
+        apply: impl FnOnce(
+            (&MissionRecord, &str),
+            (&MissionRecord, &str),
+        ) -> Result<Option<Handoff>, String>,
+    ) -> Result<bool, String> {
+        self.accept_findings(
+            &report.id,
+            &owner.id,
+            Acceptance::Route {
+                report: report.revision,
+                owner: owner.revision,
+            },
+            now,
+            |a, b, _| apply(a, b),
+        )
+    }
+
+    fn accept_findings(
+        &self,
+        from: &str,
+        to: &str,
+        acceptance: Acceptance<'_>,
+        now: Secs,
+        apply: impl FnOnce(
+            (&MissionRecord, &str),
+            (&MissionRecord, &str),
+            Option<&str>,
+        ) -> Result<Option<Handoff>, String>,
+    ) -> Result<bool, String> {
         self.write_missions(|conn| {
             let source = get(conn, from)?;
             let target = get(conn, to)?;
-            if from == to || !matches!(by, Author::Person | Author::Chat)
-                || (by == Author::Chat && source.folder != target.folder) {
-                return Err("Accept findings from another mission in this folder.".into());
+            if from == to {
+                return Err("Choose a different mission for repairs.".into());
             }
+            let (by, replace_owner) = match acceptance {
+                Acceptance::Manual { by, replace } => {
+                    if !matches!(by, Author::Person | Author::Chat)
+                        || (by == Author::Chat && source.folder != target.folder) {
+                        return Err("Accept findings from another mission in this folder.".into());
+                    }
+                    (by, replace)
+                }
+                Acceptance::Route { report, owner } => {
+                    if source.revision != report || target.revision != owner
+                        || !source.active_for_handoff() || !target.active_for_handoff() {
+                        return Ok(false);
+                    }
+                    (Author::Vapor, None)
+                }
+            };
             if let Some(old) = replace_owner
                 && (by != Author::Person || old == from || old == to) {
                 return Err("Only the person can transfer work to a different owner.".into());
             }
-            let read = |id: &str| -> Result<String, String> {
-                let rows = conn.query_cached("SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1", &[id.into()])?;
-                Ok(manager_text(rows.first().ok_or("The mission is missing.")?, 0).into())
-            };
+            let read = |id: &str| saved_manager(conn, id);
             let saved = replace_owner.map(read).transpose()?;
             let Some(change) = apply((&source, &read(from)?), (&target, &read(to)?), saved.as_deref())? else {
                 return Ok(false);
@@ -126,5 +206,76 @@ impl VaporStore {
             }, now)?;
             Ok(true)
         })
+    }
+}
+
+impl VaporStore {
+    /// [missions.stop] Preview reads a single snapshot. Enrollment and
+    /// revocation use the same writer lock as a handoff. Either both logs
+    /// have the receipt, or neither endpoint has changed.
+    pub fn repair_route<T>(
+        &self,
+        from: &str,
+        to: &str,
+        prefix: &str,
+        action: vapor_proto::missions::repairs::RouteAction,
+        now: Secs,
+        evaluate: impl FnOnce(
+            (&MissionRecord, &str),
+            (&MissionRecord, &str),
+        ) -> Result<(T, Option<String>), String>,
+    ) -> Result<(T, bool), String> {
+        use vapor_proto::missions::repairs::RouteAction;
+        let evaluate = |conn: &SqliteConn| {
+            if from == to {
+                return Err("Choose a different mission for repairs.".into());
+            }
+            let source = get(conn, from)?;
+            let target = get(conn, to)?;
+            for mission in [&source, &target] {
+                if let Some(why) = log_problem(conn, mission)? {
+                    return Err(why);
+                }
+            }
+            let (reply, manager) = evaluate(
+                (&source, &saved_manager(conn, from)?),
+                (&target, &saved_manager(conn, to)?),
+            )?;
+            let Some(manager) = manager.filter(|_| action != RouteAction::Preview) else {
+                return Ok((reply, false));
+            };
+            conn.execute_cached(
+                "UPDATE missions SET manager=?2 WHERE id=?1",
+                &[from.into(), manager.into()],
+            )?;
+            let text = match action {
+                RouteAction::Remove => format!(
+                    "Stopped sending P0 and P1 findings matching {prefix} from {from} to {to}. Existing owners keep their work."
+                ),
+                _ => format!(
+                    "Mission {to} can accept current and future P0 and P1 findings matching {prefix} from {from} under the current briefs."
+                ),
+            };
+            for id in [from, to] {
+                append(
+                    conn,
+                    id,
+                    &NewEntry {
+                        author: Author::Person,
+                        kind: EntryKind::Decision,
+                        text: text.clone(),
+                        session: None,
+                        key: None,
+                    },
+                    now,
+                )?;
+            }
+            Ok((reply, true))
+        };
+        if action == RouteAction::Preview {
+            self.read_missions(evaluate)
+        } else {
+            self.write_missions(evaluate)
+        }
     }
 }

@@ -5,6 +5,9 @@
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
 
 use super::*;
+
+#[path = "desk_repairs_tests.rs"]
+mod repair_routing;
 use crate::home::actions::lost_pane;
 use crate::missions::bench::{git, task};
 use crate::missions::closed_to;

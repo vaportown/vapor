@@ -1414,6 +1414,14 @@ final class DesktopTests: XCTestCase {
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
+        let summaries = desktop.reader.string as NSString
+        XCTAssertTrue(desktop.reader.string.split(separator: "\n").contains {
+            $0.contains("Answer new issues") && $0.contains("4 P1 unassigned")
+        })
+        let unassigned = summaries.range(of: "4 P1 unassigned")
+        let triage = summaries.range(of: "Six answered today")
+        XCTAssertLessThan(unassigned.location, triage.location)
+        XCTAssertNotEqual(triage.location, NSNotFound)
         try checkpoint("missions")
         try follow("Details")
         try wait("open the first mission") { model.packet?.overview?.mission == "m0" }
@@ -1427,6 +1435,7 @@ final class DesktopTests: XCTestCase {
         try follow("Details", after: "Answer new issues")
         try wait("read the latest worker reports") { model.packet?.overview?.mission == "m2" }
         let reports = desktop.reader.string as NSString
+        XCTAssertTrue(desktop.reader.string.contains("Current findings · 4 unassigned · 4 P1 pending"))
         let result = reports.range(of: "w1 result #4")
         let problem = reports.range(of: "w1 problem #3")
         let review = reports.range(of: "Status without these reports")

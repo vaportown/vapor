@@ -393,15 +393,22 @@ class Window:
         # [missions.list] The native overview shares the terminal's latest update.
         overview = "\n".join(p["text"] for p in view["reader"])
         assert "Six answered today, none left." in overview and "problem" in overview
+        assert overview.count("4 P1 unassigned") == 1
+        assert any("Answer new issues" in p["text"] and "4 P1 unassigned" in p["text"]
+                   for p in view["reader"])
         assert "Six issues need a reply" not in overview and "Write the upgrade guide" not in overview
         page = self.ask("browse", frame=self.packet["frame"], page=4)
         assert page["controls"]["page"] == 4
         brief = "\n".join(p["text"] for p in page["reader"])
         assert brief.count("One worker is fixing two screen tests.") == 1
-        assert "Six answered today" in brief and "Status without these reports" not in brief
+        assert brief.count("4 P1 unassigned") == 1
+        assert brief.index("4 P1 unassigned") < brief.index("Six answered today")
+        assert "Status without these reports" not in brief
         index = next(i for i, link in enumerate(page["links"])
                      if link["label"] == "Details"
                      and "Answer new issues" in page["reader"][link["paragraph"]]["text"])
+        heading = page["reader"][page["links"][index]["paragraph"]]["text"]
+        assert "4 P1 unassigned" in heading and "Six answered today" not in heading
         page = self.ask("follow", frame=self.packet["frame"], index=index)
         assert page["mission"] == "m2"
         details = "\n".join(p["text"] for p in page["reader"])
@@ -409,6 +416,8 @@ class Window:
         assert details.index("w1 problem #3") < details.index("Status without these reports")
         assert details.index("Status without these reports") < details.index("Six issues need a reply")
         assert details.count("Six answered today, none left.") == 1
+        assert details.count("Current findings · 4 unassigned · 4 P1 pending") == 1
+        assert "4 P1 unassigned" not in details
         assert "Status without these reports · Six issues need a reply" in details
         assert any("w1 result #4" in p["text"] and "Six answered today" in p["text"] for p in page["reader"])
         assert "One worker is fixing two screen tests." not in details

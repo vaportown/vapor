@@ -6,6 +6,7 @@
 //! The daemon decides who may do what. This file turns words into a request, and its answer
 //! into words.
 
+mod repairs;
 mod watch;
 
 use crate::VaporClient;
@@ -34,6 +35,11 @@ enum Plan {
     Follow {
         mission: Option<String>,
         log: u32,
+    },
+    Repairs {
+        all: bool,
+        json: bool,
+        summary: bool,
     },
     Summaries {
         all: bool,
@@ -307,6 +313,17 @@ fn parse(
                 }
             }
         }
+        "repairs" => {
+            let args = Args::read(rest, &["--all", "--json", "--summary"], &[])?;
+            if !args.words.is_empty() {
+                return Err("Use vapor mission repairs [--all] [--summary] [--json].".into());
+            }
+            return Ok(Plan::Repairs {
+                all: args.has("--all"),
+                summary: args.has("--summary"),
+                json: args.has("--json"),
+            });
+        }
         "list" => {
             let args = Args::read(rest, &["--all", "--json", "--summary"], &[])?;
             if !args.words.is_empty() {
@@ -393,6 +410,50 @@ fn parse(
                 edit: edit(&args, brief, now, &read)?,
             }
         }
+        "route" => {
+            use vapor_proto::missions::repairs::RouteAction;
+            let args = Args::read(
+                rest,
+                &["--all", "--preview", "--accept", "--remove", "--json"],
+                &["--from", "--to", "--prefix"],
+            )?;
+            if !args.words.is_empty() {
+                return Err("Use --from and --to with the two mission IDs.".into());
+            }
+            let id = |option| {
+                args.get(option)
+                    .filter(|s| s.starts_with("m-") && vapor_proto::watches::valid_name(s))
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Give a mission ID with {option}."))
+            };
+            let from = id("--from")?;
+            let to = id("--to")?;
+            if from == to {
+                return Err("Choose a different mission for repairs.".into());
+            }
+            let prefix = match (args.get("--prefix"), args.has("--all")) {
+                (Some(p), false) if vapor_proto::watches::valid_name(p) => p,
+                (None, true) => "*",
+                _ => return Err("Choose one literal --prefix or use --all.".into()),
+            };
+            let action = match (
+                args.has("--preview"),
+                args.has("--accept"),
+                args.has("--remove"),
+            ) {
+                (_, false, false) => RouteAction::Preview,
+                (false, true, false) => RouteAction::Accept,
+                (false, false, true) => RouteAction::Remove,
+                _ => return Err("Choose one of --preview, --accept, or --remove.".into()),
+            };
+            json = args.has("--json");
+            Request::Route {
+                from,
+                to,
+                prefix: prefix.into(),
+                action,
+            }
+        }
         "take" => {
             let args = Args::read(
                 rest,
@@ -420,7 +481,7 @@ fn parse(
                 keys: args.words.into_iter().map(Into::into).collect(),
             }
         }
-        "watch" | "wait" | "cancel" | "track" | "finding" | "signal"
+        "watch" | "wait" | "cancel" | "track" | "finding" | "repair" | "signal"
             if !rest.iter().any(|arg| arg == "--json-stdin") =>
         {
             let (request, wants_json) = watch::arrange(verb, rest)?;
@@ -873,6 +934,7 @@ async fn run_plan(plan: Plan) -> Result<i32, String> {
         Plan::Ask(question) => {
             return crate::notification_cli::run_ask(&["--no-wait".into(), question]).await;
         }
+        Plan::Repairs { all, json, summary } => return repairs::show(all, json, summary).await,
         Plan::Summaries { all, json } => (Request::List { all, summary: true }, json, true),
         Plan::Send { request, json } => (*request, json, false),
     };
@@ -1172,6 +1234,48 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
         ) => format!(
             "The edit to {mission} is waiting in Needs you. Check the answer with vapor notification show {notification}."
         ),
+        (
+            _,
+            Reply::Route {
+                from,
+                to,
+                prefix,
+                action,
+                eligible,
+                held,
+            },
+        ) => {
+            use vapor_proto::missions::repairs::RouteAction;
+            let mut lines = vec![match action {
+                RouteAction::Preview => format!("Preview · {from} to {to} · P0 and P1 · {prefix}"),
+                RouteAction::Accept => format!(
+                    "{to} can accept current and future P0 and P1 findings matching {prefix} from {from}."
+                ),
+                RouteAction::Remove => format!(
+                    "Removed route {prefix} from {from} to {to}. Existing owners keep their work."
+                ),
+            }];
+            if *action != RouteAction::Remove {
+                lines.push(format!(
+                    "Eligible now · {}",
+                    if eligible.is_empty() {
+                        "none".into()
+                    } else {
+                        eligible.join(", ")
+                    }
+                ));
+                lines.extend(
+                    held.iter()
+                        .map(|(key, why)| format!("{key} · {}", why.reason())),
+                );
+                lines.push("Vapor copies the finding across folders and asks the receiving manager to follow up under its existing brief.".into());
+            }
+            if *action == RouteAction::Preview {
+                lines
+                    .push("No changes. From your terminal, add --accept to include current and future matches.".into());
+            }
+            lines.join("\n")
+        }
         (_, Reply::Logged { seq }) => format!("Entry {seq}."),
         (Request::TellWorker { .. }, Reply::Worker { name }) => format!("Told {name}."),
         (Request::StopWorker { .. }, Reply::Worker { name }) => format!("Stopping {name}."),
@@ -1271,6 +1375,14 @@ fn state(shown: &MissionCheckIn, now: Secs, offset: i32) -> String {
         shown.checks_summary.clone(),
         earlier,
         shown.findings_summary.clone(),
+        shown.repairs.and_then(|totals| {
+            let n = totals.needs_review.p0 + totals.needs_review.p1;
+            match n {
+                0 => None,
+                1 => Some("1 needs review".into()),
+                _ => Some(format!("{n} need review")),
+            }
+        }),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
@@ -1423,6 +1535,15 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         &check_in(shown).summary,
         now,
     ));
+    if !shown.follow_up.routes.is_empty() {
+        lines.extend([String::new(), "Repair routes · P0 and P1".into()]);
+        for (prefix, route) in &shown.follow_up.routes {
+            lines.push(format!(
+                "  {prefix} to {} · briefs {} and {}",
+                route.to, route.report_brief, route.repair_brief
+            ));
+        }
+    }
     if !shown.findings.is_empty() {
         lines.extend([String::new(), "Findings".into()]);
         let mut items: Vec<_> = shown.findings.iter().collect();
@@ -1450,6 +1571,30 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
                 item.title,
                 findings::label(item.state)
             ));
+            if let Some(progress) = shown.follow_up.progress.get(key) {
+                let mut details = Vec::new();
+                if let Some(stage) = progress.stage {
+                    details.push(stage.name().to_owned());
+                }
+                if let Some(pr) = &progress.pr {
+                    details.push(pr.clone());
+                }
+                if let Some(at) = progress.since {
+                    details.push(format!("since {}", when(at, now, offset)));
+                }
+                if progress.stalled {
+                    details.push("Check progress".into());
+                }
+                if let Some(alert) = progress.alert {
+                    details.push(alert.reason().into());
+                }
+                if let Some(at) = progress.review_at {
+                    details.push(format!("review {}", when(at, now, offset)));
+                }
+                if !details.is_empty() {
+                    lines.push(format!("    {}", details.join(" · ")));
+                }
+            }
             lines.push(format!("    {}", markdown::report(&item.detail)));
         }
     }

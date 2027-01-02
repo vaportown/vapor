@@ -1401,6 +1401,9 @@ pub enum ReportPause {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingLine {
     pub text: String,
+    /// Keep the urgent count visible during a recurring report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<String>,
 }

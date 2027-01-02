@@ -38,7 +38,7 @@ use vapor_proto::missions::{
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
 
-mod findings;
+pub(crate) mod findings;
 
 /// How much of a mission the screen gets. Its chat and `vapor mission show` have the rest.
 const LINES: usize = 12;
@@ -180,9 +180,12 @@ fn for_display<'a>(
     listed: &'a Listed,
     sessions: &[Session],
     needs: &[Need],
-) -> (std::borrow::Cow<'a, MissionRecord>, Manager) {
+) -> (std::borrow::Cow<'a, MissionRecord>, Manager, bool) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
+    // A fallback manager has no findings. Propagate the failed read
+    // through both list projections even when the log itself is intact.
+    let incomplete = listed.incomplete || problem.is_some();
     // [missions.stop] A manager's provisional answer can precede the last worker.
     if mission.done
         && mission.auto_stop.is_some()
@@ -246,7 +249,7 @@ fn for_display<'a>(
         mission.done = false;
         mission.status_line = why;
     }
-    (mission, manager)
+    (mission, manager, incomplete)
 }
 
 /// [missions.list] Reuse the session list's live PR watches. A past log
@@ -257,6 +260,7 @@ fn summary(
     manager: &Manager,
     state: MissionState,
     sessions: &[Session],
+    incomplete: bool,
 ) -> wire::MissionSummary {
     let landing = state == MissionState::Resting
         && sessions.iter().any(|s| {
@@ -270,7 +274,7 @@ fn summary(
         });
     let mut summary =
         vapor_core::missions::summary(mission, manager, state, landing, &listed.reports);
-    summary.incomplete = listed.incomplete;
+    summary.incomplete = incomplete;
     // [missions.any-client] [missions.recover] for_display adds restrictions
     // the reader needs to see. An hourly wait already occupies the saved line.
     summary.status_first = summary.latest.is_some()
@@ -301,8 +305,8 @@ fn on_the_screen(
     sessions: &[Session],
     needs: &[Need],
     title: impl Fn(&str) -> String,
-) -> (Mission, wire::Findings) {
-    let (record, manager) = for_display(listed, sessions, needs);
+) -> (Mission, findings::Records) {
+    let (record, manager, incomplete) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
@@ -333,12 +337,13 @@ fn on_the_screen(
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
         state: current,
-        summary: summary(listed, mission, &manager, current, sessions),
+        summary: summary(listed, mission, &manager, current, sessions, incomplete),
         status: status_preview(mission),
         findings: manager
             .expected_findings
             .into_iter()
             .map(|counts| vapor_proto::home::FindingLine {
+                repair_status: None,
                 text: vapor_core::missions::findings::earlier_count(counts),
                 mission: None,
             })
@@ -382,7 +387,7 @@ fn on_the_screen(
                 }
             }),
     };
-    (row, manager.findings)
+    (row, (mission.status, manager.findings, manager.follow_up))
 }
 
 fn open_workers(
@@ -462,7 +467,7 @@ fn fill_briefs(
     home: &Home,
     mut give: impl FnMut(&str, &str),
 ) -> bool {
-    let (m, manager) = for_display(listed, &home.sessions, &home.needs);
+    let (m, manager, _) = for_display(listed, &home.sessions, &home.needs);
     let state = session_state(&home.sessions);
     if m.updated != row.updated
         || m.title != row.title
@@ -1734,6 +1739,27 @@ async fn answer(
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await
         }
+        Request::Route {
+            from,
+            to,
+            prefix,
+            action,
+        } => {
+            if *caller != Caller::Person && action != wire::repairs::RouteAction::Preview {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can accept or remove a repair route from their terminal.",
+                ));
+            }
+            let (reply, saved) = db(state, move |db, now| {
+                findings::route(db, &from, &to, &prefix, action, now)
+            })
+            .await?;
+            if saved {
+                changed(state);
+            }
+            Ok(reply)
+        }
         Request::Take {
             mission,
             from,
@@ -1788,12 +1814,13 @@ async fn answer(
                 | Act::Wait { .. }
                 | Act::Track { .. }
                 | Act::Finding { .. }
+                | Act::Repair { .. }
                 | Act::Signal { .. }
                 | Act::Cancel { .. } => caller.may_change(&id)?,
                 _ => {
                     return Err(No::new(
                         Refusal::Failed,
-                        "Choose a watch, wait, cancellation, signal, objective, or finding.",
+                        "Choose a watch, wait, cancellation, signal, objective, finding, or repair.",
                     ));
                 }
             }
@@ -1951,11 +1978,11 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, mut manager) = for_display(&listed, &sessions, &needs);
+                let (mission, mut manager, incomplete) = for_display(&listed, &sessions, &needs);
                 let open_request = has_open_request(&mission, &needs);
                 let doing = session_state(&sessions);
                 let state = shown(&mission, &manager, open_request, doing);
-                reports.remember(&mission.id, state, std::mem::take(&mut manager.findings));
+                reports.remember(&mission.id, state, (mission.status, std::mem::take(&mut manager.findings), std::mem::take(&mut manager.follow_up)));
                 if !requested {
                     return None;
                 }
@@ -1968,12 +1995,13 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     brief: w.brief.clone(),
                     session: w.session.clone(),
                 });
-                let mut summary=summary(&listed, &mission, &manager, state, &sessions);
+                let mut summary=summary(&listed, &mission, &manager, state, &sessions, incomplete);
                 reader.mission_memory().show_scaling(&mission,&mut summary);
                 Some(Shown {
                     summary,
                     expected_findings: manager.expected_findings,
                     findings: Default::default(),
+                    follow_up: Default::default(),
                     links: Default::default(),
                     plan: (manager.plan != wire::Plan::default()).then(|| manager.plan.clone()),
                     progress: Some(serde_json::json!({
@@ -2004,7 +2032,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 })
             }).collect();
         for shown in &mut missions {
-            (shown.findings, shown.links) = reports.for_mission(&shown.mission.id);
+            (shown.findings, shown.links, shown.follow_up) = reports.for_mission(&shown.mission.id);
         }
         Ok(missions)
     })
