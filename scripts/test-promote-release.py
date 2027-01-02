@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Offline rehearsal of promotion, including a skipped signed trial on a green release."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import io
 import hashlib
@@ -69,11 +69,29 @@ class Trial(unittest.TestCase):
             doc = dict(product="vapor", channel=channel, blocked=[], minSupported=None, rolloutPercent=100,
                        latest={"tag": expected, "version": expected[1:], "manifestUrl": p.url(expected, p.MANIFEST)})
             p.policy(doc, channel, expected, TAG)
-            for edit in ({"product": "vapor-ios"}, {"latest": None}, {"blocked": [TAG[1:]]},
+            p.policy(doc | {"blocked": ["0.8.14"], "rolloutPercent": 1}, channel, expected, TAG)
+            for blocked in (TAG, TAG[1:], TAG[1:] + "+test", "  " + TAG + " ", {"version": TAG}):
+                with self.subTest(blocked=blocked), self.assertRaises(ValueError):
+                    p.policy(doc | {"blocked": [blocked]}, channel, expected, TAG)
+            for rollout in (0, -1, 101, None, True, 25.5, "100"):
+                with self.subTest(rollout=rollout), self.assertRaises(ValueError):
+                    p.policy(doc | {"rolloutPercent": rollout}, channel, expected, TAG)
+            for edit in ({"product": "vapor-ios"}, {"latest": None},
                          {"latest": doc["latest"] | {"tag": "v0.9.0"}},
-                         {"latest": doc["latest"] | {"manifestUrl": None}}, {"rolloutPercent": 0}):
+                         {"latest": doc["latest"] | {"manifestUrl": None}}):
                 with self.assertRaises(ValueError):
                     p.policy(doc | edit, channel, expected, TAG)
+
+    def test_every_key_family_must_be_understood_before_verification(self):
+        entry = '"' + 'A' * 43 + '="'
+        declaration = "pub const RELEASE_KEYS: &[&str] = &["
+        valid = declaration + "\n// public keys\n" + entry + ', "ed25519:' + entry[1:] + ",\n];"
+        self.assertEqual(p.updater_keys(valid), [bytes(32), bytes(32)])
+        for wrong in (entry, "", "// " + valid, declaration + "];", valid + valid,
+                      valid.replace("ed25519:", "mldsa65:"), valid.replace("ed25519:", "unknown:"),
+                      valid.replace("ed25519:", "ed25519:x"), valid.replace("RELEASE_KEYS", "OLD")):
+            with self.subTest(ring=wrong), self.assertRaises(ValueError):
+                p.updater_keys(wrong)
 
     def test_manifest_and_provenance(self):
         with tempfile.TemporaryDirectory() as work:
@@ -150,6 +168,15 @@ class Trial(unittest.TestCase):
             pinned.return_value = 'STABLE = "0.8.7"'
             with self.assertRaisesRegex(ValueError, "recovery"):
                 p.snapshot(args)
+
+    def test_only_full_publish_flag_can_request_a_write(self):
+        args = [TAG, "--from-tag", OLD, "--commit", SHA, "--run", "42"]
+        self.assertFalse(p.arguments(args).publish)
+        self.assertTrue(p.arguments([*args, "--publish"]).publish)
+        for size in range(3, len("--publish")):
+            flag = "--publish"[:size]
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                p.arguments([*args, flag])
 
     def test_one_write_and_read_back(self):
         receipt = {"tag_name": TAG, "id": 7, "prerelease": False}

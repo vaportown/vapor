@@ -88,9 +88,13 @@ def trials(jobs, commit):
 
 
 def policy(doc, channel, expected, tag):
-    require(doc["product"] == "vapor" and doc["channel"] == channel and isinstance(doc["blocked"], list)
-            and tag[1:] not in doc["blocked"] and doc["rolloutPercent"] > 0,
-            f"Check the {channel} channel and its withdrawal list")
+    rollout, blocked = doc["rolloutPercent"], doc["blocked"]
+    require(doc["product"] == "vapor" and doc["channel"] == channel and isinstance(blocked, list)
+            and type(rollout) is int and 1 <= rollout <= 100, f"Check the {channel} rollout")
+    # Version::parse accepts a tag and ignores build metadata.
+    for entry in blocked:
+        require(isinstance(entry, str) and entry.strip().removeprefix("v").partition("+")[0] != tag[1:],
+                f"Check the {channel} withdrawal list")
     latest = doc["latest"]
     require(latest and latest["tag"] == expected and latest["version"] == expected[1:]
             and latest["manifestUrl"] == url(expected, MANIFEST), f"Expected {expected} on {channel}")
@@ -143,16 +147,30 @@ def contents(folder, tag):
     return sums
 
 
+def updater_keys(source):
+    # Never discard an unknown key. With a mixed ring the updater requires both signatures.
+    code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//"))
+    ring = re.fullmatch(r"\s*pub const RELEASE_KEYS: &\[&str\] = &\[([^\]]+)\];\s*", code)
+    require(ring, "Expected one release key ring")
+    keys = []
+    for item in ring[1].strip().removesuffix(",").split(","):
+        match = re.fullmatch(r'"(?:ed25519:)?([A-Za-z0-9+/]{43}=)"', item.strip())
+        require(match, "The promotion check supports only an Ed25519 release key ring")
+        key = base64.b64decode(match[1], validate=True)
+        require(base64.b64encode(key).decode() == match[1], "Noncanonical public key")
+        keys.append(key)
+    return keys
+
+
 def verify_signature(folder, keys):
     # Only the updater's public keys reach this command. OpenSSL 3 verifies the original bytes.
     encoded = (folder / (MANIFEST + ".sig")).read_bytes().strip()
     signature = base64.b64decode(encoded, validate=True)
     require(len(signature) == 64, "Wrong signature length")
     (folder / "signature").write_bytes(signature)
-    ring = keys.split("pub const RELEASE_KEYS:", 1)[-1].split("];", 1)[0]
-    for item in re.findall(r'^\s*"(?:ed25519:)?([A-Za-z0-9+/]{43}=)",', ring, re.M):
+    for key in updater_keys(keys):
         public = folder / "public.der"
-        public.write_bytes(bytes.fromhex("302a300506032b6570032100") + base64.b64decode(item, validate=True))
+        public.write_bytes(bytes.fromhex("302a300506032b6570032100") + key)
         if sp.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", public,
                    "-in", folder / MANIFEST, "-sigfile", folder / "signature"], capture_output=True, timeout=15).returncode == 0:
             return
@@ -210,7 +228,7 @@ def promote(args):
 
 
 def arguments(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("tag")
     parser.add_argument("--commit", required=True, help="full reviewed commit on main")
     parser.add_argument("--run", required=True, type=int, help="Release workflow run ID")
