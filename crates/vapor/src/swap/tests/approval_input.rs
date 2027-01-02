@@ -5,6 +5,57 @@
 
 use super::*;
 
+// [approvals.judge] A folded diff can open with the permanent grant selected.
+#[test]
+fn an_outside_edit_in_antigravity_auto_gets_only_the_reviewed_change() {
+    use crate::approvals::ApprovalMode;
+    let menu = [
+        "\x1b[2J\x1b[HPending edit",
+        "────────────────────────────────────────",
+        "/sibling/src/lib.rs  +2 -1",
+        "   1  +  added",
+        "   2     above",
+        "      @@ 14 lines hidden @@",
+        "  17     below",
+        "  18  -  old",
+        "  18  +  new",
+        "Reason: outside workspace",
+        "Accept this file edit?",
+        "  1. Yes, accept this change",
+        "> 2. Yes, and always allow non-workspace access",
+        "  3. No, reject this change",
+        "  ↑/↓ Navigate · f full diff",
+        "esc to cancel          auto · Gemini Neon · xhigh · ⚑ 1 needs you",
+    ]
+    .join("\r\n");
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    pty.draw(menu.as_bytes());
+    let mut approver =
+        Approver::new(ApprovalMode::Auto, SessionId("fixture".into()), pace).with_fast_allow(true);
+    let start = Instant::now() + Duration::from_secs(60);
+    let at = |ms| start + Duration::from_millis(ms);
+    let first = sample_step(&mut approver, &pty, start);
+    assert!(first.keys.is_none());
+    let (id, prompt) = first.judge.expect("review the edit outside the workspace");
+    assert!(prompt.contains("Pending edit: /sibling/src/lib.rs"));
+    assert!(prompt.contains("outside workspace"));
+    assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+    let arrow = sample_step(&mut approver, &pty, at(400)).keys.unwrap();
+    assert_eq!(arrow, b"\x1b[A");
+    pty.send_approval_key(arrow, || true, &mut approver);
+    assert!(sample_step(&mut approver, &pty, at(420)).keys.is_none());
+    assert_eq!(written.text(), "\x1b[A");
+
+    let once = menu.replace("  1. Yes", "> 1. Yes").replace("> 2.", "  2.");
+    pty.draw(once.as_bytes());
+    assert!(sample_step(&mut approver, &pty, at(440)).keys.is_none());
+    let enter = sample_step(&mut approver, &pty, at(460)).keys.unwrap();
+    assert_eq!(enter, b"\r");
+    pty.send_approval_key(enter, || true, &mut approver);
+    assert_eq!(written.text(), "\x1b[A\r");
+}
+
 fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
     use crate::approvals::ApprovalMode;
     let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL

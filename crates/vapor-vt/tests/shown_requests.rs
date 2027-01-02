@@ -367,6 +367,88 @@ fn an_antigravity_change_is_whole_only_when_its_lines_match_their_count() {
     }
 }
 
+// [approvals.judge] [queue.show-all] Antigravity folds the unchanged lines between edits.
+#[test]
+fn an_antigravity_edit_with_folded_context_has_one_target() {
+    let change = [
+        "    1     header",
+        "    2  +  added",
+        "    3     above",
+        "       @@ 14 lines hidden @@",
+        "   18     below",
+        "   19  -  old",
+        "   19  +  new",
+        "Reason: outside workspace",
+    ];
+    let read = antigravity_edit("+2 -1", &change).unwrap();
+    assert_eq!(read.once_choice(), Some(0), "{read:?}");
+    assert_eq!(read.summary, "Pending edit: /work/README.md");
+    let shown = read.answerable().unwrap();
+    assert_eq!(shown.detail.as_deref(), Some("outside workspace"));
+    assert_eq!(
+        shown.text,
+        "Pending edit: /work/README.md\n 1     header\n 2  +  added\n 3     above\n    @@ 14 lines hidden @@\n18     below\n19  -  old\n19  +  new"
+    );
+
+    let uncertain = |counts, rows: &[&str]| {
+        let read = antigravity_edit(counts, rows).unwrap();
+        assert_eq!(read.once_choice(), None, "{counts} {rows:?}");
+        assert_eq!(read.shown, None);
+    };
+    uncertain("+3 -1", &change);
+    uncertain("+2 -2", &change);
+    uncertain("+2 +3 -1", &change);
+    uncertain("+2 -1 -18446744073709551616", &change);
+    for added in ["   19  +  clipped…", "   19  +  new\u{202e}"] {
+        let mut rows = change;
+        rows[6] = added;
+        uncertain("+2 -1", &rows);
+    }
+    for above in ["    3  -  removed", "    3  +  added", "    3     above…"] {
+        let mut rows = change;
+        rows[2] = above;
+        uncertain("+2 -1", &rows);
+    }
+    for marker in [
+        "       @@ 13 lines hidden @@",
+        "       @@ 18446744073709551615 lines hidden @@",
+        "       @@ 14 lines hidden @@ /work/other",
+        "       @@ +14 lines hidden @@",
+        "@@ 14 lines hidden @@",
+        "       ⋯ (14 lines hidden)",
+        "       /work/other  +1",
+    ] {
+        let mut rows = change;
+        rows[3] = marker;
+        uncertain("+2 -1", &rows);
+    }
+}
+
+proptest::proptest! {
+    // [approvals.judge] A fold accounts for exactly the gap between unchanged lines.
+    #[test]
+    fn folded_context_cannot_hide_a_missing_change(
+        line in 2usize..100_000,
+        gap in 1usize..100_000,
+        off_by_one in proptest::bool::ANY,
+        missing_edit in proptest::bool::ANY,
+    ) {
+        let end = line + gap + 1 + usize::from(off_by_one);
+        let rows = [
+            format!(" {}  +  added", line - 1),
+            format!(" {line}     above"),
+            format!("       @@ {gap} lines hidden @@"),
+            format!(" {end}     below"),
+            format!(" {}  -  removed", end + 1),
+        ];
+        let counts = if missing_edit { "+1 -2" } else { "+1 -1" };
+        let read = antigravity_edit(counts, &rows.each_ref().map(String::as_str)).unwrap();
+        let complete = !off_by_one && !missing_edit;
+        proptest::prop_assert_eq!(read.once_choice(), complete.then_some(0));
+        proptest::prop_assert_eq!(read.answerable().is_some(), complete);
+    }
+}
+
 // Characters that hide or reorder text can sit in a row that the summary leaves out.
 #[test]
 fn a_change_with_hidden_characters_goes_to_the_client() {
