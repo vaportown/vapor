@@ -481,6 +481,88 @@ mod tests {
         assert_eq!(host_tty::taken(), None);
     }
 
+    // [sessions.live] A preview that wraps, disappears, or gives a row
+    // to live work must not make the client move its prompt.
+    #[test]
+    fn updates_below_the_prompt_do_not_resize_the_client() {
+        use vapor_proto::home::{Client, Live, SessionState};
+
+        for cols in [40, 60, 80, 160] {
+            for (rows, reserved) in [(8, 1), (14, 2), (24, 2), (30, 3)] {
+                let mut pane = Pane::new();
+                pane.resize(rows, cols);
+                let mut data = crate::below::tests::details();
+                data.session.client = Client::Codex;
+                data.session.state = SessionState::Done;
+                data.answered = true;
+                data.session.summary = "The tests passed. ".repeat(15);
+                pane.rows.details(Some(data.clone()));
+                let initial = pane.turn(0).size;
+                pane.arrives();
+                assert_eq!(initial.rows, rows - reserved);
+                pane.draw(&format!("\x1b[{};1H> draft", initial.rows));
+                let cursor = pane.terminal.cursor();
+                for (words, running) in [
+                    ("Saved", false),
+                    ("", false),
+                    ("", true),
+                    ("Saved", true),
+                    ("Finished", false),
+                ] {
+                    data.session.summary = words.into();
+                    data.session.state = if running {
+                        SessionState::Working
+                    } else {
+                        SessionState::Done
+                    };
+                    data.answered = !running;
+                    data.live = if running {
+                        vec![Live::Doing("Testing".into())]
+                    } else {
+                        vec![]
+                    };
+                    pane.rows.details(Some(data.clone()));
+                    let fit = pane.turn(1000);
+                    pane.arrives();
+                    assert_eq!(
+                        fit.size, initial,
+                        "{cols}x{rows}, {words:?}, running={running}"
+                    );
+                    assert!(!fit.moved);
+                    assert_eq!(pane.terminal.cursor(), cursor);
+                    let visible = pane.terminal.visible_lines();
+                    assert_eq!(visible[usize::from(initial.rows) - 1], "> draft");
+                    let text = visible.join("\n");
+                    assert!(!text.contains("tests passed"));
+                    if words.is_empty() {
+                        assert!(!text.contains("Saved"));
+                        assert_eq!(text.contains("Testing"), running);
+                    } else {
+                        assert!(text.contains(words));
+                    }
+                    assert_eq!(pane.turn(0).size, initial);
+                    assert!(pane.arrives().is_empty());
+                }
+                if rows == 30 && cols >= 60 {
+                    // Spare space has no action. The visible preview does.
+                    pane.key(b"\x1b[<0;10;30M\x1b[<0;10;30m");
+                    assert_eq!(pane.turn(0).size, initial);
+                    pane.arrives();
+                    assert!(!pane.click("Finished"));
+                    assert!(pane.turn(0).size.rows < initial.rows);
+                    pane.arrives();
+                    pane.key(b"\x1b[17~");
+                    assert_eq!(pane.turn(0).size, initial);
+                    pane.arrives();
+                }
+                pane.rows.details(None);
+                assert_eq!(pane.turn(0).size, TermSize { rows, cols });
+                pane.arrives();
+                assert!(!pane.text().contains("Finished"));
+            }
+        }
+    }
+
     // [queue.first]
     #[test]
     fn a_question_has_the_last_rows_until_it_is_answered() {
