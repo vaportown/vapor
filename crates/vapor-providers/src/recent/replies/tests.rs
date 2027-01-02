@@ -241,6 +241,105 @@ fn a_partial_codex_turn_cannot_publish_an_echo_after_the_privacy_marker_was_cut(
 }
 
 #[test]
+fn damaged_rows_cannot_restore_a_withheld_codex_or_claude_request() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let codex = |id: &str| {
+        [
+            event(json!({"type":"turn_started","turn_id":id})),
+            event(json!({"type":"user_message","message":"Build"})),
+            event(json!({"type":"task_complete","turn_id":id,"last_agent_message":id})),
+        ]
+    };
+    let claude = |id: &str| {
+        [
+            json!({"type":"user","uuid":id,"message":{"role":"user","content":"Build"}}),
+            json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":id}}),
+        ]
+    };
+    let encode = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>()
+    };
+    for (kind, hidden, public, other) in [
+        (
+            ProviderKind::Codex,
+            encode(&[
+                event(json!({"type":"task_started","turn_id":"a"})),
+                event(json!({"type":"user_message","message":"Build","is_secret":true})),
+            ]),
+            encode(&codex("a")),
+            encode(&codex("b")),
+        ),
+        (
+            ProviderKind::Claude,
+            encode(&[
+                json!({"type":"user","uuid":"a","is_secret":true,"message":{"role":"user","content":"Build"}}),
+            ]),
+            encode(&claude("a")),
+            encode(&claude("b")),
+        ),
+    ] {
+        for data in [
+            format!("{hidden}broken\n{public}{other}"),
+            format!("{public}{other}{hidden}broken\n"),
+        ] {
+            let history = lines(
+                History::new(kind.as_str(), Path::new("fixture")),
+                kind,
+                data.as_bytes(),
+                0,
+            )
+            .unwrap();
+            assert!(history.partial);
+            assert_eq!(history.rows.len(), 1, "{kind:?}");
+            assert_eq!(history.rows[0].answer, "b");
+        }
+    }
+}
+
+#[test]
+fn a_mismatched_codex_private_event_vetoes_its_own_replay() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let turn = |id: &str| {
+        [
+            event(json!({"type":"task_started","turn_id":id})),
+            event(json!({"type":"user_message","message":"Build"})),
+            event(json!({"type":"task_complete","turn_id":id,"last_agent_message":id})),
+        ]
+    };
+    let mismatch = [
+        event(json!({"type":"task_started","turn_id":"other"})),
+        event(json!({"type":"user_message","turn_id":"a","message":"Build","is_secret":true})),
+    ];
+    for rows in [
+        [mismatch.as_slice(), &turn("a"), &turn("b")].concat(),
+        [turn("a").as_slice(), &mismatch, &turn("b")].concat(),
+    ] {
+        let history = parse(ProviderKind::Codex, &rows);
+        assert!(history.partial);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].answer, "b");
+    }
+}
+
+#[test]
+fn flat_claude_messages_require_a_final_stop_reason_when_present() {
+    for reason in [json!("tool_use"), Value::Null, json!("end_turn")] {
+        let rows = [
+            json!({"type":"user","uuid":"question","content":"Check"}),
+            json!({"type":"assistant","uuid":"answer","content":"Result","stop_reason":reason}),
+        ];
+        let history = parse(ProviderKind::Claude, &rows);
+        assert_eq!(
+            history.rows.len(),
+            usize::from(reason == "end_turn"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn claude_queued_and_flat_messages_check_each_text_part() {
     let private = json!([{"type":"text","text":"Hidden","isSecret":true}]);
     let user = json!({"type":"user","message":{"role":"user","content":"Question"}});
@@ -345,7 +444,30 @@ fn a_late_antigravity_privacy_marker_only_withholds_its_own_turn() {
 }
 
 #[test]
-fn antigravity_rewind_discards_the_old_answer_and_ignores_a_late_copy() {
+fn antigravity_a_clock_regression_cannot_skip_a_private_request() {
+    let rows = [
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":1,
+            "created_at":"2026-12-13T01:00:03Z","content":"Visible"}),
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":2,
+            "created_at":"2026-12-13T01:00:02Z","content":"Private","is_secret":true}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":3,
+            "created_at":"2026-12-13T01:00:04Z","content":"Private answer"}),
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":4,
+            "created_at":"2026-12-13T01:00:05Z","content":"Next"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":5,
+            "created_at":"2026-12-13T01:00:06Z","content":"Public answer"}),
+    ];
+    for (request, answer) in [(2, 3), (3, 2)] {
+        let mut rows = rows.clone();
+        rows[1]["step_index"] = request.into();
+        rows[2]["step_index"] = answer.into();
+        let history = parse(ProviderKind::Antigravity, &rows);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].answer, "Public answer");
+    }
+}
+
+fn antigravity_rewind() -> [Value; 6] {
     let ask = |i, t, s: &str| {
         json!({"type":"USER_INPUT","source":"USER_EXPLICIT",
         "status":"DONE","step_index":i,"created_at":t,"content":s})
@@ -355,19 +477,69 @@ fn antigravity_rewind_discards_the_old_answer_and_ignores_a_late_copy() {
         "status":"DONE","step_index":i,"created_at":t,"content":s})
     };
     let old = answer(4, "2026-12-13T01:00:04Z", "Built.");
-    let mut rows = vec![
+    [
         ask(1, "2026-12-13T01:00:01Z", "Build."),
         answer(2, "2026-12-13T01:00:02Z", "It compiles."),
         old.clone(),
         ask(2, "2026-12-13T01:00:05Z", "Test it instead."),
         answer(3, "2026-12-13T01:00:06Z", "Tested."),
-    ];
-    for _ in 0..2 {
-        let history = parse(ProviderKind::Antigravity, &rows);
-        assert_eq!(history.rows.len(), 1);
-        assert_eq!(history.rows[0].prompt, "Test it instead.");
-        assert_eq!(history.rows[0].answer, "Tested.");
-        rows.push(old.clone());
+        old,
+    ]
+}
+
+fn assert_antigravity_replacement(rows: &[Value]) {
+    let history = parse(ProviderKind::Antigravity, rows);
+    assert_eq!(history.rows.len(), 1);
+    assert_eq!(history.rows[0].prompt, "Test it instead.");
+    assert_eq!(history.rows[0].answer, "Tested.");
+}
+
+#[test]
+fn antigravity_rewind_discards_the_old_answer_and_ignores_a_late_copy() {
+    let mut rows = antigravity_rewind();
+    for missing_from in [rows.len(), rows.len() - 1, 0] {
+        for row in &mut rows[missing_from..] {
+            row.as_object_mut().unwrap().remove("created_at");
+        }
+        assert_antigravity_replacement(&rows[..5]);
+        assert_antigravity_replacement(&rows);
+    }
+}
+
+#[test]
+fn antigravity_a_clockless_replacement_rejects_a_dated_replay() {
+    for missing in [3..5, 0..5] {
+        let mut rows = antigravity_rewind();
+        for row in &mut rows[missing] {
+            row.as_object_mut().unwrap().remove("created_at");
+        }
+        assert_antigravity_replacement(&rows);
+    }
+}
+
+#[test]
+fn antigravity_tied_clocks_cannot_restore_a_replayed_answer() {
+    let mut rows = antigravity_rewind();
+    for row in &mut rows {
+        row["created_at"] = "2026-12-13T01:00:01Z".into();
+    }
+    assert_antigravity_replacement(&rows);
+}
+
+#[test]
+fn antigravity_replaying_an_old_request_cannot_claim_a_later_answer() {
+    for missing in [false, true] {
+        let mut rows = antigravity_rewind();
+        rows[5] = rows[0].clone();
+        if missing {
+            rows[5].as_object_mut().unwrap().remove("created_at");
+        }
+        let mut rows = rows.to_vec();
+        rows.push(
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":5,"created_at":"2026-12-13T01:00:07Z","content":"Unassigned"}),
+        );
+        assert_antigravity_replacement(&rows);
     }
 }
 

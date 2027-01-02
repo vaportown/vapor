@@ -526,6 +526,7 @@ struct Overview {
     destinations: Vec<crate::prompt::destinations::Destination>,
     launch: bool,
     question: bool,
+    permission: bool,
     review: Option<review::Panel>,
     delivery: Option<delivery::Notice>,
 }
@@ -740,6 +741,8 @@ impl Screen {
         let can_reveal = connected && state.review.is_none() && draft.text.is_empty();
         let launch = state.review.is_none() && self.eligible(review::Kind::Prompt, &draft);
         let question = state.review.is_none() && self.eligible(review::Kind::Question, &draft);
+        let permission =
+            !question && state.review.is_none() && self.eligible(review::Kind::Permission, &draft);
         let controls = pages::Controls::new(
             state.page,
             [
@@ -747,7 +750,7 @@ impl Screen {
                 connected,
                 draft.editable,
                 launch,
-                question,
+                question || permission,
                 state.review.is_some(),
                 draft.text.trim().is_empty(),
             ],
@@ -942,6 +945,7 @@ impl Screen {
             conversation,
             launch,
             question,
+            permission,
             review,
             style: state.style[..8].try_into().ok()?,
             composer: [state.style[8], state.style[9]],
@@ -4108,6 +4112,7 @@ mod tests {
         match kind {
             review::Kind::Reply
             | review::Kind::Steer
+            | review::Kind::Permission
             | review::Kind::Recovery(_)
             | review::Kind::Preference(_) => {
                 unreachable!()

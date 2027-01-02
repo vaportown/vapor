@@ -306,6 +306,8 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
+    /// The request and evidence revision that owned the paste at its opening marker.
+    buffered_paste: Option<(String, String)>,
     paste_notice: Option<PasteNotice>,
     update_until: Option<u64>,
     away: Option<Away>,
@@ -438,6 +440,7 @@ impl Screen {
             pictures: false,
             ms: 0,
             said: None,
+            buffered_paste: None,
             paste_notice: None,
             update_until: None,
             away: None,
@@ -997,6 +1000,18 @@ impl Screen {
 
     pub(crate) fn more_comes(&mut self, more: bool) {
         self.more_comes = more;
+    }
+
+    /// [screen.guard] Until the closing marker or timeout the parser holds
+    /// all the text. Only the first read chooses the private destination.
+    pub(crate) fn track_paste(&mut self, pending: bool) {
+        if !pending {
+            self.buffered_paste = None;
+        } else if self.buffered_paste.is_none() {
+            self.buffered_paste = self.parts[self.focus as usize]
+                .private_paste_target()
+                .cloned();
+        }
     }
 
     /// [prompt.start] When a prompt that didn't start can come back into the empty box. Out of
@@ -2246,6 +2261,19 @@ impl Screen {
                 Input::Tap { col, row } if !self.is_as_seen((col, row), arrived) => return,
                 _ => {}
             }
+        }
+        if matches!(input, Input::Paste(_) | Input::PasteStopped(_))
+            && let Some(target) = self.buffered_paste.take()
+            && self.parts[self.focus as usize].private_paste_target() != Some(&target)
+        {
+            // A timeout can leave more words arriving as individual keys.
+            self.paste_notice = Some(PasteNotice {
+                stopped: matches!(input, Input::PasteStopped(_)),
+                private: Some(target),
+                discarded: true,
+                rows: Vec::new(),
+            });
+            return;
         }
         if self.link_input(&input, arrived) {
             return;

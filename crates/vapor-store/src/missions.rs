@@ -1475,15 +1475,50 @@ pub(crate) fn settled(
     let Some((author, kind, answer)) = ending(end) else {
         return Ok(());
     };
-    let asked = content.body.as_ref().unwrap_or(&content.title);
     let new = NewEntry {
         author,
         kind,
-        text: format!("{asked}\n\n{answer}"),
+        text: answer_entry(question, &answer),
         session: content.refs.session.clone(),
         key: Some(question.id.clone()),
     };
     append_report(conn, host, id, &new, new.key.clone(), now_secs).map(drop)
+}
+
+// [queue.answer-once] [missions.turn] A worker's decision can outlive the
+// worker. Keep its identity in the text. Only manager questions have a
+// structured answer key in unread().
+fn answer_entry(question: &NotificationRow, answer: &str) -> String {
+    let content = &question.content;
+    if question.decision().is_none() {
+        let asked = content.body.as_ref().unwrap_or(&content.title);
+        return format!("{asked}\n\n{answer}");
+    }
+    let key = question.key.rsplit('/').next().unwrap_or_default();
+    let revision = content
+        .detail
+        .as_deref()
+        .and_then(|detail| detail.lines().next_back())
+        .unwrap_or_default();
+    let mut text = format!(
+        "Decision {key} · {} · {revision}\n{}",
+        question.id, content.title
+    );
+    let result = format!("\n\nThis decision grants no permission.\n{answer}");
+    if let Some(body) = &content.body {
+        // The manager reads up to 1,200 bytes of an older log entry.
+        // Shorten only the background, never the person's answer.
+        text.push('\n');
+        let room = 1_200usize.saturating_sub(text.len() + result.len());
+        if body.len() > room {
+            text.push_str(&body[..body.floor_char_boundary(room.saturating_sub('…'.len_utf8()))]);
+            text.push('…');
+        } else {
+            text.push_str(body);
+        }
+    }
+    text.push_str(&result);
+    text
 }
 
 /// Who ended a question, and how the log says it. Absent when somebody took it back, because

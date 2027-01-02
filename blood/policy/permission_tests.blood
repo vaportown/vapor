@@ -1,0 +1,33 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[queue.person-answers] one refusal and a visible duration" {
+    let choices = [4u8, 1u8, 3u8, 2u8, 6u8, 5u8]
+    assert permission_menu(choices[0..0]) == 0
+    assert permission_menu(choices[0..1]) == 0
+    assert permission_menu(choices[0..4]) == 2
+    assert permission_menu(choices[1..4]) == 2
+    assert permission_menu(choices[2..4]) == 0
+    assert permission_menu(choices[2..5]) == 0
+    assert permission_menu(choices[4..6]) == 1
+    assert permission_menu(choices[..]) == 0
+    let pair = [2u8, 1u8]
+    assert permission_menu(pair[..]) == 1
+    let bad = [0u8, 1u8, 2u8, 255u8]
+    assert permission_menu(bad[0..3]) == 0
+    assert permission_menu(bad[1..4]) == 0
+}
+
+test "[queue.person-answers] replay an approval with no refusal" (seed: u64, mut t: std.Tape) {
+    let items = [1u8, 3u8 + t.pick(2).to_u8()]
+    let denied = permission_menu(items[..]) == 0
+    assert denied == true
+}
+
+test "[queue.person-answers] replay a repeated permission" (seed: u64, mut t: std.Tape) {
+    let items = [1u8, 2u8, 1u8 + t.pick(2).to_u8()]
+    let denied = permission_menu(items[..]) == 0
+    assert denied == true
+}

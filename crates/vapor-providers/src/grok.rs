@@ -27,8 +27,8 @@ use std::{
 };
 use vapor_core::{ProviderAdapter, SpawnSpec, mission_routing::GrokRelease};
 use vapor_proto::{
-    AccountRecord, BasisPoints, HandoffBundle, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
-    home::Effort,
+    AccountRecord, AdditionalUsage, BasisPoints, HandoffBundle, ProviderKind, QuotaWindow,
+    SessionId, UsageSnapshot, home::Effort,
 };
 pub use writer::current;
 
@@ -40,7 +40,8 @@ const INSTALL: &str =
 pub const LOGIN: &str = "Sign in to this Grok login again.";
 const METER: &str =
     "Vapor couldn't verify a weekly or monthly Grok allowance. Check grok usage --json.";
-pub const PAYGO: &str =
+pub const PAYGO: &str = "Vapor couldn't verify a low Grok pay-as-you-go limit. In Grok billing, turn off additional usage or cap it at $1 per month or less.";
+const PRIOR_PAYGO: &str =
     "Grok pay-as-you-go is enabled. Turn it off in Grok billing to use your subscription in Vapor.";
 pub const UNLISTED: &str = "This login doesn't list Grok 4.7 or Grok 5 Beta. Check grok models.";
 // A verified reading can also lift a hold recorded by the previous client.
@@ -61,6 +62,7 @@ pub(crate) fn access_issue(reason: &str) -> Option<&'static str> {
         INSTALL,
         MODELS,
         PAYGO,
+        PRIOR_PAYGO,
         PRIOR_BILLING,
         BETA_UNLISTED,
         SETTINGS,
@@ -457,13 +459,21 @@ struct Meter {
     period: String,
     used_percent: f64,
     resets_at: String,
-    pay_as_you_go: Extra,
+    pay_as_you_go: AdditionalUsage,
     partial_failure: serde_json::Value,
 }
 
-#[derive(Deserialize)]
-struct Extra {
-    mode: String,
+// [usage.actions] Compare the total cap, never the balance left this month.
+// A top-up setting says nothing about the amount of prepaid credit available.
+fn billing_hold(extra: AdditionalUsage) -> Option<&'static str> {
+    match extra {
+        AdditionalUsage::Disabled => None,
+        AdditionalUsage::Limited {
+            limit_cents: Some(limit),
+            used_cents: Some(used),
+        } if limit <= 100 && used <= limit => None,
+        _ => Some(PAYGO),
+    }
 }
 
 pub struct Reading {
@@ -472,7 +482,7 @@ pub struct Reading {
     pub usage: UsageSnapshot,
     pub plan: String,
     pub release: GrokRelease,
-    pub blocked: Option<&'static str>,
+    pub additional_usage: AdditionalUsage,
 }
 
 fn usage(bytes: &[u8], now: u64, email: String, release: GrokRelease) -> Result<Reading, String> {
@@ -503,11 +513,7 @@ fn usage(bytes: &[u8], now: u64, email: String, release: GrokRelease) -> Result<
         email,
         plan: m.plan,
         release,
-        blocked: match m.pay_as_you_go.mode.as_str() {
-            "disabled" => None,
-            "unlimited" | "limited" | "noPersonalLimit" => Some(PAYGO),
-            _ => return Err(METER.into()),
-        },
+        additional_usage: m.pay_as_you_go,
         usage: UsageSnapshot {
             observed_at_secs: now,
             weekly: Some(QuotaWindow {
@@ -648,6 +654,10 @@ pub(crate) fn catalog(
 }
 
 impl Reading {
+    pub fn blocked(&self) -> Option<&'static str> {
+        billing_hold(self.additional_usage)
+    }
+
     // Grok Build fixes Plus and the legacy Start plan at medium.
     // https://docs.grok.com/build/agents-window/help/models-and-usage/grok-4-7
     fn efforts(&self) -> &'static [Effort] {
@@ -664,7 +674,7 @@ impl Reading {
     }
 
     pub fn models(&self) -> Vec<(String, Vec<Effort>)> {
-        if self.blocked.is_some() {
+        if self.blocked().is_some() {
             Vec::new()
         } else {
             vec![(self.release.id().into(), self.efforts().to_vec())]
@@ -693,7 +703,7 @@ pub(crate) fn prepare(
         ProbeError::SignedOut => LaunchError::Stop(LOGIN.into()),
         ProbeError::Unavailable(reason) => LaunchError::Stop(reason),
     })?;
-    if let Some(reason) = found.blocked {
+    if let Some(reason) = found.blocked() {
         return Err(LaunchError::Stop(reason.into()));
     }
     if found
@@ -962,7 +972,7 @@ mod tests {
             let mut using_extra = meter.clone();
             using_extra["payAsYouGo"]["mode"] = json!(mode);
             let blocked = read(&using_extra).unwrap();
-            assert_eq!(blocked.blocked, Some(PAYGO));
+            assert_eq!(blocked.blocked(), Some(PAYGO));
             assert!(blocked.models().is_empty());
             assert_eq!(blocked.usage.weekly.unwrap().used, BasisPoints(4250));
         }
@@ -979,6 +989,70 @@ mod tests {
         month["usedPercent"] = json!(100);
         let w = read(&month).unwrap().usage.weekly.unwrap();
         assert_eq!((w.used, w.window_secs), (BasisPoints::FULL, 2592000));
+    }
+
+    // [usage.actions] The cap applies to the whole month. A large cap
+    // with one cent left must not qualify for the next month.
+    #[test]
+    fn a_small_grok_cap_allows_included_usage_only_with_a_verified_limit() {
+        let read = |extra| {
+            let meter = json!({"status":"ok","plan":"Premium","period":"weekly","usedPercent":0,
+                "resetsAt":"2026-06-08T00:00:00Z","payAsYouGo":extra,"partialFailure":null});
+            usage(
+                meter.to_string().as_bytes(),
+                1780272000,
+                "dev@example.org".into(),
+                GrokRelease::FourSeven,
+            )
+        };
+        for (limit, spent) in [(100, 0), (100, 99), (35, 35), (0, 0)] {
+            let found =
+                read(json!({"mode":"limited","limitCents":limit,"usedCents":spent})).unwrap();
+            assert_eq!(found.blocked(), None);
+            assert_eq!(found.models()[0].0, "grok-4.7");
+        }
+        for extra in [
+            json!({"mode":"limited","limitCents":101,"usedCents":100}),
+            json!({"mode":"limited","limitCents":5000,"usedCents":5000}),
+            json!({"mode":"limited","limitCents":100,"usedCents":101}),
+            json!({"mode":"limited","limitCents":100}),
+            json!({"mode":"limited","usedCents":0}),
+            json!({"mode":"unlimited","limitCents":1,"usedCents":0}),
+            json!({"mode":"noPersonalLimit","limitCents":1,"usedCents":0}),
+        ] {
+            let found = read(extra).unwrap();
+            assert_eq!(found.blocked(), Some(PAYGO));
+            assert!(found.models().is_empty());
+            assert_eq!(found.usage.weekly.unwrap().window_secs, 604800);
+        }
+        for bad in [
+            json!(null),
+            json!("1"),
+            json!(100.5),
+            json!(-1),
+            json!(false),
+            json!({}),
+        ] {
+            for key in ["limitCents", "usedCents"] {
+                let mut extra = json!({"mode":"limited","limitCents":100,"usedCents":0});
+                extra[key] = bad.clone();
+                assert!(!read(extra).is_ok_and(|found| found.blocked().is_none()));
+            }
+        }
+    }
+
+    proptest::proptest! {
+        // [usage.actions] Only a consistent, complete, small cap can pass.
+        #[test]
+        fn grok_never_uses_an_amount_remaining_as_the_limit(
+            limit in proptest::prop_oneof![0u64..201, proptest::prelude::any::<u64>()],
+            used in proptest::prop_oneof![0u64..201, proptest::prelude::any::<u64>()],
+        ) {
+            let extra: AdditionalUsage = serde_json::from_str(&format!(
+                r#"{{"mode":"limited","limitCents":{limit},"usedCents":{used}}}"#
+            )).unwrap();
+            proptest::prop_assert_eq!(billing_hold(extra).is_none(), used <= limit && limit <= 100);
+        }
     }
 
     // [prompt.models] A missing or unreadable catalog cannot authorize

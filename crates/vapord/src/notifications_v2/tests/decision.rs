@@ -212,6 +212,89 @@ async fn an_exited_worker_cannot_take_an_evidence_request_away_from_the_person()
     assert!(!db.session_needs_you(&session).unwrap());
 }
 
+// [queue.answer-once] [missions.turn] A worker's answer must identify the
+// decision without becoming a structured answer to a manager's question.
+#[tokio::test]
+async fn the_manager_can_tell_an_exited_workers_decisions_apart() {
+    use vapor_proto::missions::{ANSWER, EntryKind};
+
+    let (state, session, mission) = mission_worker().await;
+    let db = state.vapor_store().unwrap();
+    let mut rows = Vec::new();
+    for (key, title, color) in [
+        ("layout-a", "Which layout for search?", 11),
+        ("layout-b", "Which layout for history?", 12),
+    ] {
+        let mut body = decision(key);
+        body["key"] = json!(key);
+        body["title"] = json!(title);
+        body["body"] = json!("I will wait.");
+        body["decision"]["comparison"] = json!({
+            "before": picture(10, "before"), "after": picture(color, "after")
+        });
+        rows.push((key, submit(&state, body).await));
+    }
+    end_session(&state, "s1");
+    for (index, (_, row)) in rows.iter().enumerate() {
+        needs::answer(
+            &state,
+            row.id.clone(),
+            row.life.updated.millis().to_string(),
+            vapor_proto::home::Given::One(index.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+    let mut unread = db.managed_mission(&mission).unwrap().unwrap().unread;
+    unread.retain(|e| e.kind == EntryKind::Answer);
+    assert_eq!(unread.len(), 2);
+    for ((key, row), (entry, choice)) in rows.into_iter().zip(unread.iter().zip(["List", "Grid"])) {
+        assert_eq!(entry.session.as_deref(), Some(session.as_str()));
+        assert!(entry.key.is_none());
+        let text = vapor_core::missions::for_a_model(entry);
+        let revision = row
+            .content
+            .detail
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next_back()
+            .unwrap();
+        assert!(
+            text.contains(key) && text.contains(&row.id) && text.contains(revision),
+            "{text}"
+        );
+        assert!(text.contains(&row.content.title) && text.contains("I will wait."));
+        assert!(text.contains("no permission") && text.ends_with(&format!("{ANSWER}{choice}")));
+    }
+}
+
+// [missions.turn] Earlier entries in the manager's log get 1,200 bytes each.
+#[tokio::test]
+async fn a_long_decision_body_cannot_hide_the_workers_choice_from_the_manager() {
+    let (state, _, mission) = mission_worker().await;
+    let mut body = decision("long");
+    body["body"] = json!("界".repeat(vapor_notify::record::MAX_BODY));
+    let row = submit(&state, body).await;
+    end_session(&state, "s1");
+    choose_grid(&state, &row).await;
+    let db = state.vapor_store().unwrap();
+    let unread = db.managed_mission(&mission).unwrap().unwrap().unread;
+    let entry = unread
+        .iter()
+        .find(|e| e.kind == vapor_proto::missions::EntryKind::Answer)
+        .unwrap();
+    let text = vapor_core::missions::for_a_model(entry);
+    assert!(text.len() <= 1_200 && text.contains("界…"));
+    assert!(text.contains(&row.id) && text.contains("layout") && text.contains("Revision"));
+    assert!(text.contains("Which layout?") && text.contains("no permission"));
+    assert!(text.ends_with("Answer: Grid"));
+    assert_eq!(
+        db.notification(&row.id).unwrap().unwrap().content.body,
+        row.content.body
+    );
+}
+
 // [queue.person-answers] The exit report and startup recovery must both
 // retire an unanswerable decision, even if its reminder has left the clock.
 #[tokio::test]

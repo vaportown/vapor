@@ -275,13 +275,25 @@ fn lines(mut history: History, kind: ProviderKind, bytes: &[u8], start: u64) -> 
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(row) = serde_json::from_slice::<Value>(line) else {
-            log.history.partial = true;
-            turn = turns::Turn::after_gap(kind);
+        let Ok(mut row) = serde_json::from_slice::<Value>(line) else {
+            turn.discard(&mut log, kind);
             continue;
         };
         if copied(&row) {
             return None;
+        }
+        if kind == ProviderKind::Claude
+            && row["type"] == "assistant"
+            && row.get("message").is_none()
+        {
+            // The shared completion reader checks stop reasons and tool
+            // calls inside message. Keep the envelope's flags and UUID.
+            let fields = row.as_object_mut()?;
+            let message = ["id", "role", "content", "model", "stop_reason"]
+                .into_iter()
+                .filter_map(|key| fields.remove(key).map(|v| (key.to_owned(), v)))
+                .collect();
+            fields.insert("message".into(), Value::Object(message));
         }
         turn.record(&mut log, kind, &row, position);
     }

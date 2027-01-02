@@ -3,7 +3,9 @@
 
 //! Whether telemetry is on for this process, and why not when it is off (C1).
 
-use crate::consent::{Consent, Loaded};
+#[cfg(test)]
+use crate::consent::Consent;
+use crate::consent::Loaded;
 
 /// A setting that turns telemetry off whatever the consent file says, checked at every
 /// process start. Listed in the order `vapor telemetry status` names them.
@@ -109,23 +111,31 @@ pub fn overrides(
 /// The state that follows from the overrides, the consent file, and vapor.town's
 /// cached `/t/config` answer.
 pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {
-    if let Some(first) = overrides.first() {
-        return State::Off(Off::Override(*first));
-    }
-    let consent: &Consent = match consent {
-        Loaded::Found(c) => c,
-        Loaded::Unreadable | Loaded::Missing => return State::Off(Off::Unreadable),
+    use vapor_core::limits::{Consent, Reporting};
+    let found = match consent {
+        Loaded::Found(c) => Some(c),
+        Loaded::Unreadable | Loaded::Missing => None,
     };
-    if !consent.enabled {
-        return State::Off(Off::Disabled);
+    let facts = Consent {
+        overridden: !overrides.is_empty(),
+        readable: found.is_some(),
+        enabled: found.is_some_and(|c| c.enabled),
+        notified: found.is_some_and(|c| c.notice_shown_at.is_some()),
+        remote: remote_enabled,
+    };
+    match facts.status() {
+        Reporting::Overridden => State::Off(
+            overrides
+                .first()
+                .copied()
+                .map_or(Off::Unreadable, Off::Override),
+        ),
+        Reporting::Unreadable => State::Off(Off::Unreadable),
+        Reporting::Disabled => State::Off(Off::Disabled),
+        Reporting::Paused => State::Off(Off::KillSwitch),
+        Reporting::AwaitNotice => State::AwaitingNotice,
+        Reporting::Permitted => State::On,
     }
-    if !remote_enabled {
-        return State::Off(Off::KillSwitch);
-    }
-    if consent.notice_shown_at.is_none() {
-        return State::AwaitingNotice;
-    }
-    State::On
 }
 
 #[cfg(test)]

@@ -159,7 +159,7 @@ const PAID_USAGE_STEMS: [&str; 13] = [
 ];
 
 /// Rows above the screen's last row searched for the menu.
-const PAID_MENU_REACH: usize = 18;
+const PAID_MENU_REACH: usize = vapor_core::limits::MENU_ROWS - 1;
 
 /// Marks a client draws in front of the highlighted (or every) choice of a menu.
 const CHOICE_MARKS: [char; 10] = ['❯', '›', '>', '▶', '→', '*', '●', '◉', '○', '◯'];
@@ -241,30 +241,70 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
-    let pointed_number = rows.iter().any(|row| marked(row).is_some_and(numbered));
-    if !pointed_number && !rows.iter().any(|row| hint(row)) {
-        return false;
+    use vapor_core::limits::{MENU_ROWS, MenuRow, menu_items};
+    let mut facts = [MenuRow::Blank; MENU_ROWS];
+    for (tag, &row) in facts.iter_mut().zip(&rows) {
+        *tag = if row.is_empty() {
+            MenuRow::Blank
+        } else if hint(row) {
+            MenuRow::Hint
+        } else if let Some(rest) = marked(row) {
+            if numbered(rest) {
+                MenuRow::PointedNumber
+            } else {
+                MenuRow::Item
+            }
+        } else if numbered(row) {
+            MenuRow::Item
+        } else {
+            MenuRow::Text
+        };
     }
+    let Some(items) = menu_items(&facts[..rows.len()]) else {
+        // Keep automatic keys out of an unreadable menu.
+        return true;
+    };
+    items.into_iter().any(|span| paid_choice(&rows[span]))
+}
 
-    // Each choice with the rows a narrow terminal wrapped it onto.
-    let mut choices: Vec<String> = Vec::new();
-    let mut open = false;
-    for row in &rows {
-        if row.is_empty() || hint(row) {
-            open = false;
-            continue;
+/// Only join rows from a single choice. A line break may split a word
+/// or stand for a space. Preserve ordinary spaces within each row.
+fn paid_choice(rows: &[&str]) -> bool {
+    let mut item = String::new();
+    for (line, row) in rows.iter().enumerate() {
+        if line != 0 {
+            item.push('\n');
         }
-        if numbered(row) || marked(row).is_some() {
-            choices.push(row.to_lowercase());
-            open = true;
-        } else if open && let Some(choice) = choices.last_mut() {
-            choice.push(' ');
-            choice.push_str(&row.to_lowercase());
+        for (at, word) in row.split_whitespace().enumerate() {
+            if at != 0 {
+                item.push(' ');
+            }
+            item.push_str(word);
         }
     }
-    choices.iter().any(|choice| {
-        let compact = choice.split_whitespace().collect::<Vec<_>>().join(" ") + " ";
-        PAID_USAGE_STEMS.iter().any(|stem| compact.contains(stem))
+    item.make_ascii_lowercase();
+    item.push(' ');
+    PAID_USAGE_STEMS.iter().any(|stem| {
+        if rows.len() == 1 {
+            return item.contains(stem);
+        }
+        // All stems start with an ASCII letter. At each occurrence a
+        // soft wrap consumes the next space, or no character at all.
+        item.match_indices(&stem[..1]).any(|(start, _)| {
+            let mut want = stem.bytes().peekable();
+            for ch in item[start..].bytes() {
+                if ch == b'\n' && want.peek() != Some(&b' ') {
+                    continue;
+                }
+                if want.next() != Some(if ch == b'\n' { b' ' } else { ch }) {
+                    return false;
+                }
+                if want.peek().is_none() {
+                    return true;
+                }
+            }
+            false
+        })
     })
 }
 
@@ -2724,6 +2764,35 @@ mod tests {
             &feed_screen(12, 80, "RECEIVED: hi")
         ));
     }
+    #[test]
+    fn soft_wraps_are_optional_spaces_only_within_one_paid_choice() {
+        let menu = |rows: &[&str]| {
+            let mut lines: Vec<_> = rows.iter().map(|r| r.to_string()).collect();
+            lines.push("Enter to confirm · Esc to cancel".into());
+            offers_paid_usage_lines(&lines)
+        };
+        for stem in PAID_USAGE_STEMS {
+            let text = format!("{} today", stem.trim_end().to_ascii_uppercase());
+            for at in 1..text.len() {
+                let (left, right) = text.split_at(at);
+                assert!(
+                    menu(&[&format!("❯ 1. Switch to {left}"), right]),
+                    "{stem} {at}"
+                );
+            }
+        }
+        assert!(menu(&["❯ 1. Switch to usage cre", "dits"]));
+        assert!(menu(&["❯ 1. Use mon", "thly", "sp", "end lim", "it"]));
+        assert!(menu(&["│ ❯ 2. Use pay-as- │", "│ you-g │", "│ o │"]));
+        assert!(!menu(&["❯ 1. Switch to usage cre", "2. dits"]));
+        assert!(!menu(&["❯ 1. Pay as", "○ you go"]));
+        assert!(!menu(&["❯ 1. cre dits", "   2. Wait"]));
+        assert!(!offers_paid_usage_lines(&[
+            "A warning about cre".into(),
+            "dits".into()
+        ]));
+    }
+
     #[test]
     fn a_paid_usage_choice_in_a_menu_is_seen() {
         use crate::samples::CLAUDE_LIMIT_MENU;

@@ -201,6 +201,7 @@ fn scoped_router(
         .route("/v1/accounts/{id}/unhold", post(unhold_account));
     if local {
         login_changes = login_changes
+            .route(vapor_proto::RefreshedLogin::ROUTE, post(refresh_usage))
             .route(vapor_proto::AgySignIn::CHECK, post(agy_profiles))
             .route(vapor_proto::AgySignIn::ROUTE, post(sign_in_agy))
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
@@ -1053,6 +1054,19 @@ async fn commit_handoff(
     Json(receipt)
 }
 
+// A client can ask to read its allowance without the person's authority
+// to spend a reset. Keep this behind the local session guard. [usage.actions]
+async fn refresh_usage(
+    State(state): State<DaemonState>,
+    PrivateJson(provider): PrivateJson<vapor_proto::ProviderKind>,
+) -> Result<Json<Vec<vapor_proto::RefreshedLogin>>, (StatusCode, String)> {
+    state
+        .refresh_usage(provider, crate::probe::Programs::installed())
+        .await
+        .map(Json)
+        .map_err(registration_error)
+}
+
 async fn probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
@@ -1654,6 +1668,57 @@ mod tests {
         }
         let got = status(HostRule::Socket, "GET /v1/snapshot", &[]).await;
         assert_eq!(got, StatusCode::OK);
+    }
+
+    // [usage.actions] A session may refresh one local client. A read
+    // without a login returns an empty list and runs no other client.
+    #[tokio::test]
+    async fn a_session_can_refresh_one_client_on_its_host() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let (_, session) = state.tokens().issue("fixture", "test").unwrap().unwrap();
+        let app = router(state.clone());
+        let send = |app: Router, auth: &str, client: &'static str| {
+            app.oneshot(
+                Request::post(vapor_proto::RefreshedLogin::ROUTE)
+                    .header("authorization", format!("Bearer {auth}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(client))
+                    .unwrap(),
+            )
+        };
+        let grok = r#""grok""#;
+        assert_eq!(
+            send(app.clone(), "unknown", grok).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(app.clone(), &session, r#""unknown""#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        for auth in ["person", &session] {
+            let response = send(app.clone(), auth, grok).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(to_bytes(response.into_body(), 100).await.unwrap(), "[]");
+        }
+        let remote = scoped_router(
+            state.clone(),
+            Some("remote".into()),
+            false,
+            HostRule::Remote,
+        );
+        assert_eq!(
+            send(remote, "remote", grok).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(!state.has_read_logins());
+        assert!(state.list_tasks().is_empty());
     }
 
     #[tokio::test]

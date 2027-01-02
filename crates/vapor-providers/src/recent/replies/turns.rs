@@ -91,6 +91,13 @@ impl Turn {
         }
     }
 
+    // A later copy of a damaged turn cannot establish what the gap hid.
+    pub(super) fn discard(&mut self, log: &mut Log<'_>, kind: ProviderKind) {
+        log.history.partial = true;
+        log.accepts(self.task.take(), self.position, None);
+        *self = Self::after_gap(kind);
+    }
+
     pub(super) fn record(
         &mut self,
         log: &mut Log<'_>,
@@ -250,10 +257,8 @@ impl Turn {
         if let (Some(start), Some(end)) = (self.task.as_deref(), event["turn_id"].as_str())
             && start != end
         {
-            log.history.partial = true;
-            self.withheld = true;
-            self.end(log);
-            *self = Self::after_gap(ProviderKind::Codex);
+            log.accepts(Some(end.to_owned()), position, None);
+            self.discard(log, ProviderKind::Codex);
             return;
         }
         if self.task.is_none() {

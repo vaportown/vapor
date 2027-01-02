@@ -175,6 +175,11 @@ opt-level = 1
 [profile.test.package.vapor-os]
 opt-level = 1
 
+# The warm daemon suite exercises the same Home and client transitions
+# across many scenarios. Keep the debug checks in those tests.
+[profile.test.package.vapord]
+opt-level = 1
+
 # The screen properties draw whole frames and measure each grapheme in cells.
 [profile.test.package.vapor-home]
 opt-level = 2

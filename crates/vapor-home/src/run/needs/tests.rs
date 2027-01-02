@@ -121,6 +121,43 @@ fn grouping_obeys_the_interval_at_both_the_mailbox_and_the_terminal() {
     }
 }
 
+// [queue.first] Home can receive multiple changes in one frame. Their
+// display order does not decide when a burst started.
+#[test]
+fn the_first_question_in_a_batch_sets_the_interval_in_either_order() {
+    for reversed in [false, true] {
+        let mut rex = RexNeeds::default();
+        let mut items = vec![posted("first", 100_000), posted("second", 100_250)];
+        if reversed {
+            items.reverse();
+        }
+        assert!(rex.update(&items, 700).is_some());
+        items.push(posted("last part", 100_399));
+        assert!(rex.update(&items, 849).is_none());
+        items.push(posted("independent", 100_500));
+        assert!(rex.update(&items, 950).is_some());
+        items.push(posted("next part", 100_650));
+        assert!(rex.update(&items, 1_100).is_none());
+    }
+}
+
+#[test]
+fn a_permission_in_the_same_update_does_not_restart_a_burst() {
+    for (mailbox, arrival) in [(100_500, 320), (100_320, 500)] {
+        let mut rex = RexNeeds::default();
+        let mut items = vec![posted("first", 100_000)];
+        assert!(rex.update(&items, 0).is_some());
+        items.push(posted("second", 100_250));
+        items.push(Need {
+            kind: NeedKind::Permission,
+            ..posted("permission", 100_251)
+        });
+        assert!(rex.update(&items, 250).is_some());
+        items.push(posted("independent", mailbox));
+        assert!(rex.update(&items, arrival).is_some());
+    }
+}
+
 fn selection(window: u64) -> Score {
     let mut score = Score::default();
     // One form arriving piece by piece while the first row cannot yet take
@@ -273,9 +310,9 @@ fn alert_tradeoff() {
             (score.missed == 0).then_some((score.extra, window))
         })
         .min();
-    assert_eq!(selected, Some((0, targets::HOLD)));
-    let test = held_out(targets::HOLD);
-    println!("held out {} ms {test:?}", targets::HOLD);
+    assert_eq!(selected, Some((0, BURST_MS)));
+    let test = held_out(BURST_MS);
+    println!("held out {BURST_MS} ms {test:?}");
     assert_eq!((test.missed, test.extra, test.sent), (0, 0, test.required));
     assert!(test.grouped > 0);
     // The only other saving in this fixture is the request for information.

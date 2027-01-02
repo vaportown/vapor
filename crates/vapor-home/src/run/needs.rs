@@ -4,13 +4,17 @@
 //! [queue.first] One status for the whole Needs you list.
 //! Rex decides which visits count as read. Nothing about the source or its words leaves Home.
 
-use crate::{queue, targets};
+use crate::queue;
 use std::collections::{HashMap, HashSet};
 use vapor_proto::home::{Need, NeedKind, Reply};
 use vapor_vt::{ProgramStatus, StatusReport, encode_status_report};
 
 /// Clearing the root would also erase statuses from other programs in this pane.
 const ID: &str = "vapor-needs";
+
+/// [queue.first] The replay in alert_tradeoff selects this interval.
+/// Changes to the tap guard must not change which alerts reach Rex.
+const BURST_MS: u64 = 400;
 
 type Version = (String, String);
 
@@ -162,7 +166,7 @@ impl RexNeeds {
     }
 
     pub(crate) fn update(&mut self, needs: &[Need], ms: u64) -> Option<String> {
-        self.with_window(needs, ms, targets::HOLD)
+        self.with_window(needs, ms, BURST_MS)
     }
 
     /// A reconnect can't link an old burst to an unseen change. Keep the previously
@@ -205,27 +209,42 @@ impl RexNeeds {
                     && !n.waiting_for_info()
                     && !previous.active.contains(&queue::review_version(n))
             });
-            let grouped = !previous.only_results
-                && new.clone().all(|n| {
-                    ordinary(n).is_some_and(|(session, changed)| {
-                        self.bursts
-                            .get(session)
-                            .is_some_and(|b| within(b.changed, changed, window))
-                    })
-                });
+            // One update can contain several changes in display order.
+            // Pick the earliest uncovered question per session. An alert
+            // for a permission or another session cannot restart a burst.
+            let mut starts = HashMap::new();
+            let mut grouped = !previous.only_results;
+            for n in new.clone() {
+                let Some((session, changed)) = ordinary(n) else {
+                    grouped = false;
+                    continue;
+                };
+                if self
+                    .bursts
+                    .get(session)
+                    .is_some_and(|b| within(b.changed, changed, window))
+                {
+                    continue;
+                }
+                grouped = false;
+                let first = starts.entry(session).or_insert((changed, n));
+                if (changed, &n.id) < (first.0, &first.1.id) {
+                    *first = (changed, n);
+                }
+            }
+            for (session, (changed, n)) in starts {
+                self.bursts.insert(
+                    session.into(),
+                    Burst {
+                        first: queue::version(n),
+                        changed,
+                        at: ms,
+                    },
+                );
+            }
             for n in new {
-                if let Some((session, changed)) = ordinary(n) {
+                if ordinary(n).is_some() {
                     self.waits.pending.insert(queue::version(n), (ms, grouped));
-                    if !grouped {
-                        self.bursts.insert(
-                            session.into(),
-                            Burst {
-                                first: queue::version(n),
-                                changed,
-                                at: ms,
-                            },
-                        );
-                    }
                 }
             }
             if grouped {

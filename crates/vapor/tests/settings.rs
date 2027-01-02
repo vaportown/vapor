@@ -525,9 +525,9 @@ fn here_reports_subscription_offers_without_requesting_a_persons_feed_for_an_age
     use vapor_proto::home::Room;
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join(".config/vapor/config.toml");
-    let text = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\n";
+    let text = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\ngrok='grok'\n";
     vapor_telemetry::fsutil::write_private_atomic(&config, text.as_bytes()).unwrap();
-    let mut home = vapor_home::sample::quiet();
+    let mut home = vapor_home::sample::grok();
     let saved = vapor_providers::defaults::read(dir.path())
         .unwrap()
         .unwrap();
@@ -572,7 +572,12 @@ fn here_reports_subscription_offers_without_requesting_a_persons_feed_for_an_age
     let unverified = inspect(true, false);
     assert!(requests.lock().unwrap().is_empty());
     let offered = inspect(false, false);
-    for (client, model) in [("codex", "sol"), ("claude", "sonnet"), ("agy", "carbon")] {
+    for (client, model) in [
+        ("codex", "sol"),
+        ("claude", "sonnet"),
+        ("agy", "carbon"),
+        ("grok", "grok"),
+    ] {
         let offline = &unverified[client]["subscription"];
         assert_eq!(offline["source"], "saved");
         assert_eq!(offline["preferred_model"], model);

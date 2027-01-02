@@ -6,10 +6,11 @@
 
 use super::{History, Suffix, copied, public_message, turns, window};
 use crate::completed_turn::{
-    agy_content_truncated, agy_has_tool_calls, agy_shortened, agy_written,
+    agy_content_truncated, agy_finished, agy_has_tool_calls, agy_shortened, agy_written,
 };
 use crate::interrupted::record_ms;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use vapor_proto::ProviderKind;
 
@@ -17,6 +18,8 @@ struct Step<'a> {
     position: u64,
     index: Option<u64>,
     line: &'a [u8],
+    request: bool,
+    boundary_only: bool,
 }
 
 /// Retain slices of the bounded input. Do not keep an entire parsed
@@ -29,7 +32,9 @@ fn retained<'a>(
     let (mut offset, lines) = window(&input.data, input.start)?;
     *partial |= offset != 0;
     let mut steps = Vec::<Step>::new();
+    let mut seen = HashSet::new();
     let mut latest = None;
+    let mut asked = None;
     for line in lines {
         let position = offset;
         offset += line.len() as u64;
@@ -45,30 +50,55 @@ fn retained<'a>(
             return None;
         }
         let index = row["step_index"].as_u64();
-        if let Some(i) = index
-            && !public_message(&row)
-        {
-            private.insert(i);
-        }
+        let request = row["type"] == "USER_INPUT";
+        let response = row["type"] == "PLANNER_RESPONSE";
         let at = record_ms(&row["created_at"]);
-        if let (Some(i), Some(time)) = (index, at) {
-            // A replay of a discarded answer can follow its replacement.
-            if latest.is_some_and(|prior| time < prior) {
-                continue;
+        let mut boundary_only = false;
+        if let Some(i) = index {
+            if !public_message(&row) {
+                private.insert(i);
             }
-            latest = Some(time);
-            while steps.last().is_some_and(|s| s.index >= Some(i)) {
-                steps.pop();
+            // A discarded answer can return without its original clock.
+            // Keep only a fingerprint per step inside the bounded window.
+            let replay = (request || response && agy_finished(&row))
+                && agy_written(&row).is_some_and(|s| !seen.insert((i, request, Sha256::digest(s))));
+            let late = at.zip(latest).is_some_and(|(time, prior)| time < prior);
+            let newer = at.zip(asked).is_some_and(|(time, start)| time > start);
+            if late || replay && !newer {
+                *partial = true;
+                if !request {
+                    continue;
+                }
+                // A stale request ends the preceding exchange but cannot
+                // take back its answer or claim a response that follows.
+                boundary_only = true;
+            }
+            latest = latest.max(at);
+            boundary_only |= request && replay && private.contains(&i);
+            if !boundary_only && (request || at.is_some()) {
+                while let Some(last) = steps.last_mut().filter(|s| s.index >= Some(i)) {
+                    // Only another request can replace a request. Letting a
+                    // response remove it can attach private text to the
+                    // earlier conversation, even across a known boundary.
+                    if !request && last.request {
+                        last.boundary_only = true;
+                        *partial = true;
+                        break;
+                    }
+                    steps.pop();
+                }
             }
         }
-        if matches!(
-            row["type"].as_str(),
-            Some("USER_INPUT" | "PLANNER_RESPONSE")
-        ) {
+        if request {
+            asked = at;
+        }
+        if request || response {
             steps.push(Step {
                 position,
                 index,
                 line,
+                request,
+                boundary_only,
             });
         }
     }
@@ -103,6 +133,7 @@ pub(super) fn read(mut history: History, compact: &Suffix, full: &Suffix) -> Opt
     let mut log = turns::Log::new(&mut history);
     for step in summary {
         let short: Value = serde_json::from_slice(step.line).ok()?;
+        let mut boundary_only = step.boundary_only;
         let (row, position) = if let Some(rows) = detailed.as_mut() {
             // An unmatched input in either file breaks the association. Never
             // attach its response to a neighbouring request.
@@ -121,11 +152,15 @@ pub(super) fn read(mut history: History, compact: &Suffix, full: &Suffix) -> Opt
                 log.history.partial = true;
                 continue;
             }
+            boundary_only |= other.boundary_only;
             (row, other.position)
         } else {
             (short, step.position)
         };
-        if step.index.is_some_and(|i| private.contains(&i)) || !public_message(&row) {
+        if boundary_only
+            || step.index.is_some_and(|i| private.contains(&i))
+            || !public_message(&row)
+        {
             // A private request starts a new turn. Its predecessor may
             // have a complete public answer waiting for this boundary.
             if row["type"] == "USER_INPUT" {

@@ -646,6 +646,8 @@ fn drive_loop<'a>(
                     Event::Bytes(at, bytes) => {
                         read_at = at;
                         arrived = clock.arrived(at);
+                        // A split arrow can finish just before a new paste in the same read.
+                        screen.track_paste(parser.continues_paste(&bytes));
                         first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
                         waiting_for_paste = parser.wait_for_paste(&bytes);
                         parser_due = parser
@@ -713,6 +715,8 @@ fn drive_loop<'a>(
                         }
                     }
                 }
+                // A key earlier in this same read may have opened the editor.
+                screen.track_paste(parser.continues_paste(&[]));
                 if let Some(before) = before {
                     edits.note(before, &screen, read_at);
                 }
@@ -2087,6 +2091,163 @@ mod tests {
         home.needs
             .retain(|need| need.reply == vapor_proto::home::Reply::Text);
         home
+    }
+
+    fn decision() -> vapor_proto::home::Need {
+        let mut question = sample::busy().needs.remove(1);
+        question.decision = Some(vapor_proto::home::Decision {
+            comparison: false,
+            requested: false,
+            original: None,
+        });
+        question
+    }
+
+    fn changed_decision(question: vapor_proto::home::Need) -> FromDaemon {
+        let delta = HomeChange {
+            version: 2,
+            needs: Some(vec![question]),
+            ..HomeChange::default()
+        };
+        FromDaemon::Event(HomeEvent::Change(Box::new(delta)))
+    }
+
+    const PRIVATE_PASTE: &[u8] = b"\x1b[200~private words\x1b[201~";
+    const AFTER_PRIVATE: usize = b"\x1b[200~private ".len();
+
+    fn requesting_info() -> Vec<(u64, Event)> {
+        let mut home = sample::busy();
+        home.needs = vec![decision()];
+        vec![
+            (
+                100,
+                Event::Daemon(1, FromDaemon::Event(HomeEvent::All(Box::new(home)))),
+            ),
+            (2_000, Event::bytes(b"\x1b[B")),
+            (3_500, Event::bytes(b"\r")),
+        ]
+    }
+
+    fn request_info_paste(change: Option<FromDaemon>, rest: u64, cut: usize) -> Played {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        let mut events = requesting_info();
+        events.push((4_000, Event::bytes(&PRIVATE_PASTE[..cut])));
+        if let Some(change) = change {
+            events.push((4_001, Event::Daemon(1, change)));
+        }
+        events.push((rest, Event::bytes(&PRIVATE_PASTE[cut..])));
+        let played = play_with(&options, events, rest + 500);
+        assert!(
+            !played.requests.iter().any(|r| matches!(
+                r,
+                HomeRequest::Answer { .. }
+                    | HomeRequest::RequestInfo { .. }
+                    | HomeRequest::Start { .. }
+            )),
+            "{}",
+            played.shown
+        );
+        let saved = Saved::read(&path).unwrap();
+        assert_eq!(
+            saved.parts["prompt"]["field"]["text"], "",
+            "{}",
+            played.shown
+        );
+        let stored = serde_json::to_string(&saved.parts).unwrap();
+        assert!(!stored.contains("private"));
+        played
+    }
+
+    // [screen.guard] [queue.changed] The terminal can buffer the first
+    // fragment without telling the screen until the editor has closed.
+    #[test]
+    fn a_buffered_request_info_paste_stays_private_after_a_feed_change() {
+        for rest in [4_050, 4_050 + PASTE] {
+            let offline = FromDaemon::Offline {
+                words: "Away".into(),
+                stuck: true,
+            };
+            let mut revised = decision();
+            revised.seen = "2".into();
+            for change in [offline, changed_decision(revised)] {
+                let played = request_info_paste(Some(change), rest, AFTER_PRIVATE);
+                assert!(!played.shown.contains("Send question"), "{}", played.shown);
+            }
+        }
+    }
+
+    // [screen.letters] A read can end in the opening marker itself.
+    #[test]
+    fn a_buffered_request_info_paste_keeps_its_origin_across_a_split_marker() {
+        for rest in [4_020, 4_050] {
+            for cut in 1..b"\x1b[200~".len() {
+                let offline = FromDaemon::Offline {
+                    words: "Away".into(),
+                    stuck: true,
+                };
+                request_info_paste(Some(offline), rest, cut);
+            }
+        }
+    }
+
+    // [screen.letters] A lone Esc or a split arrow can precede a new paste.
+    #[test]
+    fn a_partial_escape_in_request_info_does_not_capture_a_new_prompt_paste() {
+        for (first, tail, rest) in [
+            ("\x1b", "", 4_050),
+            ("\x1b[", "D", 4_020),
+            ("\x1b[", "D", 4_050),
+        ] {
+            let mut events = requesting_info();
+            events.push((4_000, Event::bytes(first)));
+            events.push((
+                4_001,
+                Event::Daemon(
+                    1,
+                    FromDaemon::Offline {
+                        words: "Away".into(),
+                        stuck: true,
+                    },
+                ),
+            ));
+            events.push((
+                rest,
+                Event::bytes(format!("{tail}\x1b[200~public draft\x1b[201~")),
+            ));
+            let played = play(events, rest + 500);
+            assert!(played.shown.contains("public draft"), "{}", played.shown);
+        }
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn a_buffered_request_info_paste_finishes_in_its_original_editor() {
+        // Edit draft changes the answer version, but the evidence is identical.
+        let mut pane = decision();
+        pane.decision.as_mut().unwrap().original = Some(pane.seen.clone());
+        pane.seen = vapor_proto::below::pane_version(7, &pane);
+        let vapor_proto::home::Reply::One { answers } = &mut pane.reply else {
+            unreachable!()
+        };
+        let write = answers.last_mut().unwrap();
+        write.id = vapor_proto::home::EDIT_DRAFT.into();
+        write.label = "Edit draft…".into();
+        for rest in [4_050, 4_050 + PASTE] {
+            for change in [None, Some(changed_decision(pane.clone()))] {
+                let played = request_info_paste(change, rest, AFTER_PRIVATE);
+                assert!(
+                    played.shown.contains("Send question")
+                        && played.shown.contains("private words"),
+                    "{}",
+                    played.shown
+                );
+            }
+        }
     }
 
     // [screen.letters] [queue.person-answers]
