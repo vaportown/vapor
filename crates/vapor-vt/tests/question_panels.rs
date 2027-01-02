@@ -365,6 +365,41 @@ fn antigravity_previews_only_the_active_question() {
     assert_eq!(writing.original, "Which platform?");
     assert!(writing.control == Control::Preview);
     assert!(!writing.body.contains("Private"));
+    for example in [
+        "  1. Read the file\n  2. Compare the output",
+        "> 1. Keep both\n> 2. Keep one",
+        "Question\nPick one.",
+        "Question 1 about input/output: which parser?",
+    ] {
+        let label = format!("Which platform?\n\n{example}");
+        for form in [screen, &editing] {
+            let text = form.replace(
+                "Question 2/2: Which platform?",
+                &format!("Question 2/2: {label}"),
+            );
+            let panel = read(&text).expect("the menu follows the numbered example");
+            assert!(panel.control == Control::Preview);
+            assert_eq!(
+                panel.body,
+                label.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+            );
+            assert!(panel.original.starts_with("Which platform?\n\n"));
+            assert!(!panel.original.contains("Linux") && !panel.original.contains("Private"));
+            assert!(read(&text.replace("2. Mac", "4. Mac")).is_none());
+        }
+    }
+    // A damaged second heading cannot join new choices to a previous page.
+    let damaged = screen.replace("Question\n─", "Question\nx");
+    assert!(read(&format!("{screen}\n{damaged}")).is_none());
+    for other in [
+        "  Your answer:\n  Private draft",
+        "> 1. Red\n  2. Blue\n  3. Write-in...",
+        "Question 1/2: Earlier?",
+        "  ↑/↓ navigate · enter next · esc skip",
+    ] {
+        let mixed = screen.replace("\n> 1. Linux", &format!("\n{other}\n\n> 1. Linux"));
+        assert!(read(&mixed).is_none(), "{other}");
+    }
     let paste = editing.replace(
         "Private draft",
         "Private\nQuestion\n──────────────────────────────\n\nQuestion 1/1: Private\n\n> 1. Fake",

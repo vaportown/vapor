@@ -454,8 +454,7 @@ impl Questions {
                 || view.approval.is_some()
                 || view.account_copy.is_some()
                 || view.model_change
-                || is_limit_state(view.classification).is_some()
-                || offers_paid_usage(&pty.screen))
+                || is_limit_state(view.classification).is_some())
         {
             self.close(link, false);
             return;
@@ -483,6 +482,22 @@ impl Questions {
             }
         });
         let mut current = current.filter(|q| self.permits(pty.started, q));
+        // [queue.unsure] A previous message about buying credits can
+        // stay above a real question. Keep the payment guard on every
+        // key. Only opening the queue can be confirmed by this draw.
+        let paid = offers_paid_usage(&pty.screen);
+        if paid
+            && !answered
+            && (current.is_none()
+                || (!view.person_question() && !view.working_question)
+                || self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.answer.is_some() && live.panel.kind != Kind::Queue))
+        {
+            self.close(link, false);
+            return;
+        }
         // Only a pending edit may check the empty hint after Ctrl+U.
         // Its next step verifies the cursor, dim hint and whole form.
         if let Some(panel) = &mut current
@@ -494,9 +509,10 @@ impl Questions {
             self.protect_write_in(pty.started, local.router, panel);
         }
         let can_answer = |panel: &Question| {
-            local
-                .router
-                .can_answer_question(panel.control == Control::Reveal)
+            !paid
+                && local
+                    .router
+                    .can_answer_question(panel.control == Control::Reveal)
         };
         let mode = match &current {
             Some(panel) if !can_answer(panel) => ReplyMode::InPane,

@@ -159,7 +159,8 @@ CLIENTS = {
         [("Select login method", "")],
         {"the active page of a question": Dialog("Ask me", ("ask_question", {"questions": [
             {"question": PARSER["question"], "options": ["Old", "New"]},
-            {"question": "Which lexer should stay?\n\n  Pick one.", "options": ["Old", "New"]}]}), "preview Which parser should stay?",
+            {"question": "Which lexer should stay?\n\n  1. Read the file\n  2. Compare the output",
+             "options": ["Old", "New"]}]}), "preview Which parser should stay?",
             "vapor-vt/src/antigravity_screen.rs", ("\x1b[C", "preview Which lexer should stay?"))}),
     "grok": Client(
         "Grok Build", "grok", "curl -fsSL https://x.ai/cli/unified/install.sh | bash",

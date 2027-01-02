@@ -382,13 +382,15 @@ pub(crate) fn question_panel(lines: &[String]) -> Option<Question> {
     } else {
         return None;
     };
-    let top = panel.iter().rposition(|s| s.trim_end() == "Question")?;
-    let panel = &panel[top + 1..];
-    let [line, gap, first, rest @ ..] = panel else {
+    // The word Question can also stand alone inside the prompt.
+    let top = panel
+        .windows(2)
+        .rposition(|pair| pair[0].trim_end() == "Question" && rule(pair[1].trim_end()))?;
+    let panel = &panel[top + 2..];
+    let [gap, first, rest @ ..] = panel else {
         return None;
     };
-    if !rule(line.trim_end())
-        || !gap.trim().is_empty()
+    if !gap.trim().is_empty()
         || panel.iter().map(String::len).sum::<usize>() > MAX_BYTES
         || !panel.iter().all(|s| safe(s))
     {
@@ -399,13 +401,14 @@ pub(crate) fn question_panel(lines: &[String]) -> Option<Question> {
     if position(nth.as_bytes())? > position(total.as_bytes())? || title.trim().is_empty() {
         return None;
     }
-    let start = rest
-        .iter()
-        // An indented paragraph still belongs to the prompt. Look for
-        // a pointer or a numbered option before checking the whole list.
-        .position(|s| s.starts_with("> ") || s.strip_prefix("  ").and_then(option).is_some())?;
-    let (gap, more) = rest[..start].split_last()?;
-    if !gap.trim().is_empty() || !question_options(&rest[start..], editing) {
+    // [queue.unsure] Numbered examples and quotes belong to the prompt.
+    // Only the final block before the keys or editor can be the menu.
+    let last = rest.iter().rposition(|s| !s.trim().is_empty())?;
+    let gap = rest[..last].iter().rposition(|s| s.trim().is_empty())?;
+    let more = &rest[..gap];
+    if !question_options(&rest[gap + 1..=last], editing)
+        || more.iter().any(|row| question_control(row))
+    {
         return None;
     }
     let body = std::iter::once(title.trim())
@@ -420,15 +423,34 @@ pub(crate) fn question_panel(lines: &[String]) -> Option<Question> {
     Some(Question::preview(Kind::Antigravity, prompt, body))
 }
 
+// A partial redraw can leave the previous page, including its private
+// editor, above a new menu. Never join the two into a prompt.
+fn question_control(row: &str) -> bool {
+    let row = row.trim_end();
+    row == "  Your answer:"
+        || hint_starts_with_clauses(row, &["↑/↓ navigate"])
+        || row
+            .strip_prefix("Question ")
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(page, _)| page.split_once('/'))
+            .is_some_and(|(n, total)| {
+                [n, total]
+                    .iter()
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            })
+        || matches!(
+            option(row.trim_start_matches([' ', '>'])),
+            Some((_, "Write-in..."))
+        )
+}
+
 // Wrapped labels start at the left margin. They don't count as choices
 // and none of the options or the write-in belongs to the prompt.
 fn question_options(options: &[String], editing: bool) -> bool {
-    let Some(last) = options.iter().rposition(|s| !s.trim().is_empty()) else {
-        return false;
-    };
+    let last = options.len().saturating_sub(1);
     let mut count = 0;
     let mut selected = None;
-    for (i, row) in options[..=last].iter().enumerate() {
+    for (i, row) in options.iter().enumerate() {
         let row = if let Some(row) = row.strip_prefix("> ") {
             if selected.replace(i).is_some() {
                 return false;
