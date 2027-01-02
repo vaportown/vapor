@@ -258,7 +258,7 @@ impl Targets {
     }
 
     /// Resume at the edge of the visible text, even if the previous page's
-    /// mark still shows in the overlap. No row earns review credit here.
+    /// mark still shows in the overlap.
     pub(crate) fn resume_page(
         &self,
         frame: &Frame,

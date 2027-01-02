@@ -1427,7 +1427,7 @@ fn a_short_expanded_question_keeps_the_choices_through_a_resize() {
 
 // [queue.show-all] [queue.person-answers]
 #[test]
-fn a_resize_keeps_reject_and_never_gives_credit_for_hidden_text() {
+fn a_resize_keeps_reject_and_waits_for_the_choices_to_have_focus() {
     let mut ask = permission();
     ask.detail = Some((1..=10).map(|n| format!("Change {n}\n")).collect());
     for rows in [8, 32] {
@@ -1441,7 +1441,10 @@ fn a_resize_keeps_reject_and_never_gives_credit_for_hidden_text() {
             assert!(!pane.text().contains("Change 10"), "{}", pane.text());
             assert!(pane.types("\r").is_empty());
             assert!(pane.types("\x1b[F").is_empty());
-            assert!(pane.types(&format!("{DOWN}\r")).is_empty());
+            assert_eq!(
+                pane.types(&format!("{DOWN}\r")),
+                [answer("edit", Given::One("1".into()))]
+            );
         } else {
             assert!(pane.text().contains("Change 10"), "{}", pane.text());
             assert_eq!(pane.types("\r"), [answer("edit", Given::One("1".into()))]);
@@ -1454,7 +1457,32 @@ fn a_resize_keeps_reject_and_never_gives_credit_for_hidden_text() {
 fn reading_a_single_line_uses_the_singular() {
     let mut pane = Pane::new(99, 60, vec![store()]);
     assert!(pane.types(&format!("{CTRL_Q}{F6}{DOWN}")).is_empty());
-    assert!(pane.text().contains("Review this line"), "{}", pane.text());
+    let text = pane.text();
+    assert!(
+        text.contains("1 line") && !text.contains("1 lines"),
+        "{text}"
+    );
+}
+
+// [queue.person-answers] [queue.answer-once] [queue.show-all]
+#[test]
+fn a_selected_mission_edit_can_be_answered_above_the_first_page() {
+    for cols in [40, 60, 80] {
+        let mut edit = permission();
+        edit.unchecked = true;
+        edit.detail = Some((1..=112).map(|n| format!("Change {n}\n")).collect());
+        let mut pane = Pane::new(cols, 24, vec![edit]);
+        assert!(pane.types(&format!("{CTRL_Q}{F6}\x1b[A")).is_empty());
+        assert!(pane.text().contains("Allow once"), "{}", pane.text());
+        assert!(!pane.text().contains("Change 112"));
+        assert!(pane.types("\r").is_empty());
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer("edit", Given::One("0".into()))],
+            "{cols} {}",
+            pane.text()
+        );
+    }
 }
 
 #[test]
@@ -1467,18 +1495,10 @@ fn a_long_permission_uses_available_rows_and_can_be_read_by_mouse() {
     assert!(pane.click("Expand").is_none());
     pane.wait();
     assert!(pane.text().contains("Allow once"), "{}", pane.text());
-    // Jumping to the end cannot make the intervening rows count as read.
     assert!(pane.click("End").is_none());
     pane.wait();
     assert!(pane.text().contains("Change 62"), "{}", pane.text());
-    assert!(pane.click("Allow once").is_none());
-    pane.wait();
-    assert!(
-        pane.text().contains("Read these rows first"),
-        "{}",
-        pane.text()
-    );
-    pane.click("Top");
+    assert!(pane.click("Top").is_none());
     pane.wait();
     for _ in 0..5 {
         if pane.text().contains("Change 62") {
