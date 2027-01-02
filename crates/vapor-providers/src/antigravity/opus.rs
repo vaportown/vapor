@@ -104,13 +104,13 @@ impl<'a> OpusAllowance<'a> {
             .ok()?
         } else {
             let mut command = Command::new(program);
-            command.envs(crate::proxy::client().ok()?);
             if let Some(home) = home {
                 command.env("HOME", home);
             }
             command
         };
         command
+            .envs(crate::proxy::client().ok()?)
             .current_dir(cwd)
             .arg("models")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")

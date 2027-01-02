@@ -171,7 +171,7 @@ fn resolve(
 pub fn client() -> Result<Environment, &'static str> {
     let home = vapor_os::paths::local_client_home();
     if let Some(home) = home.as_deref().filter(|p| p.is_absolute()) {
-        resolve(home, |key| std::env::var_os(key))
+        resolve(home, std::env::var_os)
     } else {
         Ok(KEYS
             .into_iter()

@@ -51,16 +51,17 @@ fi
         0o700,
     );
     let account = codex_account("codex:example", "codex:example", &home, false);
-    let spec = SpawnSpec {
+    let mut spec = SpawnSpec {
         program: path.to_string_lossy().into_owned(),
         argv: Vec::new(),
         env: Vec::new(),
         cwd: home.to_string_lossy().into_owned(),
         initial_prompt_via_queue: false,
     };
+    let program = SessionProgram::prepare(&account, &mut spec).unwrap();
     let mut pty = LivePty::spawn(
         &spec,
-        SessionProgram::prepare(&account, &spec.program).unwrap(),
+        program,
         account,
         TermSize { rows: 24, cols: 80 },
         ClientIdentity {

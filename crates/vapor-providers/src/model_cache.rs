@@ -868,7 +868,8 @@ fn ask(job: &Job<'_>, home: &Path) -> Result<Vec<Listed>, String> {
             let mut command =
                 crate::agy_profile::verified_command_in(home, job.login, bin, PATIENCE)
                     .map_err(|e| e.to_string())?;
-            agy(&capture(command.arg("models"), None, deadline)?)
+            command.envs(crate::proxy::client()?).arg("models");
+            agy(&capture(&mut command, None, deadline)?)
         }
         ProviderKind::Antigravity => {
             command
@@ -1431,6 +1432,74 @@ esac
             None,
         );
         assert_eq!(release.as_deref(), Some("claude-opus-5-5-high"));
+        private_catalog(agy, &allowance, require_route);
+    }
+
+    // A verified profile builds a new command after checking login status.
+    // Exercise both model lookups and make sure an interactive launch can
+    // never copy the saved route into its serialized specification.
+    #[cfg(unix)]
+    fn private_catalog(
+        mut login: AccountRecord,
+        allowance: &antigravity::OpusAllowance<'_>,
+        require_route: &str,
+    ) {
+        let home = vapor_os::paths::local_client_home()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        assert_eq!(home, std::env::temp_dir().canonicalize().unwrap());
+        let config = crate::agy_profile::create(&home).unwrap();
+        let host = crate::host_identity::load_or_create_host_id(&home).unwrap();
+        login.host_id = Some(host.clone());
+        login.pinned_host = Some(host);
+        login.config_dir = Some(config.to_str().unwrap().into());
+        login.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            json!({"email":"private@example.org","version":crate::agy_profile::VERSION}),
+        );
+        let program = home.join("agy");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+if test "$*" = --version; then echo '{}'; exit 0; fi
+{require_route}
+case "$*" in
+  '--no-server login --status') echo 'Signed in as private@example.org' ;;
+  '--no-server models') printf 'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+            crate::agy_profile::VERSION
+        );
+        write_executable(&program, script, 0o700);
+        let job = Job {
+            login: &login,
+            folder: login.config_dir.clone().unwrap(),
+            program,
+            mark: String::new(),
+        };
+        let models = ask(&job, &home).unwrap();
+        assert!(models.iter().any(|(model, _)| model == "claude-opus-5-5"));
+        let bin = job.program.to_str().unwrap();
+        let release = allowance.advertised_model(&login, bin, home.to_str().unwrap(), None);
+        assert_eq!(release.as_deref(), Some("claude-opus-5-5-high"));
+        let mut spec = vapor_core::SpawnSpec {
+            program: bin.into(),
+            argv: vec![],
+            env: vec![],
+            cwd: home.to_str().unwrap().into(),
+            initial_prompt_via_queue: false,
+        };
+        crate::agy_profile::launch(&login, &mut spec, PATIENCE).unwrap();
+        assert!(spec.argv.iter().any(|s| s == "--no-server"));
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(key, _)| key.to_ascii_lowercase().ends_with("_proxy"))
+        );
     }
 
     #[test]
