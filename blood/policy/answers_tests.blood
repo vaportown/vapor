@@ -1,0 +1,42 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[queue.person-answers] every selection needs a separate read and confirmation" {
+    for count in 1u8..17u8 {
+        for index in 1u8..(count + 1) {
+            let bit = 1u32 << (index.to_u32() - 1)
+            assert answer(count, 8, 0, 0, index) == 0x01000000u32 | bit
+            assert answer(count, 9, 0, bit.to_u16(), index) == 0x01000000u32
+            assert answer(count, 9, 0, bit.to_u16(), 19) == 0x010c0000u32 | bit
+            assert answer(count, 1, 0, bit.to_u16(), 19) == 0
+        }
+    }
+    assert answer(2, 9, 0, 3, 19) == 0x010c0003u32
+    assert answer(2, 8, 0, 3, 19) == 0
+    assert answer(2, 9, 0, 4, 19) == 0
+    assert answer(2, 9, 0, 0, 19) == 0
+    assert answer(17, 8, 0, 1, 19) == 0
+    assert answer(1, 8, 0, 1, 17) == 0
+    assert answer(0, 14, 1, 0, 18) == 0x01020000u32
+    assert answer(0, 14, 2, 0, 19) == 0x010e0000u32
+    assert answer(0, 10, 1, 0, 18) == 0
+    assert answer(0, 10, 2, 0, 19) == 0
+    assert answer(0, 14, 1, 0, 19) == 0
+    assert answer(2, 14, 0, 1, 17) == 0x01010000u32
+    assert answer(2, 15, 0, 1, 17) == 0x01010001u32
+}
+
+test "[queue.answer-once] replay a changed choice before confirmation" (seed: u64, mut t: std.Tape) {
+    let bits = t.pick(16).to_u16()
+    let pick = t.pick(4).to_u8() + 1
+    let changed = answer(4, 9, 0, bits, pick)
+    assert changed != 0
+    assert (changed & 0x0c0000u32) == 0
+    let next = (changed & 65535u32).to_u16()
+    assert next != bits
+    let refused = answer(4, 1, 0, next, 19) == 0
+    assert refused == true
+    assert (answer(4, 9, 0, next, 19) != 0) == (next != 0)
+}

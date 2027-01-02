@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 THIS = [sys.executable, "-I", __file__]
 # Keep an accessible tree for the native checks, even on a private display
 # without a running accessibility bus. A dedicated AT-SPI test can supply one.
-if sys.argv[1:2] in (["--native"], ["--native-review"]) and os.getenv("GTK_A11Y", "none") == "none":
+if sys.argv[1:2] and sys.argv[1].startswith("--native") and os.getenv("GTK_A11Y", "none") == "none":
     os.environ["GTK_A11Y"] = "test"
 host = runpy.run_path(str(ROOT / "crates/vapor/src/command/desktop.py"), run_name="desktop")
 GLib = host["GLib"]
@@ -490,10 +490,10 @@ def check_menu_focus():
         home.waiting = None
 
 
-def native(binary, reviewing=False):
+def native(binary, role="history"):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
-    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "history"
+    os.environ["VAPOR_HOME_TEST_ROLE"] = role
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]
@@ -1091,7 +1091,102 @@ def native(binary, reviewing=False):
         assert app.home.receipt is not None
         app.home.terminal("prompt")
 
-    if reviewing:
+    # [queue.person-answers] [queue.answer-once] [screen.select]
+    if role in ("writing", "several", "other"):
+        prompt = "Keep this prompt"
+        words = "SQLite\nfor the café"
+        effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
+
+        def paste(value):
+            def apply(app):
+                app.window.get_clipboard().set(value)
+                app.home.editor.get_buffer().paste_clipboard(app.window.get_clipboard(), None, True)
+            return apply
+
+        def received(app, _):
+            home = app.home
+            return (home.review_key and not home.picker and not home.waiting and not home.queue
+                    and home.width == app.window.get_width() and home.reader.get_mapped())
+
+        def choose(label):
+            def click(app):
+                home = app.home
+                assert home.answers.get_visible()
+                home.answers.popup()
+                picker = home.answers.get_popover().get_child()
+                picker.field.grab_focus()
+                picker.field.set_text(label)
+                picker.field.emit("activate")
+            return click
+
+        def insert(app):
+            home = app.home
+            assert home.view["draft"]["answer"] == home.review_key
+            assert home.editor.has_focus() and home.editor.get_editable()
+            assert not home.review.get_sensitive()
+            assert home.view["review"]["through"] == 0
+            assert Gtk.test_accessible_has_property(home.editor, Gtk.AccessibleProperty.LABEL)
+            paste(words)(app)
+
+        def preview(app):
+            home = app.home
+            assert home.review.get_sensitive()
+            buffer = home.editor.get_buffer()
+            buffer.select_range(*buffer.get_bounds())
+            assert buffer.get_has_selection()
+            assert home.shortcut(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+            assert not home.editor.get_editable()
+
+        def check(app):
+            home = app.home
+            assert not home.compose.get_visible() and not home.editor.get_editable()
+            panel = home.view["review"]
+            assert panel["selected"] == {"writing": [], "several": [0, 2], "other": [1]}[role]
+            # Hold the acknowledgment. An old editor or menu must not send
+            # an intent while Home is still calculating the new frame.
+            home.waiting = {"op": "resize"}
+            try:
+                home.reopen_answer()
+                home.show_answers(home.answers.get_popover())
+                assert not home.queue and not home.picker
+            finally:
+                home.waiting = None
+            if role != "several":
+                assert panel["written"]
+                expect = "Postgres\n" + words if role == "other" else words
+                assert expect in host["text_of"](home.reader.get_buffer())
+                assert home.edit_answer.get_visible() == (role == "writing")
+            # The shortcut may enter a preview. It can never confirm one.
+            assert home.shortcut(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)
+            assert not effects.exists()
+            assert home.shortcut(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0))
+
+        def finished(app):
+            assert not effects.exists()
+            assert app.home.editor.get_editable() and app.home.editor.has_focus()
+            app.quit()
+
+        steps = [(lambda app, _: app.window.get_mapped(), focus),
+                 (ready_to_type, paste(prompt)),
+                 (has_text(prompt), lambda app: app.home.navigate("requests"))]
+        if role == "several":
+            steps.extend((received, choose(label)) for label in ("In memory", "Postgres", "Redis", "Postgres"))
+        else:
+            if role == "other":
+                steps.extend([(received, choose("Postgres")), (received, choose("Other"))])
+            steps.extend([(lambda app, text: received(app, text) and ready_to_type(app, text), insert),
+                          (has_text(words), lambda app: history(app, False)),
+                          (has_text(""), lambda app: history(app, True)),
+                          (has_text(words), preview)])
+            if role == "writing":
+                steps.extend([(received, lambda app: app.home.edit_answer.emit("clicked")),
+                              (has_text(words), preview)])
+        steps.extend([(lambda app, text: received(app, text) and app.home.review.get_sensitive(), check),
+                      (lambda app, text: not app.home.review_key and has_text(prompt)(app, text), finished)])
+        journey([binary, "--exact", "the_program_in_the_terminal", "--nocapture"], steps)
+        return
+
+    if role == "review":
         draft = "\n".join(f"Line {n} · Check the next item" for n in range(1, 76))
         effects = Path(os.environ["VAPOR_HOME_TEST_SAVED"]).with_suffix(".effects")
 
@@ -1305,9 +1400,10 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--native"]:
             binary = str(Path(sys.argv[2]).resolve())
             native(binary)
-            subprocess.run([*THIS, "--native-review", binary], check=True, timeout=55)
-        elif sys.argv[1:2] == ["--native-review"]:
-            native(str(Path(sys.argv[2]).resolve()), reviewing=True)
+            for role in ("review", "writing", "several", "other"):
+                subprocess.run([*THIS, "--native-" + role, binary], check=True, timeout=55)
+        elif sys.argv[1:2] and sys.argv[1] in ("--native-review", "--native-writing", "--native-several", "--native-other"):
+            native(str(Path(sys.argv[2]).resolve()), role=sys.argv[1].removeprefix("--native-"))
         elif len(sys.argv) > 1:
             check_screen(str(Path(sys.argv[1]).resolve()))
         else:
