@@ -37,7 +37,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
-    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport, VtScreen,
+    ImportsQuestion, ProgramStatus, ResumeQuestion, StartupPage, StatusReport, VtScreen,
 };
 
 // ---------------------------------------------------------------------------
@@ -493,6 +493,7 @@ impl TermModes {
         match (step, self.app_cursor) {
             (FolderStep::MoveDown, true) => b"\x1bOB",
             (FolderStep::MoveUp, true) => b"\x1bOA",
+            (FolderStep::MoveRight, true) => b"\x1bOC",
             _ => step.key_bytes(),
         }
     }
@@ -655,6 +656,35 @@ impl LaunchQuestion for ImportsQuestion {
     }
 }
 
+// [approvals.judge] The reader has verified the whole page. In
+// particular, Enter on SharingOff would turn data sharing on.
+impl LaunchQuestion for StartupPage {
+    fn next_step(&self) -> FolderStep {
+        match self {
+            Self::SharingOff => FolderStep::MoveDown,
+            Self::Previous => FolderStep::MoveRight,
+            Self::Done | Self::Theme | Self::SecurityNotes | Self::SignedIn => FolderStep::Confirm,
+        }
+    }
+
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        // The focused control on the next page may vary on a resumed
+        // setup. Once we move it, only the expected next control counts.
+        matches!(
+            (previous, self),
+            (
+                Self::Theme,
+                Self::SharingOff | Self::Previous | Self::Done | Self::SecurityNotes
+            ) | (Self::SharingOff, Self::Previous)
+                | (Self::Previous, Self::Done)
+        )
+    }
+}
+
 /// Answers one launch question, one key at a time.
 ///
 /// Enter is sent exactly once, only while the pointer is drawn on the accepting choice,
@@ -686,6 +716,26 @@ pub struct LaunchAnswerer<Q> {
 pub type FolderAnswerer = LaunchAnswerer<FolderQuestion>;
 /// Answers for one folder beside the session's own. Claude Code asks about one after the other.
 pub(crate) type AddedAnswerer = LaunchAnswerer<AddedFolder>;
+
+impl LaunchAnswerer<StartupPage> {
+    pub(crate) fn at_launch(folder: &FolderAnswerer) -> Self {
+        Self::new(folder.enabled, Vec::new(), folder.started, folder.pace)
+    }
+
+    /// Start a new deadline on the next page. Keep the last key until
+    /// its successor settles so a repaint cannot confirm the theme twice.
+    pub(crate) fn advance(&mut self, page: StartupPage) {
+        if self.answered()
+            && self
+                .acted_on
+                .as_ref()
+                .is_some_and(|last| page.follows_arrow(last))
+        {
+            self.answered = false;
+            self.first_seen = None;
+        }
+    }
+}
 
 impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// `allowed_folders` is what the question may name: the session's folder in every
@@ -3645,6 +3695,83 @@ mod tests {
         assert_eq!(at(3_300, Some(&after)), Some(&b"\r"[..]));
         assert_eq!(at(6_000, Some(&after)), None);
         assert!(a.answered());
+    }
+
+    // [approvals.judge] Any page can be the first one on a returning
+    // login. A missing redraw, a jump or a wrap cannot confirm a choice.
+    #[test]
+    fn setup_requires_the_expected_focus_after_each_arrow() {
+        use StartupPage::*;
+        let start = Instant::now();
+        let modes = TermModes {
+            app_cursor: true,
+            ..Default::default()
+        };
+        for (first, key, next) in [
+            (Theme, &b"\r"[..], None),
+            (SecurityNotes, b"\r", None),
+            (SignedIn, b"\r", None),
+            (SharingOff, b"\x1bOB", Some((Previous, &b"\x1bOC"[..]))),
+            (Previous, b"\x1bOC", Some((Done, b"\r"))),
+            (Done, b"\r", None),
+        ] {
+            for after in [Theme, SecurityNotes, SignedIn, SharingOff, Previous, Done] {
+                let mut a = LaunchAnswerer::at_launch(&answerer(start));
+                let mut at = |ms, page: Option<StartupPage>| {
+                    a.observe(
+                        start + Duration::from_millis(ms),
+                        page.as_ref(),
+                        QUIET,
+                        false,
+                        &modes,
+                    )
+                };
+                assert_eq!(at(0, Some(first)), None);
+                assert_eq!(at(300, Some(first)), Some(key));
+                assert_eq!(at(900, Some(first)), None);
+                assert_eq!(at(1000, None), None);
+                assert_eq!(at(1100, Some(after)), None);
+                assert_eq!(
+                    at(2000, Some(after)),
+                    next.filter(|(p, _)| *p == after).map(|(_, k)| k)
+                );
+                assert_eq!(at(3000, Some(after)), None);
+            }
+        }
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn setup_never_accepts_a_repainted_theme_a_second_time() {
+        use StartupPage::*;
+        let start = Instant::now();
+        let modes = TermModes::default();
+        for (page, key) in [
+            (SharingOff, &b"\x1b[B"[..]),
+            (Previous, b"\x1b[C"),
+            (Done, b"\r"),
+            (SecurityNotes, b"\r"),
+        ] {
+            let mut answer = LaunchAnswerer::at_launch(&answerer(start));
+            let mut at = |ms, page| {
+                answer.advance(page);
+                answer.observe(
+                    start + Duration::from_millis(ms),
+                    Some(&page),
+                    QUIET,
+                    false,
+                    &modes,
+                )
+            };
+            assert_eq!(at(0, Theme), None);
+            assert_eq!(at(300, Theme), Some(&b"\r"[..]));
+            assert_eq!(at(400, page), None);
+            assert_eq!(at(500, Theme), None);
+            assert_eq!(at(900, Theme), None);
+            assert_eq!(at(1000, page), None);
+            assert_eq!(at(1400, page), Some(key), "{page:?}");
+            assert_eq!(at(1800, page), None);
+        }
     }
 
     #[test]

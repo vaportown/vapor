@@ -740,12 +740,58 @@ pub struct DesktopInbox<'a> {
     pub can_select: bool,
 }
 
+/// [sessions.count] [missions.list] Keep the first order of a list for the
+/// lifetime of the screen. A request can temporarily take a card to the
+/// front without changing where it belongs when the request ends.
+#[derive(Debug, Default)]
+pub(crate) struct ListOrder(std::collections::HashMap<String, usize>);
+
+impl ListOrder {
+    /// Sort arrivals together after the surviving cards. Forget departed IDs.
+    pub(crate) fn update<'a, T: 'a, K: Ord>(
+        &mut self,
+        mut rows: Vec<&'a T>,
+        id: impl Fn(&T) -> &str,
+        initial: impl Fn(&'a T) -> K,
+    ) {
+        let known = rows.iter().all(|row| self.0.contains_key(id(row)));
+        if known && rows.len() == self.0.len() {
+            return;
+        }
+        // The stable second sort keeps priority order only among arrivals.
+        if !known {
+            rows.sort_by_cached_key(|row| initial(row));
+        }
+        if !self.is_empty() {
+            rows.sort_by_cached_key(|row| self.key(id(row), false));
+        }
+        self.0 = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (id(row).to_owned(), i))
+            .collect();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn key(&self, id: &str, needs_you: bool) -> (bool, usize) {
+        (!needs_you, self.0.get(id).copied().unwrap_or(usize::MAX))
+    }
+}
+
 /// One part of the screen.
 pub trait Part {
     /// Names before fitting them to terminal cells, in this part's display order.
     #[cfg(feature = "desktop")]
     fn desktop_sessions<'a>(&'a self, _home: &'a Home) -> Option<crate::sessions::DesktopList<'a>> {
         None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_missions<'a>(&self, _home: &'a Home) -> Vec<&'a vapor_proto::home::Mission> {
+        Vec::new()
     }
 
     #[cfg(feature = "desktop")]

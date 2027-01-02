@@ -49,6 +49,7 @@ const ENTRY: usize = 6;
 
 #[derive(Debug, Default)]
 pub struct Missions {
+    order: crate::view::ListOrder,
     /// Every mission has a row, however many there are, and the archived ones have a heading.
     open: bool,
     /// The row with the highlight, and where it was, in case the row goes away.
@@ -168,10 +169,9 @@ impl Action {
     }
 }
 
-/// What needs the person, then what works, then what Vapor looks at next, and at last what is
-/// paused. Of the archived ones, the newest comes first.
-pub(crate) fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
-    let place = |m: &Mission| match m.state {
+/// What needs the person, then what works, then the soonest check, then pauses.
+fn priority(m: &Mission) -> ((u8, Secs), String, &str) {
+    let place = match m.state {
         MissionState::NeedsYou => (0, 0),
         MissionState::Working => (1, 0),
         MissionState::WaitingForUsage { until: Some(at) } => (2, at),
@@ -181,12 +181,24 @@ pub(crate) fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
         MissionState::Paused => (3, 0),
         MissionState::Archived => (4, Secs::MAX - m.updated),
     };
-    let missions = home.missions.iter();
-    let mut missions: Vec<_> = missions
-        .filter(|m| (m.state == MissionState::Archived) == archived)
-        .collect();
-    missions.sort_by_cached_key(|m| (place(m), m.title.to_lowercase(), m.id.clone()));
-    missions
+    (place, m.title.to_lowercase(), &m.id)
+}
+
+impl Missions {
+    fn in_order<'a>(&self, home: &'a Home, archived: bool) -> Vec<&'a Mission> {
+        let mut missions: Vec<_> = home
+            .missions
+            .iter()
+            .filter(|m| (m.state == MissionState::Archived) == archived)
+            .collect();
+        if archived || self.order.is_empty() {
+            missions.sort_by_cached_key(|m| priority(m));
+        } else {
+            missions
+                .sort_by_cached_key(|m| self.order.key(&m.id, m.state == MissionState::NeedsYou));
+        }
+        missions
+    }
 }
 
 const fn active(mission: &Mission) -> bool {
@@ -409,11 +421,12 @@ pub(crate) fn desktop_status(mission: &Mission, home: &Home, cx: &Cx) -> String 
 /// manager's review on the Missions page.
 #[cfg(feature = "desktop")]
 pub(crate) fn overview<'a>(
+    missions: Vec<&'a Mission>,
     home: &'a Home,
     cx: &Cx,
     connected: bool,
 ) -> Vec<(&'a Mission, String, String)> {
-    in_order(home, false)
+    missions
         .into_iter()
         .map(|mission| {
             let mut title = format!(
@@ -1149,11 +1162,13 @@ pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
 
 /// The manager's line, or the start of the brief until there is one.
 fn status(mission: &Mission) -> String {
+    let title = one_line(&mission.title);
     let line = |text: &str| {
         tiles::plain(text)
             .lines()
-            .find(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|s| *s != title)
     };
     line(&mission.status)
         .or_else(|| line(brief(mission)))
@@ -1229,8 +1244,8 @@ impl Missions {
 
     /// Every row that can have the highlight, from top to bottom.
     fn rows(&self, home: &Home, cx: &Cx) -> Vec<Row> {
-        let missions = in_order(home, false);
-        let archived = in_order(home, true);
+        let missions = self.in_order(home, false);
+        let archived = self.in_order(home, true);
         let (_, shown) = self.shown(&missions, cx);
         let mission = |m: &Mission| {
             let mut rows = vec![Row::Mission(m.id.clone())];
@@ -1310,7 +1325,7 @@ impl Missions {
     fn toggle_archive(&mut self, home: &Home, cx: &Cx) {
         if self.archived {
             self.fold(home, cx);
-        } else if let Some(first) = in_order(home, true).first() {
+        } else if let Some(first) = self.in_order(home, true).first() {
             self.archived = true;
             self.go_to(Row::Mission(first.id.clone()), home, cx);
         }
@@ -1319,12 +1334,12 @@ impl Missions {
     /// Gives every mission a row. Where they all have one, the person looks for the archived
     /// ones.
     fn unfold(&mut self, home: &Home, cx: &Cx) {
-        let missions = in_order(home, false);
+        let missions = self.in_order(home, false);
         let (_, shown) = self.shown(&missions, cx);
         let hidden = (0..missions.len()).find(|nth| !shown.contains(nth));
         let row = match hidden {
             Some(nth) => Row::Mission(missions[nth].id.clone()),
-            None if in_order(home, true).is_empty() => return self.go(home, cx, 0),
+            None if self.in_order(home, true).is_empty() => return self.go(home, cx, 0),
             None => Row::Archived,
         };
         self.open = true;
@@ -1337,6 +1352,7 @@ impl Missions {
         let at = self.chosen().map(|id| Row::Mission(id.into()));
         *self = Self {
             at: at.unwrap_or_default(),
+            order: std::mem::take(&mut self.order),
             ..Self::default()
         };
         self.find(home, cx);
@@ -1346,7 +1362,7 @@ impl Missions {
     fn is_whole(&self, mission: &Mission, home: &Home, cx: &Cx) -> bool {
         let title = Piece::new(Tone::Title, one_line(&mission.title));
         mission.state != MissionState::Archived
-            && self.shown(&in_order(home, false), cx).0 == 2
+            && self.shown(&self.in_order(home, false), cx).0 == 2
             && titled(mission, home, cx).left.contains(&title)
     }
 
@@ -1546,12 +1562,17 @@ pub(crate) fn can_show(id: &str, home: &Home, now: Secs) -> bool {
 }
 
 impl Part for Missions {
+    #[cfg(feature = "desktop")]
+    fn desktop_missions<'a>(&self, home: &'a Home) -> Vec<&'a Mission> {
+        self.in_order(home, false)
+    }
+
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         if !any(home, cx.now) {
             return None;
         }
-        let archived = in_order(home, true).len();
-        let missions = in_order(home, false);
+        let archived = self.in_order(home, true).len();
+        let missions = self.in_order(home, false);
         let active = missions.iter().filter(|m| active(m)).count();
         let complete = missions
             .iter()
@@ -1587,7 +1608,7 @@ impl Part for Missions {
             .into_iter()
             .filter(|archived| !archived || self.archived)
         {
-            let missions = in_order(home, archived);
+            let missions = self.in_order(home, archived);
             if missions.is_empty() {
                 continue;
             }
@@ -1638,7 +1659,7 @@ impl Part for Missions {
         if !any(home, cx.now) {
             return Vec::new();
         }
-        let missions = in_order(home, false);
+        let missions = self.in_order(home, false);
         let (each, shown) = self.shown(&missions, cx);
         // All of them make the columns, so nothing moves when the list opens.
         let two = each == 2;
@@ -1667,7 +1688,7 @@ impl Part for Missions {
             line.tap = Some(Tap("rest".into()));
             lines.push(line);
         }
-        let archived = in_order(home, true);
+        let archived = self.in_order(home, true);
         if !self.open || archived.is_empty() {
             return lines;
         }
@@ -1690,7 +1711,7 @@ impl Part for Missions {
         let does = |words: &str| vec![Token::new(Tone::Dim, format!("↵ {words}")).or(60, "↵")];
         let mission = self.chosen().and_then(|id| by_id(home, id));
         let Some(mission) = mission else {
-            let all = in_order(home, false).len();
+            let all = self.in_order(home, false).len();
             let does = match self.at {
                 Row::Archived if self.archived => does("hide archived"),
                 Row::Head if cx.tiles && self.archived => does("hide archived"),
@@ -1758,7 +1779,7 @@ impl Part for Missions {
         }
         let rows = self.rows(home, cx);
         let last = rows.len() - 1;
-        let (each, _) = self.shown(&in_order(home, false), cx);
+        let (each, _) = self.shown(&self.in_order(home, false), cx);
         let page = (usize::from(cx.rows) / each).max(1);
         match (key.code, self.at.clone()) {
             // Stay inside the detail until the person goes back to the grid.
@@ -2048,6 +2069,11 @@ impl Part for Missions {
             *self = Self::default();
             return;
         }
+        let listed = home
+            .missions
+            .iter()
+            .filter(|m| m.state != MissionState::Archived);
+        self.order.update(listed.collect(), |m| &m.id, priority);
         // A mission that was paused elsewhere has other actions now.
         if let Some(mission) = self.chosen().and_then(|id| by_id(home, id)) {
             self.action = self.action.after(mission, home, cx.now);

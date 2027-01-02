@@ -73,6 +73,7 @@ impl ScreenView {
     // A wrong picture can look like a menu too, so one without a name doesn't count.
     fn shows_question(&self) -> bool {
         self.dialog.is_some()
+            || self.startup.is_some()
             || self.approval.is_some()
             || self.folder_question.is_some()
             || self.account_copy.is_some()

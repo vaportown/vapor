@@ -200,6 +200,8 @@ struct Grid {
     area: Range<u16>,
     body: Range<u16>,
     wall: Wall,
+    /// Only the cards measured near the viewport. Never keep their text or targets.
+    heights: HashMap<String, grids::CardHeight>,
     scroll: Scroll,
     /// Index and top of the first visible card, even while the grid is hidden.
     first: Option<(usize, usize)>,
@@ -468,6 +470,13 @@ impl Screen {
             reveal: question::Reveal::default(),
             idle: idle::Idle::default(),
         };
+        if screen.known {
+            // The saved lists can be on screen before the first live snapshot.
+            for which in [Which::Sessions, Which::Missions] {
+                let cx = screen.cx(which);
+                screen.parts[which as usize].changed(&screen.home, &cx);
+            }
+        }
         if screen.known && focus == Which::Queue {
             // Check the version before the first key, even before a fresh feed arrives.
             let cx = screen.cx(focus);
@@ -482,8 +491,12 @@ impl Screen {
     /// The terminal shows pictures. That is known before the first frame, unless this is the
     /// first start in it.
     pub fn show_pictures(&mut self, on: bool) {
-        self.stale |= on != self.pictures;
-        self.pictures = on;
+        if self.pictures != on {
+            self.pictures = on;
+            self.tiles.heights.clear();
+            self.missions.heights.clear();
+            self.stale = true;
+        }
     }
 
     /// The time on the wall. The parts count in seconds with it, so the loop tells it before
