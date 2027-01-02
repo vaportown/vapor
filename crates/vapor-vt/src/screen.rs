@@ -47,6 +47,9 @@ struct CsiAccumulator {
     has_param: bool,
     current_param: u16,
     private_prefix: Option<u8>,
+    /// Only complete lists of decimal numbers can change terminal modes.
+    /// Other controls, including colors, can have different syntax.
+    invalid_modes: bool,
 }
 
 impl CsiAccumulator {
@@ -57,6 +60,7 @@ impl CsiAccumulator {
             current_param: 0,
             has_param: false,
             private_prefix: None,
+            invalid_modes: false,
         }
     }
 
@@ -65,23 +69,20 @@ impl CsiAccumulator {
         self.current_param = 0;
         self.has_param = false;
         self.private_prefix = None;
+        self.invalid_modes = false;
     }
 
     fn push_digit(&mut self, digit: u8) {
-        self.current_param = self
-            .current_param
-            .saturating_mul(10)
-            .saturating_add(u16::from(digit));
+        let value = u32::from(self.current_param) * 10 + u32::from(digit);
+        self.invalid_modes |= value > u32::from(u16::MAX);
+        self.current_param = u16::try_from(value).unwrap_or(u16::MAX);
         self.has_param = true;
     }
 
     fn push_separator(&mut self) {
+        self.invalid_modes |= !self.has_param || self.param_count >= MAX_CSI_PARAMS;
         if self.param_count < MAX_CSI_PARAMS {
-            self.params[self.param_count] = if self.has_param {
-                self.current_param
-            } else {
-                0
-            };
+            self.params[self.param_count] = self.current_param;
             self.param_count += 1;
         }
         self.current_param = 0;
@@ -89,13 +90,8 @@ impl CsiAccumulator {
     }
 
     fn finish(&mut self) {
-        if (self.has_param || self.param_count > 0) && self.param_count < MAX_CSI_PARAMS {
-            self.params[self.param_count] = if self.has_param {
-                self.current_param
-            } else {
-                0
-            };
-            self.param_count += 1;
+        if self.has_param || self.param_count > 0 {
+            self.push_separator();
         }
     }
 
@@ -279,6 +275,9 @@ pub struct VtScreen {
     /// draws the whole screen uses the alternate one, and the shell's rows come back after it.
     hidden: Option<Box<HiddenScreen>>,
     alternate: bool,
+    /// Keep both buffers on a damaged mode change without assuming
+    /// that the client still has the same one in view.
+    alternate_known: bool,
     state: ParserState,
     csi: CsiAccumulator,
     utf8_buf: [u8; 4],
@@ -333,6 +332,7 @@ impl VtScreen {
             bold: false,
             hidden: None,
             alternate: false,
+            alternate_known: true,
             state: ParserState::Ground,
             csi: CsiAccumulator::new(),
             utf8_buf: [0; 4],
@@ -464,6 +464,12 @@ impl VtScreen {
     #[must_use]
     pub const fn alternate(&self) -> bool {
         self.alternate
+    }
+
+    /// A cursor change applies to either screen. Only a screen selection
+    /// or a full reset can resolve an ambiguous buffer switch.
+    pub(crate) const fn active_buffer_known(&self) -> bool {
+        self.alternate_known
     }
 
     /// How many rows, from the top, reach to the last one that can still contain part of a
@@ -899,10 +905,13 @@ impl VtScreen {
                     && self.csi.private_prefix.is_none()
                 {
                     self.csi.private_prefix = Some(byte);
+                } else {
+                    self.csi.invalid_modes = true;
                 }
             }
             0x20..=0x2F => {
                 // One of these names another sequence. None of those draws.
+                self.csi.invalid_modes = true;
                 self.csi.private_prefix = Some(byte);
             }
             0x40..=0x7E => {
@@ -911,7 +920,7 @@ impl VtScreen {
                 self.csi.reset();
                 self.state = ParserState::Ground;
             }
-            _ => {}
+            _ => self.csi.invalid_modes = true,
         }
     }
 
@@ -977,15 +986,32 @@ impl VtScreen {
 
     fn dispatch_csi(&mut self, final_byte: u8) {
         match (self.csi.private_prefix, final_byte) {
+            // [approvals.judge] A damaged list can join two digits or
+            // drop a final show command. Do not apply even its prefix.
+            (_, b'h' | b'l') if self.csi.invalid_modes => self.forget_menu_modes(),
             (None, _) => self.dispatch_plain_csi(final_byte),
             (Some(b'?'), b'h' | b'l') => {
                 for index in 0..self.csi.param_count {
                     self.set_private_mode(self.csi.param(index), final_byte == b'h');
                 }
             }
+            // XTRESTORE can restore a screen or a cursor setting we never saw.
+            (Some(b'?'), b'r') => {
+                let modes = &self.csi.params[..self.csi.param_count];
+                if self.csi.invalid_modes || modes.iter().any(|m| matches!(m, 47 | 1047 | 1049)) {
+                    self.forget_menu_modes();
+                } else if modes.contains(&25) {
+                    self.cursor_visible = None;
+                }
+            }
             (Some(b'!'), b'p') => self.soft_reset(),
             _ => self.note_unread(final_byte),
         }
+    }
+
+    fn forget_menu_modes(&mut self) {
+        self.cursor_visible = None;
+        self.alternate_known = false;
     }
 
     /// Most controls that this model doesn't know ask something, or set what the text looks
@@ -1020,7 +1046,7 @@ impl VtScreen {
             1048 if on => self.save_cursor(),
             1048 => self.restore_cursor(),
             // Asking twice for the same screen changes nothing.
-            1049 if on == self.alternate => {}
+            1049 if on == self.alternate => self.alternate_known = true,
             1049 if on => {
                 self.save_cursor();
                 self.show_alternate(true);
@@ -1234,6 +1260,7 @@ impl VtScreen {
     /// Shows the alternate screen or the main one. Both keep their rows and their saved
     /// cursor, and share the rest.
     fn show_alternate(&mut self, on: bool) {
+        self.alternate_known = true;
         if on == self.alternate {
             return;
         }
@@ -1784,6 +1811,65 @@ mod kani_proofs {
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// [terminal.safe] One more digit and the end of a mode list, from
+    /// every bounded count and accumulated number. Damage is permanent
+    /// for this list, including when its final mode would hide the cursor.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_mode_list_invariants() {
+        let mut screen = VtScreen::new(2, 2, 1);
+        screen.feed(b"\x1b[?");
+        let prev_epoch = screen.screen_epoch;
+        let list = &mut screen.csi;
+        let count = usize::from(kani::any::<u8>());
+        let number: u16 = kani::any();
+        let digit: u8 = kani::any();
+        let damaged = kani::any();
+        kani::assume(count <= MAX_CSI_PARAMS && digit <= 9);
+        list.param_count = count;
+        list.current_param = number;
+        list.has_param = true;
+        list.invalid_modes = damaged;
+
+        list.push_digit(digit);
+        list.finish();
+
+        let value = number
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(digit.into()));
+        assert_eq!(list.param_count, (count + 1).min(MAX_CSI_PARAMS));
+        assert_eq!(
+            list.invalid_modes,
+            damaged || count == MAX_CSI_PARAMS || value.is_none()
+        );
+        if count < MAX_CSI_PARAMS {
+            assert_eq!(list.param(count), value.unwrap_or(u16::MAX));
+        }
+        // Keep each witness on one path through the verifier.
+        kani::cover!(
+            (count + 1 == MAX_CSI_PARAMS) & !list.invalid_modes & (list.param(count) == 25),
+            "cursor mode at the last slot"
+        );
+        kani::cover!(
+            (count == MAX_CSI_PARAMS) & (value == Some(25)) & !damaged & list.invalid_modes,
+            "cursor mode past the last slot"
+        );
+        kani::cover!(
+            (count == 0) & value.is_none() & !damaged & list.invalid_modes,
+            "mode number too large"
+        );
+
+        let discarded = list.invalid_modes;
+        screen.dispatch_csi(b'l');
+        assert_eq!(screen.active_buffer_known(), !discarded);
+        assert_eq!(
+            screen.cursor_hidden(),
+            !damaged && count < MAX_CSI_PARAMS && value == Some(25)
+        );
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, 2, 2, 1);
     }
 
     #[kani::proof]

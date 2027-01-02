@@ -856,8 +856,118 @@ fn only_the_codex_subscription_receipt_can_advance() {
     }
 }
 
+// [approvals.judge] The receipt alone cannot establish a primary-screen
+// menu. Neither a damaged mode number nor a truncated list can hide the
+// cursor, and a later ambiguous change invalidates an earlier hide.
+#[test]
+fn setup_requires_an_intact_private_mode_list() {
+    let client = ProviderKind::Codex;
+    let receipt = vapor_vt::samples::CODEX_CHATGPT_RECEIPT
+        .split_once("\x1b[?25l")
+        .unwrap()
+        .1;
+    let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+    let overflow = "1;".repeat(16);
+    for control in [
+        "?2:5l",
+        "?2?5l",
+        "?2\x185l",
+        "?104:9h",
+        "?25;l",
+        "?;25l",
+        "?25;65536l",
+        &format!("?{overflow}25l"),
+        &format!("?25;{overflow}1l"),
+        "?25l\x1b[?25r",
+        "?25l\x1b[?2:5h",
+        "?25l\x1b[?2 5h",
+        &format!("?25l\x1b[?{overflow}25h"),
+    ] {
+        let mut s = VtScreen::new(24, 100, 0);
+        s.feed(format!("\x1b[{control}{receipt}").as_bytes());
+        assert_eq!(read(&s), None, "{control:?}");
+        assert!(!s.cursor_hidden() && !s.cursor_shown());
+        s.feed(b"\x1b[?1049;1;25l\x1b[?25$p");
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
+        s.feed(b"\x1b[?25;1h");
+        assert_eq!(read(&s), None);
+        assert!(s.cursor_shown());
+    }
+}
+
+// [approvals.judge] Losing the last mode in a list can leave the
+// alternate buffer on file after the client returned to its main one.
+#[test]
+fn setup_does_not_use_an_uncertain_alternate_screen() {
+    let client = ProviderKind::Codex;
+    let read = |s: &VtScreen| read_startup(client, s, &client_rows(client, s));
+    for change in [
+        "?10:49l",
+        "?47r",
+        "?1047r",
+        "?1049r",
+        &format!("?{}1049l", "1;".repeat(16)),
+    ] {
+        let mut s = VtScreen::new(24, 100, 0);
+        s.feed(b"\x1b[?1049h");
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
+        s.feed(format!("\x1b[{change}").as_bytes());
+        assert_eq!(read(&s), None, "{change:?}");
+        // Hiding the cursor on the other screen cannot confirm this one.
+        s.feed(b"\x1b[?25l");
+        assert_eq!(read(&s), None, "{change:?}");
+        // Do not discard the buffer. A new screen selection confirms it.
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
+
+        let mut s = VtScreen::new(24, 100, 0);
+        s.feed(vapor_vt::samples::CODEX_CHATGPT_RECEIPT.as_bytes());
+        s.feed(format!("\x1b[{change}\x1b[?25l").as_bytes());
+        assert_eq!(read(&s), None, "primary {change:?}");
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(read(&s), Some(Ready(SignedIn)));
+    }
+    // Claude's theme has no cursor requirement. Its rows need to belong
+    // to the selected buffer too.
+    let client = ProviderKind::ClaudeCode;
+    let recording = include_str!("fixtures/claude-setup-80x24.raw");
+    let (theme, _) = recording.split_once("\x1b]7501;?\x07").unwrap();
+    let mut s = VtScreen::new(24, 80, 0);
+    s.feed(theme.as_bytes());
+    s.feed(b"\x1b[?47r\x1b[?25l");
+    assert_eq!(read_startup(client, &s, &client_rows(client, &s)), None);
+    s.feed(b"\x1b[?47l");
+    assert_eq!(
+        read_startup(client, &s, &client_rows(client, &s)),
+        Some(Ready(Theme))
+    );
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    // [terminal.safe] Visibility changes only after the entire mode
+    // list arrives, even when mode 25 lies inside the stored prefix.
+    #[test]
+    fn cursor_mode_lists_must_fit_in_full(
+        before in 0usize..20, after in 0usize..20,
+        shown in proptest::prelude::any::<bool>(),
+        chunk in 1usize..16,
+    ) {
+        let mut screen = VtScreen::new(2, 4, 0);
+        screen.feed(if shown { b"\x1b[?25l" } else { b"\x1b[?25h" });
+        let body = format!("\x1b[?{}25{}", "1;".repeat(before), ";1".repeat(after));
+        for part in body.as_bytes().chunks(chunk) {
+            screen.feed(part);
+            proptest::prop_assert!(!screen.frame_complete());
+            proptest::prop_assert_eq!(screen.cursor_hidden(), shown);
+        }
+        screen.feed_byte(if shown { b'h' } else { b'l' });
+        let fits = before + after < 16;
+        proptest::prop_assert_eq!(screen.cursor_shown(), fits && shown);
+        proptest::prop_assert_eq!(screen.cursor_hidden(), fits && !shown);
+    }
+
     // [approvals.judge] Split a real redraw at arbitrary byte boundaries,
     // including inside a control sequence or a multibyte character.
     #[test]

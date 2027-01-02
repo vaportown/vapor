@@ -16507,6 +16507,80 @@ mod tests {
         assert!(matches!(result, AdmissionResult::Unwanted));
     }
 
+    const AGY_SIGNING_IN: &str = "Signing in...\x1b]7501;state=working:app=antigravity\x07";
+    const AGY_FINISH_SETUP: &str =
+        "\x1b]7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw\x07";
+
+    // [approvals.judge] Antigravity reports work while restoring a login.
+    // Its next report and the theme can arrive in separate terminal reads.
+    #[test]
+    fn setup_survives_antigravity_signing_in_before_the_first_page() {
+        let recording =
+            include_str!("../../vapor-vt/tests/fixtures/antigravity-tall-request-80x24.raw");
+        let theme = recording.split_inclusive("\x1b[?2026l").next().unwrap();
+        let working = AGY_SIGNING_IN;
+        let finish = AGY_FINISH_SETUP;
+        let idle = "\x1b]7501;state=idle:app=antigravity\x07";
+        let auth = "\x1b]7501;state=blocked:kind=auth:app=antigravity\x07";
+        let task = "\x1b]7501;state=working:app=antigravity:id=task/1\x07";
+        let other = "\x1b]7501;state=working:app=codex\x07";
+        for primary in [false, true] {
+            let page = theme.replace("\x1b[?1049h", if primary { "" } else { "\x1b[?1049h" });
+            let complete = format!("{finish}{page}");
+            let combined = format!("{working}{complete}");
+            let ended = format!("{working}{idle}");
+            let signed_out = format!("{auth}{finish}");
+            let interrupted = format!("{finish}{working}{finish}");
+            for (frames, expected) in [
+                (vec![combined.as_str()], "\r"),
+                (vec![working, &complete], "\r"),
+                (vec![working, finish, &page], "\r"),
+                (vec![working, &page, finish], "\r"),
+                (vec![working, working, &complete], "\r"),
+                (vec![working, &page], ""),
+                (vec![working, idle, &page], ""),
+                (vec![&ended, &page], ""),
+                (vec![working, auth, &complete], ""),
+                (vec![&signed_out, &page], ""),
+                (vec![&interrupted, &page], ""),
+                (vec![task, &complete], ""),
+                (vec![other, &complete], ""),
+            ] {
+                let (mut client, _tx, written, pace) = idle_handoff_client();
+                client.provider = ProviderKind::Antigravity;
+                client.screen = VtScreen::new(24, 80, 0);
+                let router = InputRouter::new(Arc::clone(&client.writer));
+                let gate = SessionApproval::new(true);
+                let start = Instant::now();
+                let mut setup =
+                    startup::Setup::new(&FolderAnswerer::new(true, vec![], start, pace));
+                let mut ms = 0;
+                for frame in &frames {
+                    assert_eq!(written.text(), "");
+                    client.draw(frame.as_bytes());
+                    let view = ScreenView::read(&client);
+                    for _ in 0..3 {
+                        setup.observe(
+                            &mut client,
+                            start + Duration::from_millis(ms),
+                            &view,
+                            &gate,
+                            startup::Input::Foreground(router.selection()),
+                            &mut None,
+                        );
+                        ms += 600;
+                    }
+                }
+                assert_eq!(
+                    written.text(),
+                    expected,
+                    "primary={primary}, reads={}",
+                    frames.len()
+                );
+            }
+        }
+    }
+
     // [approvals.judge] A report can arrive before the screen changes.
     #[test]
     fn setup_yields_to_a_new_request_without_waiting_for_a_redraw() {
@@ -16522,6 +16596,10 @@ mod tests {
                 "",
             ),
             ("\x1b]7501;state=working:app=codex\x07", ""),
+            (
+                "\x1b]7501;state=blocked:app=codex:kind=auth\x07\x1b]7501;state=idle:app=codex\x07",
+                "",
+            ),
             ("\x1b]7501;state=idle:app=codex\x07", "\r"),
         ] {
             let (mut client, _tx, written, pace) = idle_handoff_client();
@@ -16591,13 +16669,25 @@ mod tests {
             (
                 ProviderKind::Antigravity,
                 vec![
+                    AGY_SIGNING_IN,
+                    pages.next().unwrap(),
+                    AGY_FINISH_SETUP,
                     pages.next().unwrap(),
                     pages.next().unwrap(),
                     pages.next().unwrap(),
-                    pages.next().unwrap(),
+                    "\x1b]7501;state=idle:app=antigravity\x07",
                     ANTIGRAVITY_IDLE,
                 ],
-                vec!["", "\r", "\r\x1b[B", "\r\x1b[B\x1b[C", "\r\x1b[B\x1b[C\r"],
+                vec![
+                    "",
+                    "",
+                    "",
+                    "\r",
+                    "\r\x1b[B",
+                    "\r\x1b[B\x1b[C",
+                    "\r\x1b[B\x1b[C\r",
+                    "\r\x1b[B\x1b[C\r",
+                ],
             ),
             (
                 ProviderKind::Claude,
@@ -16651,6 +16741,7 @@ mod tests {
             "disabled",
             "adopted",
             "background",
+            "working",
             "renamed",
         ] {
             let (mut client, tx, written, pace) = idle_handoff_client();
@@ -16697,6 +16788,11 @@ mod tests {
                 "queued" => tx.send(PtyEvent::Output(b"\x1b[2J".to_vec())).unwrap(),
                 "background" => client
                     .draw(b"\x1b]7501;state=blocked:kind=permission:app=antigravity:id=task/1\x07"),
+                "working" => {
+                    client.draw(b"\x1b]7501;state=working:app=antigravity\x07");
+                    observe(&mut client, 100);
+                    client.draw(AGY_FINISH_SETUP.as_bytes());
+                }
                 "renamed" => client.draw(
                     b"\x1b]7501;state=blocked:kind=question:app=antigravity:msg=Q29udGludWU/\x07",
                 ),

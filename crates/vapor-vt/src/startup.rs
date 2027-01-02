@@ -36,7 +36,7 @@ pub fn read_startup(
     screen: &VtScreen,
     lines: &[String],
 ) -> Option<StartupScreen> {
-    if !screen.frame_complete() || !screen.redrawn() {
+    if !screen.frame_complete() || !screen.redrawn() || !screen.active_buffer_known() {
         return None;
     }
     let rows: Vec<_> = lines
