@@ -11,13 +11,47 @@ use crate::ranking::{RESERVE, account_limit_until, per_token};
 use vapor_proto::home::{LoginState, Outlook, Usage};
 use vapor_proto::{AccountReadiness, AccountRecord, QuotaWindow};
 
-/// How quickly to admit independent assignments. The forecast is checked
-/// again at each admission. Never bank unused opportunities.
+/// A conservative debit in basis points of each independent window. A
+/// reservation stays charged until the task finishes and a newer reading
+/// covers it. The mission's fuel meter is separate from this estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Debit {
+    pub week: u16,
+    pub short: u16,
+}
+
+impl Debit {
+    pub const FULL: Self = Self {
+        week: 10_000,
+        short: 10_000,
+    };
+
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            week: self.week.saturating_add(other.week),
+            short: self.short.saturating_add(other.short),
+        }
+    }
+
+    fn slots(self, cost: Self) -> u16 {
+        (self.week / cost.week).min(self.short / cost.short)
+    }
+
+    fn covers(self, cost: Self) -> bool {
+        self.week >= cost.week && self.short >= cost.short
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capacity {
     pub expires: Secs,
+    pub read: Secs,
     pub spacing: Secs,
     pub simultaneous: usize,
+    pub available: Debit,
+    pub cost: Debit,
+    /// Earlier reservations on this login, including their launch windows.
+    pub committed: Debit,
 }
 
 fn spare(outlook: &Outlook, now: Secs) -> Option<(u8, Secs)> {
@@ -31,36 +65,71 @@ fn spare(outlook: &Outlook, now: Secs) -> Option<(u8, Secs)> {
 }
 
 impl Capacity {
-    /// Never borrow from a fresh week. Require at least the opening margin
-    /// and look ahead at most two days. The lower of the projected surplus
-    /// and the remaining weekly and short balances sets the pace.
-    fn pace(expires: Secs, now: Secs, pool: u8, residual: u16, short: u16) -> Option<Self> {
+    /// Price a bounded pass at one hour of the faster measured rate, with
+    /// the previous two-point minimum as a floor for idle logins. Charge
+    /// the short window at the ratio used by the forecast for this login.
+    fn priced(expires: Secs, now: Secs, read: Secs, available: Debit, cost: Debit) -> Option<Self> {
         let left = expires.checked_sub(now)?;
-        if left <= MARGIN
-            || left > 2 * DAY
-            || short <= 2 * RESERVE.0
-            || residual <= RESERVE.0 + 200
-            || pool == 0
-        {
+        if left <= MARGIN || left > 7 * DAY || cost.week == 0 || cost.short == 0 {
             return None;
         }
-        // After the reserve, spend more often when a larger share will
-        // expire sooner. Keep a five-hour cushion for foreground sessions.
-        let room = (residual - RESERVE.0).min(u16::from(pool) * 100);
-        let per_day = u64::from(room) * DAY / left;
-        let (spacing, simultaneous) = if per_day >= 2500 && room >= 1000 && short >= 5000 {
-            (10 * MINUTE, 3)
-        } else if per_day >= 750 && room >= 500 && short >= 3500 {
-            (30 * MINUTE, 2)
-        } else {
-            (2 * HOUR, 1)
-        };
+        let slots = available.slots(cost);
+        if slots == 0 {
+            return None;
+        }
+        // Spread starts on this login. Budget one hour to ramp to the full
+        // estimate per day left. Recheck each start and never bank a burst.
+        let spacing = left.div_ceil(24 * u64::from(slots));
         Some(Self {
             expires,
+            read,
             spacing,
-            simultaneous,
+            simultaneous: usize::from(slots),
+            available,
+            cost,
+            committed: Debit::default(),
         })
     }
+
+    pub fn reserve(mut self, prior: Debit) -> Option<Self> {
+        self.committed = prior;
+        self.available.covers(self.required()).then_some(self)
+    }
+
+    pub fn required(self) -> Debit {
+        self.committed.plus(self.cost)
+    }
+
+    /// A changed rate can increase a proposed debit between opening a
+    /// worktree and acquiring the first lease. Do not silently reprice it.
+    pub fn covers(self, required: Debit, cost: Debit) -> bool {
+        required.covers(cost) && cost.covers(self.cost) && self.available.covers(required)
+    }
+
+    #[cfg(test)]
+    fn pace(expires: Secs, now: Secs, pool: u8, residual: u16, short: u16) -> Option<Self> {
+        Self::priced(
+            expires,
+            now,
+            now,
+            budget(pool, residual, short)?,
+            Debit {
+                week: 200,
+                short: 780,
+            },
+        )
+    }
+}
+
+fn budget(pool: u8, residual: u16, short: u16) -> Option<Debit> {
+    // Each login gets at most the spare fraction of the pool and of its
+    // client. This holds for any weighting of the subscription sizes.
+    // Allow for the half-point rounding in the displayed outlook.
+    let share = (u16::from(pool) * 100).saturating_sub(50);
+    (residual > RESERVE.0 + 200).then(|| Debit {
+        week: (residual - RESERVE.0).min(share),
+        short: short.saturating_sub(2 * RESERVE.0),
+    })
 }
 
 /// [missions.reserve] An absent short window is ambiguous. Only a
@@ -94,7 +163,7 @@ pub fn capacity(
     }
     let (all, _) = spare(&usage.outlook, now)?;
     let forecast = usage.clients.iter().find(|c| c.client == client)?;
-    let (own, expires) = spare(&forecast.outlook, now)?;
+    let (own, _) = spare(&forecast.outlook, now)?;
     let left = forecast.left.filter(|n| (1..=100).contains(n))?;
     if own > left {
         return None;
@@ -115,6 +184,11 @@ pub fn capacity(
     {
         return None;
     }
+    let projected = login.expiring?;
+    let expires = projected.reset;
+    if !(1..=10_000).contains(&projected.weekly_bps) {
+        return None;
+    }
     let week = snapshot.weekly.as_ref()?;
     if week.resets_at_secs != Some(expires) || (client == Client::Codex && week.used.0 == 0) {
         return None;
@@ -133,6 +207,11 @@ pub fn capacity(
         (w.window_secs == period && (1..=period).contains(&left)).then(|| w.used.remaining())
     };
     let mut balance = remaining(week, 7 * DAY)?;
+    let mut short_end = snapshot
+        .five_hour
+        .as_ref()
+        .and_then(|w| w.resets_at_secs)
+        .unwrap_or(now);
     let mut short = match (&snapshot.five_hour, windows) {
         (Some(w), Windows::SessionAndWeek) => remaining(w, 5 * HOUR)?,
         // On a single-window plan, apply the foreground cushion to
@@ -154,6 +233,7 @@ pub fn capacity(
     {
         if let Some(w) = &g.five_hour {
             short = short.min(remaining(w, 5 * HOUR)?);
+            short_end = short_end.max(w.resets_at_secs?);
         }
         if let Some(w) = &g.weekly {
             balance = balance.min(remaining(w, 7 * DAY)?);
@@ -171,8 +251,34 @@ pub fn capacity(
     let spend = (u64::from(speed) * 10)
         .saturating_mul(expires.checked_sub(now)?)
         .div_ceil(HOUR);
-    let residual = balance.saturating_sub(u16::try_from(spend).unwrap_or(u16::MAX));
-    Capacity::pace(expires, now, all.min(own), residual, short)
+    let residual = balance
+        .saturating_sub(u16::try_from(spend).unwrap_or(u16::MAX))
+        .min(projected.weekly_bps);
+    let week = u16::try_from(speed.saturating_mul(10)).ok()?.max(200);
+    let price = match windows {
+        Windows::WeeklyOnly => week,
+        Windows::SessionAndWeek => {
+            let ratio = projected
+                .short_ratio
+                .filter(|r| (100..=10_000).contains(r))?;
+            // Keep at least 20 points free, or all projected ordinary
+            // use plus the manager's reserve if that needs more room.
+            let short_spend = (u64::from(speed) * 10)
+                .saturating_mul(u64::from(ratio))
+                .saturating_mul(short_end.checked_sub(now)?)
+                .div_ceil(100 * HOUR);
+            let ordinary = projected.short_spend.max(u16::try_from(short_spend).ok()?);
+            short = short.saturating_sub(ordinary.saturating_sub(RESERVE.0));
+            u16::try_from((u32::from(week) * u32::from(ratio)).div_ceil(100)).ok()?
+        }
+    };
+    Capacity::priced(
+        expires,
+        now,
+        snapshot.observed_at_secs,
+        budget(all.min(own), residual, short)?,
+        Debit { week, short: price },
+    )
 }
 
 #[cfg(test)]
@@ -217,12 +323,20 @@ mod tests {
             let c = pace(pool, week, hours).unwrap();
             samples.push((c.simultaneous, c.spacing));
         }
-        assert_eq!(samples, [(3, 600), (2, 1800), (1, 7200)]);
+        assert_eq!(samples, [(7, 515), (3, 1200), (1, 3600)]);
         for (pool, week, hours) in [(0, 9000, 9000), (80, 1200, 9000), (80, 9000, 2000)] {
             assert_eq!(pace(pool, week, hours), None);
         }
-        for expires in [0, now, now + MARGIN, now + 2 * DAY + 1, u64::MAX] {
+        for expires in [0, now, now + MARGIN, now + 7 * DAY + 1, u64::MAX] {
             assert_eq!(Capacity::pace(expires, now, 100, 9000, 9000), None);
         }
+    }
+
+    // [missions.reserve] A forecast can already leave a large balance at a
+    // reset three days out. Shrinking ordinary demand must not close that window.
+    #[test]
+    fn a_large_forecast_earlier_in_the_week_can_fund_more_than_three_assignments() {
+        let space = Capacity::pace(4 * DAY, DAY, 80, 9000, 9000).expect("large surplus");
+        assert!(space.simultaneous > 3);
     }
 }

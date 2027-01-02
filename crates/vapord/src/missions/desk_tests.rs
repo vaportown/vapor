@@ -36,6 +36,7 @@ mod extra_work;
 #[derive(Default)]
 struct World {
     spare: Option<vapor_proto::home::Usage>,
+    extra_slots: Option<usize>,
     meter: Option<UsageSnapshot>,
     /// The key of every pane that Rex opened, the oldest first.
     panes: Vec<String>,
@@ -137,6 +138,10 @@ impl Hands for Stand {
     }
     fn rex(&self) -> bool {
         true
+    }
+
+    fn extra_slots(&self) -> usize {
+        self.world().extra_slots.unwrap_or(64)
     }
 
     fn spare_usage(&self) -> Option<vapor_proto::home::Usage> {

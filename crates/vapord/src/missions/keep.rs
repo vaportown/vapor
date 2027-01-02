@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, Step, View, Worker};
 use vapor_proto::home::Secs;
-use vapor_proto::missions::{Act, Author, Checks, Limit, MissionRecord};
+use vapor_proto::missions::{Act, Author, Checks, Limit, MissionRecord, MissionSummary, ScaleWait};
 use vapor_store::VaporStore;
 use vapor_store::locks::Mutex;
 use vapor_store::missions::{Delivery, Managed};
@@ -144,9 +144,35 @@ pub(crate) struct Memory {
     import: Mutex<Option<Retry>>,
     /// Only for the screen. A decision always gets its own fresh fence.
     checks: Mutex<CheckFeed>,
+    scale_wait: Mutex<BTreeMap<String, (u64, ScaleWait)>>,
 }
 
 impl Memory {
+    /// [missions.reserve] Keep explanations out of the log and out of the
+    /// admission decision. A revision change or restart drops the hint.
+    pub(super) fn note_scaling(
+        &self,
+        state: &DaemonState,
+        reasons: BTreeMap<String, (u64, ScaleWait)>,
+    ) {
+        let mut saved = self.scale_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved != reasons {
+            *saved = reasons;
+            drop(saved);
+            crate::home::touch(state);
+        }
+    }
+
+    pub(crate) fn show_scaling(&self, m: &MissionRecord, summary: &mut MissionSummary) {
+        if summary.scalable.and_then(|s| s.offers_until()).is_some() {
+            let saved = self.scale_wait.lock().unwrap_or_else(|e| e.into_inner());
+            summary.scale_wait = saved
+                .get(&m.id)
+                .filter(|(revision, _)| *revision == m.revision)
+                .map(|(_, reason)| *reason);
+        }
+    }
+
     /// Retire the display result on the write path. The regular sweep also
     /// notices external writers, such as the standalone Field command.
     pub(crate) fn invalidate_checks(

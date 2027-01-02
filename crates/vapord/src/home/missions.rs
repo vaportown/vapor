@@ -124,7 +124,10 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .chain(recent.iter().copied())
         .map(|listed| {
             let used = state.used().of(&listed.mission.id);
-            let (row, items) = on_the_screen(listed, sessions, needs, title);
+            let (mut row, items) = on_the_screen(listed, sessions, needs, title);
+            state
+                .mission_memory()
+                .show_scaling(&listed.mission, &mut row.summary);
             reports.remember(&row.id, row.state, items);
             Mission {
                 code: used.code,
@@ -1930,8 +1933,10 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     brief: w.brief.clone(),
                     session: w.session.clone(),
                 });
+                let mut summary=summary(&listed, &mission, &manager, state, &sessions);
+                reader.mission_memory().show_scaling(&mission,&mut summary);
                 Some(Shown {
-                    summary: summary(&listed, &mission, &manager, state, &sessions),
+                    summary,
                     expected_findings: manager.expected_findings,
                     findings: Default::default(),
                     links: Default::default(),

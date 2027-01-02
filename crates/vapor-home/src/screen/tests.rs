@@ -313,6 +313,7 @@ fn home() -> Home {
         state: LoginState::Ready,
         windows: Vec::new(),
         speed: None,
+        expiring: None,
         usual_speed: None,
         sessions: 0,
         agents: None,

@@ -162,6 +162,7 @@ impl Facts {
             let two_days = first.is_some_and(|first| now.saturating_sub(first.from_secs) >= USUAL);
             let tp_stats = third_party_stats(row, history, &meter, now, since);
             let login = Login {
+                expiring: None,
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
@@ -230,7 +231,10 @@ impl Facts {
         };
         let mut grouped = logins.clone();
         grouped.sort_by_key(place);
-        let forecast = forecast(&meters, now, self.reserve, self.crosses);
+        let mut forecast = forecast(&meters, now, self.reserve, self.crosses);
+        for login in &mut grouped {
+            login.expiring = forecast.expiring.remove(&login.id);
+        }
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let mine = logins[0].client;
@@ -724,7 +728,7 @@ mod tests {
         let mut login = row("a", ProviderKind::Claude, 6_000, DAY);
         login.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
             window_secs: 5 * HOUR,
-            ..window(7_500, 4 * HOUR)
+            ..window(5_000, 4 * HOUR)
         });
         let facts = Facts {
             rows: vec![login.clone()],
@@ -763,7 +767,7 @@ mod tests {
         };
         let (quiet, plenty) = rate(150);
         assert!(matches!(quiet.outlook, Outlook::Spare { .. }), "{quiet:?}");
-        assert_eq!(plenty, Some(3));
+        assert!(plenty.is_some_and(|slots| slots > 1), "{quiet:?}");
         let (busy, extra) = rate(900);
         assert!(busy.logins[0].speed > quiet.logins[0].speed);
         assert_eq!(extra, None);

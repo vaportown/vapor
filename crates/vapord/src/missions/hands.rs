@@ -166,6 +166,7 @@ pub(super) trait Hands: Send + Sync {
     fn logins(&self) -> Vec<AccountRecord>;
     /// None if the person disabled extra work or settings could not be read.
     fn spare_usage(&self) -> Option<vapor_proto::home::Usage>;
+    fn extra_slots(&self) -> usize;
     /// What a worker could start with, in a mission that may use these models.
     fn worker_models(&self, allowed: &[Family]) -> Vec<ModelRow>;
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
@@ -205,6 +206,10 @@ impl Hands for Real {
 
     fn logins(&self) -> Vec<AccountRecord> {
         self.1.block_on(self.0.accounts())
+    }
+
+    fn extra_slots(&self) -> usize {
+        vapor_os::host::extra_worker_slots().unwrap_or(0)
     }
 
     fn spare_usage(&self) -> Option<vapor_proto::home::Usage> {

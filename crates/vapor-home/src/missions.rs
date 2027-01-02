@@ -904,15 +904,56 @@ pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
                 let what = if parallel { "another worker or an earlier pass" } else { "an earlier pass" };
                 format!("Scalable · the manager can propose {what}.")
             }
-            Scaling::Offered { by, until } => {
+            Scaling::Offered { by, until, count } => {
                 let minutes = (until - now).div_ceil(60);
                 let left = if minutes > 60 { format!("{}h", minutes.div_ceil(60)) }
                     else { format!("{minutes}m") };
-                format!("Scalable · the manager proposed {} if there’s spare weekly quota. The offer expires in {left}.", pass(by))
+                if count == 1 {
+                    format!("Scalable · the manager proposed {} if there’s spare weekly quota. The offer expires in {left}.", pass(by))
+                } else {
+                    format!("Scalable · {count} independent tasks offered. They expire in {left}. Each start needs spare weekly quota.")
+                }
             }
-            Scaling::Working { by, worker } =>
-                format!("Scalable · w{worker} has spare weekly usage for {}.", pass(by)),
+            Scaling::Working { by, worker, running, offered, until } => {
+                let mut text = if running == 1 {
+                    format!("Scalable · w{worker} has spare weekly usage for {}.", pass(by))
+                } else {
+                    format!("Scalable · {running} workers using spare weekly quota.")
+                };
+                if until.is_some_and(|t| t > now) {
+                    let noun = if offered == 1 { "task" } else { "tasks" };
+                    text.push_str(&format!(" {offered} more {noun} offered."));
+                }
+                text
+            },
         });
+        if s.offers_until().is_some_and(|at| at > now)
+            && let Some(reason) = summary.scale_wait
+        {
+            use vapor_proto::missions::ScaleWait;
+            lines.push(
+                match reason {
+                    ScaleWait::Settings => {
+                        "Check Scale missions in Settings to allow extra starts."
+                    }
+                    ScaleWait::Regular => "Regular work has priority.",
+                    ScaleWait::Slot => "All worker slots on this mission are taken.",
+                    ScaleWait::Mission => {
+                        "The mission needs a clear schedule, fuel and a free checkout."
+                    }
+                    ScaleWait::Machine => "Waiting for spare CPU and memory on this machine.",
+                    ScaleWait::Forecast => "Waiting for the forecast to show spare weekly quota.",
+                    ScaleWait::Login => {
+                        "No eligible login has enough confirmed spare quota for these tasks."
+                    }
+                    ScaleWait::Reserved => {
+                        "Waiting for room after earlier starts on this subscription."
+                    }
+                    ScaleWait::OtherMission => "Another mission gets the next turn.",
+                }
+                .into(),
+            );
+        }
     }
     let Some(p) = &summary.objectives else {
         return lines;
@@ -1074,7 +1115,7 @@ fn scaling_forecast(home: &Home, now: Secs) -> String {
                 percent, expires, ..
             } if (1..=100).contains(&percent) && expires > now => {
                 format!(
-                    "Vapor expects {percent}% of the weekly quota to expire unused. Each start still needs room on an eligible login."
+                    "Vapor expects {percent}% of the weekly quota to expire unused. Each start needs an assignment, spare capacity on its login, and room on this machine."
                 )
             }
             Outlook::OnPace { .. } | Outlook::Depleted { .. } | Outlook::Empty { .. } => {

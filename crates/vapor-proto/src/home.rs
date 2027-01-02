@@ -1551,8 +1551,22 @@ impl AntigravityLogin {
     }
 }
 
+/// The forecast's first reset for this login. Only the daemon uses it
+/// for admission. A display response cannot authorize a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expiring {
+    pub reset: Secs,
+    pub weekly_bps: u16,
+    /// Hundredths of one short-window point per weekly point.
+    pub short_ratio: Option<u16>,
+    /// Basis points already needed by ordinary work before the short reset.
+    pub short_spend: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Login {
+    #[serde(skip)]
+    pub expiring: Option<Expiring>,
     /// The harness ID, as `vapor harness` names it.
     pub id: String,
     pub client: Client,

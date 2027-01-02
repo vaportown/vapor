@@ -17,8 +17,15 @@ fn offer(by: ScaleBy) -> Act {
 fn space() -> scaling::Capacity {
     scaling::Capacity {
         expires: T0 + DAY,
-        spacing: 1800,
-        simultaneous: 2,
+        read: T0,
+        spacing: 120,
+        simultaneous: 8,
+        available: scaling::Debit::FULL,
+        cost: scaling::Debit {
+            week: 200,
+            short: 780,
+        },
+        committed: scaling::Debit::default(),
     }
 }
 
@@ -330,4 +337,114 @@ fn a_refused_first_lease_does_not_become_an_ordinary_start() {
     assert_eq!(b.manager.hired, 1);
     assert!(b.view().scale("another", space()).is_none());
     assert!(b.todo().is_empty());
+}
+
+// [missions.reserve] An independent check can start while another one runs.
+// Opening receipts and a restart must preserve the remaining assignments.
+fn chapters(n: usize) -> Bed {
+    let mut b = Bed::new();
+    b.wait(120);
+    let actions = (0..n)
+        .map(|i| {
+            let mut a = offer(ScaleBy::Parallel);
+            if let Act::Scale { brief, .. } = &mut a {
+                *brief = format!("Compare local chapter {i} to its reference. Report gaps.");
+            }
+            a
+        })
+        .collect();
+    b.answer(T0 + DAY, false, actions);
+    b
+}
+
+#[test]
+fn several_independent_assignments_survive_receipts_and_respect_the_worker_limit() {
+    let mut b = chapters(6);
+    let normal = b.mission.check_at;
+    assert_eq!(b.manager.trouble.failed, 0);
+    assert!(b.manager.workers.is_empty());
+    for n in 1..=4 {
+        let step = b
+            .view()
+            .scale("included", space())
+            .expect("independent assignment");
+        b.store(step);
+        b.look();
+        assert!(
+            b.view().extra().is_none(),
+            "one outstanding opening per mission"
+        );
+        b.open(&format!("w{n}"));
+        assert_eq!(b.mission.check_at, normal);
+        assert_eq!(b.manager.hired, n);
+        assert!(b.manager.turn.is_none());
+    }
+    assert_eq!(
+        b.manager
+            .workers
+            .iter()
+            .map(|w| &w.brief)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+    assert!(b.view().extra().is_none());
+    assert!(b.manager.workers.iter().all(|w| w.optional && w.owes));
+}
+
+#[test]
+fn a_partial_batch_never_survives_a_new_request_or_a_changed_brief() {
+    for change in 0..4 {
+        let mut b = chapters(3);
+        let step = b.view().scale("included", space()).unwrap();
+        b.store(step);
+        b.open("w1");
+        assert!(b.view().extra().is_some());
+        match change {
+            0 => b.mission.brief_revision += 1,
+            1 => b.write(
+                Author::Person,
+                EntryKind::Message,
+                "Hold the remaining assignments.",
+            ),
+            2 => b.mission.status = Status::Paused,
+            _ => b.mission.max_workers = 1,
+        }
+        assert!(b.view().extra().is_none());
+        assert_eq!(b.manager.hired, 1);
+    }
+}
+
+// [missions.reserve] [missions.limit] A second assignment must fit next
+// to the one already running, even before that worker records any fuel.
+#[test]
+fn every_parallel_offer_needs_its_own_fuel() {
+    for (target, cost) in [(None, 1), (Some(100), 10)] {
+        let mut b = chapters(3);
+        b.mission.limit = Some(100);
+        b.manager.plan.target = target;
+        let set = |b: &mut Bed, left: u32| {
+            let mut days = [(0, T0 + DAY); 7];
+            days[0].0 = u128::from(100 - left) * FUEL;
+            b.seen.week = Some(Week {
+                days,
+                at_least: false,
+                unsure: false,
+                utc_offset: 0,
+            });
+        };
+        set(&mut b, cost);
+        assert!(b.view().extra().is_some());
+        set(&mut b, 100);
+        let step = b.view().scale("included", space()).unwrap();
+        b.store(step);
+        set(&mut b, cost);
+        assert_eq!(b.view().extra_login("w1"), Some("included"));
+        set(&mut b, 100);
+        b.open("w1");
+        set(&mut b, 2 * cost - 1);
+        assert!(b.view().extra().is_none());
+        set(&mut b, 2 * cost);
+        assert!(b.view().extra().is_some());
+    }
 }

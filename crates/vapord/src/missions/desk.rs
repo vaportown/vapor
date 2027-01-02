@@ -352,9 +352,8 @@ impl Desk {
         drop(turns);
         // [missions.reserve] Ordinary sessions, workers, and manager turns
         // have first choice. The next look picks up any new opening.
-        if thinkers == 0 && problems.is_empty() && tasks.is_empty() && most > 0 {
-            self.admit_extra(offers, clock);
-        }
+        let quiet = thinkers == 0 && problems.is_empty() && tasks.is_empty() && most > 0;
+        self.admit_extra(offers, clock, quiet);
         let mut tidied = lock(&self.tidied);
         if tidied.is_none_or(|at| clock.awake >= at + TIDY) {
             *tidied = Some(clock.awake);

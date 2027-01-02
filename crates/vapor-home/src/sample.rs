@@ -1277,6 +1277,7 @@ fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
             state,
             windows,
             speed,
+            expiring: None,
             usual_speed: speed.map(|s| s / 2),
             sessions,
             agents: Some(sessions),

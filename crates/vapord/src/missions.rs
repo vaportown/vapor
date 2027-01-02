@@ -51,6 +51,8 @@ pub(crate) struct Spare {
     pub family: vapor_proto::home::Family,
     pub reset: u64,
     pub spacing: u64,
+    pub required: vapor_core::missions::scaling::Debit,
+    pub cost: vapor_core::missions::scaling::Debit,
     pub until: u64,
     pub brief_revision: u64,
 }
@@ -73,7 +75,11 @@ impl Spare {
         now < self.until
             && self.login == account.id
             && vapor_core::missions::scaling::capacity(usage, account, self.family, windows, now)
-                .is_some_and(|c| c.expires == self.reset && c.spacing <= self.spacing)
+                .is_some_and(|c| {
+                    c.expires == self.reset
+                        && c.spacing <= self.spacing
+                        && c.covers(self.required, self.cost)
+                })
     }
 }
 
@@ -150,6 +156,7 @@ pub(crate) async fn closed_to(
                 let week = state.used().of(id).week;
                 if m.brief_revision != pass.brief_revision
                     || manager.extra_lease(m, week, now, &task.id)? != pass.login.0
+                    || manager.scaling.debit()? != (pass.required, pass.cost)
                     || !db.mission_questions(id).ok()?.is_empty()
                     || unbound(&state, &m.folder).is_err()
                 {

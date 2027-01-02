@@ -35,12 +35,19 @@ fn spare(client: Client, now: u64) -> Usage {
         expires: now + DAY,
         several: false,
     };
-    serde_json::from_value(json!({
+    let mut usage: Usage = serde_json::from_value(json!({
         "outlook":out, "clients":[{"client":client,"outlook":out,"left":80}],
         "logins":[{"id":LOGIN,"client":client,"name":"a","state":LoginState::Ready,
             "windows":[],"speed":2,"usual_speed":4,"sessions":0,"read":now}]
     }))
-    .unwrap()
+    .unwrap();
+    usage.logins[0].expiring = Some(vapor_proto::home::Expiring {
+        reset: now + DAY,
+        weekly_bps: 8000,
+        short_ratio: Some(390),
+        short_spend: 0,
+    });
+    usage
 }
 
 fn allowed(bed: &Bed) -> (Usage, AccountRecord) {
@@ -66,11 +73,12 @@ fn starts_follow_the_smaller_forecast_and_the_remaining_subscription() {
             .map(|c| (c.spacing, c.simultaneous))
     };
     for (speed, expected) in [
-        (0, Some((600, 3))),
-        (18, Some((600, 3))),
-        (19, Some((1800, 2))),
-        (27, Some((7200, 1))),
-        (28, Some((7200, 1))),
+        (0, Some((450, 8))),
+        (18, Some((720, 5))),
+        (22, Some((1200, 3))),
+        (25, Some((1800, 2))),
+        (27, Some((3600, 1))),
+        (28, Some((3600, 1))),
         (29, None),
         (u32::MAX, None),
     ] {
@@ -82,9 +90,9 @@ fn starts_follow_the_smaller_forecast_and_the_remaining_subscription() {
     assert_eq!(pace(&u, &a), None);
     u.logins[0].usual_speed = Some(0);
     for (used, expected) in [
-        (2000, Some((600, 3))),
-        (7800, Some((1800, 2))),
-        (8500, Some((7200, 1))),
+        (2000, Some((450, 8))),
+        (7800, Some((600, 6))),
+        (8500, Some((1800, 2))),
         (8800, None),
         (10_000, None),
     ] {
@@ -154,7 +162,7 @@ fn every_client_needs_its_own_included_pool_and_current_meter() {
         if !allowed_model {
             continue;
         }
-        for problem in 0..24 {
+        for problem in 0..30 {
             let (mut a, mut u) = (a.clone(), u.clone());
             let login = &mut u.logins[0];
             let data = a.usage.as_mut().unwrap();
@@ -195,6 +203,12 @@ fn every_client_needs_its_own_included_pool_and_current_meter() {
                     }
                     login.windows.push(w);
                 }
+                23 => login.expiring = None,
+                24 => login.expiring.as_mut().unwrap().weekly_bps = 1100,
+                25 => login.expiring.as_mut().unwrap().short_spend = 7000,
+                26 => login.expiring.as_mut().unwrap().short_ratio = None,
+                27 => login.expiring.as_mut().unwrap().short_ratio = Some(0),
+                28 => login.expiring.as_mut().unwrap().short_ratio = Some(10_001),
                 _ => {
                     a.provider = if a.provider == ProviderKind::Claude {
                         ProviderKind::Codex
@@ -222,7 +236,7 @@ fn a_named_model_uses_the_tighter_window_even_when_the_display_omits_it() {
     let space = |a: &AccountRecord| {
         capacity(&u, a, Family::Opus, Windows::SessionAndWeek, now).map(|c| c.simultaneous)
     };
-    assert_eq!(space(&a), Some(3));
+    assert_eq!(space(&a), Some(8));
     let mut group = vapor_proto::QuotaGroup {
         name: "oPuS".into(),
         models: Vec::new(),
@@ -233,15 +247,17 @@ fn a_named_model_uses_the_tighter_window_even_when_the_display_omits_it() {
         a.usage.as_mut().unwrap().groups = vec![g.clone()];
         space(&a)
     };
-    assert_eq!(with(&group), Some(3));
+    assert_eq!(with(&group), Some(8));
     group.five_hour.as_mut().unwrap().used = BasisPoints(5_001);
-    assert_eq!(with(&group), Some(2));
-    group.five_hour.as_mut().unwrap().used = BasisPoints(7_999);
+    assert_eq!(with(&group), Some(3));
+    group.five_hour.as_mut().unwrap().used = BasisPoints(7_200);
     assert_eq!(with(&group), Some(1));
+    group.five_hour.as_mut().unwrap().used = BasisPoints(7_999);
+    assert_eq!(with(&group), None);
     group.five_hour.as_mut().unwrap().used = BasisPoints(8_000);
     assert_eq!(with(&group), None);
     group.name = "Other".into();
-    assert_eq!(with(&group), Some(3));
+    assert_eq!(with(&group), Some(8));
     group.models.push("Opus".into());
     assert_eq!(with(&group), None);
     group.five_hour = None;
@@ -348,6 +364,8 @@ fn admitting_a_pass_survives_restart_and_keeps_the_login_schedule_and_prompt() {
         family: Family::Opus,
         reset: space.expires,
         spacing: space.spacing,
+        required: space.required(),
+        cost: space.cost,
         until: bed.now() + 120,
         brief_revision: opened.0.brief_revision,
     };
@@ -368,7 +386,7 @@ fn admitting_a_pass_survives_restart_and_keeps_the_login_schedule_and_prompt() {
 // asking Rex. A missed start can never turn into a regular queued retry.
 #[test]
 fn new_demand_or_a_refusal_cancels_the_offer_and_nothing_else() {
-    for change in 0..14 {
+    for change in 0..15 {
         let (mut bed, id) = waiting();
         let task = reserve(&bed, &id);
         let account = bed.stand.logins().remove(0);
@@ -394,6 +412,7 @@ fn new_demand_or_a_refusal_cancels_the_offer_and_nothing_else() {
                 .usage_notes()
                 .note_mission_meter(&account, false, None),
             12 => w.meter.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(2001),
+            13 => w.extra_slots = Some(0),
             _ => w.spare.as_mut().unwrap().logins[0].trouble = Some("No reading.".into()),
         }
         drop(w);
@@ -593,9 +612,9 @@ fn only_a_confirmed_single_window_can_fund_a_weekly_only_start() {
     let starts =
         |a: &AccountRecord| capacity(&u, a, Family::Opus, weekly, now).map(|v| v.simultaneous);
     for (used, allowed) in [
-        (2000, Some(3)),
-        (5100, Some(2)),
-        (6700, Some(1)),
+        (2000, Some(24)),
+        (5100, Some(14)),
+        (6700, Some(6)),
         (8000, None),
     ] {
         a.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(used);
@@ -762,4 +781,138 @@ fn mission_edits_can_withdraw_a_pending_lease() {
             );
         }
     }
+}
+
+// [missions.reserve] Exercise the scheduler, the actual worktree and task
+// records and the fake clients. There is one login, enough surplus for 20
+// starts, and six missions with four separate assignments each.
+#[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+fn twenty_workers_share_one_login_and_yield_to_ordinary_demand() {
+    let bed = Bed::new();
+    repository(&bed);
+    let ids: Vec<_> = (0..6)
+        .map(|i| bed.start(&format!("Local checks {i}")))
+        .collect();
+    let reset = bed.now() + DAY;
+    for i in 0..ids.len() {
+        let actions: Vec<_> = (0..4).map(|j|json!({
+            "do":"scale","by":"parallel","client":"claude","model":"opus",
+            "effort":null,"brief":format!("Compare local example {i}-{j} with its baseline.")
+        })).collect();
+        bed.clients([says(
+            "Independent checks are available.",
+            reset,
+            json!(actions),
+        )]);
+    }
+    bed.wait(120);
+    assert_eq!(bed.turns().len(), ids.len());
+    assert!(bed.panes().is_empty());
+    let tick = |slots, spare_percent| {
+        *lock(&bed.stand.now) += 180;
+        available(&bed);
+        {
+            let mut w = bed.stand.world();
+            w.extra_slots = Some(slots);
+            let snapshot = w.meter.as_mut().unwrap();
+            snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(reset);
+            snapshot.five_hour = None;
+            let u = w.spare.as_mut().unwrap();
+            let outlook = if spare_percent == 0 {
+                Outlook::OnPace { resets: reset }
+            } else {
+                Outlook::Spare {
+                    percent: spare_percent,
+                    expires: reset,
+                    several: false,
+                }
+            };
+            u.clients[0].outlook = outlook;
+            u.outlook = outlook;
+            u.logins[0].expiring.as_mut().unwrap().reset = reset;
+        }
+        for a in bed.stand.logins() {
+            bed.stand.state.usage_notes().note_mission_meter(
+                &a,
+                true,
+                Some(SummaryWindows::WeeklyOnly(reset)),
+            );
+        }
+        bed.run();
+    };
+    for n in 1..=20 {
+        tick(20, 41);
+        assert_eq!(bed.panes().len(), n, "start {n}");
+        if n == 6 {
+            assert!(ids.iter().all(|id| bed.mission(id).1.hired == 1));
+            for (room, percent) in [(6, 41), (20, 0), (20, 10)] {
+                tick(room, percent);
+                assert_eq!(bed.panes().len(), n);
+            }
+        }
+    }
+    tick(40, 41);
+    let keys = bed.panes();
+    assert_eq!(keys.len(), 20, "all twenty debits still count");
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 20);
+    let mut folders = HashSet::new();
+    for key in &keys {
+        let task = bed.stand.state.get_task(key).unwrap();
+        assert_eq!(task.state, TaskState::Working);
+        assert_eq!(task.facets[FIRST_LOGIN], LOGIN);
+        assert!(folders.insert(task.cwd));
+    }
+    for id in &ids {
+        let (m, manager) = bed.mission(id);
+        assert_eq!(m.check_at, Some(reset));
+        assert!((3..=4).contains(&manager.hired));
+    }
+    assert_eq!(bed.turns().len(), ids.len());
+    tick(40, 50);
+    assert_eq!(
+        bed.panes().len(),
+        21,
+        "a higher forecast releases the next task"
+    );
+}
+
+// [missions.reserve] A hint survives an idle pass, but never a mission
+// edit or daemon restart. It cannot approve or cancel work.
+#[test]
+fn an_offer_explains_its_wait_only_on_the_observed_revision() {
+    use vapor_proto::missions::{MissionSummary, ScaleBy, ScaleWait, Scaling};
+    let (mut bed, id) = waiting();
+    let why = |bed: &Bed, edited: bool| {
+        let (mut m, _) = bed.mission(&id);
+        if edited {
+            m.revision += 1;
+        }
+        let mut summary = MissionSummary {
+            scalable: Some(Scaling::Offered {
+                by: ScaleBy::Earlier,
+                until: T0 + DAY,
+                count: 1,
+            }),
+            ..Default::default()
+        };
+        bed.stand
+            .state
+            .mission_memory()
+            .show_scaling(&m, &mut summary);
+        summary.scale_wait
+    };
+    assert_eq!(why(&bed, false), Some(ScaleWait::Settings));
+    available(&bed);
+    bed.stand.world().extra_slots = Some(0);
+    bed.run();
+    assert_eq!(why(&bed, false), Some(ScaleWait::Machine));
+    assert_eq!(why(&bed, true), None);
+    bed.restart();
+    assert_eq!(why(&bed, false), None);
+    bed.stand.world().extra_slots = Some(3);
+    available(&bed);
+    bed.run();
+    assert_eq!(bed.panes().len(), 1);
+    assert_eq!(why(&bed, false), None);
 }
