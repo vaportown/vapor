@@ -241,9 +241,9 @@ impl Screen {
                             actions.insert(at, Target::Request(choice.version.clone()));
                         }
                     }
-                    "Select a request here or use Requests. Review it before answering. Open Terminal for approvals."
+                    "Select a request here or use Requests. Review the request and your choice before sending."
                 } else {
-                    "Review each request before you answer. Open Terminal for approvals and other actions."
+                    "Review each request before you answer. Open Terminal for other actions."
                 }
             }
             5 => {

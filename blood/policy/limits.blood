@@ -1,0 +1,63 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// These decisions need neither an install ID nor the text on a terminal.
+namespace vaporpolicy
+
+/// Read the bottom of a decoded screen. Input rows are blank, text, a
+/// choice, a pointed number, or a menu hint. Without a pointed number or
+/// a hint, a list of prices may just be part of the agent's reply.
+/// Each output row is skipped (0), starts a choice (1), or wraps it (2).
+@budget(max_heap_allocs: 0)
+@export("vapor_menu_v1")
+pub fn menu_lines(mut rows: [u8]) -> u8 {
+    if rows.len() == 0 || rows.len() > 19 { return 0 }
+    let menu = false
+    for row in rows {
+        if row > 4 { return 0 }
+        if row == 3 || row == 4 { menu = true }
+    }
+    let opened = false
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        if !menu || row == 0 || row == 4 {
+            opened = false
+            rows[i] = 0
+        } else if row >= 2 {
+            opened = true
+            rows[i] = 1
+        } else { rows[i] = if opened { 2u8 } else { 0u8 } }
+    }
+    1
+}
+
+/// Bits in order: readable consent, enabled, notice shown, remote switch
+/// on, and an overriding local restriction. Never accept a reserved bit.
+/// Results name the reason to stay off, the first-run prompt, or permission.
+@budget(max_heap_allocs: 0)
+@export("vapor_consent_v1")
+pub fn report_status(facts: u8) -> u8 {
+    if facts >= 32 { return 0 }
+    if (facts & 16u8) != 0 { return 1 }
+    if (facts & 1u8) == 0 { return 2 }
+    if (facts & 2u8) == 0 { return 3 }
+    if (facts & 8u8) == 0 { return 4 }
+    if (facts & 4u8) == 0 { return 5 }
+    6
+}
+
+/// The host parses and compares versions. This only chooses the check
+/// result. A critical release can bypass rollout, never a block.
+/// Installed blocked, newer candidate, candidate blocked, below minimum,
+/// marked critical. Preserve the host's strict comparison at the cutoff.
+@budget(max_heap_allocs: 0)
+@export("vapor_rollout_v1")
+pub fn rollout(facts: u8, bucket: u8, percent: u8) -> u8 {
+    if facts >= 32 { return 0 }
+    if (facts & 1u8) != 0 { return 1 }
+    if (facts & 2u8) == 0 { return 2 }
+    if (facts & 4u8) != 0 { return 3 }
+    if (facts & 24u8) != 0 { return 4 }
+    if bucket >= percent { return 5 }
+    6
+}

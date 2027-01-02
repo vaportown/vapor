@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+vapor-core = { workspace = true }
 vapor-os = { workspace = true }
 vapor-telemetry = { workspace = true }
 fips204 = { workspace = true }

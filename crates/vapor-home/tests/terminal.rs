@@ -121,6 +121,17 @@ impl Link for StandIn {
                         home
                     }
                     #[cfg(feature = "desktop")]
+                    _ if role == "permission" => {
+                        let mut home = sample::busy();
+                        let mut need = home.needs.remove(0);
+                        need.care = true;
+                        need.unchecked = true;
+                        need.held = None;
+                        need.text = "make **check**\nverify 'café'".into();
+                        home.needs = vec![need];
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
                     _ if matches!(role, "review" | "writing" | "several" | "other") => {
                         use vapor_proto::home::{Cost, Reply};
                         let mut home = sample::busy();
@@ -199,6 +210,7 @@ impl Link for StandIn {
         if matches!(
             self.role.as_str(),
             "review"
+                | "permission"
                 | "reply"
                 | "queue"
                 | "steer"
@@ -284,6 +296,13 @@ impl Link for StandIn {
                     seen,
                     given: Given::One(answer),
                 } if need == "need-s2" && !seen.is_empty() && answer == "1" => "question",
+                HomeRequest::Answer {
+                    need,
+                    seen,
+                    given: Given::One(answer),
+                } if need == "need-s1" && !seen.is_empty() && answer == "reject_once" => {
+                    "permission"
+                }
                 HomeRequest::Answer {
                     need,
                     seen,

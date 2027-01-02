@@ -2,6 +2,8 @@
 
 Run `vapor desktop` in a graphical session. The window uses GTK 4, VTE for GTK 4, and PyGObject with `/usr/bin/python3`. On Ubuntu 24.04, install `python3-gi` and `gir1.2-vte-3.91`.
 
+Vapor uses your desktop fonts. If you see boxes in place of Chinese, Japanese, or Korean text or emoji, install fonts for those characters and reopen Vapor. On Ubuntu the packages are `fonts-noto-cjk` and `fonts-noto-color-emoji`.
+
 ## Ask your agent
 
 > Check whether this Linux machine has Vapor’s native overview, GTK 4, and VTE for GTK 4. Tell me what’s missing and how to add Vapor to Applications.
@@ -57,7 +59,9 @@ While writing a reply or reviewing a message, Ctrl+F and the Find button search 
 
 Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. If Vapor offers **Review in terminal**, finish there.
 
-In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response. Approvals open in the terminal.
+In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response.
+
+For a permission, choose **Review permission** when available. Check the sender and full request. Select a decision and check whether it also applies to future requests. **Send decision** becomes available after you’ve seen the complete review. Choosing another option starts the review again. **Cancel** leaves the request open. Some clients require you to finish in **Terminal**.
 
 After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
 

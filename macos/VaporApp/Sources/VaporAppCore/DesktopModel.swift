@@ -50,7 +50,7 @@ struct DesktopPacket: Decodable {
         let selected: String?
         let total: Int
         let reader: [Paragraph]
-        let launch, question: Bool?
+        let launch, question, permission: Bool?
         let controls: Controls?
         let destinations: [Destination]?
         let review: Review?
@@ -216,7 +216,7 @@ struct DesktopPacket: Decodable {
         let options: [String]
         let choices: [ReaderLink]?
         let picked: Int?
-        let multiple, writing, written: Bool?
+        let multiple, writing, written, permission: Bool?
         let selected: [Int]?
 
         var editing: Bool { writing == true }
@@ -224,6 +224,8 @@ struct DesktopPacket: Decodable {
         var question: Bool { editing || written == true || !options.isEmpty }
         var valid: Bool {
             guard !key.isEmpty, !confirm.isEmpty, options.count <= 17,
+                  permission != true || ((2...4).contains(options.count) && multiple != true &&
+                                         !editing && written != true && confirm == "Send decision"),
                   options.allSatisfy({ !$0.isEmpty }),
                   multiple != true || !options.isEmpty,
                   Set(checked).count == checked.count, checked.allSatisfy(options.indices.contains),
@@ -630,8 +632,9 @@ final class DesktopModel {
     func beginReview(prompt: Bool, text: String) {
         guard let packet, canRefreshEditor, !switching, let view = packet.overview, view.review == nil,
               view.connected, view.draft.reply == nil, view.draft.text.utf8.elementsEqual(text.utf8),
-              (prompt ? view.launch : view.question) == true else { return }
-        request(["op": "review", "kind": prompt ? "prompt" : "question", "frame": packet.frame,
+              prompt ? view.launch == true : (view.question == true) != (view.permission == true) else { return }
+        let kind = prompt ? "prompt" : (view.permission == true ? "permission" : "question")
+        request(["op": "review", "kind": kind, "frame": packet.frame,
                  "revision": packet.revision])
     }
 

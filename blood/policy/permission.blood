@@ -1,0 +1,25 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+/// [queue.person-answers] Eligibility to show a permission in the reader.
+/// This cannot choose an answer. Require a real refusal alongside an
+/// affirmative, no duplicate options, and a scope for each lasting option.
+/// 1..4 = once / reject / always / always reject. 5,6 = approve / decline.
+/// The host has matched fixed labels and scopes. It holds the actual text.
+@budget(max_heap_allocs: 0)
+@export("vapor_permission_v1")
+pub fn permission_menu(items: [u8]) -> u8 {
+    if items.len() < 2 || items.len() > 4 { return 0 }
+    let seen = 0u32
+    for item in items {
+        if item == 0 || item > 6 { return 0 }
+        let bit = 1u32 << (item.to_u32() - 1)
+        if (seen & bit) != 0 { return 0 }
+        seen |= bit
+    }
+    if seen == 48 { return 1 }
+    if seen > 15 || (seen & 3u32) != 3 { return 0 }
+    if seen == 3 { 1u8 } else { 2u8 }
+}
