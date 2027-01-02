@@ -86,6 +86,16 @@ pub fn totals(items: &Findings, follow_up: &FollowUp) -> Option<RepairTotals> {
     (counts != RepairTotals::default()).then_some(counts)
 }
 
+fn check_clock(progress: &mut Progress, now: Secs, period: Secs) {
+    // Import undated work once. Never present install time as
+    // the date the problem was first observed.
+    progress.review_at.get_or_insert(now);
+    progress.stalled = progress
+        .stage_at
+        .or(progress.since)
+        .is_none_or(|at| now >= at.saturating_add(period));
+}
+
 impl Manager {
     pub(super) fn changed_disposition(&mut self, key: &str, now: Secs) {
         let item = &self.findings[key];
@@ -110,18 +120,21 @@ impl Manager {
         }
     }
 
-    pub(super) fn inherit_repair(&mut self, key: &str, previous: &Manager) {
-        if let Some(old) = previous.follow_up.progress.get(key) {
-            let new = self.follow_up.progress.entry(key.to_owned()).or_default();
-            // Changing hands is not evidence of progress. Carry the oldest
-            // deadline through acceptance and any later transfer. Recheck
-            // route and PR alerts in the new owner's context.
-            new.since = old.since;
-            new.review_at = new.review_at.into_iter().chain(old.review_at).min();
-            new.stalled = old.stalled;
-            new.stage = old.stage;
-            new.stage_at = old.stage_at;
-            new.pr.clone_from(&old.pr);
+    // None means that the reporting mission accepted its own finding.
+    // A stopped report or owner can predate repair clocks entirely.
+    pub(super) fn accepted_repair(&mut self, key: &str, previous: Option<&Manager>, now: Secs) {
+        if let Some(old) = previous.and_then(|m| m.follow_up.progress.get(key)) {
+            self.follow_up.progress.insert(key.into(), old.clone());
+        }
+        if let Some(period) = interval(&self.findings[key]) {
+            let progress = self.follow_up.progress.entry(key.into()).or_default();
+            check_clock(progress, now, period);
+            progress.review_at = progress
+                .review_at
+                .map(|at| at.min(now.saturating_add(period)));
+            // Recheck route and PR alerts in the new owner's context.
+            progress.alert = None;
+            progress.alert_reviewed_at = None;
         }
     }
 
@@ -131,13 +144,7 @@ impl Manager {
                 && pending(item)
             {
                 let progress = self.follow_up.progress.entry(key.clone()).or_default();
-                // Import undated work once. Never present install time as
-                // the date the problem was first observed.
-                progress.review_at.get_or_insert(now);
-                progress.stalled = progress
-                    .stage_at
-                    .or(progress.since)
-                    .is_none_or(|at| now >= at.saturating_add(period));
+                check_clock(progress, now, period);
             }
         }
     }
@@ -387,7 +394,9 @@ pub fn confirmed<'a>(
     received: Option<&'a Finding>,
 ) -> Option<&'a Finding> {
     received.filter(|f| {
-        item.to.as_deref() == Some(owner)
+        item.state == Disposition::Reported
+            && item.from.is_none()
+            && item.to.as_deref() == Some(owner)
             && f.from.as_deref() == Some(report)
             && f.to.is_none()
             && item.title == f.title

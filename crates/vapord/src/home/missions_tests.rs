@@ -1101,7 +1101,7 @@ async fn an_action_limit_explains_the_wait_without_showing_client_text() {
         manager.trouble.failed = failures;
         manager.trouble.why = why.into();
         listed.manager = manager.json();
-        let (cli, _) = for_display(&listed, &[], &[]);
+        let (cli, _, _) = for_display(&listed, &[], &[]);
         let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
         for text in [&cli.status_line, &row.status] {
             assert_eq!(text.contains("more than 12 actions"), explain, "{text}");
@@ -1129,7 +1129,7 @@ async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
     listed.mission.auto_stop = Some(Default::default());
     listed.mission.done = true;
     listed.mission.status_line = "All done.".into();
-    let (cli, _) = for_display(&listed, &[], &[]);
+    let (cli, _, _) = for_display(&listed, &[], &[]);
     assert!(!cli.done);
     let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
     assert_ne!(row.state, MissionState::Done);
@@ -4019,5 +4019,98 @@ fn repair_review_requires_an_active_schedule_even_if_the_owner_is_also_the_repor
         let counts = vapor_core::missions::repairs::totals(&items, &copy).unwrap();
         assert_eq!(counts.needs_review.p1, u32::from(!watching));
         assert_eq!(counts.open.p1, 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_manager_is_incomplete_in_the_repair_queue_and_the_summary() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "report").await;
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(r#"UPDATE missions SET manager='{"turns":{"future":1},"findings":{"retry":{"priority":"P0","title":"Retry","state":"reported","detail":"Test one retry."}}}'"#).unwrap();
+    let list = |summary| Request::List {
+        all: false,
+        summary,
+    };
+    let Said::Missions { missions } = ask(&state, "person", &list(false)).await else {
+        panic!("missing list")
+    };
+    assert_eq!(missions.len(), 1);
+    let row = &missions[0];
+    assert_eq!(row.mission.id, id);
+    assert!(row.findings.is_empty() && row.summary.incomplete);
+    let Said::Summaries { missions } = ask(&state, "person", &list(true)).await else {
+        panic!("missing check-in")
+    };
+    assert!(missions[0].summary.incomplete);
+    // Projection must not write back an empty manager or pause the mission.
+    let saved = state
+        .vapor_store()
+        .unwrap()
+        .list_missions(Some(&id), 0)
+        .unwrap()
+        .remove(0);
+    assert!(saved.manager.contains("future") && !saved.incomplete);
+    assert_eq!(saved.mission.status, Status::Active);
+    let (screen, _) = on_the_screen(&saved, &[], &[], str::to_string);
+    assert!(screen.summary.incomplete);
+}
+
+#[test]
+fn a_second_finding_does_not_vouch_for_an_orphan_with_the_same_archived_report() {
+    use wire::{Disposition, Finding, Priority, repairs::Alert};
+    let sent = Finding {
+        priority: Priority::P1,
+        title: "Upload".into(),
+        state: Disposition::Reported,
+        detail: "Test.".into(),
+        from: None,
+        to: Some("owner".into()),
+    };
+    let owned = Finding {
+        state: Disposition::Open,
+        from: Some("report".into()),
+        to: None,
+        ..sent.clone()
+    };
+    let mut reports = findings::Reports::default();
+    reports.remember(
+        "owner",
+        MissionState::Working,
+        (
+            Status::Active,
+            [
+                ("good".into(), owned.clone()),
+                ("missing".into(), owned.clone()),
+                ("changed".into(), owned),
+            ]
+            .into(),
+            Default::default(),
+        ),
+    );
+    reports.remember(
+        "report",
+        MissionState::Archived,
+        (
+            Status::Archived,
+            [
+                ("good".into(), sent.clone()),
+                (
+                    "changed".into(),
+                    Finding {
+                        priority: Priority::P0,
+                        ..sent
+                    },
+                ),
+            ]
+            .into(),
+            Default::default(),
+        ),
+    );
+    let (_, links, book) = reports.for_mission("owner");
+    assert_eq!(links["report"], MissionState::Archived);
+    assert!(!book.progress.contains_key("good"));
+    for key in ["missing", "changed"] {
+        assert_eq!(book.progress[key].alert, Some(Alert::MissingReceipt));
     }
 }

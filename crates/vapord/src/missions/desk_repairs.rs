@@ -6,7 +6,7 @@
 
 use super::*;
 use std::collections::BTreeSet;
-use vapor_core::missions::repairs::{owner_alert, pr_alert};
+use vapor_core::missions::repairs::{confirmed, owner_alert, pr_alert};
 use vapor_proto::missions::{Disposition, Priority, repairs::Alert};
 use vapor_store::missions::Handoff;
 
@@ -34,8 +34,14 @@ impl Desk {
         let missing: BTreeSet<_> = records
             .values()
             .filter(|(m, _)| m.status == Status::Active)
-            .flat_map(|(_, manager)| manager.findings.values().filter_map(|f| f.to.clone()))
+            .flat_map(|(_, manager)| {
+                manager
+                    .findings
+                    .values()
+                    .flat_map(|f| f.from.iter().chain(&f.to))
+            })
             .filter(|to| !records.contains_key(to.as_str()))
+            .cloned()
             .collect();
         let mut archived = Vec::new();
         for id in missing {
@@ -79,6 +85,17 @@ impl Desk {
                         } else {
                             None
                         }
+                    }
+                    Disposition::Open
+                        if item.from.as_deref().is_some_and(|from| {
+                            records
+                                .get(from)
+                                .and_then(|(_, m)| m.findings.get(key))
+                                .and_then(|sent| confirmed(from, sent, &source.id, Some(item)))
+                                .is_none()
+                        }) =>
+                    {
+                        Some(Alert::MissingReceipt)
                     }
                     Disposition::Open => manager
                         .follow_up
@@ -166,7 +183,7 @@ pub(super) fn receipts(
     source: &MissionRecord,
     manager: &Manager,
 ) -> BTreeMap<String, vapor_core::missions::repairs::Receipt> {
-    use vapor_core::missions::repairs::{Receipt, confirmed};
+    use vapor_core::missions::repairs::Receipt;
     let owners: BTreeSet<_> = manager
         .findings
         .values()

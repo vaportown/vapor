@@ -496,3 +496,66 @@ fn an_owned_issue_cannot_hide_an_unassigned_finding_on_a_short_row() {
         Some("2 P0 unassigned")
     );
 }
+
+#[test]
+fn local_acceptance_keeps_the_original_deadline_and_age() {
+    let mut bed = weekly(Priority::P0, Disposition::Reported);
+    let since = bed.now;
+    bed.wait(HOUR - 1);
+    bed.act(
+        Author::Chat,
+        report(Priority::P0, Disposition::Open, "Taking the repair here."),
+    )
+    .unwrap();
+    let restored = Manager::decode(&bed.manager.json()).unwrap();
+    let clock = &restored.follow_up.progress["upload"];
+    assert_eq!(clock.since, Some(since));
+    assert_eq!(clock.review_at, Some(since + HOUR));
+    assert!(!clock.stalled);
+}
+
+#[test]
+fn taking_undated_work_from_a_stopped_report_or_owner_keeps_it_due_now() {
+    for priority in [Priority::P0, Priority::P1] {
+        let mut source = weekly(priority, Disposition::Reported);
+        source.manager.follow_up = Default::default();
+        source.mission.status = Status::Paused;
+        let mut first = Bed::checked();
+        first.mission.id = "m-2".into();
+        let mut next = Bed::checked();
+        next.mission.id = "m-3".into();
+        let keys = ["upload".into()];
+        let now = source.now + DAY;
+        let check = |m: &Manager, at| {
+            let restored = Manager::decode(&m.json()).unwrap();
+            let p = &restored.follow_up.progress["upload"];
+            assert_eq!(p.since, None);
+            assert_eq!(p.review_at, Some(at));
+            assert!(p.stalled);
+        };
+        findings::take(
+            &mut source.manager,
+            &source.mission,
+            &mut first.manager,
+            &first.mission,
+            None,
+            &keys,
+            now,
+        )
+        .unwrap();
+        check(&first.manager, now);
+        first.mission.status = Status::Paused;
+        first.manager.follow_up = Default::default();
+        findings::take(
+            &mut source.manager,
+            &source.mission,
+            &mut next.manager,
+            &next.mission,
+            Some((&first.mission.id, &mut first.manager)),
+            &keys,
+            now + DAY,
+        )
+        .unwrap();
+        check(&next.manager, now + DAY);
+    }
+}

@@ -132,11 +132,19 @@ impl Reports {
                         Some(Alert::MissingReceipt);
                     item.detail = "Check the receiving mission. Its result is unavailable.".into();
                 }
-            } else if let Some(from) = &item.from
-                && let Some((state, original, _)) = self.0.get(from)
-                && original.get(key).and_then(|f| f.to.as_deref()) == Some(id)
-            {
-                links.insert(from.clone(), *state);
+            } else if let Some(from) = &item.from {
+                // The report can be hidden by the archive filter. A
+                // second key linking the same missions is no proof.
+                if let Some((state, original, _)) = self.0.get(from)
+                    && let Some(sent) = original.get(key)
+                    && vapor_core::missions::repairs::confirmed(from, sent, id, Some(item))
+                        .is_some()
+                {
+                    links.insert(from.clone(), *state);
+                } else {
+                    follow_up.progress.entry(key.clone()).or_default().alert =
+                        Some(Alert::MissingReceipt);
+                }
             }
         }
         (items, links, follow_up)

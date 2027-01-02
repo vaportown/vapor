@@ -78,8 +78,12 @@ fn urgent_findings_arrive_once_after_a_restart_and_new_reports_follow() {
     assert!(route_for_uploads(&b, RouteAction::Accept));
     sweep(&b, &[&owner]);
     assert!(b.mission(&owner).1.findings.is_empty());
+    // The unavailable receiver prompted an early review on the report.
+    // Recovery must not buy the receiver a fresh day.
+    let due = b.mission(&source).1.repair_deadline();
+    assert_eq!(due, Some(T0));
     b.restart();
-    b.desk.look(b.clock()).unwrap();
+    sweep(&b, &[]);
     let (report_row, manager) = b.mission(&source);
     let (repair_row, target) = b.mission(&owner);
     assert_eq!(report_row.status, Status::Active);
@@ -93,7 +97,7 @@ fn urgent_findings_arrive_once_after_a_restart_and_new_reports_follow() {
     assert!(target.workers.is_empty());
     assert!(manager.findings["reader"].to.is_none());
     assert!(manager.findings["upload-later"].to.is_none());
-    assert_eq!(target.repair_deadline(), Some(T0 + DAY));
+    assert_eq!(target.repair_deadline(), due);
     b.restart();
     sweep(&b, &[]);
     for id in [&owner, &source] {
@@ -111,8 +115,9 @@ fn urgent_findings_arrive_once_after_a_restart_and_new_reports_follow() {
     ]);
     b.wait(31);
     assert_eq!(b.turns().len(), 2);
+    assert_eq!(b.mission(&owner).1.repair_deadline(), Some(b.now() + DAY));
     report(&b, &source, "upload-new", Priority::P0);
-    sweep(&b, &[]);
+    b.desk.look(b.clock()).unwrap();
     assert_eq!(b.mission(&owner).1.findings.len(), 5);
     assert!(route_for_uploads(&b, RouteAction::Remove));
     report(&b, &source, "upload-other", Priority::P1);
@@ -372,4 +377,35 @@ fn an_interrupted_second_receipt_loses_neither_work_nor_authority() {
         Some(source.as_str())
     );
     assert_eq!(report.follow_up.progress["upload"].alert, None);
+}
+
+#[test]
+fn a_missing_original_wakes_the_owner_once_without_changing_ownership() {
+    let (b, source, owner) = pair();
+    report(&b, &source, "upload", Priority::P1);
+    route(&b.db(), &source, &owner, "*", RouteAction::Accept, b.now()).unwrap();
+    sweep(&b, &[]);
+    let check = || {
+        let db = b.db();
+        let mut all = snapshots(db.managed_missions().unwrap());
+        for (mission, manager) in &mut all {
+            if mission.id == source {
+                manager.as_mut().unwrap().findings.clear();
+            }
+        }
+        b.desk.follow_repairs(&db, &all, |_| false, b.clock());
+    };
+    check();
+    let (row, manager) = b.mission(&owner);
+    assert_eq!(
+        manager.follow_up.progress["upload"].alert,
+        Some(Alert::MissingReceipt)
+    );
+    assert_eq!(manager.repair_deadline(), Some(b.now()));
+    check();
+    assert_eq!(b.mission(&owner).0.revision, row.revision);
+    sweep(&b, &[]);
+    let restored = b.mission(&owner).1;
+    assert_eq!(restored.follow_up.progress["upload"].alert, None);
+    assert_eq!(restored.findings, manager.findings);
 }

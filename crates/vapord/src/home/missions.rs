@@ -180,9 +180,12 @@ fn for_display<'a>(
     listed: &'a Listed,
     sessions: &[Session],
     needs: &[Need],
-) -> (std::borrow::Cow<'a, MissionRecord>, Manager) {
+) -> (std::borrow::Cow<'a, MissionRecord>, Manager, bool) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
+    // A fallback manager has no findings. Propagate the failed read
+    // through both list projections even when the log itself is intact.
+    let incomplete = listed.incomplete || problem.is_some();
     // [missions.stop] A manager's provisional answer can precede the last worker.
     if mission.done
         && mission.auto_stop.is_some()
@@ -246,7 +249,7 @@ fn for_display<'a>(
         mission.done = false;
         mission.status_line = why;
     }
-    (mission, manager)
+    (mission, manager, incomplete)
 }
 
 /// [missions.list] Reuse the session list's live PR watches. A past log
@@ -257,6 +260,7 @@ fn summary(
     manager: &Manager,
     state: MissionState,
     sessions: &[Session],
+    incomplete: bool,
 ) -> wire::MissionSummary {
     let landing = state == MissionState::Resting
         && sessions.iter().any(|s| {
@@ -270,7 +274,7 @@ fn summary(
         });
     let mut summary =
         vapor_core::missions::summary(mission, manager, state, landing, &listed.reports);
-    summary.incomplete = listed.incomplete;
+    summary.incomplete = incomplete;
     // [missions.any-client] [missions.recover] for_display adds restrictions
     // the reader needs to see. An hourly wait already occupies the saved line.
     summary.status_first = summary.latest.is_some()
@@ -286,7 +290,7 @@ fn on_the_screen(
     needs: &[Need],
     title: impl Fn(&str) -> String,
 ) -> (Mission, findings::Records) {
-    let (record, manager) = for_display(listed, sessions, needs);
+    let (record, manager, incomplete) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
@@ -317,7 +321,7 @@ fn on_the_screen(
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
         state: current,
-        summary: summary(listed, mission, &manager, current, sessions),
+        summary: summary(listed, mission, &manager, current, sessions, incomplete),
         status: start_of(&mission.status_line, WORDS),
         findings: manager
             .expected_findings
@@ -445,7 +449,7 @@ fn fill_briefs(
     home: &Home,
     mut give: impl FnMut(&str, &str),
 ) -> bool {
-    let (m, manager) = for_display(listed, &home.sessions, &home.needs);
+    let (m, manager, _) = for_display(listed, &home.sessions, &home.needs);
     let state = session_state(&home.sessions);
     if m.updated != row.updated
         || m.title != row.title
@@ -1939,7 +1943,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, mut manager) = for_display(&listed, &sessions, &needs);
+                let (mission, mut manager, incomplete) = for_display(&listed, &sessions, &needs);
                 let open_request = has_open_request(&mission, &needs);
                 let doing = session_state(&sessions);
                 let state = shown(&mission, &manager, open_request, doing);
@@ -1956,7 +1960,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     brief: w.brief.clone(),
                     session: w.session.clone(),
                 });
-                let mut summary=summary(&listed, &mission, &manager, state, &sessions);
+                let mut summary=summary(&listed, &mission, &manager, state, &sessions, incomplete);
                 reader.mission_memory().show_scaling(&mission,&mut summary);
                 Some(Shown {
                     summary,

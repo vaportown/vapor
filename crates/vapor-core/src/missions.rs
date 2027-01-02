@@ -220,8 +220,9 @@ impl Serialize for Manager {
                     }
                     vapor_proto::missions::TurnCount::Findings { findings: *turns }
                 };
-                // An older daemon must not treat a pending extra start as
-                // ordinary work after a rollback.
+                // A daemon that predates these records must leave the
+                // mission alone on rollback. Each newer guard also
+                // protects the older records this mission may contain.
                 if !follow_up.is_empty() {
                     row.serialize_entry("follow_up", follow_up)?;
                     row.serialize_entry("turns", &vapor_proto::missions::TurnCount::FollowUp { follow_up: *turns })?;
@@ -3255,7 +3256,10 @@ impl<'a> Work<'a> {
                     *state,
                     detail,
                 )?;
-                if previous != Some(*state) {
+                use vapor_proto::missions::Disposition;
+                if previous == Some(Disposition::Reported) && *state == Disposition::Open {
+                    self.step.manager.accepted_repair(key, None, self.view.now);
+                } else if previous != Some(*state) {
                     self.step.manager.changed_disposition(key, self.view.now);
                 }
                 if let Some(line) = line {

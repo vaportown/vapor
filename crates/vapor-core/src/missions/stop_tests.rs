@@ -279,7 +279,22 @@ fn a_report_keeps_all_findings_after_a_restart() {
     let saved = serde_json::to_value(&bed.manager).unwrap();
     assert_eq!(saved["findings"].as_object().unwrap().len(), 24);
     assert_eq!(saved["findings"]["case-1"]["state"], "reported");
-    assert_eq!(saved["turns"]["findings"], 3);
+    assert_eq!(saved["turns"]["follow_up"], 3);
+    assert_eq!(
+        saved["follow_up"]["progress"].as_object().unwrap().len(),
+        24
+    );
+    // A report from before repair clocks still reads with its old guard.
+    let mut older = saved;
+    older.as_object_mut().unwrap().remove("follow_up");
+    older["turns"] = serde_json::json!({"findings":3});
+    let restored = Manager::decode(&older.to_string()).unwrap();
+    assert_eq!(restored.turns, 3);
+    assert_eq!(restored.findings, bed.manager.findings);
+    assert_eq!(
+        serde_json::to_value(restored).unwrap()["turns"],
+        older["turns"]
+    );
     assert!(bed.mission.check_at.is_none());
 }
 

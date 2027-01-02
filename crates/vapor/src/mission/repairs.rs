@@ -106,7 +106,13 @@ fn queue(missions: &[Shown]) -> Queue<'_> {
         .collect();
     for m in missions {
         let id = m.mission.id.as_str();
-        if m.expected_findings.is_some() || m.summary.incomplete {
+        if m.expected_findings.is_some()
+            || m.summary.incomplete
+            || m.follow_up
+                .progress
+                .values()
+                .any(|p| p.alert == Some(Alert::MissingReceipt))
+        {
             incomplete.push(id);
         }
         for (key, item) in &m.findings {
@@ -356,11 +362,10 @@ mod tests {
         assert_eq!(partial.counts.p1.unconfirmed, 1);
         assert_eq!(partial.counts.p1.owned + partial.counts.p1.unassigned, 0);
         assert_eq!(partial.counts.p1.needs_review, 1);
-        report.summary.incomplete = true;
         report.findings.get_mut("retry").unwrap().state = Disposition::Verified;
         let closed = render(std::slice::from_ref(&report), false, false, 20, 0).unwrap();
         assert!(closed.contains("incomplete") && !closed.contains("No open"));
-        report.summary.incomplete = false;
+        report.follow_up.progress.clear();
         assert!(
             render(&[report], false, false, 20, 0)
                 .unwrap()

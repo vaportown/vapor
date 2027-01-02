@@ -333,12 +333,11 @@ pub fn take(
         }
         target.findings.insert(key.clone(), owned);
         item.to = Some(target_id.into());
-        target.changed_disposition(key, now);
         if let Some((_, old)) = &mut previous {
-            target.inherit_repair(key, old);
+            target.accepted_repair(key, Some(old), now);
             old.changed_disposition(key, now);
         } else {
-            target.inherit_repair(key, source);
+            target.accepted_repair(key, Some(source), now);
         }
         source.changed_disposition(key, now);
     }
