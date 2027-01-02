@@ -426,6 +426,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             "add",
             "import",
             "status",
+            "refresh",
             "health",
             "resets",
             "switch",

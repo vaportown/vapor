@@ -6,6 +6,23 @@
 
 use super::*;
 use vapor_core::ranking::{account_limit_until, lifts_at};
+use vapor_proto::{ModelUsage, RefreshedLogin, UsageSnapshot};
+
+/// Only native meters accepted by this pass. Two passes can share a
+/// timestamp, and a failed read can leave the previous meter on screen.
+pub(super) type Fresh = BTreeMap<AccountId, (u64, UsageSnapshot, Option<ModelUsage>)>;
+
+/// A refresh selects current logins after expired limits have lifted.
+/// A rotation must stick to the registrations it chose before waiting.
+pub(super) enum Request<'a> {
+    All,
+    Rotation(&'a rotation_probe::Candidates),
+    Refresh {
+        provider: ProviderKind,
+        selected: &'a mut rotation_probe::Candidates,
+        fresh: &'a mut Fresh,
+    },
+}
 
 /// So long after the time that a provider names, its meter has started anew.
 const AFTER_RESET: Duration = Duration::from_secs(5);
@@ -23,6 +40,74 @@ fn until_a_reset<'a>(logins: impl Iterator<Item = &'a AccountRecord>, now: u64) 
 }
 
 impl DaemonState {
+    /// [usage.actions] Use the scoped pass so a read can't claim a reset,
+    /// renew a login, or start clients belonging to another subscription.
+    pub(crate) async fn refresh_usage(
+        &self,
+        provider: ProviderKind,
+        programs: crate::probe::Programs,
+    ) -> io::Result<Vec<RefreshedLogin>> {
+        self.subscription_access()?;
+        // Wait for the lock in the request. Only a pass that has started
+        // should survive the caller leaving.
+        let mut guard =
+            tokio::time::timeout(PROBE_REPLY_WAIT, self.inner.probe_lock.clone().lock_owned())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Another usage read is in progress.",
+                    )
+                })?;
+        let state = self.clone();
+        spawn_background(async move {
+            let mut fresh = Fresh::new();
+            let selected = guard.insert(rotation_probe::Candidates::new());
+            state
+                .probe_locked(
+                    &state.effective_home_dir(),
+                    &programs,
+                    Request::Refresh {
+                        provider,
+                        selected,
+                        fresh: &mut fresh,
+                    },
+                )
+                .await?;
+            let ledger = state.inner.ledger.read().await;
+            let mut result = Vec::with_capacity(selected.len());
+            for id in selected.keys() {
+                let Some(mut account) = ledger
+                    .get_account(id)
+                    .cloned()
+                    .filter(|row| row.provider == provider && state.local_login(row))
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "The login changed during the read.",
+                    ));
+                };
+                only_shown(&mut account);
+                let details = match fresh.remove(id) {
+                    Some((version, usage, details))
+                        if ledger.account_revision(id) == Some(version)
+                            && account.usage.as_ref() == Some(&usage) =>
+                    {
+                        details
+                    }
+                    _ => {
+                        account.usage = None;
+                        None
+                    }
+                };
+                result.push(RefreshedLogin { account, details });
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Reads every login once per `interval`, and once more right after a reset.
     pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
@@ -78,6 +163,43 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    // [usage.actions] A client with only retired or remote logins has
+    // no usage to read on this host.
+    #[tokio::test]
+    async fn refresh_skips_retired_and_remote_logins() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut retired = login(&format!("codex:managed:{}", "4".repeat(64)), 10, NOW);
+        retired.provider = ProviderKind::Codex;
+        let mut remote = login("codex:elsewhere", 20, NOW);
+        remote.provider = ProviderKind::Codex;
+        remote.pinned_host = Some(vapor_proto::HostId("elsewhere".into()));
+        for row in [retired, remote] {
+            state.ledger().write().await.upsert_account(row);
+        }
+        let never = "/missing/unused";
+        let result = state
+            .refresh_usage(
+                ProviderKind::Codex,
+                crate::probe::programs(never, never, never),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_empty());
+    }
+
+    // [usage.actions] A queued refresh that cannot get the probe lock leaves
+    // no work behind and never answers with a saved reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_reader_refuses_a_refresh_without_returning_storage() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let _reading = state.inner.probe_lock.lock().await;
+        let result = state
+            .refresh_usage(ProviderKind::Grok, crate::probe::Programs::installed())
+            .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!state.has_read_logins());
     }
 
     /// The reading before this reset came five seconds too early. The next one was three

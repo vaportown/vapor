@@ -247,6 +247,7 @@ pub(crate) struct ProbeScope<'a> {
 pub(crate) struct Observation {
     pub account: AccountRecord,
     pub catalog: Option<ObservedCatalog>,
+    pub model_usage: Option<vapor_proto::ModelUsage>,
     pub identity: Option<Identity>,
     /// Local continuity can survive a missing Trail payer. It never authorizes spending.
     pub subscription: Option<String>,
@@ -268,6 +269,7 @@ pub(crate) struct Observation {
 impl Observation {
     fn without_meter(account: AccountRecord) -> Self {
         Self {
+            model_usage: None,
             catalog: (account.provider == ProviderKind::Grok)
                 .then(|| ObservedCatalog::new(&account, vec![])),
             account,
@@ -398,6 +400,7 @@ pub(crate) async fn probe_observations(
             let mut fallback = fallback.as_ref().as_ref();
             let mut readiness_changed = false;
             let mut catalog = None;
+            let mut model_usage = None;
             let mut allows_usage = false;
             let mut summary_windows = None;
             let mut codex_included = false;
@@ -461,6 +464,10 @@ pub(crate) async fn probe_observations(
                         }
                         Ok(reading) => {
                             catalog = Some(ObservedCatalog::new(&account, reading.models()));
+                            model_usage = Some(vapor_proto::ModelUsage {
+                                model: reading.release.id().into(),
+                                additional_usage: reading.additional_usage,
+                            });
                             let key = grok::binding(&account)?.to_owned();
                             let identity = Identity::from_key(key, Some(&reading.plan));
                             login = identity.as_ref().and_then(|seat| {
@@ -472,9 +479,9 @@ pub(crate) async fn probe_observations(
                                 )
                             });
                             // A verified meter can be displayed even when this
-                            // login would charge for overages. Keep it out of
+                            // login exceeds the billing cap. Keep it out of
                             // selection, reset detection, and forecast training.
-                            if let Some(reason) = reading.blocked {
+                            if let Some(reason) = reading.blocked() {
                                 failed(reason);
                                 account.readiness = AccountReadiness::Limited {
                                     reason: reason.into(),
@@ -792,6 +799,7 @@ pub(crate) async fn probe_observations(
                 Observation {
                     account,
                     catalog,
+                    model_usage,
                     identity: identity.filter(|_| !carried),
                     // A carried limit can have the old meter's clock. This reading goes
                     // on with a series of its plan. A new plan waits for a whole reading.
@@ -1646,9 +1654,12 @@ esac
         write("models", listed);
         let who = grok::whoami(&bin, dir, LOGIN_WITHIN).unwrap().unwrap();
         let row = import::signed_in(ProviderKind::Grok, Some(dir), &who.email, Some(&who.key));
-        let bins = Programs::installed()
-            .with(ProviderKind::Grok, bin.to_str().unwrap())
-            .with(ProviderKind::Codex, bin.to_str().unwrap());
+        let programs = || {
+            Programs::installed()
+                .with(ProviderKind::Grok, bin.to_str().unwrap())
+                .with(ProviderKind::Codex, bin.to_str().unwrap())
+        };
+        let bins = programs();
         let read = async |account: AccountRecord| {
             let mut pass = probe_observations(
                 std::slice::from_ref(&account),
@@ -1729,6 +1740,71 @@ esac
         assert!(
             matches!(denied.readiness, AccountReadiness::Limited { reason, .. } if reason.contains("pay-as-you-go"))
         );
+        // [usage.actions] Read again clears the old hold and publishes the
+        // offer on the same pass. Raising the total cap removes it again.
+        let capped = |limit| {
+            weekly.replace(
+                r#""disabled""#,
+                &format!(r#""limited","usedCents":0,"limitCents":{limit}"#),
+            )
+        };
+        write("models", four);
+        write("usage", &capped(100));
+        let refresh = async || {
+            state
+                .refresh_usage(ProviderKind::Grok, programs())
+                .await
+                .unwrap()
+                .remove(0)
+        };
+        // A pause can end on the very pass that checks the new cap.
+        // Reading a second time shouldn't be necessary.
+        state
+            .ledger()
+            .write()
+            .await
+            .set_account_readiness(
+                &row.id,
+                vapor_core::ranking::hold_readiness("pause".into(), Some(1)),
+            )
+            .unwrap();
+        let accepted = refresh().await;
+        assert!(
+            accepted.account.usage.is_some(),
+            "the first read after a pause"
+        );
+        assert_eq!(accepted.details.unwrap().model, "grok-4.7");
+        assert_eq!(
+            accepted
+                .account
+                .usage
+                .as_ref()
+                .unwrap()
+                .weekly
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(4250)
+        );
+        assert!(grok::binding(&accepted.account).is_none());
+        let restored = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(restored.readiness, AccountReadiness::Ready);
+        assert_eq!(offer().unwrap().release, "grok-4.7");
+        assert!(!state.usage_trouble().all().contains_key(&row.id));
+        write("usage", &capped(101));
+        let refused = refresh().await;
+        assert!(refused.account.usage.is_some());
+        assert!(matches!(
+            refused.account.readiness,
+            AccountReadiness::Limited { .. }
+        ));
+        assert!(offer().is_none());
+        assert!(state.usage_trouble().all().contains_key(&row.id));
+        write("usage", "{");
+        let failed = refresh().await;
+        assert!(failed.account.usage.is_none());
+        assert!(failed.details.is_none());
+        write("models", listed);
         // A restored Grok subscription never enters the comparison of Codex seats.
         for name in ["a", "b"] {
             state

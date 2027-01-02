@@ -655,9 +655,12 @@ case "$*" in
 "--model grok-5-beta usage --json"|"--model grok-4.7 usage --json")
     echo "$2" > "$GROK_HOME/asked"
     if test -f "$GROK_HOME/api-key"; then echo '{"status":"apiKey"}'; exit 0; fi
-    mode=disabled
-    if test -f "$GROK_HOME/paid"; then mode=unlimited; fi
-    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"%s"},"partialFailure":null}\n' "$mode"
+    extra='{"mode":"disabled"}'
+    used=3
+    if test -f "$GROK_HOME/cap"; then extra=$(printf '{"mode":"limited","usedCents":0,"limitCents":%s}' "$(cat "$GROK_HOME/cap")"); fi
+    if test -f "$GROK_HOME/full"; then used=100; fi
+    if test -f "$GROK_HOME/paid"; then extra='{"mode":"unlimited"}'; fi
+    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":%s,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":%s,"partialFailure":null}\n' "$used" "$extra"
     exit 0 ;;
 models)
     printf 'Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n'
@@ -1193,7 +1196,26 @@ perl -0777 -e '
                 .nth(1)
                 .is_some_and(vapor_providers::trail::uuid)
         );
+        // [usage.actions] A low additional-usage limit permits a start
+        // with room. Never count the limit as more included quota.
+        fs::write(profile.join("cap"), "100").unwrap();
+        fs::write(profile.join("four"), "").unwrap();
+        let capped = launch(&["--", "included request"]);
+        assert!(
+            capped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&capped.stderr)
+        );
         let before = read();
+        assert!(before.contains("--model\ngrok-4.7\n"), "{before}");
+        fs::write(profile.join("full"), "").unwrap();
+        assert!(!launch(&["--", "over quota"]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("full")).unwrap();
+        fs::write(profile.join("cap"), "101").unwrap();
+        assert!(!launch(&["--", "higher cap"]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("cap")).unwrap();
         fs::write(profile.join("api-key"), "").unwrap();
         assert!(!launch(&[]).status.success());
         assert_eq!(read(), before);
