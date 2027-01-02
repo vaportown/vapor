@@ -177,11 +177,22 @@ struct DesktopPacket: Decodable {
         let through: Int
         let options: [String]
         let picked: Int?
+        let multiple, writing, written: Bool?
+        let selected: [Int]?
 
+        var editing: Bool { writing == true }
+        var checked: [Int] { selected ?? picked.map { [$0] } ?? [] }
+        var question: Bool { editing || written == true || !options.isEmpty }
         var valid: Bool {
-            !key.isEmpty && !confirm.isEmpty && (picked.map { options.indices.contains($0) } ?? true)
-                && (0...Int(UInt32.max)).contains(through) && (!complete || through > 0)
-                && (!ready || (complete && (options.isEmpty || picked != nil)))
+            guard !key.isEmpty, !confirm.isEmpty, options.count <= 17,
+                  options.allSatisfy({ !$0.isEmpty }),
+                  multiple != true || !options.isEmpty,
+                  Set(checked).count == checked.count, checked.allSatisfy(options.indices.contains),
+                  multiple == true ? picked == nil : checked == (picked.map { [$0] } ?? []),
+                  !editing || (!ready && written != true && !complete && through == 0),
+                  (multiple == true || !editing && written != true) || checked.isEmpty,
+                  (0...Int(UInt32.max)).contains(through), !complete || through > 0 else { return false }
+            return !ready || (complete && (!question || !checked.isEmpty || written == true))
         }
     }
 
@@ -190,6 +201,7 @@ struct DesktopPacket: Decodable {
         let anchor, caret: Int
         let editable: Bool
         let reply: String?
+        var answer: String? = nil
 
         var selection: NSRange? {
             let bytes = text.utf8
@@ -280,7 +292,7 @@ final class DesktopModel {
 
         var changesEditor: Bool {
             if case .terminal = self { return true }
-            return operation == "compose" || operation == "review"
+            return ["compose", "review", "choose", "preview", "cancel"].contains(operation ?? "")
         }
 
         var edits: Bool {
@@ -305,6 +317,10 @@ final class DesktopModel {
         waiting?.changesEditor == true || queue.contains(where: \.changesEditor)
     }
 
+    var resizing: Bool {
+        waiting?.operation == "resize" || queue.contains { $0.operation == "resize" }
+    }
+
     var pendingSearch: Bool {
         func changesResults(_ action: Action) -> Bool {
             action.operation == "search" || action.operation == "filter"
@@ -327,10 +343,12 @@ final class DesktopModel {
         lastText = ""
     }
 
-    func receive(_ data: Data) {
+    func receive(_ data: Data, composing: Bool = false) {
         guard let update = try? JSONDecoder().decode(DesktopPacket.self, from: data),
               update.v == 1, !update.epoch.isEmpty,
               update.overview.map({ view in
+                  view.draft.answer == (view.review?.editing == true ? view.review?.key : nil) &&
+                  (view.draft.answer == nil || view.draft.reply == nil) &&
                   view.validComposer && view.validRequests && view.validWorkers && view.validSections && view.validLinks &&
                   (view.balances?.count ?? 0) <= 3 && view.balances?.allSatisfy(\.valid) != false &&
                   view.controls?.valid != false && view.review?.valid != false && view.style.count == 8 && view.draft.selection != nil && view.total >= view.rows.count &&
@@ -338,7 +356,7 @@ final class DesktopModel {
               }) ?? true else { return }
         let fresh = packet?.epoch != update.epoch
         if fresh {
-            let recover = unsaved
+            let recover = unsaved || composing
             detach()
             refused = recover
         } else if update.frame < (packet?.frame ?? 0) || update.ack < (packet?.ack ?? 0) {
@@ -346,7 +364,9 @@ final class DesktopModel {
         }
         // A matching string is insufficient when the document changed.
         // Keep any provisional edits available for copying in that case.
-        if packet?.overview?.draft.reply != update.overview?.draft.reply && unsaved {
+        let changed = packet?.overview?.draft.reply != update.overview?.draft.reply
+            || packet?.overview?.draft.answer != update.overview?.draft.answer
+        if changed && (unsaved || composing) {
             refused = true
             waiting = nil
             queue.removeAll()
@@ -512,8 +532,18 @@ final class DesktopModel {
     }
 
     func choose(_ index: Int) {
-        guard let packet, let panel = packet.overview?.review, panel.options.indices.contains(index) else { return }
+        guard let packet, let panel = packet.overview?.review, !switching, !resizing, !refused, !panel.editing,
+              panel.options.indices.contains(index) || (panel.options.isEmpty && panel.written == true && index == 0)
+        else { return }
         request(["op": "choose", "key": panel.key, "frame": packet.frame, "index": index])
+    }
+
+    func previewAnswer(_ text: String) {
+        guard let packet, let view = packet.overview, let panel = view.review,
+              panel.editing, canRefreshEditor, !switching, !resizing, view.draft.answer == panel.key,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              view.draft.text.utf8.elementsEqual(text.utf8) else { return }
+        request(["op": "preview", "key": panel.key, "frame": packet.frame])
     }
 
     func cancelReview() {

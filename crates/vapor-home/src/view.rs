@@ -872,12 +872,47 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
+    fn desktop_selected(&self, _need: &vapor_proto::home::Need) -> Option<u16> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_ticks(&mut self, _need: &vapor_proto::home::Need, _picks: u16) {}
+
+    #[cfg(feature = "desktop")]
+    fn resume_answer(
+        &mut self,
+        _home: &Home,
+        _cx: &Cx,
+        _need: &vapor_proto::home::Need,
+        _answer: vapor_core::presentation::AnswerState,
+    ) {
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_words(&self, _need: &vapor_proto::home::Need) -> Option<&Field> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_write(
+        &mut self,
+        _home: &Home,
+        _cx: &Cx,
+        _need: &vapor_proto::home::Need,
+        _edit: &mut dyn FnMut(&mut Field) -> bool,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(feature = "desktop")]
     fn desktop_answer(
         &mut self,
         _home: &Home,
         _cx: &Cx,
         _need: &vapor_proto::home::Need,
-        _index: usize,
+        _choice: vapor_core::presentation::AnswerState,
+        _shown: &vapor_proto::home::Given,
     ) -> Option<Did> {
         None
     }

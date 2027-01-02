@@ -119,6 +119,10 @@ enum Intent {
         key: String,
         area: Option<review::Viewport>,
     },
+    Preview {
+        frame: u64,
+        key: String,
+    },
     Choose {
         frame: u64,
         key: String,
@@ -237,6 +241,8 @@ impl Writer {
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 struct Draft {
     reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
     text: String,
     anchor: usize,
     caret: usize,
@@ -497,6 +503,7 @@ impl Screen {
             let session = home.session(id);
             return Draft {
                 reply: Some(id.into()),
+                answer: None,
                 text: field.text().to_owned(),
                 anchor: field.anchor(),
                 caret: field.at(),
@@ -513,14 +520,16 @@ impl Screen {
             let (model, folder) = prompt.desktop_choice(home);
             Draft {
                 reply: None,
+                answer: None,
                 text: field.text().to_owned(),
                 anchor: field.anchor(),
                 caret: field.at(),
                 model,
                 folder,
-                editable: self.focus == Which::Prompt
-                    && !self.replies.open()
-                    && self.open.is_none(),
+                // A terminal may leave the highlight on a list or question.
+                // The native field still owns this plain prompt. Keep setup,
+                // session drafts and open panels on their existing routes.
+                editable: self.focus != Which::Setup && !self.replies.open() && self.open.is_none(),
             }
         } else {
             Draft::default()
@@ -545,7 +554,11 @@ impl Screen {
 
     fn desktop_overview(&self, state: &State) -> Option<Overview> {
         let home = &self.home;
-        let draft = self.desktop_draft();
+        let draft = state
+            .review
+            .as_ref()
+            .and_then(|review| review.answer_draft(self))
+            .unwrap_or_else(|| self.desktop_draft());
         let list = self.parts[Which::Sessions as usize].desktop_sessions(home)?;
         let total = list.total;
         let mut shown: Vec<_> = list.rows.iter().map(|s| section(s)).collect();
@@ -724,8 +737,8 @@ impl Screen {
             queued.filter(|&i| can_reveal && state.reveal.as_ref() == Some(&requests[i].version));
         let layout = presentation::layout([
             state.style[6] > 0,
-            review.is_some(),
-            draft.reply.is_some(),
+            review.is_some() && draft.answer.is_none(),
+            draft.reply.is_some() || draft.answer.is_some(),
             conversation.enter,
             !workers.is_empty(),
             requests.len() > 1 || queued.is_some(),
@@ -826,7 +839,8 @@ impl State {
         presentation::Availability {
             active: self.current(screen),
             connected: screen.connected() && !screen.missed,
-            editable: self.review.is_none() && self.view.as_ref().is_some_and(|v| v.draft.editable),
+            editable: self.review.as_ref().is_none_or(review::Review::writing)
+                && self.view.as_ref().is_some_and(|v| v.draft.editable),
             reviewed: self.has_permission(screen.ms),
         }
     }
@@ -865,10 +879,15 @@ impl State {
             return Err("stale");
         }
         let draft = &self.view.as_ref().ok_or("closed")?.draft;
-        if draft != &screen.desktop_draft() {
+        if let Some(review) = &self.review {
+            if review.answer_draft(screen).as_ref() != Some(draft)
+                || !review.write(screen, &mut apply)
+            {
+                return Err("destination");
+            }
+        } else if draft != &screen.desktop_draft() {
             return Err("destination");
-        }
-        if let Some(id) = &draft.reply {
+        } else if let Some(id) = &draft.reply {
             if !screen.replies.field().is_some_and(apply) {
                 return Err("edit");
             }
@@ -883,6 +902,11 @@ impl State {
 
     fn handle(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
         if self.review.is_some()
+            && !(self.review.as_ref().is_some_and(review::Review::writing)
+                && matches!(
+                    intent,
+                    Intent::Replace { .. } | Intent::Undo { .. } | Intent::Preview { .. }
+                ))
             && !matches!(
                 intent,
                 Intent::Exposed { .. }
@@ -1064,6 +1088,7 @@ impl State {
             } => self.review_offer(screen, frame, revision, kind)?,
             Intent::Exposed { frame, key, area } => self.exposed(screen, frame, &key, area)?,
             Intent::Choose { frame, key, index } => self.choose(screen, frame, &key, index)?,
+            Intent::Preview { frame, key } => self.preview_answer(screen, frame, &key)?,
             Intent::Cancel { key } => {
                 if self.review.as_ref().is_none_or(|r| !r.matches(&key)) {
                     return Err("changed");
@@ -1085,6 +1110,8 @@ impl State {
                     self.selected = Some(id.into());
                     self.filter = 0;
                     self.page = 1;
+                } else if screen.focus == Which::Queue && screen.open.is_none() {
+                    self.page = 3;
                 }
                 screen.leave_surface();
             }
@@ -1107,7 +1134,15 @@ impl State {
             Intent::Visible { active } => {
                 if self.visible != active {
                     if !active {
-                        self.review = None;
+                        // An unfinished answer is a draft. App switching
+                        // revokes disclosure, never the field or its focus.
+                        if let Some(review) = self.review.as_mut().filter(|r| r.writing()) {
+                            review.unshow();
+                            self.frame += 1;
+                            self.changed = true;
+                        } else {
+                            self.review = None;
+                        }
                     }
                     self.visible = active;
                     screen.leave_surface();
@@ -1228,10 +1263,34 @@ impl State {
                 if view.draft.reply.is_some() && !matches!(route, Route::Resume) {
                     return Err("destination");
                 }
-                if view.draft.editable && !screen.desktop_select_draft(&view.draft, anchor, caret) {
-                    return Err("selection");
+                if matches!(route, Route::Requests)
+                    && self
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| !r.still_current(screen))
+                {
+                    return Err("changed");
                 }
-                self.review = None;
+                let route = if view.draft.answer.is_some() {
+                    if !matches!(route, Route::Resume | Route::Requests)
+                        || !self.review.as_ref().is_some_and(|review| {
+                            review.answer_draft(screen).as_ref() == Some(&view.draft)
+                                && review
+                                    .write(screen, &mut |field| field.desktop_select(anchor, caret))
+                        })
+                    {
+                        return Err("destination");
+                    }
+                    Route::Requests
+                } else {
+                    if view.draft.editable
+                        && !screen.desktop_select_draft(&view.draft, anchor, caret)
+                    {
+                        return Err("selection");
+                    }
+                    route
+                };
+                let review = self.review.take();
                 screen.leave_surface();
                 match route {
                     Route::Resume => {}
@@ -1253,7 +1312,9 @@ impl State {
                         // Entering Queue from another part starts at an edge.
                         // Jump back to the checked request without arming an answer.
                         screen.move_to(Which::Queue);
-                        if let Some(item) = view.requests.iter().find(|item| item.selected) {
+                        if !review.as_ref().is_some_and(|r| r.resume_answer(screen))
+                            && let Some(item) = view.requests.iter().find(|item| item.selected)
+                        {
                             let cx = screen.cx(Which::Queue);
                             screen.parts[Which::Queue as usize].go_to(
                                 &item.version.0,
@@ -1471,6 +1532,7 @@ mod tests {
     };
     use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest, MissionState};
 
+    mod answers;
     mod conversation;
     mod questions;
 
@@ -3366,7 +3428,7 @@ mod tests {
         present(&mut screen, &mut state, visible(0, 50), pause, 50);
         present(&mut screen, &mut state, visible(51, 100), pause, 50);
         present(&mut screen, &mut state, visible(49, 100), pause, 100);
-        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.choose(&mut screen, state.frame, &key, 0).unwrap();
         state.update(&mut screen);
         present(&mut screen, &mut state, visible(49, 100), pause, 0);
         present(&mut screen, &mut state, visible(0, 90), pause, 90);
@@ -3417,18 +3479,18 @@ mod tests {
     #[test]
     fn reselecting_the_same_answer_preserves_the_current_receipt() {
         let (mut screen, mut state, key) = prepared(review::Kind::Question);
-        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.choose(&mut screen, state.frame, &key, 0).unwrap();
         state.update(&mut screen);
         let frame = state.frame;
         state
             .exposed(&screen, frame, &key, Some(visible(0, 100)))
             .unwrap();
         screen.ms += 1;
-        state.choose(&screen, frame, &key, 0).unwrap();
+        state.choose(&mut screen, frame, &key, 0).unwrap();
         screen.ms += presentation::HOLD_MS;
         state.update(&mut screen);
         assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
-        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
         assert!(!state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
         no_writes(&mut screen);
@@ -3528,8 +3590,8 @@ mod tests {
         screen.room = 0;
         read_all(&mut screen, &mut state, &key);
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
-        assert!(state.choose(&screen, state.frame, &key, 4).is_err());
-        state.choose(&screen, state.frame, &key, 1).unwrap();
+        assert!(state.choose(&mut screen, state.frame, &key, 4).is_err());
+        state.choose(&mut screen, state.frame, &key, 1).unwrap();
         state.update(&mut screen);
         assert!(state.confirm(&mut screen, state.frame, &key).is_err());
         read_all(&mut screen, &mut state, &key);
@@ -3548,7 +3610,7 @@ mod tests {
     fn a_replaced_withdrawn_or_newly_sensitive_question_loses_its_answer() {
         for case in 0..7 {
             let (mut screen, mut state, key) = prepared(review::Kind::Question);
-            state.choose(&screen, state.frame, &key, 0).unwrap();
+            state.choose(&mut screen, state.frame, &key, 0).unwrap();
             state.update(&mut screen);
             read_all(&mut screen, &mut state, &key);
             match case {

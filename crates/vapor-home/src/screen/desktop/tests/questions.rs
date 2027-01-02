@@ -3,7 +3,112 @@
 
 use super::*;
 use crate::screen::whole::questions::{editor, queued, withdrawn};
-use vapor_proto::home::Given;
+use vapor_proto::home::{Answer, Given, Reply};
+
+// [queue.person-answers] Only the observed version says which rows
+// navigate the editor. A label alone cannot disqualify an answer.
+#[test]
+fn a_menu_control_never_becomes_a_native_answer() {
+    let (mut screen, mut state) = destination(true);
+    let mut menu = editor();
+    let Reply::One { answers } = &mut menu.reply else {
+        unreachable!()
+    };
+    answers.push(Answer {
+        id: "pick-2".into(),
+        label: "Next option".into(),
+        covers: None,
+        opens: false,
+    });
+    menu.seen = vapor_proto::home::menu_version(1, 4, 1);
+    for need in [queued(), menu.clone()] {
+        screen.home.needs = vec![need];
+        state.update(&mut screen);
+        assert!(!state.view.as_ref().unwrap().question);
+        assert!(
+            state
+                .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+                .is_err()
+        );
+        no_writes(&mut screen);
+    }
+    menu.seen = editor().seen;
+    screen.home.needs = vec![menu];
+    state.update(&mut screen);
+    assert!(state.view.as_ref().unwrap().question);
+    no_writes(&mut screen);
+}
+
+// [queue.next] [queue.answer-once] Opening a queued form and writing
+// an answer are separate from reviewing and submitting it.
+#[test]
+fn a_revealed_form_can_take_a_native_write_in_after_a_reorder() {
+    let (mut screen, mut state) = destination(true);
+    let number = present_question(&mut screen, &mut state);
+    let mut question = editor();
+    let Reply::One { answers } = &mut question.reply else {
+        unreachable!()
+    };
+    answers.push(Answer {
+        id: "other".into(),
+        label: "Write an answer…".into(),
+        covers: None,
+        opens: false,
+    });
+    let mut home = sample::busy();
+    home.needs = vec![home.needs.remove(1), question.clone()];
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+        2_000,
+    );
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert!(view.requests[1].selected && view.reveal.is_none());
+    // The form can arrive first. A pending command blocks review
+    // until the client confirms that it opened the editor.
+    assert!(!view.question);
+    screen.daemon(
+        FromDaemon::Reply(number, vapor_proto::home::HomeReply::Done),
+        2_100,
+    );
+    state.update(&mut screen);
+    assert!(state.view.as_ref().unwrap().question);
+    state
+        .review_offer(&screen, state.frame, state.revision, review::Kind::Question)
+        .unwrap();
+    state.update(&mut screen);
+    let key = state
+        .view
+        .as_ref()
+        .unwrap()
+        .review
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    state.choose(&mut screen, state.frame, &key, 1).unwrap();
+    state.update(&mut screen);
+    replace(&mut screen, &mut state, 0, 0, "Watch");
+    home.needs.reverse();
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 2_500);
+    state.update(&mut screen);
+    let view = state.view.as_ref().unwrap();
+    assert_eq!(view.draft.text, "Watch");
+    assert!(view.requests[0].selected && view.reveal.is_none());
+    assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+    state.preview_answer(&screen, state.frame, &key).unwrap();
+    state.update(&mut screen);
+    read_all(&mut screen, &mut state, &key);
+    no_writes(&mut screen);
+    let frame = state.frame;
+    state.confirm(&mut screen, frame, &key).unwrap();
+    assert!(state.confirm(&mut screen, frame, &key).is_err());
+    assert!(
+        matches!(&screen.effects()[..], [Effect::Ask(_, HomeRequest::Answer {
+        need, seen, given: Given::Text(text)
+    })] if *need == question.id && *seen == question.seen && text == "Watch")
+    );
+}
 
 fn destination(first: bool) -> (Screen, State) {
     let (mut screen, mut state) = open();
@@ -32,6 +137,24 @@ fn receipt(frame: u64, request: Option<usize>) -> Intent {
 
 fn presented(state: &State) -> Intent {
     receipt(state.frame, state.view.as_ref().unwrap().reveal)
+}
+
+fn present_question(screen: &mut Screen, state: &mut State) -> u64 {
+    state.handle(screen, presented(state)).unwrap();
+    screen
+        .effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Ask(
+                number,
+                HomeRequest::Answer {
+                    given: Given::One(id),
+                    ..
+                },
+            ) if id == "reveal" => Some(number),
+            _ => None,
+        })
+        .unwrap()
 }
 
 // [queue.first] Both a palette covering the reader and an older host
@@ -120,21 +243,7 @@ fn a_refusal_in_the_reader_waits_for_an_explicit_retry() {
             .iter()
             .any(|p| p.text.contains(word))
     };
-    state.handle(&mut screen, presented(&state)).unwrap();
-    let number = screen
-        .effects()
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::Ask(
-                number,
-                HomeRequest::Answer {
-                    given: Given::One(id),
-                    ..
-                },
-            ) if id == "reveal" => Some(number),
-            _ => None,
-        })
-        .unwrap();
+    let number = present_question(&mut screen, &mut state);
     state.update(&mut screen);
     assert!(has(&state, "Opening question"));
     let frame = state.frame;

@@ -314,6 +314,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private let respond = DesktopButton(title: "Reply…", target: nil, action: nil)
     private let steer = DesktopButton(title: "Steer…", target: nil, action: nil)
     private var reviewing: String?
+    private var answering: String?
     private var exposure: (UInt64, ReviewArea?)?
     private let back = DesktopButton(title: "Sessions", target: nil, action: nil)
     private let destination = DesktopButton(title: "Model…", target: nil, action: nil)
@@ -402,6 +403,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     var preferredResponder: NSResponder {
         if !palette.isHidden { return palette.search }
+        if answering != nil && editor.isEditable { return editor }
         if reviewing != nil || (document != nil && !editor.isEditable) { return reader }
         return editor.isEditable ? editor : search
     }
@@ -583,7 +585,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     func receive(_ data: Data?) {
-        if let data { model.receive(data) }
+        if let data { model.receive(data, composing: editor.hasMarkedText()) }
         else { disconnect() }
     }
 
@@ -691,7 +693,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     @objc private func terminal() {
         if document != nil { handOff("resume"); return }
         if let panel = model.packet?.overview?.review {
-            handOff(panel.options.isEmpty ? "prompt" : "requests")
+            handOff(panel.question ? "requests" : "prompt")
             return
         }
         let route = model.packet?.overview?.controls?.terminal ?? "resume"
@@ -715,6 +717,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
         guard !hasComposition else { NSSound.beep(); return }
         if let packet = model.packet, let panel = packet.overview?.review {
+            if panel.editing {
+                model.previewAnswer(editor.string)
+                return
+            }
             guard panel.ready, exposure?.0 == packet.frame, let area = reviewArea, exposure?.1 == area,
                   active, panel.through == area.height else { return }
             model.confirmReview()
@@ -733,13 +739,18 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         }
     }
 
-    @objc private func cancelReview() { model.cancelReview() }
+    @objc private func cancelReview() {
+        guard !hasComposition, !model.switching else { return }
+        model.cancelReview()
+    }
 
     private typealias Choice = DesktopPalette.Choice
 
     private func offer(_ title: String, _ choices: [Choice], _ packet: DesktopPacket) {
         guard !hasComposition, !model.refused, !model.switching else { return }
-        let source = DesktopPalette.Source(epoch: packet.epoch, frame: packet.frame, question: packet.overview?.review?.key)
+        let panel = packet.overview?.review
+        let source = DesktopPalette.Source(epoch: packet.epoch, frame: packet.frame, question: panel?.key,
+                                           checked: panel?.checked, written: panel?.written)
         palette.show(title, choices: choices, from: source, size: style[2])
     }
 
@@ -769,11 +780,18 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     }
 
     @objc func chooseAnswer() {
-        guard !updating, let packet = model.packet, let panel = packet.overview?.review else { return }
-        let choices = panel.options.enumerated().map { index, label in
-            Choice(title: label, group: "Option \(index + 1)", selected: index == panel.picked, target: .answer(index))
+        guard !updating, !hasComposition, let packet = model.packet, let panel = packet.overview?.review,
+              !panel.editing else { return }
+        if panel.options.isEmpty && panel.written == true {
+            model.choose(0)
+            return
         }
-        offer("Choose an answer", choices, packet)
+        let choices = panel.options.enumerated().map { index, label in
+            let selected = panel.checked.contains(index)
+            let detail = panel.multiple == true ? (selected ? "Remove" : "Select") : "Option \(index + 1)"
+            return Choice(title: label, group: detail, selected: selected, target: .answer(index))
+        }
+        offer(panel.multiple == true ? "Change answers" : "Choose an answer", choices, packet)
     }
 
     private func handOff(_ route: String) {
@@ -910,9 +928,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     /// A shortcut may open review, never confirm it, including on key repeat.
     @objc func previewDraft(_ sender: Any?) {
-        guard reviewing == nil, action.isEnabled, !model.refused, !hasComposition,
+        guard action.isEnabled, !model.refused, !hasComposition,
               let view = model.packet?.overview else { return }
-        if document != nil {
+        if view.review?.editing == true {
+            model.previewAnswer(editor.string)
+        } else if reviewing != nil { return }
+        else if document != nil {
             model.reviewReply(text: editor.string, steer: false)
         } else if view.launch == true {
             model.beginReview(prompt: true, text: editor.string)
@@ -982,8 +1003,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         case #selector(replyToSelection(_:)): return !respond.isHidden && respond.isEnabled
         case #selector(returnToPrompt(_:)): return reviewing == nil && document != nil && section.isEnabled
         case #selector(previewDraft(_:)):
-            return reviewing == nil && action.isEnabled && !model.refused
-                && (document != nil || model.packet?.overview?.launch == true)
+            return action.isEnabled && !model.refused && (answering != nil ||
+                (reviewing == nil && (document != nil || model.packet?.overview?.launch == true)))
         case #selector(changeDensity(_:)): menuItem.state = compact ? .on : .off
         case #selector(showTerminal(_:)): return !model.refused
         case #selector(showSummary(_:)): return document == nil && reviewing == nil && model.packet?.overview?.connected == true
@@ -1069,6 +1090,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let w = bounds.width, h = bounds.height
         let panel = model.packet?.overview?.review
         let reviewing = panel != nil
+        let writing = panel?.editing == true
         let replying = document != nil
         // Home supplies all three local choices in the same snapshot.
         // The fallback keeps an earlier v1 host usable during an update.
@@ -1077,17 +1099,17 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let side = boundedWidth(preferredWidth ?? min(w * 0.46, style[6]))
         let pad = max(8, style[5])
         let top: CGFloat = 42
-        let hasChoices = panel?.options.isEmpty == false
+        let hasChoices = !writing && (panel?.options.isEmpty == false || panel?.written == true)
         let contentWidth = split ? w-side : w
         let inset = NSSize(width: 10, height: h < 430 ? 3 : 8)
         if editor.textContainerInset != inset { editor.textContainerInset = inset }
         let editorWidth = max(1, contentWidth - 2 * pad)
-        let composeHeight: CGFloat = reviewing ? 0 : promptHeight(width: editorWidth, height: h)
+        let composeHeight: CGFloat = reviewing && !writing ? 0 : promptHeight(width: editorWidth, height: h)
         let sectionWidth: CGFloat = replying ? 114 : 85
         let narrowLabel = contentWidth - pad - sectionWidth - (replying || model.packet?.overview?.destinations?.isEmpty == false ? 94 : 0) - 175
         let extraLine: CGFloat = !reviewing && info.intrinsicContentSize.width > narrowLabel
             ? max(23, ceil(info.intrinsicContentSize.height) + 4) : 0
-        let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44) : composeHeight + 44 + extraLine
+        let footer: CGFloat = reviewing ? (hasChoices ? 82 : 44 + composeHeight) : composeHeight + 44 + extraLine
         let origin = split ? side : 0
         let listOnly = panes.map { !$0.reader } ?? (!split && !narrowReader && !reviewing && !replying)
         let showList = panes?.list ?? (split || listOnly)
@@ -1104,7 +1126,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let canPick = !reviewing && model.packet?.overview?.destinations?.isEmpty == false
         destination.isHidden = !canPick
         cancel.isHidden = !reviewing
-        unread.isHidden = panel?.complete != false
+        unread.isHidden = writing || panel?.complete != false
         let canReply = panes?.reply ?? (!listOnly && !reviewing && model.packet?.overview?.conversation?.enter == true)
         let canSteer = !reviewing && model.packet?.overview?.conversation?.steer == true
         respond.isHidden = !canReply
@@ -1153,7 +1175,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         balances.frame = NSRect(x: origin+18, y: top+9, width: max(1, contentWidth-36), height: max(0, bar-9))
         findBar.frame = NSRect(x: origin, y: top+bar, width: contentWidth, height: findHeight)
         transcript.frame = NSRect(x: origin, y: top+bar+findHeight, width: contentWidth, height: max(1,h-top-bar-findHeight-footer))
-        if !reviewing {
+        if !reviewing || writing {
             compose.frame = NSRect(x: origin+pad, y: h-footer+4, width: editorWidth, height: composeHeight)
         }
         section.frame = NSRect(x: origin+pad, y: h-36, width: sectionWidth, height: 30)
@@ -1229,13 +1251,16 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             }
             return
         }
-        if let panel = view.review {
+        if view.review?.editing == true {
+            // Drafting earns no reading time. Only the separate preview can be sent.
+            exposure = nil
+        } else if let panel = view.review {
             let area = reviewArea
             if exposure?.0 != packet.frame || exposure?.1 != area {
                 exposure = (packet.frame, area)
                 model.exposeReview(area)
             }
-            action.isEnabled = panel.ready && area?.height == panel.through
+            action.isEnabled = panel.ready && area?.height == panel.through && !model.switching && !model.refused
             if let area {
                 unread.isEnabled = !panel.complete && (area.top > panel.through || area.bottom <= panel.through)
                 status.stringValue = panel.complete ? "Review before sending" :
@@ -1362,9 +1387,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let reflow = style != newStyle
         style = newStyle
         let draft = view.draft
-        let changedDocument = document != draft.reply
+        let changedDocument = document != draft.reply || answering != draft.answer
         let replying = draft.reply != nil
         document = draft.reply
+        answering = draft.answer
+        let writing = answering != nil
         let buttons = view.conversation
         let filter = view.filter ?? 0
         let filtering = listQuery != view.query || listFilter != filter
@@ -1429,7 +1456,8 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let progress = "\(rows.count) \(unit) in \(view.total) · Searching…"
         status.stringValue = view.connected ? (searching ? progress : summary) : "Offline · Saved view"
         if view.connected {
-            if view.review != nil { status.stringValue = "Review before sending" }
+            if writing { status.stringValue = "Write an answer" }
+            else if view.review != nil { status.stringValue = "Review before sending" }
             else if replying { status.stringValue = draft.model }
         }
         let fullStatus = searching && view.connected && !replying && view.review == nil
@@ -1443,29 +1471,44 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         let route = [draft.model, draft.folder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
         info.stringValue = view.connected ? route : "Offline · \(route)"
         if let note = buttons?.status, !note.isEmpty { info.stringValue = note }
-        if packet.error != nil { info.stringValue = "The view changed. Try again." }
-        if model.refused { info.stringValue = "Unsaved. Copy the draft before restoring." }
-        info.toolTip = info.stringValue
-        info.textColor = model.refused || packet.error != nil ? .systemRed : .vaporDetail
         if let panel = view.review {
             action.title = panel.confirm
-            info.stringValue = replying ? "Review your message" : (panel.options.isEmpty ? "Review your prompt" : "Review your answer")
-            info.toolTip = info.stringValue
-            answers.title = panel.picked.map { "\($0 + 1). \(panel.options[$0])" } ?? "Choose an answer…"
+            info.stringValue = writing ? draft.model : (replying ? "Review your message" :
+                (panel.question ? "Review your answer" : "Review your prompt"))
+            if panel.written == true && panel.options.isEmpty {
+                answers.title = "Edit answer…"
+            } else if panel.multiple == true {
+                answers.title = panel.checked.isEmpty ? "Choose answers…" : "Change answers… (\(panel.checked.count) selected)"
+            } else {
+                answers.title = panel.picked.map { "\($0 + 1). \(panel.options[$0])" } ?? "Choose an answer…"
+            }
+            answers.isEnabled = !model.refused && !model.switching && !model.resizing
             answers.toolTip = answers.title
             answers.setAccessibilityLabel(answers.title)
         } else {
             let names = ["Review prompt…", "Review in terminal", "Review prompt…", "Review answer…", "Open in terminal"]
-            action.title = model.refused ? "Restore saved draft" : names[view.controls?.action ?? (view.launch == true ? 2 : 1)]
+            action.title = names[view.controls?.action ?? (view.launch == true ? 2 : 1)]
         }
         if replying && reviewing == nil && !model.refused {
             action.title = !draft.editable ? "Waiting…" : (buttons?.queue == true ? "Review queue…" : "Review reply…")
         }
+        if packet.error != nil { info.stringValue = "The view changed. Try again." }
+        if model.refused {
+            action.title = "Restore saved draft"
+            info.stringValue = "Unsaved. Copy the draft before restoring."
+        }
+        info.toolTip = info.stringValue
+        info.textColor = model.refused || packet.error != nil ? .systemRed : .vaporDetail
         action.toolTip = action.title
         action.setAccessibilityLabel(action.title)
         let available = !model.refused && !model.switching
         let canReview = replying ? (buttons?.send == true || buttons?.queue == true) : view.controls?.action != 0
-        action.isEnabled = reviewing == nil && (model.refused || (available && draft.editable && view.connected && canReview))
+        if writing {
+            action.isEnabled = model.refused || (available && !model.resizing && draft.editable && view.connected && model.canRefreshEditor
+                && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } else {
+            action.isEnabled = reviewing == nil && (model.refused || (available && draft.editable && view.connected && canReview))
+        }
         section.title = replying ? "New prompt" : "Go to…"
         section.setAccessibilityLabel(replying ? "Return to the new prompt" : "Go to")
         section.isEnabled = available && (replying ? buttons?.back == true : view.controls?.choices.isEmpty == false)
@@ -1484,9 +1527,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         density.setAccessibilityLabel(compact ? "Use comfortable spacing" : "Use compact spacing")
         open.isEnabled = available
 
-        editor.isEditable = reviewing == nil && draft.editable && available
-        editor.hint = replying ? "Write a reply…" : "Describe a new task…"
-        editor.setAccessibilityLabel(replying ? draft.model : "Prompt")
+        editor.isEditable = (reviewing == nil || writing) && draft.editable && available
+        editor.hint = writing ? "Write your answer…" : (replying ? "Write a reply…" : "Describe a new task…")
+        editor.setAccessibilityLabel(replying || writing ? draft.model : "Prompt")
+        editor.setAccessibilityHelp(writing ? "Return adds a line. Review the answer before sending." :
+            "Return adds a line. Review the draft before sending.")
         if !editor.hasMarkedText() {
             let restore = changed || editorEpoch != packet.epoch || changedDocument
             if model.canRefreshEditor && (restore || !editor.string.utf8.elementsEqual(draft.text.utf8)) {
@@ -1570,7 +1615,7 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
             }
             body.append(NSAttributedString(string: "\n", attributes: attributes))
         }
-        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.mission ?? "")/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
+        let identity = view.review.map { $0.key + ($0.editing ? "/write" : "/read") } ?? "\(view.controls?.page ?? 0)/\(view.mission ?? "")/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
         let changed = previousReader != identity
         previousReader = identity
         if !changed, reader.attributedString().isEqual(to: body) { return }

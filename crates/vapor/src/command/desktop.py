@@ -695,6 +695,17 @@ class Overview:
             self.fit_prompt()
         return True
 
+    SWITCH = ("compose", "review", "terminal", "choose", "preview", "cancel")
+
+    @staticmethod
+    def destination_key(view):
+        if not view:
+            return None
+        draft = view["draft"]
+        if draft.get("answer") is not None:
+            return ("answer", draft["answer"])
+        return draft.get("reply")
+
     def enqueue(self, intent):
         if self.packet is None:
             return
@@ -706,7 +717,7 @@ class Overview:
         self.queue.append(intent)
         # The editor must stop accepting text as soon as a document can
         # change, including while another request is awaiting its reply.
-        if intent["op"] in ("compose", "review", "terminal") and self.root:
+        if intent["op"] in self.SWITCH and self.root:
             self.editor.set_editable(False)
         self.advance()
 
@@ -733,7 +744,7 @@ class Overview:
         return self.view is not None and self.view["draft"].get("reply") is not None
 
     def switching(self):
-        return any(i and i["op"] in ("compose", "review", "terminal") for i in [self.waiting, *self.queue])
+        return any(i and i["op"] in self.SWITCH for i in [self.waiting, *self.queue])
 
     def editing(self):
         choices = [self.waiting, *self.queue]
@@ -774,8 +785,8 @@ class Overview:
             self.visible = None
         elif self.packet["ack"] > packet["ack"] or self.packet["frame"] > packet["frame"]:
             return
-        before = self.view and self.view["draft"].get("reply")
-        after = packet["overview"] and packet["overview"]["draft"].get("reply")
+        before = self.destination_key(self.view)
+        after = self.destination_key(packet["overview"])
         if before != after and self.unsaved():
             self.refused = True
             self.waiting = None
@@ -798,8 +809,11 @@ class Overview:
             if previous is None:
                 self.app.stack.set_visible_child(self.root)
                 (self.editor if self.editor.get_editable() else self.reader if self.replying() else self.find).grab_focus()
-            elif before != after and self.editor.get_editable() and not self.picker:
-                self.editor.grab_focus()
+            elif before != after and not self.picker:
+                if self.editor.get_editable():
+                    self.editor.grab_focus()
+                elif self.review_key:
+                    self.reader.grab_focus()
         elif self.unsaved() and self.root:
             self.waiting = None
             self.queue.clear()
@@ -963,6 +977,7 @@ class Overview:
         answers.connect("show", self.show_answers)
         self.answers.set_popover(answers)
         self.root.append(self.answers)
+        self.edit_answer = button(self.root, "Edit answer…", self.reopen_answer, "Edit your written answer")
         foot = self.footer = Gtk.Box(spacing=6)
         self.root.append(foot)
         self.go = Gtk.MenuButton(label="Go to")
@@ -1304,6 +1319,9 @@ class Overview:
             else:
                 self.refresh()
         elif self.view and (panel := self.view.get("review")):
+            if panel.get("writing"):
+                self.preview_answer()
+                return
             frame = self.packet["frame"]
             area = self.review_area()
             if (not self.waiting and not self.queue and panel["ready"] and area
@@ -1336,7 +1354,8 @@ class Overview:
         # receipt. Only the same question and answers can survive that.
         panel = self.view.get("review")
         if self.picker == self.answers.get_popover() and panel:
-            return self.packet["epoch"], panel["key"], panel["options"]
+            return (self.packet["epoch"], panel["key"], panel["options"], panel.get("selected"),
+                    panel.get("writing"), panel.get("written"))
         return self.packet["epoch"], self.packet["frame"]
 
     def show_choices(self, popover, heading, choices, pick):
@@ -1376,28 +1395,57 @@ class Overview:
         self.show_choices(popover, "Prompt settings", choices, pick)
 
     def cancel_review(self):
-        if self.view and (panel := self.view.get("review")):
+        if self.view and not self.marked and not self.switching() and (panel := self.view.get("review")):
+            self.finish_edit()
             self.enqueue({"op": "cancel", "key": panel["key"]})
 
+    def resizing(self):
+        return any(i and i["op"] == "resize" for i in [self.waiting, *self.queue])
+
+    def preview_answer(self):
+        if not self.view or self.unsaved() or self.switching() or self.resizing() or self.covered():
+            return
+        panel = self.view.get("review")
+        text = text_of(self.editor.get_buffer())
+        if (panel and panel.get("writing") and self.view["draft"].get("answer") == panel["key"]
+                and text.strip() and text == self.view["draft"]["text"]):
+            self.review.set_sensitive(False)
+            self.enqueue({"op": "preview", "key": panel["key"], "frame": self.packet["frame"]})
+
+    def reopen_answer(self):
+        if not self.view or self.unsaved() or self.switching() or self.resizing() or self.covered():
+            return
+        panel = self.view.get("review")
+        if panel and panel.get("written") and not panel["options"]:
+            self.review.set_sensitive(False)
+            self.enqueue({"op": "choose", "index": 0, "key": panel["key"], "frame": self.packet["frame"]})
+
     def show_answers(self, popover):
-        if not self.view or not (panel := self.view.get("review")):
+        if not self.view or self.resizing() or not (panel := self.view.get("review")):
             return
         epoch, key = self.packet["epoch"], panel["key"]
         options = panel["options"]
-        choices = [(label, f"Option {index + 1}", index == panel["picked"])
-                   for index, label in enumerate(options)]
+        selected = panel.get("selected", [panel["picked"]])
+        choices = []
+        for index, label in enumerate(options):
+            checked = index in selected
+            detail = ("Remove" if checked else "Select") if panel.get("multiple") else f"Option {index + 1}"
+            choices.append((label, detail, checked))
 
         def pick(index):
             popover.popdown()
             if (self.view and not self.refused and self.packet["epoch"] == epoch
                     and (current := self.view.get("review"))
-                    and current["key"] == key and current["options"] == options):
+                    and current["key"] == key and current["options"] == options and not self.switching()
+                    and not self.resizing()
+                    and not current.get("writing") and current.get("selected") == panel.get("selected")
+                    and current.get("written") == panel.get("written")):
                 self.review.set_sensitive(False)
                 self.enqueue({"op": "choose", "key": key, "frame": self.packet["frame"], "index": index})
 
         self.review.set_sensitive(False)
         self.schedule_report()
-        self.show_choices(popover, "Choose an answer", choices, pick)
+        self.show_choices(popover, "Change answers" if panel.get("multiple") else "Choose an answer", choices, pick)
 
     def show_terminal(self):
         if not self.view:
@@ -1415,7 +1463,7 @@ class Overview:
         if self.replying():
             route = "resume"
         elif panel := self.view.get("review"):
-            route = "requests" if panel["options"] else "prompt"
+            route = "requests" if panel["options"] or panel.get("writing") or panel.get("written") else "prompt"
         buffer = self.editor.get_buffer()
         before = text_of(buffer)
 
@@ -1470,7 +1518,9 @@ class Overview:
         elif mods == ctrl | shift and key in (Gdk.KEY_o, Gdk.KEY_O):
             self.pick_paths(None, False)
         elif mods == ctrl | shift and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            if not self.review_key and self.view:
+            if self.review_key and self.view:
+                self.preview_answer()
+            elif self.view:
                 if self.replying():
                     self.review_reply(False)
                 elif self.view.get("launch") and not self.unsaved():
@@ -1735,8 +1785,10 @@ class Overview:
             self.review.set_halign(Gtk.Align.END if narrow else Gtk.Align.FILL)
         self.destination.set_visible(self.choosing(self.destination) or (not reviewing and bool(self.view.get("destinations"))))
         self.cancel.set_visible(reviewing)
-        self.unread.set_visible(reviewing and not panel["complete"])
-        self.answers.set_visible(self.choosing(self.answers) or (reviewing and bool(panel["options"])))
+        choosing = reviewing and not panel.get("writing")
+        self.unread.set_visible(choosing and not panel["complete"])
+        self.answers.set_visible(self.choosing(self.answers) or (choosing and bool(panel["options"])))
+        self.edit_answer.set_visible(bool(choosing and panel.get("written") and not panel["options"]))
         self.sidebar.set_visible(panes["list"])
         if not panes["reader"]:
             self.reader_find.close()
@@ -1895,7 +1947,8 @@ class Overview:
         view = self.view
         section = view.get("controls", {}).get("page")
         request = next((i for i, item in enumerate(view.get("requests", [])) if item["selected"]), None)
-        selected = self.review_key or (section, view.get("mission"), self.reading_session(), request)
+        selected = ((self.review_key, bool(view["review"].get("writing"))) if self.review_key else
+                    (section, view.get("mission"), self.reading_session(), request))
         links = view.get("links", [])
         source = (self.packet["epoch"], self.packet["frame"]) if links else None
         key = (view["style"], selected, view["reader"], links, source)
@@ -1974,7 +2027,11 @@ class Overview:
                                         ["Review before sending" if panel else "Session reader"])
         if panel and panel["options"]:
             n = panel["picked"]
-            self.answers.set_label("Choose an answer" if n is None else f"Answer {n + 1}")
+            if panel.get("multiple"):
+                count = len(panel["selected"])
+                self.answers.set_label(f"Change answers… ({count} selected)" if count else "Choose answers…")
+            else:
+                self.answers.set_label("Choose an answer" if n is None else f"Answer {n + 1}")
         if changed and not self.picker:
             self.flow()
             if panel:
@@ -2113,8 +2170,9 @@ class Overview:
             message = f"{status}   {route}"
             if replying:
                 message = buttons.get("status") or route
+            writing = bool(panel and panel.get("writing"))
             if panel and view["connected"]:
-                message = "Review before sending"
+                message = draft["model"] if writing else "Review before sending"
             if self.packet["error"]:
                 message = "The view changed. Check it and try again."
             if self.refused:
@@ -2122,9 +2180,11 @@ class Overview:
             self.info.set_text(message)
             self.info.set_tooltip_text(message)
             available = not self.switching() and not self.refused
-            self.editor.set_editable(not panel and draft["editable"] and available)
-            self.hint.set_text("Write a reply…" if replying else "Describe a new task…")
-            label = draft["model"] if replying else "New session prompt"
+            self.editor.set_editable((not panel or writing) and draft["editable"] and available)
+            self.hint.set_text("Write your answer…" if writing else "Write a reply…" if replying else "Describe a new task…")
+            label = draft["model"] if replying or writing else "New session prompt"
+            self.edit_answer.set_sensitive(available and not self.resizing())
+            self.answers.set_sensitive((available and not self.resizing()) or self.choosing(self.answers))
             self.editor.set_tooltip_text(label)
             self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.new_prompt.set_sensitive(available and bool(buttons.get("back")))
@@ -2136,7 +2196,8 @@ class Overview:
             controls = view.get("controls", {})
             action = controls.get("action", 2 if view.get("launch") else 1)
             can_review = buttons["send"] or buttons["queue"] if replying else action != 0
-            self.review.set_sensitive(self.refused or (available and enabled and not panel and can_review))
+            preview = writing and bool(draft["text"].strip()) and not self.unsaved() and not self.resizing()
+            self.review.set_sensitive(self.refused or (available and enabled and (preview or (not panel and can_review))))
             label = {1: "Review in terminal", 2: "Review prompt…", 3: "Review answer…",
                      4: "Open in terminal"}.get(action, "Review prompt…")
             if replying:
@@ -2153,8 +2214,8 @@ class Overview:
             if not (self.editing() or self.marked or self.refused or self.commit_source is not None):
                 buffer = self.editor.get_buffer()
                 text = draft["text"]
-                if self.document != draft.get("reply") or self.previous != text or text_of(buffer) != text:
-                    self.document = draft.get("reply")
+                if self.document != self.destination_key(view) or self.previous != text or text_of(buffer) != text:
+                    self.document = self.destination_key(view)
                     self.previous = text
                     buffer.set_text(text)
                     restore_selection = True
@@ -2177,11 +2238,13 @@ class Overview:
         if not self.visible or not self.view or not self.view["connected"] or not self.root.get_mapped():
             return False
         panel = self.view.get("review")
-        if panel:
+        if panel and panel.get("writing"):
+            self.exposure = None
+        elif panel:
             frame = self.packet["frame"]
             area = self.review_area()
             self.review.set_sensitive(area is not None and panel["through"] == area["height"]
-                                      and panel["ready"] and not self.waiting)
+                                      and panel["ready"] and not self.waiting and not self.refused)
             self.unread.set_sensitive(area is not None and
                                       not area["top"] <= panel["through"] < area["bottom"])
             if self.covered():
