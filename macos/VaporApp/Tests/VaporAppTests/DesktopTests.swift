@@ -1226,6 +1226,25 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(model.packet?.overview?.review)
         XCTAssertTrue(desktop.reader.string.contains("Which store should hold the counters?"))
         try checkpoint("requests")
+        // [queue.changed] [settings.now] Follow the heading itself.
+        // A settings link can only open a preview. Cancel keeps the draft.
+        try follow("Select request")
+        try wait("return through the first heading") { model.packet?.overview?.currentRequest == 0 }
+        XCTAssertNil(model.packet?.overview?.review)
+        let updated = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.browse(frame: updated.frame, page: 6))
+        try wait("settings") { model.packet?.overview?.controls?.page == 6 }
+        XCTAssertTrue(model.packet?.overview?.links?.isEmpty == true)
+        try checkpoint("settings")
+        try follow("Review turning off…", after: "Continue incomplete turns")
+        try wait("review one change") { model.packet?.overview?.review?.confirm == "Turn off" }
+        XCTAssertTrue(desktop.reader.string.contains("Continue incomplete turns"))
+        XCTAssertTrue(desktop.reader.string.contains("After saving · Off"))
+        try checkpoint("setting-review")
+        model.cancelReview()
+        try wait("cancel the change") { model.packet?.overview?.review == nil }
+        XCTAssertEqual(model.packet?.overview?.controls?.page, 6)
+        XCTAssertEqual(desktop.editor.string, phrase)
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }

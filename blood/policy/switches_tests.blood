@@ -1,0 +1,38 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[settings.first-run] only setup includes an untouched switch" {
+    for flags in 0u8..16u8 {
+        for pick in 0u8..3u8 {
+            let plan = switch_plan(flags, pick)
+            let locked = (flags & 2u8) != 0
+            let shown = (plan & 1u8) != 0
+            if locked || pick == 0 {
+                assert shown == ((flags & 1u8) != 0)
+            } else {
+                assert shown == (pick == 2)
+            }
+            assert ((plan & 2u8) != 0) == (!locked && (pick > 0 || flags >= 8))
+            assert ((plan & 4u8) != 0) == (flags < 2 && pick == 0)
+            assert plan < 8
+        }
+    }
+    assert switch_plan(16, 2) == 0
+    assert switch_plan(0, 3) == 0
+    assert switch_plan(255, 255) == 0
+}
+
+test "[settings.now] replay a single change without reaffirming its neighbors" (seed: u64, mut t: std.Tape) {
+    let other = t.pick(2).to_u8()
+    let current = t.pick(2).to_u8()
+    let changing = switch_plan(current, 2u8 - current)
+    assert (changing & 2u8) == 2
+    assert (changing & 1u8) != current
+    let untouched = switch_plan(other, 0)
+    let included = (untouched & 2u8) != 0
+    assert included == false
+    let fixed = switch_plan(current | 2u8, 2u8 - current)
+    assert fixed == current
+}

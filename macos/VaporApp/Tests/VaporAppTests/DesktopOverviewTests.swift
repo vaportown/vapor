@@ -300,6 +300,55 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(model.packet?.overview?.draft.text, "text")
     }
 
+    // [screen.guard] [queue.changed]
+    func testBannersNavigateOnlyAfterHomeAcknowledgesTheRequest() throws {
+        let model = DesktopModel()
+        let payload = NotificationCoordinator.makePayload(for: Need(id: "q1", kind: .question,
+            from: "Session", text: "Example", seen: "revision-3"))
+        var sent = [[String: Any]]()
+        model.send = { data in
+            if let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let intent = message["intent"] as? [String: Any] { sent.append(intent) }
+        }
+        var opened = 0
+        model.onNotice = { opened += 1 }
+        model.showNotice(payload)
+        XCTAssertTrue(sent.isEmpty)
+        model.receive(try packet("Keep this", frame: 1))
+        model.showNotice(payload)
+        model.showNotice(payload)
+        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["notice"])
+        XCTAssertEqual(sent.first?["frame"] as? Int, 1)
+        XCTAssertEqual(sent.first?["need"] as? String, "q1")
+        XCTAssertEqual(sent.first?["seen"] as? String, "revision-3")
+        XCTAssertEqual(opened, 0)
+        model.receive(try packet("Keep this", ack: 1, frame: 2, error: "missing_request"))
+        XCTAssertEqual(opened, 0)
+        let review: [String: Any] = ["key": "r", "confirm": "Send", "options": ["One"],
+                                     "ready": false, "complete": false, "through": 0]
+        model.receive(try packet("Keep this", ack: 1, frame: 3, review: review))
+        model.showNotice(payload)
+        model.receive(try packet("Reply", ack: 1, frame: 4, reply: "somewhere"))
+        model.showNotice(payload)
+        XCTAssertEqual(sent.count, 1)
+        model.receive(try packet("Keep this", ack: 1, frame: 5))
+        model.showNotice(payload)
+        XCTAssertFalse(model.preparingWindow)
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("Keep this", ack: 2, frame: 6)) as? [String: Any])
+        var view = try XCTUnwrap(data["overview"] as? [String: Any])
+        view["controls"] = ["page": 3, "action": 0, "terminal": "requests",
+                            "choices": [["page": 3, "label": "Needs you"]]]
+        view["requests"] = [["selected": true, "label": "Example"]]
+        data["overview"] = view
+        model.receive(try JSONSerialization.data(withJSONObject: data))
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(model.packet?.overview?.draft.text, "Keep this")
+        model.edit("Typing", typing: true)
+        model.showNotice(payload)
+        XCTAssertFalse(model.preparingWindow)
+        XCTAssertEqual(sent.compactMap { $0["op"] as? String }, ["notice", "notice", "replace"])
+    }
+
     // [screen.select] [queue.changed] [queue.answer-once]
     func testReaderChoicesAreBoundToTheRenderedQuestionAndNeverSend() throws {
         let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
@@ -712,6 +761,36 @@ final class DesktopOverviewTests: XCTestCase {
         XCTAssertEqual(intents.compactMap { $0["op"] as? String }, ["browse", "pick"])
         XCTAssertEqual(intents.last?["revision"] as? Int, 1)
         XCTAssertEqual(model.packet?.overview?.draft.text, "draft")
+    }
+
+    // [screen.guard] [settings.now]
+    func testOpeningASettingFreezesTheDraftUntilHomeResponds() throws {
+        _ = NSApplication.shared
+        let view = DesktopView(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        view.onPresentation = { [weak view] visible in view?.isHidden = !visible }
+        let model = view.model
+        model.onConnect = nil
+        var response = try XCTUnwrap(JSONSerialization.jsonObject(with: packet("draft")) as? [String: Any])
+        var settings = try XCTUnwrap(response["overview"] as? [String: Any])
+        settings["controls"] = ["page": 6, "action": 0, "terminal": "resume",
+                                "choices": [["page": 6, "label": "Settings"]]] as [String: Any]
+        settings["reader"] = [["role": 1, "gap": 6, "text": "Continue incomplete turns"]]
+        settings["actions"] = [["paragraph": 0, "label": "Review turning off…"]]
+        response["overview"] = settings
+        model.receive(try JSONSerialization.data(withJSONObject: response))
+        XCTAssertTrue(view.editor.isEditable)
+        model.request(["op": "resize", "width": 1164, "zoom": 100, "compact": false])
+        XCTAssertTrue(model.follow(epoch: "host", frame: 1, index: 0))
+        XCTAssertFalse(view.editor.isEditable)
+        model.receive(try packet("draft", ack: 1))
+        XCTAssertFalse(view.editor.isEditable)
+        view.editor.insertPlainText("!")
+        model.edit("draft!", typing: true)
+        XCTAssertFalse(model.unsaved)
+        model.receive(try packet("draft", ack: 2, error: "stale"))
+        XCTAssertTrue(view.editor.isEditable)
+        XCTAssertFalse(model.refused)
+        XCTAssertEqual(view.editor.string, "draft")
     }
 
     // [screen.guard] [screen.select]

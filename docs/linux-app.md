@@ -51,9 +51,19 @@ In a wide window, use the buttons at the top to change sections or switch betwee
 | Undo or redo a prompt edit | Ctrl+Z or Ctrl+Shift+Z |
 | Copy a whole paragraph | Select part of it and press Ctrl+Alt+C |
 
+When two sessions have the same title, look under it for the folder or branch. To compare a reply with other work, open **Latest answer** or **Activity** and press Ctrl+Shift+P when available. The second window keeps a read-only copy of the text you opened. Its status follows the original session. Press the shortcut in the main window again to replace the copy.
+
 While writing a reply or reviewing a message, Ctrl+F and the Find button search the reader too. Press Esc once to close Find. The session search stays in place.
 
-Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. In **Needs you**, choose **Requests** to switch questions. If Vapor offers **Review in terminal**, finish there.
+Return adds a line in the prompt. Choose **Review prompt** to check the destination and full draft. If Vapor offers **Review in terminal**, finish there.
+
+In **Needs you**, use **Select request** beside a heading to bring it to the top. The **Requests** list also lets you search. Choose **Review answer** to see the options. Select or remove answers beside the text. When you can write your own, review the text before sending. Only **Send answer** submits the response. Approvals open in the terminal.
+
+After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
+
+## Review a setting
+
+Open **Go to** and choose **Settings**. Select the review link next to a switch to compare the current value with the proposed one. Read what will change, then choose **Turn on**, **Turn off**, or **Cancel**. The change applies to open sessions too. A fixed switch shows why you can’t edit it. Use **Terminal** for first-run setup and model defaults.
 
 ## Use the terminal
 

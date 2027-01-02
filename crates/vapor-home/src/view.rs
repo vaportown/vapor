@@ -846,6 +846,20 @@ pub trait Part {
     }
 
     #[cfg(feature = "desktop")]
+    fn desktop_preference(
+        &self,
+        _home: &Home,
+        _key: vapor_proto::settings::Setting,
+    ) -> Option<crate::settings::Preference> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_save(&mut self, _home: &Home, _offer: &crate::settings::Preference) -> Option<Did> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
     fn desktop_launch(
         &mut self,
         _home: &Home,
