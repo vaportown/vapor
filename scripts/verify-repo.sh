@@ -20,6 +20,7 @@ git ls-files -z -- 'crates/*.rs' | xargs -0 python3 -IB scripts/check-test-scrip
 python3 -IB scripts/test-check-metrics.py
 python3 -IB scripts/test-static-perf.py
 python3 -IB scripts/test-release-manifest.py
+python3 -IB scripts/test-promote-release.py
 python3 -IB scripts/test-release-package.py
 python3 -IB scripts/test-sign-mac-archive.py
 python3 -IB scripts/test-release-budgets.py
