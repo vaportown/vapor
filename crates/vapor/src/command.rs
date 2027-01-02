@@ -3356,6 +3356,17 @@ fn harness_state(account: &AccountRecord) -> &'static str {
     if vapor_providers::interrupted::hold_reason(account.provider, &account.readiness).is_some() {
         return "blocked";
     }
+    // Enrollment verifies a login. Its first allowance may still be pending. [usage.login]
+    if account.provider == ProviderKind::Grok
+        && account.readiness == AccountReadiness::Ready
+        && account
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.weekly.as_ref())
+            .is_none()
+    {
+        return "unverified";
+    }
     crate::shared::login_blocker(account).unwrap_or_else(|| format_readiness(&account.readiness))
 }
 
@@ -5274,6 +5285,35 @@ mod tests {
         row.active_sessions = 1;
         row.readiness = AccountReadiness::Ready;
         assert_eq!(sign_in_note(&row, 1_000), None);
+    }
+
+    // [usage.login]
+    #[test]
+    fn grok_sign_in_alone_does_not_confirm_a_subscription() {
+        let mut row: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"grok:work", "provider":"grok", "label":"work", "readiness":"ready",
+            "active_sessions":0, "active_frontier_sessions":0, "supports_images":false
+        }))
+        .unwrap();
+        assert_eq!(harness_state(&row), "unverified");
+        row.readiness = AccountReadiness::SignedOut;
+        assert_eq!(harness_state(&row), "signed_out");
+        row.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: vapor_providers::grok::PAYGO.into(),
+        };
+        assert_eq!(harness_state(&row), "blocked");
+        row.readiness = AccountReadiness::Ready;
+        row.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 1,
+            weekly: Some(vapor_proto::QuotaWindow {
+                window_secs: 604800,
+                resets_at_secs: Some(86400),
+                used: vapor_proto::BasisPoints::from_percent(10),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(harness_state(&row), "ready");
     }
 
     // [usage.actions]

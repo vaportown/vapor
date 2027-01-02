@@ -4,7 +4,7 @@ An agent can ask you something with `vapor ask` and wait for your answer. You ca
 
 ## Answer in the session that asks
 
-Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, and Antigravity in Rex, in another terminal, or over SSH. The source build also supports [Grok Build](logins.md#use-grok-5-beta). OpenCode can show Vapor questions below its client in Rex.
+Vapor puts the question below the client in the pane that asked it. This works with Claude Code, Codex, Antigravity, and [Grok Build](logins.md#use-grok-build) in Rex, in another terminal, or over SSH. OpenCode can show Vapor questions below its client in Rex.
 
 ```text
 ── ? Question ──────────────────────────────────────── Expand · Ctrl+Q answer ──
@@ -29,6 +29,8 @@ When you review a mission rename, compare the saved title with the proposed titl
 Under **Needs you**, use Left or Right to choose an action while a long request scrolls above it. With **Allow once** highlighted, Enter grants permission once, even if you skipped pages. With no action selected, Enter opens the larger reader.
 
 **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
+
+In Grok Build, you can answer a single question under **Needs you** when Vapor can read the whole list of numbered choices. Select an answer to send its number. For groups, checkboxes, a typed answer, or a clipped question, choose **Open** to answer in Grok Build. Approve or reject tools there too.
 
 These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A named connection keeps its prompts in the client. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
 

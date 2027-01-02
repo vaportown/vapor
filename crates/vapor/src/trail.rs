@@ -229,7 +229,18 @@ impl NativeSource {
                 }
                 vapor_providers::trail::claude_subject(&auth, &self.profile)?
             }
-            ProviderKind::Antigravity | ProviderKind::Grok => return None,
+            ProviderKind::Grok => {
+                // whoami binds both user and team. The probe already hashes
+                // this subject using Trail's xAI account key. [usage.login]
+                vapor_providers::grok::subscription_profile(&self.profile).ok()?;
+                let cli = vapor_providers::grok::verified_program(&self.bin).ok()?;
+                return Some(
+                    vapor_providers::grok::whoami(&cli, &self.profile, Duration::from_secs(8))
+                        .ok()??
+                        .key,
+                );
+            }
+            ProviderKind::Antigravity => return None,
         };
         Some(vapor_providers::trail::account_key(self.kind, &subject))
     }
@@ -445,7 +456,15 @@ impl Observation {
 /// unavailable. Only a file identity survives between observations.
 #[derive(Default)]
 pub(crate) struct MetadataIndex {
-    last: Option<(std::path::PathBuf, FileVersion)>,
+    last: Option<SourceVersion>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceVersion {
+    path: std::path::PathBuf,
+    transcript: FileVersion,
+    // Grok can update the receipt after it saves the last response.
+    meter: Option<FileVersion>,
 }
 
 /// Device and inode, size, and the time of the last change. A file that has the same ones
@@ -506,21 +525,22 @@ impl MetadataIndex {
         let Some(version) = file_version(&profile, &path) else {
             return Some(id);
         };
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|(old, v)| old != &path || v != &version)
-        {
-            let option = match source.kind {
-                ProviderKind::Claude => "--claude",
-                ProviderKind::Codex => "--codex",
-                ProviderKind::Grok => return Some(id),
-                ProviderKind::Antigravity => "--agy",
-            };
+        let meter = if source.kind == ProviderKind::Grok {
+            file_version(&profile, &vapor_providers::grok::usage_path(&path))
+        } else {
+            None
+        };
+        let current = SourceVersion {
+            path,
+            transcript: version,
+            meter,
+        };
+        if self.last.as_ref() != Some(&current) {
             let mut cmd = Tracker::command(helper);
-            cmd.args(["sync", option]).arg(&path);
+            cmd.args(["sync", &format!("--{}", source.kind.command())])
+                .arg(&current.path);
             if run(cmd) {
-                self.last = Some((path, version));
+                self.last = Some(current);
             }
         }
         Some(id)
@@ -788,7 +808,8 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
             "OPENAI_BASE_URL",
             "CODEX_REMOTE_APP_SERVER_URL",
         ],
-        ProviderKind::Antigravity | ProviderKind::Grok => return false,
+        ProviderKind::Grok => return vapor_providers::grok::local_subscription(spec),
+        ProviderKind::Antigravity => return false,
     };
     let pays = |k: &str| {
         std::env::var_os(k).is_some() && !vapor_providers::claude_payer::is_left_out(k)
@@ -1061,7 +1082,35 @@ mod tests {
         assert_eq!(source.conversation_id().as_deref(), Some(id));
         assert!(source.receipt_source().is_none());
         source.explicit_id = Some(id.into());
-        assert_eq!(source.receipt_source(), Some((id.into(), path)));
+        assert_eq!(source.receipt_source(), Some((id.into(), path.clone())));
+        let mut index = MetadataIndex::default();
+        let helper = std::path::Path::new("/fixture/trail");
+        let calls = std::cell::Cell::new(0);
+        let mut tick = || {
+            assert_eq!(
+                index
+                    .observe_with(&source, helper, |command| {
+                        assert_eq!(
+                            command.get_args().collect::<Vec<_>>(),
+                            ["sync", "--grok", path.to_str().unwrap()]
+                        );
+                        calls.set(calls.get() + 1);
+                        true
+                    })
+                    .as_deref(),
+                Some(id)
+            );
+        };
+        tick();
+        tick();
+        assert_eq!(calls.get(), 1);
+        grok::finish(&path, id, grok::ASK, 1, 20);
+        tick();
+        tick();
+        assert_eq!(calls.get(), 2);
+        grok::finish(&path, id, grok::ASK, 1, 100);
+        tick();
+        assert_eq!(calls.get(), 3);
         source.request_after_ms = Some(5);
         assert!(source.conversation_id().is_none());
         source.request_after_ms = None;
@@ -1493,6 +1542,52 @@ mod tests {
         assert!(!codex_subscription_rollout(&path, "another-id"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // [missions.fuel] Track only a launch with the same safe subscription options.
+    #[test]
+    fn grok_binds_only_the_verified_session_and_release() {
+        use vapor_core::ProviderAdapter;
+        use vapor_providers::grok;
+        let root = tempfile::tempdir().unwrap();
+        let account = vapor_providers::import::signed_in(
+            ProviderKind::Grok,
+            Some(root.path()),
+            "me@example.org",
+            Some(&"a".repeat(64)),
+        );
+        for model in ["grok-4.7", "grok-5-beta"] {
+            let mut spec = grok::GrokAdapter
+                .build_spawn_spec(
+                    &account,
+                    "/project",
+                    Some(model),
+                    &[
+                        "--effort".into(),
+                        "high".into(),
+                        "--".into(),
+                        "--model other".into(),
+                    ],
+                )
+                .unwrap();
+            spec.program = "grok".into();
+            assert!(local_subscription(&spec, ProviderKind::Grok));
+            let settings = root.path().join("config.toml");
+            std::fs::write(
+                &settings,
+                format!("[model.'{model}']\nbase_url='https://example.invalid'"),
+            )
+            .unwrap();
+            assert!(!local_subscription(&spec, ProviderKind::Grok));
+            std::fs::remove_file(settings).unwrap();
+            let mut alternate = spec.clone();
+            alternate
+                .env
+                .push(("GROK_API_KEY".into(), "fixture".into()));
+            assert!(!local_subscription(&alternate, ProviderKind::Grok));
+            spec.argv.insert(0, "--model=other".into());
+            assert!(!local_subscription(&spec, ProviderKind::Grok));
+        }
     }
 
     #[test]

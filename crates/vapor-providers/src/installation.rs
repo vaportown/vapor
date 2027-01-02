@@ -121,8 +121,11 @@ pub struct SessionProgram {
 impl SessionProgram {
     /// Do this only for a session about to start, never while previewing a
     /// command, selecting a model, or restoring the previous screen.
-    pub fn prepare(account: &AccountRecord, program: &str) -> Result<Self, String> {
-        let mut path = PathBuf::from(program);
+    pub fn prepare(
+        account: &AccountRecord,
+        spec: &mut vapor_core::SpawnSpec,
+    ) -> Result<Self, String> {
+        let mut path = PathBuf::from(&spec.program);
         let remove_env: &'static [&'static str] = match account.provider {
             // The parent shell or session can name a different login.
             ProviderKind::Claude => &[crate::claude_auth::FOLDER],
@@ -130,8 +133,8 @@ impl SessionProgram {
             ProviderKind::Antigravity if account.has_agy_profile() => crate::agy_profile::REMOVE,
             ProviderKind::Antigravity => &[],
             ProviderKind::Grok => {
-                path = crate::grok::verified_program(program)?;
-                crate::grok::confirm(&path, account, crate::LOGIN_STATUS_TIMEOUT)?;
+                path = crate::grok::verified_program(&spec.program)?;
+                crate::grok::prepare(&path, account, &mut spec.argv)?;
                 crate::grok::REMOVE_ENV
             }
         };

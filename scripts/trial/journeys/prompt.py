@@ -49,7 +49,7 @@ def models(home):
 def grok(home):
     """Start Grok 5 Beta once at high effort, then check what happens if billing changes before the next launch."""
     home.login("codex")
-    home.login("grok")
+    home.login("grok", offers=["grok-4.7", "grok-5-beta"])
     home.approvals("off")
     home.begin()
     home.wait_for_logins(2)

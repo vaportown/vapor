@@ -240,7 +240,7 @@ impl SessionSummaryQuery {
 #[must_use]
 pub fn valid_trail_id(value: &str) -> bool {
     value.split_once(':').is_some_and(|(provider, hash)| {
-        matches!(provider, "claude" | "codex" | "antigravity")
+        crate::ProviderKind::parse_str(provider).is_some()
             && hash.len() == 24
             && hash
                 .bytes()
@@ -466,7 +466,13 @@ pub enum DigestOutcome {
 
 #[test]
 fn a_conversation_is_named_by_its_client_and_a_short_lowercase_hash() {
-    assert!(valid_trail_id("codex:22635b11502532f4bbc60355"));
+    for client in crate::ProviderKind::ALL {
+        assert!(valid_trail_id(&format!(
+            "{}:22635b11502532f4bbc60355",
+            client.as_str()
+        )));
+    }
+    assert!(!valid_trail_id("agy:22635b11502532f4bbc60355"));
     for malformed in [
         "",
         "codex:bad",

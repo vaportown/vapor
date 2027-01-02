@@ -30,7 +30,7 @@ fn hex(s: &str, size: usize) -> bool {
 pub fn request(args: &Value) -> Option<Request> {
     let r = Request::deserialize(args).ok()?;
     let (harness, id) = r.session_id.split_once(':')?;
-    (matches!(harness, "claude" | "antigravity" | "codex")
+    (ProviderKind::parse_str(harness).is_some()
         && hex(id, 24)
         && r.exchange_id
             .strip_prefix("e_")
@@ -40,10 +40,12 @@ pub fn request(args: &Value) -> Option<Request> {
         && r.context == "session_chapter_summaries"
         && (1..=100_000_000).contains(&r.max_microfuel)
         && (1..=3).contains(&r.vendors.len())
-        && r.vendors
-            .iter()
-            .enumerate()
-            .all(|(i, v)| !r.vendors[..i].contains(v)))
+        && r.vendors.iter().enumerate().all(|(i, v)| {
+            matches!(
+                v,
+                ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity
+            ) && !r.vendors[..i].contains(v)
+        }))
     .then_some(r)
 }
 
@@ -104,6 +106,18 @@ pub enum Reserved {
 pub struct Measured<'a> {
     pub microfuel: u64,
     pub basis: &'a str,
+}
+
+// [sessions.live] Which sessions to summarize and who may read them are different grants.
+#[test]
+fn grok_is_a_valid_summary_source_but_not_a_summary_writer() {
+    let mut args = json!({"session_id":"grok:2128bc9655e0d9e384b1e180","exchange_id": format!("e_{}","a".repeat(24)),
+        "source_revision":"a".repeat(64),"vendors":["claude"],"retain":"local_summaries","context":"session_chapter_summaries","max_microfuel":1});
+    assert!(request(&args).is_some());
+    args["vendors"] = json!(["grok"]);
+    assert!(request(&args).is_none());
+    args["session_id"] = json!("codex:2128bc9655e0d9e384b1e180");
+    assert!(request(&args).is_none());
 }
 
 #[test]

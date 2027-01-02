@@ -1223,6 +1223,7 @@ fn a_model_shows_its_release_without_the_snapshot_date() {
         (Family::Opus, "claude-opus-5-6-20261201", "Opus 5.6"),
         (Family::Astra, "gpt-6.3-astra", "Astra 6.3"),
         (Family::Neon, "gemini-4-neon", "Neon 4"),
+        (Family::Grok, "grok-4.7", "Grok 4.7"),
         (Family::Grok, "grok-5-beta", "Grok 5 Beta"),
         (Family::Helium, "gemini-helium", "Helium"),
         (Family::Opus, "claude-opus-5-0-1", "Opus 5.0.1"),

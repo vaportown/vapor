@@ -1071,13 +1071,19 @@ fn listed<'a>(client: &str, model: &'a str) -> Option<(&'static str, &'a str)> {
 async fn an_unpriced_login_leaves_the_price_service_available() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("absent");
+    assert_eq!(listed("grok", "grok-4.7"), Some(("xai", "grok-4.7")));
     let query = |provider, model| Probe {
         provider,
         model,
         tokens: [1, 0, 0, 0, 0],
     };
+    assert!(
+        pricing::rates(&path, &[query("xai", "grok-4.7")])
+            .await
+            .is_none()
+    );
     assert_eq!(
-        pricing::rates(&path, &[query("xai", "grok-5-beta")]).await,
+        pricing::rates(&path, &[query("other", "unknown")]).await,
         Some(vec![None])
     );
     assert!(

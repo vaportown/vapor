@@ -211,11 +211,13 @@ fn note(opts: &mut Options, used: Option<&Kept>) {
 }
 
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
+    if kind == Grok
+        && !vapor_providers::grok::accepts(opts.model.as_deref(), opts.effort.as_deref())
+    {
+        return None;
+    }
     let mut args = Vec::new();
     if let Some(model) = &opts.model {
-        if kind == Grok && model != vapor_core::mission_routing::GROK_5_BETA {
-            return None;
-        }
         if !model_id(model)
             && !(kind == Antigravity && model.len() <= 160 && model.split(' ').all(model_id))
         {
@@ -224,9 +226,6 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
         args.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &opts.effort {
-        if kind == Grok && !vapor_providers::grok::effort(effort) {
-            return None;
-        }
         if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
             return None;
         }
@@ -308,9 +307,14 @@ mod tests {
                 "plan"
             ]
         );
+        let four = saved(grok, &["--model=grok-4.7", "--effort=xhigh"]).unwrap();
+        assert_eq!(
+            arguments(grok, &four).unwrap(),
+            ["--model", "grok-4.7", "--effort", "xhigh"]
+        );
         for wrong in [
             "--model=other",
-            "--effort=xhigh",
+            "--effort=ultra",
             "--permission-mode=bypassPermissions",
             "--resume=last",
         ] {

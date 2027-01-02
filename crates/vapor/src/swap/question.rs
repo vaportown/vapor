@@ -153,9 +153,9 @@ impl Questions {
                     actions.push("Expand question".into());
                     Input::Choices(actions)
                 }
-                Control::Choices { labels, .. } | Control::Draft { labels, .. } => {
-                    Input::Choices(labels.clone())
-                }
+                Control::Numbered(labels)
+                | Control::Choices { labels, .. }
+                | Control::Draft { labels, .. } => Input::Choices(labels.clone()),
                 Control::Window { selected, total } => Input::Choices(
                     window(panel, *selected, *total)
                         .into_iter()
@@ -184,9 +184,9 @@ impl Questions {
                 .push_str("\nWrite an answer to add notes to the selected option.");
         }
         let hides = |text: &str| vapor_core::secrets::redact_secrets(text) != text;
-        if panel.kind == Kind::Claude {
-            // Claude Code reports its own question. Without a form, Home shows those words, and
-            // any secret in them is gone. Two rows can hold a secret that neither gives away.
+        if matches!(panel.kind, Kind::Claude | Kind::Grok) {
+            // A secret may span rows that look harmless in isolation. Without a
+            // form, Home can show the client’s notice and open the session.
             let rows = panel.body.lines().map(|row| row.trim_matches([' ', '│']));
             let rows: Vec<_> = rows.collect();
             let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
@@ -568,6 +568,7 @@ impl Questions {
                 pty.modes.typed_text(text).ok().map(|b| (b, Phase::Typing))
             }
             Step::Write(_) => None,
+            Step::Number(key) => Some((vec![key], Phase::Sent(epoch))),
             Step::Enter => Some((
                 match live.panel.submit {
                     Submit::Enter => pty.modes.key_for(FolderStep::Confirm).to_vec(),
@@ -601,6 +602,7 @@ enum Step<'a> {
     Clear(&'a str),
     Write(&'a str),
     Reveal,
+    Number(u8),
     Enter,
     Wait,
     Stop,
@@ -876,6 +878,17 @@ impl Offered {
             return Step::Stop;
         }
         match (&answer.value, &shown.control, &self.panel.control) {
+            // [queue.answer-once] A numbered Grok choice submits immediately.
+            // The owner, complete panel, and local input generation must still match.
+            (Value::Choice(n), Control::Numbered(labels), Control::Numbered(_))
+                if provider == vapor_vt::ProviderKind::Grok
+                    && shown.kind == Kind::Grok
+                    && matches!(self.phase, Phase::Ready)
+                    && (1..=9).contains(n)
+                    && *n <= labels.len() =>
+            {
+                Step::Number(b'0' + *n as u8)
+            }
             (Value::Choice(1), Control::Recover(action), Control::Recover(_))
                 if matches!(self.phase, Phase::Ready) =>
             {
@@ -985,6 +998,51 @@ mod tests {
             phase: Phase::Ready,
         }
     }
+    // [queue.answer-once] [queue.changed] A number submits a whole Grok answer.
+    #[test]
+    fn grok_sends_one_digit_only_for_the_same_complete_single_choice() {
+        use vapor_vt::ProviderKind::Grok;
+        const ASK: &str = "   ◆ Waiting for answers: Where?…  0.3s [stop]\n\n  ┃\n  ┃  Where?\n  ┃\n  ┃\n  ┃  1 (○) Here\n  ┃  2 (○) There\n  ┃  z (○) Type your answer here\n  ┃\n  ┃  ↑/↓ navigate    Enter:submit\n  ┃\n\n  Tab:next answer  │  Esc:scrollback    [unified]";
+        let read = |text: &str| {
+            let mut screen = vapor_vt::VtScreen::new(24, 80, 0);
+            screen.feed(text.replace('\n', "\r\n").as_bytes());
+            read_live_question(Grok, &screen, &screen.visible_lines()).unwrap()
+        };
+        let mut offer = offer_to(Grok, ASK, Value::Choice(2));
+        assert!(matches!(offer.panel.control, Control::Preview));
+        offer.panel = read(ASK);
+        let form = Questions::form(1, (24, 80), &offer.panel).unwrap();
+        assert!(matches!(form.input, Input::Choices(labels) if labels == ["Here","There"]));
+        let step = |live: &Offered, panel: Question| match live.step(Some(&panel), Grok, &[]) {
+            Step::Stop => None,
+            Step::Number(n) => Some(n),
+            _ => panic!("no navigation, paste, or Enter"),
+        };
+        assert_eq!(step(&offer, read(ASK)), Some(b'2'));
+        assert!(matches!(
+            offer.step(Some(&offer.panel), Codex, &[]),
+            Step::Stop
+        ));
+        for other in [
+            ASK.replace("Here", "Near"),
+            ASK.replace("Where?", "Which?"),
+            ASK.replace("2 (○)", "2 [x]"),
+            ASK.replace("↑/↓", "[2/2] ↑/↓"),
+            ASK.replace("Enter:submit", "Enter:select"),
+            ASK.replace("Type your answer here", "❯ draft"),
+            ASK.replace("There", "The…"),
+        ] {
+            assert_eq!(step(&offer, read(&other)), None);
+        }
+        offer.phase = Phase::Sent(4);
+        assert_eq!(step(&offer, read(ASK)), None);
+        offer.phase = Phase::Ready;
+        for value in [Value::Choice(0), Value::Choice(3), Value::Text("2".into())] {
+            offer.answer.as_mut().unwrap().value = value;
+            assert_eq!(step(&offer, read(ASK)), None);
+        }
+    }
+
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
     const ASK: &str = "────────────\n  Ask · Parser\n\n  Which parser should stay?\n  ❯ 1. Old\n       Use the old one\n    2. New\n       Use the new one\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";

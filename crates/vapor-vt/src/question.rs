@@ -245,12 +245,15 @@ pub enum Kind {
     Async,
     Confirm,
     Claude,
+    Grok,
     Queue,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum Control {
     Preview,
+    /// One numbered key submits an answer without a following Enter.
+    Numbered(Vec<String>),
     Recover(Recovery),
     Reveal,
     Text,
@@ -553,7 +556,8 @@ fn read_panel(
     match provider {
         ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
         ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
-        ProviderKind::Antigravity | ProviderKind::Grok => None,
+        ProviderKind::Grok => crate::grok_screen::question::read(lines, screen),
+        ProviderKind::Antigravity => None,
     }
 }
 
@@ -699,7 +703,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
-            Kind::Claude | Kind::Queue => false,
+            Kind::Claude | Kind::Grok | Kind::Queue => false,
         }
     });
     // A single remaining question loses its counter. If navigation is

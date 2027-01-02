@@ -297,7 +297,7 @@ def codex_chapter(home):
     # At 80 by 24 the price can be below the fold. Read it before opting in.
     me.sees("SETTINGS")
     me.key("end")
-    me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")
+    me.sees("[ ] Summarize sessions", "including Grok", "Antigravity.", "$0.20/day.")
     me.picture("readers")
     me.tap("Summarize sessions")
     me.sees("[✓] Summarize sessions", "[ ] Close finished sessions")

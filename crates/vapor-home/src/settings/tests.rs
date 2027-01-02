@@ -213,8 +213,8 @@ Vapor does these without asking.
                                    Removes merged worktrees after 7 days.
 [✓] Scale missions                 Use spare weekly quota for extra work.
 [ ] Local question hints           Send question lines to local Ollama.
-[✓] Summarize sessions             Session text goes to Claude, Codex, or
-                                   Antigravity, at most 20 cents a day.";
+[✓] Summarize sessions             Send chats, including Grok, to Claude,
+                                   Codex, or Antigravity. Max $0.20/day.";
     for room in [0, 11, TALL] {
         assert_eq!(text(&rows(&list, 75, room).lines), beside);
     }
@@ -243,8 +243,8 @@ Vapor does these without asking.
 [ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
-    Session text goes to Claude, Codex, or
-    Antigravity, at most 20 cents a day.";
+    Send chats, including Grok, to Claude,
+    Codex, or Antigravity. Max $0.20/day.";
     assert_eq!(text(&rows(&list, 50, 25).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
@@ -424,8 +424,8 @@ Vapor does these without asking.
     pane. Done shows the same reply from the
     saved conversation.
 [✓] Summarize sessions
-    Session text goes to Claude, Codex, or
-    Antigravity, at most 20 cents a day.
+    Send chats, including Grok, to Claude,
+    Codex, or Antigravity. Max $0.20/day.
   [ ] Local session summaries
       Write summaries in local Ollama.
 [✓] Renew sign-ins";
@@ -733,7 +733,7 @@ fn a_note_stands_in_for_a_sentence_except_where_that_asks_for_a_yes() {
     settings.confirmed = false;
     assert_eq!(
         item(&all(&settings), which).says,
-        Setting::SummarizeWithClaudeCodexAntigravity.says()
+        Setting::SummarizeIncludingGrok.says()
     );
 }
 

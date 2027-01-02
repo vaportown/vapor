@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.26";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.27";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let mut name = std::ffi::OsString::from(EXECUTABLE);
@@ -29,10 +29,12 @@ pub fn executable_path() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Trail 0.6.26 rejects other providers in both helper receipts and meter batches.
-/// An account may have a local key before Trail can price or index its work.
-pub fn accepts_usage(provider: &str) -> bool {
-    matches!(provider, "openai" | "anthropic" | "google")
+/// Only pass known billing providers to Trail's receipt batch. An unknown
+/// name would invalidate the other quotes in the batch. [missions.fuel]
+pub fn accepts_usage(name: &str) -> bool {
+    ProviderKind::ALL
+        .into_iter()
+        .any(|kind| provider(kind) == name)
 }
 
 pub fn provider(kind: ProviderKind) -> &'static str {
@@ -209,6 +211,16 @@ fn a_personal_codex_seat_keeps_its_payer_across_pro_tiers() {
     assert_ne!(codex_subject(&reading).as_deref(), Some("test-seat"));
     reading.verified_chatgpt = false;
     assert_eq!(codex_subject(&reading), None);
+}
+
+// [missions.fuel] Payers and price queries share the subscription registry.
+#[test]
+fn every_subscription_has_a_trail_provider() {
+    for client in ProviderKind::ALL {
+        assert!(accepts_usage(provider(client)), "{client:?}");
+    }
+    assert_eq!(provider(ProviderKind::Grok), "xai");
+    assert!(!accepts_usage("grok"));
 }
 
 #[test]

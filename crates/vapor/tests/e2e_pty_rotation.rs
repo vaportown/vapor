@@ -652,11 +652,17 @@ test "$GROK_DISABLE_API_KEY_AUTH" = 1 || exit 18
 case "$*" in
 --version) echo 'grok 2.0.31 (test) [unified]'; exit 0 ;;
 "whoami --format json") echo '{"isAuthenticated":true,"status":"authenticated","email":"dev@example.org"}'; exit 0 ;;
-"--model grok-5-beta usage --json")
-    if test -f "$GROK_HOME/paid"; then echo '{"status":"apiKey"}'; exit 0; fi
-    echo '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"disabled"},"partialFailure":null}'
+"--model grok-5-beta usage --json"|"--model grok-4.7 usage --json")
+    echo "$2" > "$GROK_HOME/asked"
+    if test -f "$GROK_HOME/api-key"; then echo '{"status":"apiKey"}'; exit 0; fi
+    mode=disabled
+    if test -f "$GROK_HOME/paid"; then mode=unlimited; fi
+    printf '{"status":"ok","plan":"Pro","period":"weekly","usedPercent":3,"resetsAt":"2099-01-01T00:00:00Z","payAsYouGo":{"mode":"%s"},"partialFailure":null}\n' "$mode"
     exit 0 ;;
-models) printf 'Available models:\n  * grok-5-beta (default)\n'; exit 0 ;;
+models)
+    printf 'Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n'
+    if ! test -f "$GROK_HOME/four"; then printf '  - grok-5-beta\n'; fi
+    exit 0 ;;
 esac
 [ -t 0 ] || exit 17
 "#;
@@ -897,7 +903,9 @@ perl -0777 -e '
     $| = 1;
     my ($idle, $working) = <>;
     print $idle;
-    {PASTED_LINE}
+    sysread(STDIN, my $line, 65536) or exit 4;
+    exit 3 if $line =~ /\r/ || length($line) > 360;
+    exit 4 unless $line =~ /\AVapor handoff `.*\.json`\. Check progress\./;
     my $draft = join "\r\n",map {{sprintf "  │ %s %-40s │", $_ == 0 ? "❯" : " ", substr($line,$_,40)}} grep {{$_ % 40 == 0}} (0..length($line)-1);
     $idle =~ s/  │ ❯[ ]+│/$draft/;
     $idle =~ s/Shift\+Tab:mode/Enter:send/;
@@ -1084,7 +1092,42 @@ perl -0777 -e '
                 assert!(last.contains("--effort\nhigh\n"), "{last}");
             }
         }
+        // The meter answers both names. Only the signed-in catalog can grant access.
+        fs::write(profile.join("four"), "").unwrap();
         let before = read();
+        assert!(!launch(&["--model", "grok-5-beta"]).status.success());
+        assert!(!launch(&["--effort", "max"]).status.success());
+        assert_eq!(read(), before);
+        let result = launch(&["--effort", "xhigh", "--", "--model grok-5-beta"]);
+        assert!(result.status.success(), "{result:?}");
+        let args = read();
+        let last = args.strip_prefix(&before).unwrap();
+        assert!(
+            last.contains("--model\ngrok-4.7\n") && last.contains("--effort\nxhigh\n"),
+            "{last}"
+        );
+        assert!(last.ends_with("--\n--model grok-5-beta\n"));
+        assert_eq!(
+            fs::read_to_string(profile.join("asked")).unwrap().trim(),
+            "grok-4.7"
+        );
+        fs::remove_file(profile.join("four")).unwrap();
+        assert!(launch(&[]).status.success());
+        assert!(
+            read()
+                .strip_prefix(&args)
+                .unwrap()
+                .contains("--model\ngrok-5-beta\n")
+        );
+        assert_eq!(
+            fs::read_to_string(profile.join("asked")).unwrap().trim(),
+            "grok-5-beta"
+        );
+        let before = read();
+        fs::write(profile.join("api-key"), "").unwrap();
+        assert!(!launch(&[]).status.success());
+        assert_eq!(read(), before);
+        fs::remove_file(profile.join("api-key")).unwrap();
         fs::write(profile.join("paid"), "").unwrap();
         assert!(!launch(&[]).status.success());
         assert_eq!(read(), before);
@@ -1102,7 +1145,10 @@ perl -0777 -e '
                 spec
             })
             .run_with_writer(SharedBuf::default(), None);
-        assert!(result.is_err_and(|reason| reason.contains("pay-as-you-go")));
+        let Err(reason) = result else {
+            panic!("Grok overages must block the launch")
+        };
+        assert!(reason.contains("pay-as-you-go"), "{reason}");
         let events = events.lock().unwrap();
         assert!(
             !events

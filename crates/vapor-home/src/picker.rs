@@ -930,7 +930,7 @@ pub(crate) fn number(id: &str) -> Option<String> {
 /// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
 /// use or runs on this computer always has its whole name, such as `Kimi K3.1 Pro`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
-    if family.client() == Client::OpenCode {
+    if matches!(family.client(), Client::OpenCode | Client::Grok) {
         return full(family, home);
     }
     let older = find(home, family).filter(|m| m.newest.is_some());
@@ -1677,7 +1677,8 @@ pub(crate) mod tests {
         assert_eq!(said("claude-opus-6-20261224"), "6");
         assert_eq!(said("gpt-6.3.1-astra"), "6.3.1");
         assert_eq!(said("gemini-helium"), "");
-        assert_eq!(said("grok-5-beta"), "");
+        assert_eq!(said("grok-5-beta"), "5 Beta");
+        assert_eq!(said("grok-4.7"), "4.7");
         assert_eq!(full(Family::Grok, &crate::sample::grok()), "Grok 5 Beta");
     }
 

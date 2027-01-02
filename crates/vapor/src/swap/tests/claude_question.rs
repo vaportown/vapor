@@ -50,7 +50,7 @@ fn below(ask: &str) -> String {
         .replace("    2.", &format!("  {pointer} 2."))
 }
 
-/// Home picks the second choice of `ask`. Then `next` happens, once Vapor has `sent` Enter or
+/// Home picks the second choice of `ask`. Then `next` happens, once Vapor has `sent` the answer or
 /// before that: the receipt, and whether Home gets a question to answer again.
 fn answered_by(
     client: ProviderKind,
@@ -105,9 +105,18 @@ fn answered_by(
         value: Value::Choice(2),
         issued_ms: continuous_millis().unwrap(),
     });
-    assert_eq!(keys(&first, both), b"\x1b[B");
+    if client == ProviderKind::Grok {
+        if sent {
+            assert_eq!(keys(&first, both), b"2");
+            assert_eq!(keys(&first, both), b"");
+        }
+    } else {
+        assert_eq!(keys(&first, both), b"\x1b[B");
+        if sent {
+            assert_eq!(keys(&|pty| pty.draw(below(ask).as_bytes()), both), b"\r");
+        }
+    }
     if sent {
-        assert_eq!(keys(&|pty| pty.draw(below(ask).as_bytes()), both), b"\r");
         assert_eq!(keys(&next, both), b"");
     } else {
         // The session sees this frame only once nothing moves, so a look can start at it.
@@ -119,6 +128,22 @@ fn answered_by(
     });
     assert_eq!(keys(&next, both), b"");
     (receipt, link.shown().0.is_some())
+}
+
+// [queue.answer-once] [queue.changed] Exercise the live terminal, the Home link, and the receipt.
+#[test]
+fn grok_answers_once_and_only_when_the_choices_still_match() {
+    let ask = frame(
+        "   ◆ Waiting for answers: Where?…  0.3s [stop]\n\n  ┃\n  ┃  Where?\n  ┃\n  ┃\n  ┃  1 (○) Here\n  ┃  2 (○) There\n  ┃  z (○) Type your answer here\n  ┃\n  ┃  ↑/↓ navigate    Enter:submit\n  ┃\n\n  Tab:next answer  │  Esc:scrollback    [unified]",
+    );
+    let run = |sent, next: &str| {
+        answered_by(ProviderKind::Grok, &ask, sent, |pty| {
+            pty.draw(next.as_bytes())
+        })
+    };
+    assert_eq!(run(true, samples::GROK_IDLE), (Some(true), false));
+    assert_eq!(run(true, &ask), (None, false));
+    assert_ne!(run(false, &ask.replace("There", "Different")).0, Some(true));
 }
 
 fn answered(next: &str) -> (Option<bool>, bool) {

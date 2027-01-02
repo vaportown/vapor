@@ -1,6 +1,6 @@
 # Vapor
 
-Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. A [source build](#build-from-source) also runs [Grok 5 Beta in Grok Build](docs/logins.md#use-grok-5-beta). Vapor opens each agent in its own [Rex](https://www.superlogical.com/rex) pane and shows which ones need an answer. Use a subscription login, [an API key or cloud account](#use-an-api-or-cloud-account), or both.
+Run Claude Code, Codex, Antigravity, [Grok Build](docs/logins.md#use-grok-build), and OpenCode from one prompt. Vapor opens each agent in its own [Rex](https://www.superlogical.com/rex) pane and shows which ones need an answer. Use a subscription login, [an API key or cloud account](#use-an-api-or-cloud-account), or both.
 
 [Install Vapor](#install) with one coding client. See the [Vapor documentation](https://vapor.town/docs) for each tool. [Try a first session](#start-a-session) or [build from source](#build-from-source).
 
@@ -31,7 +31,7 @@ Use https://vapor.town/docs#install to check for Rex, Vapor, and my coding clien
 
 ### Install by hand
 
-For a Claude Code, Codex, or Antigravity subscription, run this in your project to install the [published release](https://github.com/vaportown/vapor/releases) and open setup.
+For Claude Code, Codex, Antigravity, or Grok Build, run this in your project to install the [published release](https://github.com/vaportown/vapor/releases) and open setup. For Grok Build, [check which version supports your login](docs/logins.md#use-grok-build) first.
 
 ```sh
 curl -fsS https://vapor.town/setup | sh
@@ -51,7 +51,7 @@ For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenR
 
 ## Choose a model for each client
 
-With a Codex subscription available, Home starts with Astra in Codex. Run `vapor`, press F4, then press N for **New sessions**. Choose your subscription order under **Home starts with**. The source build tries Codex, Claude Code, Antigravity, and Grok Build in that order. Pick a model for each client or [set the same defaults in one file](docs/settings.md#use-a-file-instead).
+With a Codex subscription available, Home starts with Astra in Codex. Run `vapor`, press F4, then press N for **New sessions**. Choose your subscription order under **Home starts with**. Home tries Codex, Claude Code, Antigravity, and Grok Build in that order. Pick a model for each client or [set the same defaults in one file](docs/settings.md#use-a-file-instead).
 
 Check what a new session would use in the current folder without sending a prompt.
 
@@ -162,7 +162,7 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 For a subscription session, your login pays for Claude Code even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
-Use `vapor codex` for Codex or `vapor agy` for Antigravity. With a matching CLI and service built from source, [check your login for Grok 5 Beta](docs/logins.md#use-grok-5-beta) before running `vapor grok`. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
+Use `vapor codex` for Codex or `vapor agy` for Antigravity. [Check your Grok login](docs/logins.md#use-grok-build) before running `vapor grok`. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
 
 ### Logins and setup without the screen
 

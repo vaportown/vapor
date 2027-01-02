@@ -532,7 +532,7 @@ impl Kept {
                 && !lists.lacks(login, model)
                 && wanted.word().is_none_or(|level| {
                     lists
-                        .offer(login, wanted.family)
+                        .for_start(login, wanted)
                         .is_some_and(|o| o.efforts.contains(&level))
                 })
         })
@@ -547,8 +547,14 @@ impl Kept {
         wish: &Started,
         lists: &Lists,
     ) {
-        let newest = lists.newest(wish.family).cloned();
-        let newest = newest.or_else(|| lists.offer(login, wish.family));
+        let newest = if kind == ProviderKind::Grok {
+            lists.for_start(login, wish)
+        } else {
+            lists
+                .newest(wish.family)
+                .cloned()
+                .or_else(|| lists.offer(login, wish.family))
+        };
         let mut all = newest.map_or_else(Self::default, |mut offer| {
             if let Some(exact) = &wish.release {
                 offer.release.clone_from(exact);
@@ -587,7 +593,11 @@ impl Kept {
             return;
         }
         let newer = !self.exact && lists.newer(login, ran);
-        own.release = (!newer).then(|| ran.to_owned());
+        // A family choice may follow the selected Grok login in either direction.
+        // The model it ran last is a pin only if the person selected that release.
+        if kind != ProviderKind::Grok {
+            own.release = (!newer).then(|| ran.to_owned());
+        }
         let Some(args) = lists.args(login, &own) else {
             return;
         };
@@ -762,6 +772,52 @@ fn settings(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, bool)> {
 mod tests {
     use super::*;
     use vapor_proto::home::Family;
+
+    // [prompt.newest] The other login's newer release is never proof of access here.
+    #[test]
+    fn a_grok_family_choice_follows_one_login_at_a_time_and_a_pin_never_moves() {
+        let kind = ProviderKind::Grok;
+        let answer = |login: &str, release: &str, efforts: &[&str]| {
+            serde_json::json!({
+                "folder": "", "program": "", "asked": 1, "read": 1, "offers": [
+                    {"login": login, "family": "grok", "release": release, "efforts": efforts}
+                ]
+            })
+        };
+        let old = AccountId("grok:old".into());
+        let new = AccountId("grok:new".into());
+        let lists: Lists = serde_json::from_value(serde_json::json!({
+            "grok:old": answer(&old.0, "grok-4.7", &["medium"]),
+            "grok:new": answer(&new.0, "grok-5-beta", &["low","medium","high","max"]),
+        }))
+        .unwrap();
+        let wish = Started::new(Family::Grok, Some(Effort::High));
+        let launch = |kept: &mut Kept, login: &AccountId| {
+            kept.complete(kind, login, &wish, &lists);
+            kept.fit(kind, login, &lists);
+            let mut args = Vec::new();
+            kept.apply(kind, &mut args);
+            args.join(" ")
+        };
+        let mut family = Kept::default();
+        let four = "--model grok-4.7 --effort medium";
+        let five = "--model grok-5-beta --effort high";
+        assert_eq!(launch(&mut family, &old), four);
+        assert_eq!(family.fallback().as_deref(), Some("medium effort"));
+        assert_eq!(launch(&mut family, &new), five);
+        assert_eq!(launch(&mut family, &old), four);
+        assert_eq!(launch(&mut family, &new), five);
+        let mut pinned = Kept::typed(kind, &words(five));
+        pinned.fit(kind, &old, &lists);
+        assert_eq!(pinned.model(), Some("grok-5-beta"));
+        assert!(lists.args(&old, &pinned.started(kind).unwrap()).is_none());
+        let mut pinned = Kept::typed(kind, &words("--model grok-4.7 --effort xhigh"));
+        let choice = pinned.started(kind).unwrap();
+        assert!(pinned.fits(&new, &lists, &choice));
+        pinned.fit(kind, &new, &lists);
+        assert_eq!(pinned.model(), Some("grok-4.7"));
+        assert_eq!(pinned.effort(), Some("xhigh"));
+    }
 
     #[test]
     fn grok_effort_survives_a_move_and_prompt_words_cannot_override_it() {

@@ -6,6 +6,8 @@
 
 use crate::{GrokState, rows::text_width};
 
+pub(crate) mod question;
+
 pub(crate) struct Editor {
     pub(crate) draft: Vec<String>,
     pub(crate) width: usize,
@@ -25,9 +27,14 @@ pub fn permission_mode(lines: &[String]) -> Option<&'static str> {
 pub(crate) fn permission(lines: &[String]) -> Option<(usize, usize)> {
     let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
     let keys = lines[end].trim();
-    if !(keys.ends_with("[unified]")
-        && keys.contains(":select")
-        && keys.contains("Tab:next option"))
+    // Grok drops Tab and Ctrl+C from the key bar in a narrow pane.
+    let bar = keys.strip_suffix("[unified]")?.trim_end();
+    let (numbers, rest) = bar.split_once(":select")?;
+    let (start, stop) = numbers.split_once('/')?;
+    if ![start, stop]
+        .iter()
+        .all(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        || !(rest.trim().is_empty() || rest.trim_start().starts_with("│  Tab:next option"))
     {
         return None;
     }
@@ -54,10 +61,10 @@ pub(crate) fn permission(lines: &[String]) -> Option<(usize, usize)> {
             if selected.replace(count).is_some() {
                 return None;
             }
-            once |= text == "Yes, proceed";
+            once |= matches!(text, "Yes" | "Yes, proceed");
             refuse |= text.starts_with("No, reject");
         } else if let Some(text) = label.strip_prefix("(○) ") {
-            once |= text == "Yes, proceed";
+            once |= matches!(text, "Yes" | "Yes, proceed");
             refuse |= text.starts_with("No, reject");
         } else {
             continue;
@@ -128,8 +135,19 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
         .trim_end()
         .strip_suffix('╯')?;
     let label = rim.trim_matches('─').trim();
-    if !(label == "Grok 5 Beta" || label.starts_with("Grok 5 Beta · ")) {
-        return None;
+    let (model, mode) = label.split_once(" · ").unwrap_or((label, ""));
+    // The CLI adds the chosen effort to the name. Narrow windows can
+    // clip the permission suffix without clipping the name or effort.
+    let model = model.strip_suffix('…').unwrap_or(model);
+    let (name, effort) = match model.split_once(" (") {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(')')?)),
+        None => (model, None),
+    };
+    match (name, effort) {
+        ("Grok 4.7" | "Grok 5 Beta", None | Some("low" | "medium" | "high"))
+        | ("Grok 4.7", Some("xhigh"))
+        | ("Grok 5 Beta", Some("max")) => {}
+        _ => return None,
     }
     let width = text_width(rim);
     let top = lines[..bottom]
@@ -169,9 +187,9 @@ pub(crate) fn editor(lines: &[String]) -> Option<Editor> {
     }
     let working = keys.contains("Ctrl+c:cancel") || status.ends_with("[stop]");
     Some(Editor {
-        mode: match label {
-            "Grok 5 Beta · plan" => Some("plan"),
-            "Grok 5 Beta · auto-review" => Some("auto"),
+        mode: match mode {
+            "plan" => Some("plan"),
+            "auto-review" => Some("auto"),
             // Default and acceptEdits can both leave the mode out.
             _ => None,
         },
@@ -198,6 +216,74 @@ mod tests {
             screen.feed(chunk);
         }
         screen
+    }
+
+    #[test]
+    fn grok_effort_and_cancelled_input_survive_compact_layouts() {
+        // At 40 columns, the spinner is the only sign that a turn is running.
+        let frame = concat!(
+            "  ╭──────────────────────────────────╮\r\n",
+            "  │ ❯                                │\r\n",
+            "  ╰───────── Grok 4.7 (high) · plan ─╯\r\n\r\n",
+            "  Shift+Tab:mode             [unified]",
+        );
+        let idle = read(frame, 1);
+        assert_eq!(state(&idle.visible_lines()), GrokState::EmptyInputBox);
+        assert_eq!(permission_mode(&idle.visible_lines()), Some("plan"));
+        let busy = read(
+            &format!("   ⠴ Waiting for respon…   1.4s [stop]\r\n\r\n{frame}"),
+            2,
+        );
+        assert_eq!(state(&busy.visible_lines()), GrokState::Working);
+        let restored = read(
+            &frame
+                .replace("❯      ", "❯ check")
+                .replace("Shift+Tab:mode", "Enter:send    "),
+            3,
+        );
+        assert!(shows_draft(Grok, &restored));
+        assert_eq!(state(&restored.visible_lines()), GrokState::Unknown);
+        assert_eq!(
+            prompt_echo(Grok, &restored, "check"),
+            Some(PromptEcho::Complete)
+        );
+        for unknown in ["fast", "max ", "HIGH"] {
+            let changed = read(&frame.replace("high", unknown), 4);
+            assert_eq!(state(&changed.visible_lines()), GrokState::Unknown);
+        }
+        // At 30 columns, never infer permission from a clipped label.
+        let small = concat!(
+            "  ╭────────────────────────╮\r\n",
+            "  │ ❯                      │\r\n",
+            "  ╰─ Grok 5 Beta (medium)…─╯\r\n\r\n",
+            "  Shift+Tab:mode   [unified]",
+        );
+        let compact = read(small, 2).visible_lines();
+        assert_eq!(state(&compact), GrokState::EmptyInputBox);
+        assert_eq!(permission_mode(&compact), None);
+    }
+
+    #[test]
+    fn grok_47_keeps_the_same_approval_and_input_boundaries() {
+        for (frame, expected) in [
+            (GROK_IDLE, GrokState::EmptyInputBox),
+            (GROK_WORKING, GrokState::Working),
+            (GROK_USAGE_LIMIT, GrokState::UsageLimitRefusal),
+        ] {
+            let older = frame.replace(" Grok 5 Beta ", "─── Grok 4.7 ");
+            for n in [1, 7, 29] {
+                assert_eq!(
+                    classify(Grok, &read(&older, n)),
+                    ScreenClassification::Grok(expected)
+                );
+            }
+            for variant in ["Grok 4.6", "Grok 4.x", "Grok 5  "] {
+                assert_eq!(
+                    classify(Grok, &read(&older.replace("Grok 4.7", variant), 2)),
+                    ScreenClassification::Grok(GrokState::Unknown)
+                );
+            }
+        }
     }
 
     #[test]
@@ -247,6 +333,118 @@ mod tests {
         assert_eq!(menu.selected, 1);
         screen.feed(GROK_IDLE.as_bytes());
         assert!(crate::read_approval_request(Grok, &screen).is_none());
+    }
+
+    // [queue.unsure] Grok uses "Yes" for Edit and "Yes, proceed" for Shell.
+    #[test]
+    fn grok_edit_and_compressed_shell_menus_stay_with_the_person() {
+        for (cols, allow, keys) in [
+            (
+                80,
+                "Yes",
+                "2/4:select  │  Tab:next option  │  Ctrl+c:cancel",
+            ),
+            (40, "Yes, proceed", "2/4:select"),
+            (30, "Yes", "2/4:select"),
+        ] {
+            let mut screen = VtScreen::new(22, cols, 0);
+            screen.feed(format!(
+                "  ┃  ›  A tool\r\n  ┃\r\n  ┃  2 (○) Always allow\r\n  ┃  3 (●) {allow}\r\n  ┃  4 (○) No, reject (typ\r\n  ┃    (○) Yes, and don't\r\n  ┃        ask again\r\n  ┃\r\n  {keys}  [unified]"
+            ).as_bytes());
+            let dialog = crate::read_approval_request(Grok, &screen).expect("approval in the pane");
+            assert_eq!(dialog.selected, 1);
+            assert!(dialog.once_choice().is_none() && dialog.answerable().is_none());
+        }
+    }
+
+    const ASK: &str = "   ◆ Waiting for answers: Which path?…    0.5s [stop]\r\n\r\n  ┃\r\n  ┃  Which path?\r\n  ┃\r\n  ┃\r\n  ┃  1 (○) First\r\n  ┃  2 (○) Second\r\n  ┃  z (○) Type your answer here\r\n  ┃\r\n  ┃  ↑/↓ navigate · y copy      Enter:submit\r\n  ┃\r\n\r\n  Tab:next answer  │  Esc:scrollback   [unified]";
+
+    // [queue.first] The CLI shows this question in place of its editor.
+    #[test]
+    fn grok_native_question_reaches_needs_you_and_does_not_expose_a_draft() {
+        use crate::question::{Control, read_live_question};
+        let screen = read(ASK, 3);
+        let lines = screen.visible_lines();
+        assert_eq!(
+            crate::client_dialog_lines(Grok, &lines),
+            Some(crate::ClientDialog::Question)
+        );
+        assert!(crate::read_approval_request(Grok, &screen).is_none());
+        let panel = read_live_question(Grok, &screen, &lines).unwrap();
+        assert!(panel.original.contains("Which path?"));
+        assert!(!matches!(panel.control, Control::Preview));
+        let edited = ASK
+            .replace("z (○) Type your answer here", "z (●) ❯ private draft")
+            .replace("Enter:submit", "Enter:edit")
+            .replace("Esc:scrollback", "Esc:unselect");
+        let screen = read(&edited, 1);
+        let panel = read_live_question(Grok, &screen, &screen.visible_lines()).unwrap();
+        assert!(matches!(panel.control, Control::Preview));
+        assert!(!panel.original.contains("private") && !panel.body.contains("private"));
+    }
+
+    // [queue.changed] No live keyboard authority comes from an old menu or a partial redraw.
+    #[test]
+    fn grok_question_requires_the_current_complete_list() {
+        use crate::question::{Control, read_live_question};
+        for change in [
+            ASK.replace("2 (○)", "3 (○)"),
+            ASK.replace("First", "Second"),
+            ASK.replace("1 (○)", "1 [x]"),
+            ASK.replace("1 (○)", "1 [ ]"),
+            ASK.replace("First", "Firs…"),
+            ASK.replace("↑/↓", "[2/2] ↑/↓"),
+            ASK.replace("◆ Waiting", "◆ Replying"),
+            ASK.replacen("Which path?", "Who owns it?", 1),
+            ASK.replace("↑/↓ navigate", "↑/↓ …"),
+            format!("{ASK}\x1b[?2026h"),
+        ] {
+            let screen = read(&change, 7);
+            let panel = read_live_question(Grok, &screen, &screen.visible_lines());
+            assert!(panel.is_none_or(|p| matches!(p.control, Control::Preview)));
+        }
+        let screen = read(&format!("{ASK}\r\n{GROK_IDLE}"), 5);
+        assert!(read_live_question(Grok, &screen, &screen.visible_lines()).is_none());
+    }
+
+    proptest! {
+        // [queue.unsure] A private answer can look like another option.
+        #[test]
+        fn grok_write_in_never_becomes_a_choice_or_a_public_label(text in "[^\\p{C}]{0,36}", width in 1..31usize) {
+            use crate::question::{Control, read_live_question};
+            let edited = ASK.replace("z (○) Type your answer here", &format!("z (●) ❯ draft:{text}"));
+            let screen = read(&edited, width);
+            if let Some(q) = read_live_question(Grok, &screen, &screen.visible_lines()) {
+                prop_assert!(matches!(q.control, Control::Preview));
+                prop_assert!(q.body.is_empty() && !q.original.contains("draft:"));
+            }
+        }
+    }
+
+    // [queue.first] In 30 columns Grok drops even the arrow hints in a group.
+    #[test]
+    fn grok_compact_group_is_a_question_with_no_remote_choice() {
+        let lines = [
+            "   ◆ Waiting …   0.5s [stop]",
+            "",
+            "  ┃",
+            "  ┃  Which path?",
+            "  ┃",
+            "  ┃",
+            "  ┃  1 (○) First",
+            "  ┃  2 (○) Second choi…",
+            "  ┃  z (○) Type your answe",
+            "  ┃",
+            "  ┃  [1/2…  Enter:select",
+            "  ┃",
+            "",
+            "  Tab:next answer  [unified]",
+        ];
+        let mut screen = VtScreen::new(25, 30, 0);
+        screen.feed(lines.join("\r\n").as_bytes());
+        let q =
+            crate::question::read_live_question(Grok, &screen, &screen.visible_lines()).unwrap();
+        assert!(matches!(q.control, crate::question::Control::Preview));
     }
 
     #[test]

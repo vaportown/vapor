@@ -225,7 +225,6 @@ impl Word {
     fn theirs(&self) -> &'static [&'static str] {
         match self {
             Self::Effort(Effort::Ultra) => &["ultracode"],
-            Self::Target(Target::Model(Family::Grok)) => &["grok", "grok-5-beta", "grok5"],
             Self::Target(Target::Model(Family::AntigravityOpus)) => &["agy-opus", "claude-opus"],
             Self::Target(Target::Model(Family::AntigravitySonnet)) => {
                 &["agy-sonnet", "claude-sonnet"]
@@ -456,8 +455,11 @@ mod tests {
     use crate::picker::tests::sample;
 
     #[test]
-    fn grok_aliases_choose_the_beta_only_when_offered() {
-        for name in ["@grok", "@grok5", "@grok-5-beta"] {
+    fn grok_names_the_family_without_promising_a_release() {
+        for name in ["@grok5", "@grok-5-beta", "@grok-4.7"] {
+            assert!(matches(name, &crate::sample::grok()).is_empty());
+        }
+        for name in ["@grok", "@Grok"] {
             assert_eq!(
                 matches(name, &crate::sample::grok())[0],
                 Word::Target(Target::Model(Family::Grok))

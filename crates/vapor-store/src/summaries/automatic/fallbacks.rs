@@ -36,7 +36,7 @@ impl Fallback {
 
     pub fn valid(destinations: &[Self], source: &str, choice: &Choice) -> bool {
         destinations.is_empty()
-            || (source == "all"
+            || (super::SummarySources::multiple(source)
                 && choice == &Choice::default()
                 && (destinations == Self::SESSION_WRITERS
                     || destinations == Self::SESSION_WRITERS_WITH_LOCAL
@@ -210,6 +210,50 @@ mod tests {
         assert_eq!(pending.policy.revision(), 5);
         assert!(pending.policy.allows_provider("codex"));
         assert!(pending.policy.allows_provider("antigravity"));
+        assert!(!pending.policy.allows_provider("grok"));
+    }
+
+    // [sessions.live] An earlier "all" covered three sources. A new grant
+    // starts at the new choice and expires with exactly that policy revision.
+    #[test]
+    fn grok_requires_a_new_source_grant_and_an_old_writer_cannot_extend_it() {
+        let dir = crate::TestDir::new("grok-summaries");
+        let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
+        let db = open();
+        let host = "fixture";
+        let old = db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+        assert!(!old.allows_provider("grok"));
+        let writers = Some(&Fallback::SESSION_WRITERS[..]);
+        let mut next = settings(old.revision());
+        next.source = "including-grok";
+        let updated = db
+            .configure_summary_destinations(host, next, writers, 20)
+            .unwrap();
+        assert_eq!(updated.since, 20);
+        assert!(updated.allows_provider("grok"));
+        assert!(!updated.allows_provider("other"));
+        assert!(!updated.vendors().contains(&ProviderKind::Grok));
+        drop(db);
+        let db = open();
+        assert!(
+            db.auto_summary_status(host, 21)
+                .unwrap()
+                .allows_provider("grok")
+        );
+        let reduced = db
+            .configure_summary_destinations(host, settings(updated.revision()), writers, 22)
+            .unwrap();
+        assert!(!reduced.allows_provider("grok"));
+        assert!(reduced.allows_provider("claude"));
+        assert!(
+            db.configure_summary_destinations(host, settings(updated.revision()), writers, 24)
+                .is_err()
+        );
+        assert!(
+            !db.auto_summary_status(host, 25)
+                .unwrap()
+                .allows_provider("grok")
+        );
     }
 
     /// 0.7.85 opens the list only for `routed`. With `all` it can still use

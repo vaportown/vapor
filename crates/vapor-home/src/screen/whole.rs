@@ -1473,7 +1473,8 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
             "GitHub PRs every 2h.",
             "Removes merged worktrees after 7 days.",
             "Money,",
-            "cents a day.",
+            "including Grok",
+            "Max $0.20/day.",
             "Keep these",
         ] {
             assert!(shown.contains(words), "{words} at {cols}\n{shown}");

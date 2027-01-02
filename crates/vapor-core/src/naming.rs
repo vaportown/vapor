@@ -43,6 +43,8 @@ const APP_NAMES: &[&str] = &[
     "openai codex",
     "antigravity",
     "agy",
+    "grok",
+    "grok build",
     "vapor",
 ];
 
@@ -51,6 +53,17 @@ const APP_NAMES: &[&str] = &[
 #[must_use]
 pub fn strip_status_glyph(raw: &str) -> &str {
     let mut rest = raw.trim();
+    // The Grok spinner carries a changing status ahead of the request.
+    // Keep separators in the request and normal titles from other clients.
+    if rest.ends_with(" - grok")
+        && let Some((mark, tail)) = rest.split_once(" - ")
+        && matches!(mark.chars().next(), Some('⠁'..='⣿'))
+        && mark.chars().count() == 1
+        && let Some((status, title)) = tail.split_once(" - ")
+        && status.ends_with('…')
+    {
+        rest = title;
+    }
     for _ in 0..2 {
         let Some((first, tail)) = rest.split_once(char::is_whitespace) else {
             break;
@@ -97,7 +110,8 @@ fn folder_of(cwd: &str) -> &str {
 #[must_use]
 pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     let squashed = squash(raw);
-    let mut title = strip_status_glyph(&squashed);
+    let title = strip_status_glyph(&squashed);
+    let mut title = title.strip_suffix(" - grok").unwrap_or(title);
     let folder = folder_of(cwd);
     // Codex appends the folder: "<thread name> | <folder>".
     if !folder.is_empty()
@@ -308,6 +322,28 @@ mod tests {
         assert_eq!(strip_status_glyph("✳"), "✳");
         assert_eq!(strip_status_glyph("3 things to fix"), "3 things to fix");
         assert_eq!(strip_status_glyph("· ⠙ Two glyphs"), "Two glyphs");
+    }
+
+    #[test]
+    fn grok_opening_titles_cannot_replace_the_task() {
+        let cwd = "/work/project";
+        for name in ["grok", "Grok Build", "⠙ Grok"] {
+            assert_eq!(clean_terminal_title(name, cwd), None);
+        }
+        for raw in [
+            "⠋ - Waiting for response… - Fix the Grok import - grok",
+            "Fix the Grok import - grok",
+        ] {
+            let reported = strip_status_glyph(raw);
+            assert_eq!(
+                clean_terminal_title(reported, cwd).as_deref(),
+                Some("Fix the Grok import")
+            );
+        }
+        assert_eq!(
+            clean_terminal_title("Fix the Grok import", cwd).as_deref(),
+            Some("Fix the Grok import")
+        );
     }
 
     #[test]

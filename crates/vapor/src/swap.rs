@@ -6720,7 +6720,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.waiting_for_record = true;
                     failures.set_native_id(None);
                     failures.opened_at = Some(UNIX_EPOCH + Duration::from_millis(after));
-                    if let Some(source) = &mut active.conversation_source {
+                    for source in [&mut active.trail_source, &mut active.conversation_source]
+                        .into_iter()
+                        .flatten()
+                    {
                         source.request_after_ms = Some(after);
                         source.explicit_id = None;
                     }
@@ -6833,6 +6836,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let prior = active.native_id.replace(id);
                 if active.provider == ProviderKind::Grok {
                     active.waiting_for_record = true;
+                    for source in [&mut active.trail_source, &mut active.conversation_source]
+                        .into_iter()
+                        .flatten()
+                    {
+                        source.explicit_id.clone_from(&active.native_id);
+                    }
+                    if let (Some(lease), Some(pid), Some(id)) = (
+                        rotation.active_lease(),
+                        active.child.process_id(),
+                        active.native_id.as_deref(),
+                    ) {
+                        heartbeat.sync_conversation(lease.token, pid, id);
+                    }
                 }
                 if let Some(old) = prior
                     && matches!(
@@ -10273,7 +10289,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<LivePty, String> {
         let (mut spec, review_route, launch_notice) =
             self.build_spawn_spec_with_hook(&account, initial)?;
-        let program = SessionProgram::prepare(&account, &spec.program)?;
+        let program = SessionProgram::prepare(&account, &mut spec)?;
         mark_session_lines(&mut spec, self.inbox.is_some());
         // Only a launch that resumes a conversation is asked about copying one. The
         // profile's record of its login can be large, so it is read for those alone.
@@ -11334,14 +11350,17 @@ impl ScreenView {
     /// Whether the client asks something in place of its editor. Codex can also keep a question
     /// above its editor, and then a digit is text.
     fn asks(&self) -> bool {
-        let claude = matches!(self.classification, ScreenClassification::ClaudeCode(_));
+        let replaces_editor = matches!(
+            self.classification,
+            ScreenClassification::ClaudeCode(_) | ScreenClassification::Grok(_)
+        );
         let menu = self.approval.as_ref();
         menu.is_some_and(|menu| menu.shortcut.is_none())
             || self.folder_question.is_some()
             || self.account_copy.is_some()
             || self.model_change
             || self.menu
-            || (claude && self.person_question())
+            || (replaces_editor && self.person_question())
     }
 
     /// Even a queued frame can contain the first bytes of a question.
@@ -12908,7 +12927,9 @@ impl HeartbeatState {
             self.delivered = entry;
             let sources = [&mut self.source, &mut self.conversation_source];
             for source in sources.into_iter().flatten() {
-                if source.pid == pid && source.kind == ProviderKind::Claude {
+                if source.pid == pid
+                    && matches!(source.kind, ProviderKind::Claude | ProviderKind::Grok)
+                {
                     source.explicit_id = Some(id.to_owned());
                 }
             }
@@ -14698,27 +14719,29 @@ mod tests {
 
     #[test]
     fn usage_and_chapters_come_from_the_conversation_that_is_open() {
-        let started = || {
-            Some(crate::trail::NativeSource {
-                pid: 23,
-                profile: "/profile".into(),
-                bin: "claude".into(),
-                cwd: "/work".into(),
-                profile_key: String::new(),
-                kind: ProviderKind::Claude,
-                explicit_id: Some("first".into()),
-                request_after_ms: None,
-            })
-        };
-        let mut state = HeartbeatState {
-            source: started(),
-            conversation_source: started(),
-            token: Some(LeaseToken(1)),
-            ..Default::default()
-        };
-        state.sync_conversation(LeaseToken(1), 23, "second");
-        for source in [state.source, state.conversation_source] {
-            assert_eq!(source.unwrap().explicit_id.as_deref(), Some("second"));
+        for client in [ProviderKind::Claude, ProviderKind::Grok] {
+            let started = || {
+                Some(crate::trail::NativeSource {
+                    pid: 23,
+                    profile: "/profile".into(),
+                    bin: client.command().into(),
+                    cwd: "/work".into(),
+                    profile_key: String::new(),
+                    kind: client,
+                    explicit_id: Some("first".into()),
+                    request_after_ms: None,
+                })
+            };
+            let mut state = HeartbeatState {
+                source: started(),
+                conversation_source: started(),
+                token: Some(LeaseToken(1)),
+                ..Default::default()
+            };
+            state.sync_conversation(LeaseToken(1), 23, "second");
+            for source in [state.source, state.conversation_source] {
+                assert_eq!(source.unwrap().explicit_id.as_deref(), Some("second"));
+            }
         }
     }
 
@@ -17238,16 +17261,17 @@ mod tests {
             .join("\n");
         std::fs::write(&file, wire).unwrap();
         let account = codex_account("codex:fixture", "codex:fixture", dir.path(), false);
-        let spec = SpawnSpec {
+        let mut spec = SpawnSpec {
             program: "/bin/cat".into(),
             argv: vec![file.to_string_lossy().into_owned()],
             env: vec![],
             cwd: dir.path().to_string_lossy().into_owned(),
             initial_prompt_via_queue: false,
         };
+        let program = SessionProgram::prepare(&account, &mut spec).unwrap();
         let mut pty = LivePty::spawn(
             &spec,
-            SessionProgram::prepare(&account, &spec.program).unwrap(),
+            program,
             account,
             TermSize { rows: 24, cols: 80 },
             ClientIdentity {
@@ -20661,7 +20685,7 @@ mod tests {
         let mut account = codex_account("agy:a", "agy:a", &dir, false);
         account.provider = ProviderKind::Antigravity;
         account.config_dir = None;
-        let spec = SpawnSpec {
+        let mut spec = SpawnSpec {
             // A client that stays and draws nothing, so a wait on its screen would last.
             program: "/bin/sleep".into(),
             argv: vec!["30".into()],
@@ -20669,9 +20693,10 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
             initial_prompt_via_queue: false,
         };
+        let program = SessionProgram::prepare(&account, &mut spec).unwrap();
         let mut pty = LivePty::spawn(
             &spec,
-            SessionProgram::prepare(&account, &spec.program).unwrap(),
+            program,
             account,
             TermSize { rows: 24, cols: 80 },
             ClientIdentity {
@@ -21270,9 +21295,10 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
             ] {
                 let mut spec = runner.build_spawn_spec(login, first).unwrap();
                 spec.program = client.to_string_lossy().into_owned();
+                let program = SessionProgram::prepare(login, &mut spec).unwrap();
                 let mut active = LivePty::spawn(
                     &spec,
-                    SessionProgram::prepare(login, &spec.program).unwrap(),
+                    program,
                     login.clone(),
                     runner.size.get(),
                     ClientIdentity::default(),
@@ -22315,8 +22341,42 @@ esac
         );
     }
 
+    // [prompt.models] [limit.safe] The terminal parser has no dependency
+    // on the model catalog. Every offered effort must keep the editor usable.
     #[test]
-    fn a_missing_grok_beta_does_not_look_like_an_empty_allowance() {
+    fn grok_releases_and_their_efforts_match_the_terminal_reader() {
+        use vapor_core::mission_routing::GrokRelease;
+        for release in GrokRelease::ALL {
+            for effort in release.efforts() {
+                for (suffix, expected) in [
+                    ("", None),
+                    (" · plan", Some(Mode::Plan)),
+                    (" · auto-review", Some(Mode::Auto)),
+                ] {
+                    let mut lines: Vec<String> = vapor_vt::samples::grok_composer(false, false)
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    let label = format!(" Grok {} ({}){suffix} ─", release.label(), effort.name());
+                    let rim = lines
+                        .iter_mut()
+                        .find(|line| line.starts_with("  ╰"))
+                        .unwrap();
+                    let fill = rim.chars().count() - 4 - label.chars().count();
+                    *rim = format!("  ╰{}{label}╯", "─".repeat(fill));
+                    assert_eq!(
+                        vapor_vt::classify_lines(vapor_vt::ProviderKind::Grok, &lines, None, None),
+                        ScreenClassification::Grok(GrokState::EmptyInputBox),
+                        "{label}"
+                    );
+                    assert_eq!(mode::on_screen(ProviderKind::Grok, &lines), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_grok_model_does_not_look_like_an_empty_allowance() {
         use vapor_providers::grok::UNLISTED;
         let mut row = codex_account("grok:a", "work", Path::new("/fixture/a"), false);
         row.provider = ProviderKind::Grok;

@@ -246,7 +246,7 @@ impl Family {
             Self::Helium => "Helium",
             Self::AntigravityOpus => "Claude Opus",
             Self::AntigravitySonnet => "Claude Sonnet",
-            Self::Grok => "Grok 5 Beta",
+            Self::Grok => "Grok",
             Self::Kimi => "Kimi",
             Self::DeepSeek => "DeepSeek",
             Self::Glm => "GLM",

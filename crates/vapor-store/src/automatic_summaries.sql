@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS automatic_summary_fallbacks (
     host TEXT PRIMARY KEY, epoch INTEGER NOT NULL, destinations TEXT NOT NULL
 );
 
+-- Extra sources need their own consent. A reader that knows only the
+-- three original sources ignores this table. A write from such a reader
+-- advances the policy epoch, invalidating the grant.
+CREATE TABLE IF NOT EXISTS automatic_summary_inputs (
+    host TEXT PRIMARY KEY, epoch INTEGER NOT NULL, provider TEXT NOT NULL
+);
+
 -- Check only this host's current UTC day when an event wakes the worker.
 CREATE INDEX IF NOT EXISTS automatic_summary_allowance
     ON mission_digest_calls(host,begun,amount,reserved)

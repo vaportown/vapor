@@ -46,4 +46,6 @@ Set `SESSION_ID` to an ID from the list before running the second command. Treat
 
 [Summarize sessions](settings.md) lets a model read conversation text to write titles and chapters. Vapor waits for your choice on the first run. Run `vapor history auto-summaries status` to check the source, model, and usage budget.
 
+An earlier `--source all` choice covers Claude Code, Codex, and Antigravity. To include Grok sessions, review the notice in [Settings](settings.md) or use `--source including-grok` when you set the daily and per-turn limits. A new grant starts with the new selection.
+
 To stop future summaries, run `vapor settings summarize-sessions off`. You can still search earlier summaries and find new sessions by title.
