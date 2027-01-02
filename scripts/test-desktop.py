@@ -30,6 +30,10 @@ Desktop = host["Desktop"]
 LONG = 150_000 * "€"
 
 
+class AwaitPaint(Exception):
+    """The window is mapped but GTK hasn't drawn its contents yet."""
+
+
 def journey(command, steps):
     app = Desktop(command)
     # A timeout should identify the last acknowledged transition. Record
@@ -79,8 +83,15 @@ def journey(command, steps):
                 if GLib.get_monotonic_time() < ready[0]:
                     return True
                 ready[0] = 0
+            try:
+                step(app)
+            except AwaitPaint as waiting:
+                # Checkpoints precede input. Retry on a later poll, under
+                # the same journey timeout, without sending the input twice.
+                recent.append(("paint", str(waiting)))
+                app.window.queue_draw()
+                return True
             steps.pop(0)
-            step(app)
             if not steps:
                 result.append("done")
                 return False
@@ -534,7 +545,8 @@ def native_checkpoint(app, name):
     snapshot = gtk.Snapshot.new()
     gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
     node = snapshot.to_node()
-    assert node is not None, name
+    if node is None:
+        raise AwaitPaint(name)
     texture = window.get_renderer().render_texture(node, None)
     data = texture.save_to_png_bytes().get_data()
     with (Path(folder) / (name + ".png")).open("xb") as out:
