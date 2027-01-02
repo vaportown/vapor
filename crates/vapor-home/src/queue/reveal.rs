@@ -9,6 +9,21 @@ use vapor_proto::home::REVEAL_QUESTION;
 
 pub(super) const OPENING: &str = "Opening question…";
 
+#[derive(Clone, Copy)]
+pub enum QuestionStatus {
+    Opening,
+    Failed(&'static str),
+}
+
+impl QuestionStatus {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Opening => OPENING,
+            Self::Failed(message) => message,
+        }
+    }
+}
+
 pub(crate) fn codex_question(need: &Need) -> bool {
     (need.kind == NeedKind::Question || suspended_form(need))
         && need.client == Some(vapor_proto::home::Client::Codex)
@@ -40,7 +55,9 @@ pub(crate) fn display_text(need: &Need) -> &str {
 #[derive(Debug)]
 pub(super) struct Revealing {
     preview: Box<Need>,
-    pub(super) until: Secs,
+    /// A refusal ends the wait, but a late editor can still replace
+    /// this preview while the person keeps it selected.
+    pub(super) until: Option<Secs>,
 }
 
 impl Revealing {
@@ -82,7 +99,9 @@ pub(crate) fn reveal_button(need: &Need, now: Secs) -> Option<Tap> {
 
 impl Queue {
     pub(super) fn revealing(&self, cx: &Cx) -> Option<&Revealing> {
-        self.revealing.as_ref().filter(|r| cx.now < r.until)
+        self.revealing
+            .as_ref()
+            .filter(|r| r.until.is_some_and(|until| cx.now < until))
     }
 
     pub(super) fn between_forms(&self, home: &Home, cx: &Cx) -> bool {
@@ -119,6 +138,27 @@ impl Queue {
         self.revealing(cx).is_some_and(|r| r.matches(need))
             || (need.queued_question() || need.kind == NeedKind::Question && need.question_menu())
                 && matches!(&need.reply, Reply::One { answers } if answers.is_empty())
+    }
+
+    // [queue.changed] A refusal belongs to the shortcut that failed.
+    // A session link can replace it even before the version changes.
+    pub(super) fn question_status(&self, need: &Need, cx: &Cx) -> Option<QuestionStatus> {
+        if self.opening_question(need, cx) {
+            return Some(QuestionStatus::Opening);
+        }
+        let r = self.revealing.as_ref()?;
+        if r.until.is_some()
+            || !r.matches(need)
+            || need.kind != NeedKind::Question
+            || !matches!(need.reply, Reply::One { .. })
+        {
+            return None;
+        }
+        Some(QuestionStatus::Failed(if need.question_menu() {
+            "The question didn’t update."
+        } else {
+            "Couldn’t open the question."
+        }))
     }
 
     pub(super) fn reveal(
@@ -165,7 +205,7 @@ impl Queue {
         preview.reply = Reply::One { answers: vec![] };
         self.revealing = Some(Revealing {
             preview,
-            until: cx.now + HIDE,
+            until: Some(cx.now + HIDE),
         });
         self.on = None;
         self.neutral = Some(version(need));
@@ -179,8 +219,7 @@ impl Queue {
     // [queue.changed] Only the highlight follows the unique live
     // form in that session. Never carry a choice or a draft with it.
     pub(super) fn follow_question(&mut self, items: &[&Need], home: &Home, cx: &Cx) -> bool {
-        let Some(r) = self.revealing(cx) else {
-            self.revealing = None;
+        let Some(r) = &self.revealing else {
             return false;
         };
         if let Some(index) = items.iter().position(|n| r.matches(n)) {
@@ -199,27 +238,22 @@ impl Queue {
             self.stand(index, home, cx);
             self.neutral = self.at.clone();
             self.writing = false;
+        } else if self.revealing(cx).is_none() {
+            // Without a live preview or its replacement the position
+            // is free again. Never wait indefinitely across a gap.
+            self.revealing = None;
+            return false;
         }
         true
     }
 
-    pub(super) fn reveal_reply(&mut self, need: &str, seen: &str, reply: &HomeReply) -> Did {
-        let current = self
-            .revealing
-            .as_ref()
-            .is_some_and(|r| r.preview.id == need && r.preview.seen == seen);
-        if current && let HomeReply::Refused { .. } = reply {
-            let menu = self
-                .revealing
-                .take()
-                .is_some_and(|r| r.preview.question_menu());
-            let message = if menu {
-                "The question didn’t update. Choose Open to check the session."
-            } else {
-                "Couldn’t open the question. Choose Show question to retry or Open to check the session."
-            };
-            return Did::And(Then::Say(message.into()));
+    pub(super) fn reveal_reply(&mut self, need: &str, seen: &str, reply: &HomeReply) {
+        if let HomeReply::Refused { .. } = reply
+            && let Some(r) = &mut self.revealing
+            && r.preview.id == need
+            && r.preview.seen == seen
+        {
+            r.until = None;
         }
-        Did::Done
     }
 }

@@ -171,6 +171,7 @@ impl Screen {
         &self,
         section: u8,
         connected: bool,
+        can_reveal: bool,
         requests: &mut Vec<RequestChoice>,
     ) -> Option<Vec<presentation::Paragraph>> {
         let home = &self.home;
@@ -201,6 +202,16 @@ impl Screen {
                     let mut body = vec![item.text.as_str()];
                     body.extend(item.detail.as_deref());
                     body.extend(item.held.as_deref());
+                    if selected && let Some(status) = inbox.question {
+                        body.push(status.text());
+                        if can_reveal
+                            && selectable
+                            && matches!(status, crate::queue::QuestionStatus::Failed(_))
+                            && crate::queue::reveal_button(item, self.now).is_some()
+                        {
+                            body.push("Select this request again to retry.");
+                        }
+                    }
                     let marker = if selected { "Selected  ·  " } else { "" };
                     entries.push((
                         format!(

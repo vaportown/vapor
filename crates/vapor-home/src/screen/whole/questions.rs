@@ -502,10 +502,7 @@ fn a_lost_reply_never_triggers_a_second_shortcut() {
     assert!(!shown.contains("Stale reply"));
 }
 
-// [queue.person-answers] A refusal leaves both the fallback and the
-// session available. A real answer will always need a separate gesture.
-#[test]
-fn a_refused_shortcut_keeps_the_same_request_and_a_manual_fallback() {
+fn refused_preview() -> Screen {
     let (mut screen, number) = opened_preview();
     screen.daemon(
         FromDaemon::Reply(
@@ -517,6 +514,14 @@ fn a_refused_shortcut_keeps_the_same_request_and_a_manual_fallback() {
         ),
         1_000,
     );
+    screen
+}
+
+// [queue.person-answers] A refusal leaves both the fallback and the
+// session available. A real answer will always need a separate gesture.
+#[test]
+fn a_refused_shortcut_keeps_the_same_request_and_a_manual_fallback() {
+    let mut screen = refused_preview();
     for ms in [1_100, 1_500, 2_000] {
         screen.settle(ms);
         assert!(actions(&mut screen).is_empty());
@@ -528,26 +533,97 @@ fn a_refused_shortcut_keeps_the_same_request_and_a_manual_fallback() {
     );
     assert!(!shown.contains("your answer"), "{shown}");
     assert!(!shown.contains("Postgres"), "{shown}");
+    assert!(shown.contains("Couldn’t open"), "{shown}");
+    let retry = tap_words(screen.frame(), "Show question").unwrap();
+    screen.input(retry, 2_100);
+    assert_eq!(actions(&mut screen), [reveal(&queued())]);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Opening question") && !shown.contains("Couldn’t open"),
+        "{shown}"
+    );
+}
+
+// [queue.changed] If the client times out and recovers, a retry
+// belongs only to the preview that offered the shortcut.
+#[test]
+fn a_late_editor_and_a_session_fallback_retire_the_refusal() {
+    for fallback in [false, true] {
+        let mut screen = refused_preview();
+        let other = sample::busy().needs.remove(1);
+        if fallback {
+            let pane = Need {
+                kind: NeedKind::CheckSession,
+                reply: Reply::Pane,
+                text: "Open the session to read the question.".into(),
+                ..queued()
+            };
+            screen.daemon(all(requests([pane, other.clone()])), 1_500);
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains("Open the session")
+                    && !shown.contains("Show question")
+                    && !shown.contains("Couldn’t open"),
+                "{shown}"
+            );
+        }
+        // The editor may take a new ID behind the other request.
+        screen.daemon(all(requests([other, editor()])), 2_000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Tablet")
+                && !shown.contains("Show question")
+                && !shown.contains("Couldn’t open"),
+            "{shown}"
+        );
+        assert!(actions(&mut screen).is_empty());
+    }
+}
+
+// [queue.next] Timing out restores manual actions. A late form
+// replaces a highlighted preview even when the list reorders.
+#[test]
+fn the_timer_cannot_move_a_late_question_to_the_back() {
+    let (mut screen, _) = opened_preview();
+    let other = sample::busy().needs.remove(1);
+    screen.clock(sample::NOW + 12, 0);
+    screen.daemon(all(requests([queued(), other.clone()])), 12_000);
+    assert!(text(&mut screen).contains("Show question"));
+    screen.daemon(all(requests([other, editor()])), 13_000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Tablet") && !shown.contains("Postgres"),
+        "{shown}"
+    );
+    assert!(actions(&mut screen).is_empty());
 }
 
 // [queue.next] An explicit move to another request wins, even if
 // the client finishes opening the first editor a moment later.
 #[test]
 fn a_late_editor_cannot_pull_the_highlight_back() {
-    let (mut screen, _) = opened_preview();
-    let other = sample::busy().needs.remove(1);
-    screen.daemon(all(requests([other.clone()])), 1_000);
-    screen.frame();
-    let peer = tap_words(screen.frame(), "Add rate").unwrap();
-    screen.input(peer, 2_000);
-    assert!(text(&mut screen).contains("Postgres"));
-    screen.daemon(all(requests([editor(), other])), 3_000);
-    let shown = text(&mut screen);
-    assert!(
-        shown.contains("Postgres") && !shown.contains("Tablet"),
-        "{shown}"
-    );
-    assert!(actions(&mut screen).is_empty());
+    for refused in [false, true] {
+        let other = sample::busy().needs.remove(1);
+        let mut screen = if refused {
+            refused_preview()
+        } else {
+            let (mut screen, _) = opened_preview();
+            screen.daemon(all(requests([other.clone()])), 1_000);
+            screen
+        };
+        let peer = tap_words(screen.frame(), "Add rate").unwrap();
+        screen.input(peer, 2_000);
+        assert!(text(&mut screen).contains("Postgres"));
+        screen.daemon(all(requests([editor(), other])), 3_000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Postgres")
+                && !shown.contains("Tablet")
+                && !shown.contains("Couldn’t open"),
+            "{shown}"
+        );
+        assert!(actions(&mut screen).is_empty());
+    }
 }
 
 // [queue.next] The missing item still has a place between its neighbors.

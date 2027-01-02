@@ -577,6 +577,7 @@ impl Screen {
             .clone()
             .filter(|key| rows.iter().any(|r| &r.id == key));
         let connected = self.connected() && !self.missed;
+        let can_reveal = connected && state.review.is_none() && draft.text.is_empty();
         let launch = state.review.is_none() && self.eligible(review::Kind::Prompt, &draft);
         let question = state.review.is_none() && self.eligible(review::Kind::Question, &draft);
         let controls = pages::Controls::new(
@@ -632,7 +633,7 @@ impl Screen {
             self.session_document(active, None, controls.page == 2, connected)?
         } else if controls.page >= 3 {
             reader::Document {
-                rows: self.desktop_page(controls.page, connected, &mut requests)?,
+                rows: self.desktop_page(controls.page, connected, can_reveal, &mut requests)?,
                 ..Default::default()
             }
         } else {
@@ -719,12 +720,8 @@ impl Screen {
                     queue::is(n, &item.version) && queue::reveal_button(n, self.now).is_some()
                 })
         });
-        let reveal = queued.filter(|&i| {
-            connected
-                && review.is_none()
-                && draft.text.is_empty()
-                && state.reveal.as_ref() == Some(&requests[i].version)
-        });
+        let reveal =
+            queued.filter(|&i| can_reveal && state.reveal.as_ref() == Some(&requests[i].version));
         let layout = presentation::layout([
             state.style[6] > 0,
             review.is_some(),
@@ -916,6 +913,7 @@ impl State {
             return Err("destination");
         }
         let presented = matches!(intent, Intent::Presented { .. });
+        let explicit = matches!(intent, Intent::Request { .. });
         let selecting = matches!(
             intent,
             Intent::Browse { page: 3, .. } | Intent::Request { .. } | Intent::Follow { .. }
@@ -1284,7 +1282,8 @@ impl State {
             let inbox = screen.parts[Which::Queue as usize].desktop_inbox(&screen.home, &cx);
             if inbox.can_select
                 && let Some(need) = inbox.items.get(inbox.selected)
-                && !screen.reveal.tried(need)
+                && !matches!(inbox.question, Some(queue::QuestionStatus::Opening))
+                && (explicit || !screen.reveal.tried(need))
                 && queue::reveal_button(need, screen.now).is_some()
             {
                 self.reveal = Some(queue::version(need));
@@ -1531,7 +1530,7 @@ mod tests {
                 .rows
         } else {
             screen
-                .desktop_page(section, connected, &mut Vec::new())
+                .desktop_page(section, connected, false, &mut Vec::new())
                 .unwrap()
         };
         paragraphs

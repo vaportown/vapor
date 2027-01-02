@@ -10,6 +10,7 @@
 
 pub mod below;
 mod reveal;
+pub use reveal::QuestionStatus;
 use reveal::{OPENING, Revealing};
 pub(crate) use reveal::{codex_question, display_text, reveal_button};
 
@@ -1242,10 +1243,14 @@ impl Queue {
             choices: choices(need, None, home, cx),
             on: None,
         };
-        let opening = self.opening_question(need, cx);
-        if opening {
-            shown.choices.retain(|c| !matches!(c, Choice::Answer(_)));
-            shown.text.push(row(need, Piece::new(Tone::Dim, OPENING)));
+        let status = self.question_status(need, cx);
+        let opening = matches!(status, Some(QuestionStatus::Opening));
+        if let Some(status) = status {
+            if opening {
+                shown.choices.retain(|c| !matches!(c, Choice::Answer(_)));
+            }
+            let tone = if opening { Tone::Dim } else { Tone::Caution };
+            shown.text.push(row(need, Piece::new(tone, status.text())));
         }
         let mut resume = draft(need).is_some();
         // Keep Other as the way back into the editor. A second tap on
@@ -1889,6 +1894,9 @@ impl Part for Queue {
     fn desktop_inbox<'a>(&'a self, home: &'a Home, cx: &Cx) -> crate::view::DesktopInbox<'a> {
         let (items, selected) = self.displayed(home, cx);
         crate::view::DesktopInbox {
+            question: items
+                .get(selected)
+                .and_then(|n| self.question_status(n, cx)),
             selected,
             items,
             can_select: !self.open
@@ -3059,7 +3067,7 @@ impl Part for Queue {
     /// asker stops waiting shows minutes, and seconds once less than one is left.
     fn changes_at(&self, now: Secs) -> Option<Secs> {
         let back = self.sent.iter().map(|sent| sent.until);
-        let back = back.chain(self.revealing.as_ref().map(|r| r.until));
+        let back = back.chain(self.revealing.as_ref().and_then(|r| r.until));
         let ends = self.ends.iter().filter(|end| **end > now);
         let ends = ends.map(|end| match end - now {
             0..60 => now + 1,
@@ -3078,7 +3086,8 @@ impl Part for Queue {
             } = to
             && question_control(seen, id)
         {
-            return self.reveal_reply(need, seen, &reply);
+            self.reveal_reply(need, seen, &reply);
+            return Did::Done;
         }
         if let HomeRequest::ReadAnswer { need, seen } = to {
             let revision = (need.clone(), seen.clone());

@@ -737,6 +737,7 @@ pub enum ScrollBy {
 pub struct DesktopInbox<'a> {
     pub items: Vec<&'a vapor_proto::home::Need>,
     pub selected: usize,
+    pub question: Option<crate::queue::QuestionStatus>,
     pub can_select: bool,
 }
 

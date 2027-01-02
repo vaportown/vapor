@@ -105,6 +105,97 @@ fn the_visible_selected_request_opens_without_an_answer_review() {
     }
 }
 
+// [queue.changed] A failed shortcut belongs to one reader. Returning
+// to the page does not retry it, but selecting the request can.
+#[test]
+fn a_refusal_in_the_reader_waits_for_an_explicit_retry() {
+    use vapor_proto::home::{HomeReply, Refusal};
+    let (mut screen, mut state) = destination(true);
+    let has = |state: &State, word: &str| {
+        state
+            .view
+            .as_ref()
+            .unwrap()
+            .reader
+            .iter()
+            .any(|p| p.text.contains(word))
+    };
+    state.handle(&mut screen, presented(&state)).unwrap();
+    let number = screen
+        .effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Ask(
+                number,
+                HomeRequest::Answer {
+                    given: Given::One(id),
+                    ..
+                },
+            ) if id == "reveal" => Some(number),
+            _ => None,
+        })
+        .unwrap();
+    state.update(&mut screen);
+    assert!(has(&state, "Opening question"));
+    let frame = state.frame;
+    state
+        .handle(&mut screen, Intent::Request { frame, index: 0 })
+        .unwrap();
+    state.update(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().reveal, None);
+    state.handle(&mut screen, presented(&state)).unwrap();
+    no_writes(&mut screen);
+    screen.daemon(
+        FromDaemon::Reply(
+            number,
+            HomeReply::Refused {
+                why: Refusal::Failed,
+                say: "No confirmation".into(),
+            },
+        ),
+        1_000,
+    );
+    state.update(&mut screen);
+    assert!(has(&state, "Couldn’t open") && !has(&state, "Show question"));
+    assert!(has(&state, "again to retry"));
+    screen.home.needs[0].held = Some("Waiting for a connection.".into());
+    state.update(&mut screen);
+    assert!(!has(&state, "again to retry"));
+    screen.home.needs[0].held = None;
+    state.update(&mut screen);
+    replace(&mut screen, &mut state, 0, 0, "Draft");
+    assert!(!has(&state, "again to retry"));
+    replace(&mut screen, &mut state, 0, 5, "");
+    for page in [0, 3] {
+        let frame = state.frame;
+        state
+            .handle(&mut screen, Intent::Browse { frame, page })
+            .unwrap();
+        state.update(&mut screen);
+        state.handle(&mut screen, presented(&state)).unwrap();
+        no_writes(&mut screen);
+    }
+    let frame = state.frame;
+    state
+        .handle(&mut screen, Intent::Request { frame, index: 0 })
+        .unwrap();
+    state.update(&mut screen);
+    no_writes(&mut screen);
+    assert_eq!(state.view.as_ref().unwrap().reveal, Some(0));
+    state.handle(&mut screen, presented(&state)).unwrap();
+    assert!(screen.effects().into_iter().any(|e| matches!(e,
+        Effect::Ask(_, HomeRequest::Answer { given: Given::One(id), .. }) if id == "reveal"
+    )));
+    state.update(&mut screen);
+    assert!(has(&state, "Opening question") && !has(&state, "Couldn’t open"));
+    let mut home = sample::busy();
+    home.needs = vec![editor()];
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 2_000);
+    state.update(&mut screen);
+    assert!(has(&state, "Which target?") && !has(&state, "Opening question"));
+    no_writes(&mut screen);
+}
+
 // [queue.changed] A stale, covered, or hidden page can't act on the
 // request that took a visible item's place.
 #[test]
