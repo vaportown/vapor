@@ -531,6 +531,10 @@ impl Screen {
         field.is_some_and(|field| field.desktop_select(anchor, caret))
     }
 
+    fn listed_missions(&self) -> Vec<&vapor_proto::home::Mission> {
+        self.parts[Which::Missions as usize].desktop_missions(&self.home)
+    }
+
     fn desktop_overview(&self, state: &State) -> Option<Overview> {
         let home = &self.home;
         let draft = self.desktop_draft();
@@ -589,7 +593,7 @@ impl Screen {
         let mut balances = Vec::new();
         let mut requests = Vec::new();
         let workers = if controls.page == 4 {
-            pages::workers(home)
+            pages::workers(home, self.listed_missions())
         } else {
             Vec::new()
         };
@@ -629,7 +633,12 @@ impl Screen {
                 .iter()
                 .map(|n| (n.from.as_str(), n.text.as_str()))
                 .collect();
-            let mission_lines = missions::overview(home, &self.cx(Which::Missions), connected);
+            let mission_lines = missions::overview(
+                self.listed_missions(),
+                home,
+                &self.cx(Which::Missions),
+                connected,
+            );
             let missions: Vec<_> = mission_lines
                 .iter()
                 .map(|(_, title, summary)| (title.as_str(), summary.as_str()))
@@ -1462,7 +1471,7 @@ mod tests {
 
     fn page_text(screen: &Screen, section: u8, connected: bool) -> String {
         let paragraphs = if section == 4 {
-            let active = crate::missions::in_order(&screen.home, false);
+            let active = screen.listed_missions();
             screen
                 .mission_document(active.first().copied(), connected, false)
                 .rows
@@ -1633,6 +1642,40 @@ mod tests {
         assert!(doc.rows.iter().any(|p| p.text == "The build failed."));
     }
 
+    // [missions.list] [sessions.count] The overview and the Missions
+    // page use the same order even when the earliest check changes.
+    #[test]
+    fn native_lists_update_in_place() {
+        let (mut screen, mut state) = open();
+        let ids = |state: &State| {
+            let view = state.view.as_ref().unwrap();
+            let sessions = view.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+            let missions = view
+                .links
+                .iter()
+                .filter_map(|link| match &link.to {
+                    reader::Target::Mission(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (sessions, missions)
+        };
+        let before = ids(&state);
+        assert!(before.0.len() > 1 && before.1.len() > 1);
+        let mut home = screen.home.clone();
+        home.missions[0].state = MissionState::Resting;
+        home.missions[0].next_check = Some(sample::NOW + 86_400);
+        home.missions[2].state = MissionState::Working;
+        home.sessions[0].state = SessionState::Done;
+        home.version += 1;
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 2000);
+        state.update(&mut screen);
+        assert_eq!(ids(&state), before);
+        state.page = 4;
+        state.update(&mut screen);
+        assert!(ids(&state).1.starts_with(&before.1));
+    }
+
     // [missions.list] [queue.changed] Identical text must not redirect a link.
     #[test]
     fn overview_links_follow_the_item_that_supplied_the_heading() {
@@ -1646,7 +1689,7 @@ mod tests {
             frame: state.frame,
             index,
         };
-        let items = crate::missions::in_order(&screen.home, false);
+        let items = screen.listed_missions();
         let name = items[1].id.clone();
         let target = reader::Target::Mission(name.clone());
         let index = view
@@ -1743,7 +1786,7 @@ mod tests {
             Some(sample::NOW + 600),
         ] {
             screen.home.sessions[0].state = SessionState::WaitingForUsage { until };
-            let options = pages::workers(&screen.home);
+            let options = pages::workers(&screen.home, screen.listed_missions());
             let choice = options
                 .iter()
                 .find(|c| c.worker.session == screen.home.sessions[0].id)
@@ -2091,6 +2134,10 @@ mod tests {
         };
         let text = overview(&screen);
         assert!(text.contains("Six answered today, none left."), "{text}");
+        let issues_first = |text: &str| {
+            text.find("Answer new issues").unwrap() < text.find("Translate the help").unwrap()
+        };
+        assert!(issues_first(&text));
         assert!(text.contains("scheduled") && text.contains("w1") && text.contains("problem"));
         assert!(!text.contains("Six issues need a reply"));
         assert!(!text.contains("Write the upgrade guide"));
@@ -2112,7 +2159,7 @@ mod tests {
         let text = overview(&screen);
         assert!(text.contains("paused") && text.contains("Check the new issues."));
         assert!(!text.contains("Detailed instructions."));
-        assert!(text.find("Translate the help").unwrap() < text.find("Answer new issues").unwrap());
+        assert!(issues_first(&text));
         screen.home.missions[2].state = MissionState::Done;
         assert!(overview(&screen).contains("done, still checking"));
         screen.home.missions[2].next_check = None;
