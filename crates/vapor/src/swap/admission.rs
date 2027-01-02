@@ -73,6 +73,13 @@ impl StartQuestion {
 }
 
 impl LivePty {
+    // TermModes has consumed the entire chunk by the time a frame is
+    // observed. Remember the two facts independently so disabling paste
+    // for a repaint cannot erase a welcome seen earlier in the same read.
+    pub(super) fn admission_welcome(&self, seen: bool) -> bool {
+        seen && (self.modes.bracketed_paste || self.modes.enabled_paste)
+    }
+
     /// Inspect frames overwritten within one read as well as the last one.
     /// A busy grid breaks the hold even when the client emits no status
     /// report. The longer welcome interval applies to all later frames.
@@ -83,7 +90,7 @@ impl LivePty {
         welcome: &mut bool,
     ) -> ScreenView {
         let mut notice_welcome = |pty: &Self| {
-            if !*welcome && pty.provider == ProviderKind::Codex && pty.modes.bracketed_paste {
+            if !*welcome && pty.provider == ProviderKind::Codex {
                 *welcome = vapor_vt::classify::codex_welcome(&pty.screen);
             }
         };
@@ -209,7 +216,7 @@ pub(super) fn wait_for_replacement_admission(
         if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
             ended = Some(now);
         }
-        let grace = if welcome {
+        let grace = if rep.admission_welcome(welcome) {
             WELCOME_GRACE
         } else {
             Duration::ZERO
@@ -447,7 +454,7 @@ pub(super) fn wait_for_replacement_admission(
             complete: rep.screen.frame_complete(),
             current: pending_output.is_none() && rep.output_current(),
             running: ended.is_none(),
-            welcome,
+            welcome: rep.admission_welcome(welcome),
         };
         let elapsed = now.duration_since(since).as_millis().min(u64::MAX as u128) as u64;
         match editor.after(elapsed) {

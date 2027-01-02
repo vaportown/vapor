@@ -4578,15 +4578,32 @@ fn the_quiet_period_observes_frames_overwritten_inside_a_read() {
         assert!(!welcome && written.text().is_empty());
     }
 
-    let (mut client, _reader, written, _) = idle_handoff_client();
-    client.provider = ProviderKind::Codex;
-    client.modes.bracketed_paste = true;
     let welcome_frame = CODEX_IDLE.replace("• Done.", "  >_ OpenAI Codex (v0.180.0)");
-    let redraw = frame(&welcome_frame) + &frame(CODEX_IDLE);
-    let mut welcome = false;
-    let mut held = None;
-    client.admission_output(redraw.as_bytes(), &mut held, &mut welcome);
-    assert!(welcome && written.text().is_empty());
+    let on = "\x1b[?2004h";
+    let off = "\x1b[?2004l";
+    let first = format!("{on}{}", frame(&welcome_frame));
+    let redraw = format!("{first}{off}{}", frame(CODEX_IDLE));
+    for split in [
+        0,
+        on.len() - 1,
+        on.len(),
+        first.len(),
+        first.len() + 5,
+        first.len() + off.len(),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        client.provider = ProviderKind::Codex;
+        let mut welcome = false;
+        let mut held = None;
+        let (head, tail) = redraw.as_bytes().split_at(split);
+        if !head.is_empty() {
+            client.admission_output(head, &mut held, &mut welcome);
+        }
+        client.admission_output(tail, &mut held, &mut welcome);
+        assert!(client.admission_welcome(welcome), "split at {split}");
+        assert!(!client.modes.bracketed_paste);
+        assert!(written.text().is_empty());
+    }
 }
 
 // [limit.safe] With an open reader there is no EOF when the launcher
