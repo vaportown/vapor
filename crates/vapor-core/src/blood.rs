@@ -7,6 +7,7 @@
 use crate::capacity::Change;
 
 unsafe extern "C" {
+    fn vapor_replacement_v1(flags: u8, elapsed_ms: u64) -> u8;
     fn vapor_held_v1(first: u64, at: u64) -> u8;
     fn vapor_observe_v1(flags: u8, reserve: u64, recover: u64, prior: u64, current: u64) -> u8;
     fn vapor_edit_v1(
@@ -666,6 +667,20 @@ pub(crate) fn reach(flags: u8, column: u16, start: u16, width: u16) -> Option<u1
         )
     } {
         (n @ 1..=3, 0) => Some(u16::from(n - 1)),
+        _ => None,
+    }
+}
+
+pub(crate) fn replacement(flags: u8, elapsed_ms: u64) -> Option<u8> {
+    // SAFETY: Only flags and a duration cross the boundary. Check the
+    // thread's trap before calling any other export.
+    match unsafe {
+        (
+            vapor_replacement_v1(flags, elapsed_ms),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    } {
+        (step @ 1..=3, 0) => Some(step),
         _ => None,
     }
 }

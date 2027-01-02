@@ -74,6 +74,20 @@ impl Link for StandIn {
             role => {
                 let home = match role.split_once(' ') {
                     #[cfg(feature = "desktop")]
+                    _ if role == "history" => {
+                        // [missions.list] The scan finished answering issues.
+                        // The repairs still need an owner.
+                        let mut home = sample::busy();
+                        home.missions[2]
+                            .findings
+                            .push(vapor_proto::home::FindingLine {
+                                text: "Current findings · 4 unassigned · 4 P1 pending".into(),
+                                mission: None,
+                                repair_status: Some("4 P1 unassigned".into()),
+                            });
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
                     _ if role == "refresh" => {
                         let mut home = sample::busy();
                         home.usage.logins.truncate(1);

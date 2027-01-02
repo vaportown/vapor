@@ -461,6 +461,29 @@ impl VaporStore {
         Ok(())
     }
 
+    /// [missions.recover] Look up an explicitly linked PR without polling
+    /// a forge, advancing a sweep, or dropping results outside the list page.
+    pub fn linked_pull_request(
+        &self,
+        host: &str,
+        forge_host: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<TrackedPrRecord>, String> {
+        self.read(|conn| {
+            let rows = conn.query_cached(
+                &format!(
+                    "SELECT {TRACKED_PR_COLS} FROM tracked_prs
+                    WHERE host=?1 AND forge='github' AND repo=?3 AND pr=?4
+                      AND (forge_host=?2 OR (forge_host='' AND ?2='github.com'))
+                    ORDER BY forge_host DESC LIMIT 1"
+                ),
+                &[host.into(), forge_host.into(), repo.into(), number.into()],
+            )?;
+            Ok(rows.first().map(parse_tracked_pr_row))
+        })
+    }
+
     /// List open pull requests before history, newest updates first in each group.
     pub fn tracked_prs_list(
         &self,

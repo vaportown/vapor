@@ -700,6 +700,12 @@ impl Manager {
             .any(|f| f.state == vapor_proto::missions::Disposition::Open)
         {
             Some("An open finding needs verification or a reason to defer it.")
+        } else if self
+            .findings
+            .keys()
+            .any(|key| self.receiving(key).is_some())
+        {
+            Some("Check the repair route before completing the report.")
         } else if state.rules.values().any(|w| w.once) {
             Some("Waiting for a one-time check.")
         } else if state.objectives.values().any(Objective::open) {

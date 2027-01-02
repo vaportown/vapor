@@ -6,6 +6,9 @@
 //! Everything here blocks, and nothing here reads the clock. So a test can run a whole week in
 //! a moment. `super::keep` calls it from the daemon.
 
+#[path = "desk_repairs.rs"]
+mod repairs;
+
 #[path = "desk_scaling.rs"]
 mod scaling;
 
@@ -195,6 +198,14 @@ impl Known {
     }
 }
 
+// Empty managers keep their place in the ordinary sweep, even if they
+// couldn't be decoded. The final read reports corruption to the person.
+fn snapshots(all: Vec<Managed>) -> Vec<(MissionRecord, Option<Manager>)> {
+    all.into_iter()
+        .map(|row| (row.mission, Manager::decode(&row.manager).ok()))
+        .collect()
+}
+
 impl Desk {
     pub(super) fn new(state: DaemonState, hands: Arc<dyn Hands>) -> Self {
         // A daemon that stopped in the middle of a turn left its folder.
@@ -230,22 +241,27 @@ impl Desk {
         for id in &disabled_shepherds {
             self.follow(id, None);
         }
-        let mut all = usage::managed(&self.state, &db)?;
-        // Whoever waits longest for usage goes first when some comes back.
-        all.sort_by_cached_key(|m| {
-            let empty = Manager::decode(&m.manager).ok().and_then(|m| m.empty);
-            empty.map_or(u64::MAX, |empty| empty.since)
-        });
+        let mut all = snapshots(usage::managed(&self.state, &db)?);
         let mut waiting = BTreeMap::new();
-        for managed in all {
-            let id = &managed.mission.id;
-            if disabled_shepherds.contains(id) {
-                continue;
-            }
-            if managed.mission.status == Status::Active
-                && let Err(why) = super::unbound(&self.state, &managed.mission.folder)
+        for (mission, _) in &all {
+            if !disabled_shepherds.contains(&mission.id)
+                && mission.status == Status::Active
+                && let Err(why) = super::unbound(&self.state, &mission.folder)
             {
-                waiting.insert(id.clone(), why);
+                waiting.insert(mission.id.clone(), why);
+            }
+        }
+        let held = |id: &str| disabled_shepherds.contains(id) || waiting.contains_key(id);
+        self.follow_repairs(&db, &all, held, clock);
+        // Whoever waits longest for usage goes first when some comes back.
+        all.sort_by_key(|(_, m)| {
+            m.as_ref()
+                .and_then(|m| m.empty.as_ref())
+                .map_or(u64::MAX, |e| e.since)
+        });
+        for (mission, _) in all {
+            let id = &mission.id;
+            if held(id) {
                 continue;
             }
             let rests = |_| !self.changes(id, clock, false, |view| view.plan());
@@ -1411,6 +1427,7 @@ impl Desk {
         let facts = Facts {
             mission,
             manager,
+            receipts: &repairs::receipts(&db, mission, manager),
             seen: &known.seen,
             log: &db.mission_turn_log(&known.managed, turn.read, LOG)?,
             open: &open,

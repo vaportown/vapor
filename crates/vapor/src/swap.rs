@@ -9273,6 +9273,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 self.note_miss(rep.account.label.clone(), miss);
                             }
                             if matches!(admission, AdmissionResult::Admitted) {
+                                #[cfg(all(test, unix))]
+                                if tests::EXIT_AFTER_ADMISSION.with(|once| once.replace(false)) {
+                                    rep.kill_and_reap();
+                                }
                                 admitted_rep_progress = Some(rep.progress_seq);
                             } else {
                                 last_falls_back = false;
@@ -15508,6 +15512,7 @@ mod tests {
 
     pub(super) enum ReaderGate {
         Each(mpsc::Receiver<()>),
+        EofOnly(mpsc::Receiver<()>),
         UntilEof {
             chunks: Vec<Vec<u8>>,
             open: mpsc::Receiver<()>,
@@ -15524,7 +15529,8 @@ mod tests {
             tx: &mpsc::Sender<PtyEvent>,
         ) -> bool {
             let gate = match self {
-                Self::Each(open) => open,
+                Self::EofOnly(_) if matches!(read, Ok(1..)) => return false,
+                Self::EofOnly(open) | Self::Each(open) => open,
                 Self::UntilEof { chunks, open } => {
                     if let Ok(n @ 1..) = *read {
                         chunks.push(buf[..n].to_vec());
@@ -15546,6 +15552,9 @@ mod tests {
         /// for the rest of its output.
         pub(super) static WAITING_FOR_REST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Close one fixture only after its complete, live editor was admitted.
+        pub(super) static EXIT_AFTER_ADMISSION: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Taken by the next client started on this thread.
         pub(super) static READER_GATE: std::cell::RefCell<Option<ReaderGate>> =
             const { std::cell::RefCell::new(None) };
@@ -16885,7 +16894,10 @@ mod tests {
                 &SessionApproval::new(true),
                 FolderAnswerer::new(true, vec![], Instant::now(), instant),
                 |_, view| {
-                    let (frame, expected) = frames.next().expect("admit after the last frame");
+                    let Some((frame, expected)) = frames.next() else {
+                        assert!(view.at_empty_prompt);
+                        return true;
+                    };
                     assert_eq!(written.text(), expected, "{provider:?} {:?}", view.startup);
                     tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
                         .unwrap();
@@ -21040,8 +21052,9 @@ mod tests {
                 if recovers {
                     tx.send(PtyEvent::Output(b"\x1b]7501;state=idle\x07".to_vec()))
                         .unwrap();
+                } else {
+                    tx.send(PtyEvent::Eof).unwrap();
                 }
-                tx.send(PtyEvent::Eof).unwrap();
                 let result = wait_for_replacement_admission(
                     &mut pty,
                     Duration::from_secs(1),
@@ -26919,7 +26932,21 @@ esac
 
     #[test]
     fn pre_commit_replacement_missing_pushes_to_unopened_and_retries_anew() {
-        let dir = unique_temp_dir("pre-commit-unopened-anew");
+        retry_exited_replacement(vapor_proto::SwitchAttemptStage::PreCommit);
+    }
+
+    #[test]
+    fn admission_rejects_a_prompt_from_an_exited_replacement_and_retries_anew() {
+        retry_exited_replacement(vapor_proto::SwitchAttemptStage::Admission);
+    }
+
+    fn retry_exited_replacement(expected: vapor_proto::SwitchAttemptStage) {
+        let late = expected == vapor_proto::SwitchAttemptStage::PreCommit;
+        let dir = unique_temp_dir(if late {
+            "pre-commit-unopened-anew"
+        } else {
+            "admission-unopened-anew"
+        });
         let cfg_a = dir.join("codex-a");
         let cfg_b = dir.join("codex-b");
         let sessions_dir = cfg_a.join("sessions/2026/12/26");
@@ -26938,9 +26965,13 @@ esac
         let mark = stage::capture_watermark(&rollout).unwrap();
 
         let idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
-        // Admit the first prompt, then observe an exited replacement before
-        // the reader publishes EOF. A marker before exit races the last check.
-        let s1 = format!("exec cat '{idle_file}'");
+        // Hold EOF through the rejection in both orders. A client that has
+        // already exited must never get as far as the pre-commit check.
+        let s1 = if late {
+            format!("cat '{idle_file}'\nexec cat >/dev/null")
+        } else {
+            format!("exec cat '{idle_file}'")
+        };
         let s2 =
             format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
 
@@ -26962,10 +26993,15 @@ esac
         config.admission_timeout = Duration::from_secs(5);
 
         let (open_gate, gate) = mpsc::channel::<()>();
+        EXIT_AFTER_ADMISSION.with(|once| once.set(late));
         READER_GATE.with(|slot| {
-            *slot.borrow_mut() = Some(ReaderGate::UntilEof {
-                chunks: Vec::new(),
-                open: gate,
+            *slot.borrow_mut() = Some(if late {
+                ReaderGate::EofOnly(gate)
+            } else {
+                ReaderGate::UntilEof {
+                    chunks: Vec::new(),
+                    open: gate,
+                }
             });
         });
         let gate_drop = Mutex::new(Some(open_gate));
@@ -26976,13 +27012,7 @@ esac
         let events_cb = Arc::clone(&events);
         let runner = PtySessionRunner::new(config, store)
             .with_event_callback(move |ev| {
-                if matches!(
-                    ev,
-                    PoolEvent::SwitchAttemptRejected(vapor_proto::SwitchAttemptRejected {
-                        stage: vapor_proto::SwitchAttemptStage::PreCommit,
-                        ..
-                    })
-                ) {
+                if matches!(ev, PoolEvent::SwitchAttemptRejected(_)) {
                     let _ = gate_drop.lock().unwrap().take();
                 }
                 events_cb.lock().unwrap().push(ev);
@@ -27073,10 +27103,12 @@ esac
             recorded.iter().any(|e| matches!(
                 e,
                 PoolEvent::SwitchAttemptRejected(a)
-                    if a.stage == vapor_proto::SwitchAttemptStage::PreCommit
+                    if a.stage == expected
                         && a.same_conversation == Some(true)
+                        && a.blocker == Some(vapor_proto::SwitchAttemptBlocker::Exited)
+                        && a.has_text == Some(true)
             )),
-            "expected PreCommit rejection before anew retry: {recorded:?}"
+            "expected {expected:?} rejection before anew retry: {recorded:?}"
         );
         active.kill_and_reap();
         let _ = fs::remove_dir_all(&dir);

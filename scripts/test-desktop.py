@@ -1172,6 +1172,11 @@ def native(binary, role="history"):
     @before_action("missions")
     def open_mission_detail(app):
         home = app.home
+        text = host["text_of"](home.reader.get_buffer())
+        assert text.count("4 P1 unassigned") == 1
+        assert any("Answer new issues" in line and "4 P1 unassigned" in line
+                   for line in text.splitlines())
+        assert text.index("4 P1 unassigned") < text.index("Six answered today")
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
         details = next(button for button in home.reader_buttons if button.get_label() == "Details")
         assert details.get_parent() == home.reader and details.get_focusable()
@@ -1214,6 +1219,7 @@ def native(binary, role="history"):
         text = host["text_of"](home.reader.get_buffer())
         assert text.index("w1 result #4") < text.index("w1 problem #3")
         assert text.count("Six answered today, none left.") == 1
+        assert text.count("Current findings · 4 unassigned · 4 P1 pending") == 1
         assert "Status without these reports · Six issues need a reply" in text
         assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
         next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")

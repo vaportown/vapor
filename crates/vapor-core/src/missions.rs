@@ -22,6 +22,7 @@ pub mod findings;
 mod limit;
 pub mod pacing;
 pub mod recovery;
+pub mod repairs;
 pub mod scaling;
 pub mod stop;
 pub mod wake;
@@ -118,6 +119,7 @@ pub struct Manager {
     pub wake: wake::Wake,
     pub watches: watches::State,
     pub findings: vapor_proto::missions::Findings,
+    pub follow_up: vapor_proto::missions::repairs::FollowUp,
     /// Counts the manager reported before it could record each finding.
     pub expected_findings: Option<vapor_proto::missions::FindingTotals>,
     /// Recent questions and redacted answers, scoped to the brief and folder.
@@ -193,7 +195,7 @@ impl Serialize for Manager {
         let mut row = serializer.serialize_map(None)?;
         macro_rules! fields {
             ($($name:ident),* $(,)?) => {{
-                let Self { turns, scaling, watches, findings, expected_findings, decisions, read_ahead, review, scheduled_results, $($name,)* } = self;
+                let Self { turns, scaling, watches, findings, follow_up, expected_findings, decisions, read_ahead, review, scheduled_results, $($name,)* } = self;
                 $(row.serialize_entry(stringify!($name), $name)?;)*
                 // A log cutoff survives removing the last rule. It grants no
                 // authority and does not require an observer-aware scheduler.
@@ -218,9 +220,13 @@ impl Serialize for Manager {
                     }
                     vapor_proto::missions::TurnCount::Findings { findings: *turns }
                 };
-                // An older daemon must not treat a pending extra start as
-                // ordinary work after a rollback.
-                if self.extra_opening() {
+                // A daemon that predates these records must leave the
+                // mission alone on rollback. Each newer guard also
+                // protects the older records this mission may contain.
+                if !follow_up.is_empty() {
+                    row.serialize_entry("follow_up", follow_up)?;
+                    row.serialize_entry("turns", &vapor_proto::missions::TurnCount::FollowUp { follow_up: *turns })?;
+                } else if self.extra_opening() {
                     row.serialize_entry("turns", &vapor_proto::missions::TurnCount::Scaling { scaling: *turns })?;
                 } else {
                     row.serialize_entry("turns", &count)?;
@@ -1274,6 +1280,7 @@ pub fn check_in(shown: &vapor_proto::missions::Shown) -> vapor_proto::missions::
         headline: short(&m.status_line),
         summary,
         expected_findings: shown.expected_findings,
+        repairs: repairs::totals(&shown.findings, &shown.follow_up),
         findings_summary: (!shown.findings.is_empty()).then(|| findings::summary(&shown.findings)),
     }
 }
@@ -1715,7 +1722,7 @@ impl<'a> View<'a> {
                 *state == vapor_proto::missions::Disposition::Open
                     || (work.active() && work.step.done)
             }
-            Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } => true,
+            Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } | Act::Repair { .. } => true,
             Act::Track { key, .. } => work
                 .step
                 .manager
@@ -1727,7 +1734,9 @@ impl<'a> View<'a> {
         };
         if invalidates_answer && !work.step.lines.is_empty() {
             match act {
-                Act::Finding { .. } => work.step.manager.request_check(self.mission, self.now),
+                Act::Finding { .. } | Act::Repair { .. } => {
+                    work.step.manager.request_check(self.mission, self.now)
+                }
                 Act::Track { key, .. } => work.review_objective(key),
                 _ => {}
             }
@@ -2025,6 +2034,9 @@ impl<'a> Work<'a> {
             mission, seen, now, ..
         } = self.view;
         let m = &mut self.step.manager;
+        if mission.status == Status::Active {
+            m.check_repairs(now);
+        }
         if let Some(status) = m.before_hourly_wait.take()
             && self.step.status_line == HOURLY_WAIT
         {
@@ -2852,8 +2864,13 @@ impl<'a> Work<'a> {
         self.step.manager.empty = None;
         let unread = self.view.new_entries();
         let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
-        let due = (!self.step.manager.watches.waits_quietly() || self.step.manager.wake.judging)
-            && self.step.manager.look_at.is_some_and(|at| at <= now);
+        let due = self
+            .step
+            .manager
+            .repair_deadline()
+            .is_some_and(|at| at <= now)
+            || ((!self.step.manager.watches.waits_quietly() || self.step.manager.wake.judging)
+                && self.step.manager.look_at.is_some_and(|at| at <= now));
         let pending = self
             .view
             .manager
@@ -2902,6 +2919,9 @@ impl<'a> Work<'a> {
         manager.queued = true;
         manager.turns += 1;
         let mut why = reasons(due, &waking);
+        if manager.repair_deadline().is_some_and(|at| at <= now) {
+            why = format!("Review urgent findings. {why}");
+        }
         if manager.wake.judging {
             why = format!("Scheduled judgment. {why}");
         }
@@ -3082,6 +3102,7 @@ impl<'a> Work<'a> {
             }
             self.act(&Author::Manager, act)?;
         }
+        self.step.manager.reviewed_repairs(turn.since, now);
         self.pace_decision(turn, answer);
         self.step
             .manager
@@ -3205,6 +3226,23 @@ impl<'a> Work<'a> {
             found.ok_or_else(|| format!("This mission has no worker {name}."))
         };
         match act {
+            Act::Repair {
+                key,
+                stage,
+                detail,
+                pr,
+            } => {
+                if let Some(line) = self.step.manager.record_repair(
+                    by,
+                    key,
+                    *stage,
+                    detail,
+                    pr.as_deref(),
+                    self.view.now,
+                )? {
+                    self.line(by.clone(), EntryKind::Decision, line, None);
+                }
+            }
             Act::CorrectCount { reason } => {
                 let line = self.step.manager.correct_count(by, reason)?;
                 self.line(by.clone(), EntryKind::Decision, line, None);
@@ -3216,6 +3254,7 @@ impl<'a> Work<'a> {
                 state,
                 detail,
             } => {
+                let previous = self.step.manager.findings.get(key).map(|f| f.state);
                 let line = self.step.manager.record_finding(
                     by,
                     key,
@@ -3224,6 +3263,12 @@ impl<'a> Work<'a> {
                     *state,
                     detail,
                 )?;
+                use vapor_proto::missions::Disposition;
+                if previous == Some(Disposition::Reported) && *state == Disposition::Open {
+                    self.step.manager.accepted_repair(key, None, self.view.now);
+                } else if previous != Some(*state) {
+                    self.step.manager.changed_disposition(key, self.view.now);
+                }
                 if let Some(line) = line {
                     self.line(by.clone(), EntryKind::Decision, line, None);
                 }
@@ -3484,6 +3529,14 @@ impl<'a> Work<'a> {
             } else {
                 next.min(poll)
             }
+        } else {
+            next
+        };
+        let next = if manager.turn.is_none()
+            && self.wait.is_none()
+            && !manager.blocks_assignments(self.view.now)
+        {
+            manager.repair_deadline().map_or(next, |at| next.min(at))
         } else {
             next
         };
