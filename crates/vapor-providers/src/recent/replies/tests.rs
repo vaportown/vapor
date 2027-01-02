@@ -457,6 +457,213 @@ fn antigravity_cannot_match_an_indexed_step_to_an_unindexed_one() {
 }
 
 #[test]
+fn antigravity_a_dated_orphan_cannot_reappear_after_a_request() {
+    let orphan = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4, "content":"Earlier branch", "created_at":"2026-12-13T01:00:04Z"});
+    let request = json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3, "content":"Visible","created_at":"2026-12-13T01:00:03Z"});
+    let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":5, "content":"Keep this answer","created_at":"2026-12-13T01:00:03.900Z"});
+    for prior in [None, Some("bad clock"), Some("2026-12-13T01:00:04Z")] {
+        let mut first = orphan.clone();
+        first["created_at"] = prior.into();
+        for stamp in ["2026-12-13T01:00:04Z", "2026-12-13T01:00:04.250Z"] {
+            let mut replay = orphan.clone();
+            replay["created_at"] = stamp.into();
+            for keep in [false, true] {
+                let mut rows = vec![first.clone(), request.clone()];
+                if keep {
+                    rows.push(answer.clone());
+                }
+                rows.push(replay.clone());
+                let history = parse(ProviderKind::Antigravity, &rows);
+                assert_eq!(history.rows.len(), usize::from(keep), "{prior:?} {stamp}");
+                if keep {
+                    assert_eq!(history.rows[0].answer, "Keep this answer");
+                }
+                assert!(history.partial);
+            }
+        }
+    }
+}
+
+#[test]
+fn antigravity_a_missing_clock_stays_unknown_through_multiple_copies() {
+    let old = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4, "content":"Earlier branch"});
+    let request = json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3,"content":"Visible","created_at":"2026-12-13T01:00:03Z"});
+    let mut rows = vec![old.clone(), request];
+    for time in ["2026-12-13T01:00:04Z", "2026-12-13T01:00:05Z"] {
+        let mut copy = old.clone();
+        copy["created_at"] = time.into();
+        rows.push(copy);
+    }
+    assert!(parse(ProviderKind::Antigravity, &rows).rows.is_empty());
+}
+
+#[test]
+fn antigravity_a_replay_uses_the_words_the_reader_sees() {
+    let orphan = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4, "content":"Earlier branch"});
+    let request = json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3, "content":"Visible"});
+    for text in [
+        "Earlier branch\n",
+        "   Earlier branch  ",
+        "\x1b[1mEarlier branch\x1b[0m",
+    ] {
+        let mut copy = orphan.clone();
+        copy["content"] = text.into();
+        let rows = [orphan.clone(), request.clone(), copy];
+        assert!(
+            parse(ProviderKind::Antigravity, &rows).rows.is_empty(),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_distinct_exchanges_can_repeat_the_same_answer() {
+    let rows = [
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":1,
+            "created_at":"2026-12-13T01:00:01Z","content":"First"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":4,
+            "created_at":"2026-12-13T01:00:02Z","content":"Done"}),
+        json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":3,
+            "created_at":"2026-12-13T01:00:03Z","content":"New question"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":4,
+            "created_at":"2026-12-13T01:00:04Z","content":"Done"}),
+    ];
+    let history = parse(ProviderKind::Antigravity, &rows);
+    assert_eq!(history.rows.len(), 1);
+    assert_eq!(history.rows[0].prompt, "New question");
+    assert_eq!(history.rows[0].answer, "Done");
+    let mut tied = rows;
+    tied[3]["created_at"] = "2026-12-13T01:00:03.300Z".into();
+    assert!(parse(ProviderKind::Antigravity, &tied).rows.is_empty());
+}
+
+#[test]
+fn antigravity_rejects_stale_answers_even_without_step_numbers() {
+    let hidden = json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "content":"Private","is_secret":true, "created_at":"2026-12-13T01:00:01Z"});
+    let old = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "content":"Private answer","created_at":"2026-12-13T01:00:02Z"});
+    let visible = json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "content":"Visible","created_at":"2026-12-13T01:00:03Z"});
+    let good = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "content":"Public answer","created_at":"2026-12-13T01:00:04Z"});
+    for keep in [false, true] {
+        for seen in [false, true] {
+            let mut rows = vec![hidden.clone()];
+            if seen {
+                rows.push(old.clone());
+            }
+            rows.push(visible.clone());
+            if keep {
+                rows.push(good.clone());
+            }
+            rows.push(old.clone());
+            for omit in [false, true] {
+                if omit {
+                    if !seen {
+                        continue;
+                    }
+                    for row in &mut rows {
+                        row.as_object_mut().unwrap().remove("created_at");
+                    }
+                }
+                let history = parse(ProviderKind::Antigravity, &rows);
+                assert_eq!(history.rows.len(), usize::from(keep), "{seen} {omit}");
+                if keep {
+                    assert_eq!(history.rows[0].prompt, "Visible");
+                    assert_eq!(history.rows[0].answer, "Public answer");
+                }
+                assert!(history.partial);
+            }
+        }
+    }
+    let mut repeated = old.clone();
+    repeated["created_at"] = good["created_at"].clone();
+    let history = parse(ProviderKind::Antigravity, &[hidden, old, visible, repeated]);
+    assert_eq!(history.rows.len(), 1);
+    assert_eq!(history.rows[0].prompt, "Visible");
+    assert!(!history.partial);
+}
+
+#[test]
+fn antigravity_honors_late_privacy_markers_on_unnumbered_steps() {
+    let ask = json!({"type":"USER_INPUT","source":"USER","status":"DONE","content":"One"});
+    let done =
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"First"});
+    let next = json!({"type":"USER_INPUT","source":"USER","status":"DONE","content":"Two"});
+    let keep =
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Second"});
+    for row in [&ask, &done] {
+        let mut secret = row.clone();
+        secret["is_secret"] = true.into();
+        for prior in [true, false] {
+            let mut rows = vec![ask.clone(), done.clone(), next.clone(), keep.clone()];
+            rows.insert(if prior { 0 } else { rows.len() }, secret.clone());
+            let history = parse(ProviderKind::Antigravity, &rows);
+            assert_eq!(history.rows.len(), 1, "{prior} {row}");
+            assert_eq!(history.rows[0].answer, "Second");
+        }
+    }
+}
+
+#[test]
+fn antigravity_legacy_headers_do_not_reopen_a_superseded_request() {
+    let mut rows = antigravity_rewind();
+    rows[5] = rows[0].clone();
+    let mut rows = rows.to_vec();
+    rows.push(
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "created_at":"2026-12-13T01:00:07Z","content":"Unassigned"}),
+    );
+    for row in &mut rows {
+        row.as_object_mut().unwrap().remove("step_index");
+    }
+    let history = parse(ProviderKind::Antigravity, &rows);
+    assert!(history.partial);
+    assert_eq!(history.rows.len(), 2);
+    assert!(history.rows.iter().all(|r| r.answer != "Unassigned"));
+    // Repeating a stale header twice must not look like a tool retry.
+    for row in &mut rows {
+        row.as_object_mut().unwrap().remove("created_at");
+    }
+    rows.insert(6, rows[5].clone());
+    let history = parse(ProviderKind::Antigravity, &rows);
+    assert!(history.partial);
+    assert_eq!(history.rows.len(), 2);
+    assert!(history.rows.iter().all(|r| r.answer != "Unassigned"));
+}
+
+#[test]
+fn antigravity_invalid_indices_do_not_select_the_unnumbered_reader() {
+    let kind = ProviderKind::Antigravity;
+    for (i, j) in [
+        (json!("3"), json!("2")),
+        (json!(-3), json!(-2)),
+        (json!(3.0), json!(2.0)),
+        (Value::Null, Value::Null),
+        (json!([]), json!(false)),
+    ] {
+        let request = json!({"type":"USER_INPUT","source":"USER","status":"DONE","step_index":i,"content":"Question"});
+        let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":j,"content":"Unassigned"});
+        let bytes = format!("{request}\n{answer}\n");
+        let history = lines(
+            History::new(kind.as_str(), Path::new("fixture")),
+            kind,
+            bytes.as_bytes(),
+            0,
+        );
+        assert!(history.is_none_or(|h| h.rows.is_empty()), "{i} {j}");
+    }
+}
+
+#[test]
 fn a_private_copy_vetoes_earlier_and_later_replays_across_other_prompts() {
     let user =
         json!({"type":"user","uuid":"a","message":{"role":"user","content":"Private question"}});
