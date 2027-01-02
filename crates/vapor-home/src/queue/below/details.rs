@@ -476,7 +476,7 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         .tap(OPEN)
         .rows(cx.width, false, false);
     let width = cx.width.saturating_sub(2);
-    let mut row = |mut line: Line| {
+    let row = |mut line: Line| {
         line.indent = 2;
         line.tap = Some(Tap(OPEN.into()));
         // A preview opens this reader. No link or command inside it
@@ -486,24 +486,27 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
                 *tap = None;
             }
         }
-        lines.push(line);
+        line
     };
     if rows >= 14 {
-        let show_activity = (rows >= 30 || words.is_none() || words == activity)
+        // A change in the number of lines resizes the client's PTY. Keep
+        // the same space when a preview wraps or a command finishes.
+        let slots = 1 + usize::from(rows >= 30);
+        let height = lines.len() + slots;
+        let show_activity = (slots > 1 || words.is_none() || words == activity)
             && change.is_none()
             && !data.live.is_empty();
         let live = show_activity
             .then(|| doing::above_in(s, &data.live, home, width))
             .flatten();
-        let most = if rows >= 30 && live.is_none() { 2 } else { 1 };
+        let most = slots - usize::from(live.is_some());
         if let Some(text) = words.filter(|_| live.is_none() || words != activity) {
             for line in markdown::preview(text, width.into(), most, Tone::Text) {
-                row(line);
+                lines.push(row(line));
             }
         }
-        if let Some(line) = live {
-            row(line);
-        }
+        lines.extend(live.map(row));
+        lines.resize_with(height, Line::blank);
     }
     if rows >= 24
         && let Some(m) = &data.mission
@@ -514,10 +517,10 @@ fn summary(data: &Details, home: &Home, cx: &Cx, rows: u16) -> Vec<Line> {
         } else {
             format!("Worker · {status} · {}", m.title)
         };
-        row(Line::new(
+        lines.push(row(Line::new(
             OPEN,
             vec![Piece::new(Tone::Text, cut(&words, width.into()))],
-        ));
+        )));
     }
     lines
 }
