@@ -3232,6 +3232,14 @@ fn urgent_findings_stay_visible_between_reports_without_hiding_problems() {
         let visible = text(&part.tile("desk", &home, &cx));
         assert!(visible.contains("4 P1 unassigned"), "{width} {visible}");
         assert!(list_status(&home.missions[0], &cx).contains("daily checks"));
+        #[cfg(feature = "desktop")]
+        for connected in [true, false] {
+            let rows = overview(vec![&home.missions[0]], &home, &cx, connected);
+            assert!(rows[0].1.contains("4 P1 unassigned"));
+            assert!(!rows[0].2.contains("unassigned"));
+            assert!(rows[0].2.contains("daily checks"));
+            assert!(!desktop_status(&home.missions[0], &home, &cx, true).contains("unassigned"));
+        }
         home.missions[0].state = MissionState::Done;
         home.missions[0].next_check = Some(cx.now + 3600);
         assert!(list_status(&home.missions[0], &cx).contains("4 P1 unassigned"));

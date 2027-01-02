@@ -245,7 +245,7 @@ impl Screen {
 
     fn mission_report(&self, doc: &mut Document, m: &Mission, connected: bool, detail: bool) {
         let cx = self.cx(Which::Missions);
-        let mut status = missions::desktop_status(m, &self.home, &cx);
+        let mut status = missions::desktop_status(m, &self.home, &cx, detail);
         if connected && let Some(when) = self.mission_time(m) {
             status.push_str("  ·  ");
             status.push_str(&when);
@@ -265,7 +265,7 @@ impl Screen {
         }
         let beside = |text| question.map_or(text, |n| tiles::beside_request(text, n));
         if !detail {
-            let text = missions::list_status(m, &cx);
+            let text = missions::latest_status(m, &cx);
             doc.line(1, cut(beside(&text), vapor_core::missions::HEADLINE), 14);
             return;
         }

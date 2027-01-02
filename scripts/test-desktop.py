@@ -1058,6 +1058,8 @@ def native(binary, role="history"):
         home = app.home
         text = host["text_of"](home.reader.get_buffer())
         assert text.count("4 P1 unassigned") == 1
+        assert any("Answer new issues" in line and "4 P1 unassigned" in line
+                   for line in text.splitlines())
         assert text.index("4 P1 unassigned") < text.index("Six answered today")
         native_checkpoint(app, "missions")
         assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])

@@ -416,11 +416,18 @@ fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
 /// [missions.list] The native reader gives an estimate its own line only
 /// while connected. A saved time cannot tell us that usage has returned.
 #[cfg(feature = "desktop")]
-pub(crate) fn desktop_status(mission: &Mission, home: &Home, cx: &Cx) -> String {
-    match mission.state {
+pub(crate) fn desktop_status(mission: &Mission, home: &Home, cx: &Cx, detail: bool) -> String {
+    let mut state = match mission.state {
         MissionState::WaitingForUsage { .. } => "waits for usage".into(),
         _ => session_state(mission, request(mission, home).is_some(), cx),
+    };
+    // The live count belongs with the schedule, separate from an older
+    // worker report. Details already have a full current findings line.
+    if !detail && let Some(urgent) = repair_status(mission) {
+        state.push_str("  ·  ");
+        state.push_str(&urgent);
     }
+    state
 }
 
 /// The overview has room for one update. Leave the full reports and the
@@ -438,13 +445,13 @@ pub(crate) fn overview<'a>(
             let mut title = format!(
                 "{}  ·  {}",
                 mission.title,
-                desktop_status(mission, home, cx)
+                desktop_status(mission, home, cx, false)
             );
             if connected && let Some(next) = check(mission, cx) {
                 title.push_str(" · ");
                 title.push_str(&next);
             }
-            let update = list_status(mission, cx);
+            let update = latest_status(mission, cx);
             (mission, title, cut(&update, vapor_core::missions::HEADLINE))
         })
         .collect()
@@ -1157,6 +1164,14 @@ fn scaling_forecast(home: &Home, now: Secs) -> String {
 /// manager's final line. Keep the dated report in the details.
 pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
     let current = latest_status(mission, cx);
+    match repair_status(mission) {
+        Some(urgent) if current.is_empty() => urgent,
+        Some(urgent) => format!("{urgent} · {current}"),
+        None => current,
+    }
+}
+
+fn repair_status(mission: &Mission) -> Option<String> {
     let current_pass = matches!(mission.state, MissionState::Resting | MissionState::Working)
         || (mission.state == MissionState::Done && active(mission));
     if current_pass
@@ -1173,16 +1188,13 @@ pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
             .iter()
             .find_map(|f| f.repair_status.as_deref())
     {
-        return if current.is_empty() {
-            one_line(urgent)
-        } else {
-            format!("{} · {current}", one_line(urgent))
-        };
+        let urgent = one_line(urgent);
+        return (!urgent.is_empty()).then_some(urgent);
     }
-    current
+    None
 }
 
-fn latest_status(mission: &Mission, cx: &Cx) -> String {
+pub(crate) fn latest_status(mission: &Mission, cx: &Cx) -> String {
     if mission.summary.incomplete {
         return "History incomplete. Check the log.".into();
     }

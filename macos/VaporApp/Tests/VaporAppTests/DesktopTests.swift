@@ -1274,6 +1274,9 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
         let summaries = desktop.reader.string as NSString
+        XCTAssertTrue(desktop.reader.string.split(separator: "\n").contains {
+            $0.contains("Answer new issues") && $0.contains("4 P1 unassigned")
+        })
         let unassigned = summaries.range(of: "4 P1 unassigned")
         let triage = summaries.range(of: "Six answered today")
         XCTAssertLessThan(unassigned.location, triage.location)
