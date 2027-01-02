@@ -523,17 +523,19 @@ proptest! {
     #[test]
     fn antigravity_pro_quota_survives_byte_chunks(
         chunk in 1..=96usize, hour in 1..=12u8, minute in 0..60u8, am in any::<bool>(),
-        step in 1..=99999u32, picker in any::<bool>(), dated in any::<bool>(),
+        step in 1..=99999u32, layout in 0..3u8, dated in any::<bool>(),
     ) {
         let period = if am { "AM" } else { "PM" };
         let date = if dated { "Oct 15 at " } else { "" };
-        let frame = if picker { vapor_vt::samples::antigravity_pro_picker() } else {
-            vapor_vt::samples::ANTIGRAVITY_PRO_LIMIT.to_owned()
+        let (frame, cols) = match layout {
+            0 => (vapor_vt::samples::ANTIGRAVITY_PRO_LIMIT.to_owned(), 54),
+            1 => (vapor_vt::samples::antigravity_pro_picker(), 54),
+            _ => (vapor_vt::samples::ANTIGRAVITY_PRO_UPGRADE_MENU.to_owned(), 80),
         };
         let frame = frame
             .replace("9:05 PM", &format!("{date}{hour}:{minute:02} {period}"))
             .replace("-1234", &format!("-{step}"));
-        let mut screen = VtScreen::new(32, 54, 0);
+        let mut screen = VtScreen::new(32, cols, 0);
         for bytes in frame.as_bytes().chunks(chunk) {
             screen.feed(bytes);
         }

@@ -800,7 +800,7 @@ pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> b
         .enumerate()
         .rev()
         .skip_while(|(_, row)| row.is_empty())
-        .take(32)
+        .take(antigravity_screen::LIMIT_ROWS)
         .find(|(_, row)| {
             row.starts_with('⚠')
                 && antigravity_screen::limit_openings().any(|prefix| {
@@ -1474,6 +1474,53 @@ mod tests {
                 None,
                 "{other:?}"
             );
+        }
+    }
+
+    // [limit.switch] [limit.safe]
+    #[test]
+    fn pro_upgrade_menu_confirms_a_limit_only_with_an_untouched_prompt() {
+        let frame = crate::samples::ANTIGRAVITY_PRO_UPGRADE_MENU;
+        let hint = " Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+        let id = "11111111-2222-4333-8444-555555555555-1234";
+        for text in [frame.replace(hint, ""), frame.to_owned()] {
+            let mut screen = feed_screen(40, 164, &format!("\x1b[?2026h{text}"));
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[?2026l");
+            assert!(offers_paid_usage(&screen));
+            assert_eq!(antigravity_gemini_editor(&screen), None);
+            assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
+            assert!(screen.antigravity_limit().is_some());
+            assert!(antigravity_retry_interrupted(&screen, id));
+        }
+        let (notice, _) = frame.split_once("Antigravity CLI").unwrap();
+        let dismissed = format!("{notice}? for shortcuts     auto · Gemini Neon · xhigh");
+        let screen = feed_screen(40, 80, &dismissed);
+        assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
+        assert!(!offers_paid_usage(&screen));
+
+        for other in [
+            frame.replace(hint, " draft"),
+            frame.replace("to cycle)", "to cycle) draft"),
+            frame.replace("to cycle)", "to cycle)\r\n"),
+            frame.replace("auto · Gemini", "esc to cancel   auto · Gemini"),
+            frame.replace("resets 9:05", "resets 9:06"),
+            frame.replace("(Google AI Pro)", "(Google AI Plus)"),
+            frame.replace("> Upgrade to AI Ultra", "> Upgrade to AI Plus"),
+            frame.replacen("higher rate limits.", "other benefits.", 1),
+            frame.replace("  You can upgrade", "  You could upgrade"),
+            frame.replace(
+                "  You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+                "  Higher rate limits and faster quota refreshes",
+            ),
+            frame.replace("Error ID:", "Example:"),
+            frame
+                .replace("> Upgrade", "  Upgrade")
+                .replace("  Switch model", "> Switch model"),
+        ] {
+            let screen = feed_screen(40, 164, &other);
+            assert_eq!(antigravity_limit_id(&screen), None, "{other}");
+            assert!(offers_paid_usage(&screen));
         }
     }
 
