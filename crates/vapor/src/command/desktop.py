@@ -442,6 +442,8 @@ def page_actions(view):
 
 
 def review_instruction(panel):
+    if panel.get("subject"):
+        return panel["subject"]
     if panel.get("resolution"):
         return "Review pending reply"
     if panel.get("saving"):
@@ -1292,6 +1294,7 @@ class Overview:
         self.answers.set_popover(answers)
         self.root.append(self.answers)
         self.edit_answer = button(self.root, "Edit answer…", self.reopen_answer, "Edit your written answer")
+        self.copy_link = self.address_target = None
         foot = self.footer = Gtk.Box(spacing=6)
         self.root.append(foot)
         self.go = Gtk.MenuButton(label="Go to")
@@ -2207,8 +2210,9 @@ class Overview:
         self.destination.set_visible(self.choosing(self.destination) or (not reviewing and bool(self.view.get("destinations"))))
         self.cancel.set_visible(reviewing and not panel.get("saving"))
         later = reviewing and panel.get("defaults")
-        self.cancel.set_label("Later" if later else "Cancel")
-        self.cancel.set_tooltip_text("Return to the prompt without saving" if later else "Cancel review")
+        self.cancel.set_label("Done" if self.copy_link else "Later" if later else "Cancel")
+        self.cancel.set_tooltip_text("Return to the reader" if self.copy_link else
+                                     "Return to the prompt without saving" if later else "Cancel review")
         choosing = reviewing and not panel.get("writing")
         self.unread.set_visible(choosing and not panel["complete"])
         self.answers.set_visible(self.choosing(self.answers) or (choosing and bool(panel["options"])))
@@ -2527,8 +2531,41 @@ class Overview:
                 return False
             self.reader.add_tick_callback(restore)
 
+    def sync_link(self, panel):
+        target = None
+        if panel and panel.get("address") is not None:
+            index = panel["address"]
+            rows = self.view["reader"]
+            if (type(index) is not int or not 0 <= index < len(rows) or rows[index]["role"] != 4
+                    or not rows[index]["text"] or panel["options"] or panel.get("writing")
+                    or panel.get("defaults") or panel.get("permission") or panel.get("resolution")
+                    or (panel["ready"] and panel["confirm"] != "Open in browser")):
+                raise ValueError("invalid address review")
+            target = (self.packet["epoch"], panel["key"], index, rows[index]["text"])
+        if self.address_target == target:
+            return
+        if self.copy_link:
+            self.root.remove(self.copy_link)
+        self.address_target, self.copy_link = target, None
+        if target is not None:
+            self.copy_link = Gtk.Button(label="Copy link")
+            self.copy_link.connect("clicked", self.copy_address, target)
+            self.root.insert_child_after(self.copy_link, self.edit_answer)
+
+    def copy_address(self, button, target):
+        if (button != self.copy_link or target != self.address_target or not self.packet
+                or self.switching() or self.refused or not self.reader.get_mapped() or not self.reader_key):
+            return
+        epoch, key, index, text = target
+        displayed = self.reader_key[2]
+        if (self.packet["epoch"] == epoch and self.review_key == key
+                and index < len(displayed) and displayed[index]["text"] == text):
+            self.reader.get_clipboard().set(text)
+            self.info.set_text("Link copied")
+
     def review_panel(self, panel):
         key = panel["key"] if panel else None
+        self.sync_link(panel)
         changed = self.review_key != key
         if changed:
             self.exposure = None
@@ -2705,6 +2742,8 @@ class Overview:
             self.hint.set_text("Write your answer…" if writing else "Write a reply…" if replying else "Describe a new task…")
             label = draft["model"] if replying or writing else "New session prompt"
             self.edit_answer.set_sensitive(available and not self.resizing())
+            if self.copy_link:
+                self.copy_link.set_sensitive(available and not self.resizing())
             self.answers.set_sensitive((available and not self.resizing()) or self.choosing(self.answers))
             self.editor.set_tooltip_text(label)
             self.editor.update_property([Gtk.AccessibleProperty.LABEL], [label])

@@ -1361,8 +1361,31 @@ def native(binary, role="history"):
             return (not home.waiting and not home.queue and home.view["controls"]["page"] == 2
                     and original in host["text_of"](home.reader.get_buffer()))
 
+        address = "https://example.invalid/review?tab=1#approval"
+        retired = []
+
+        def preview_address(app):
+            home = app.home
+            button = next(b for b in home.reader_buttons if b.get_label() == "Inspect link…")
+            assert button.get_focusable()
+            button.emit("clicked")
+            assert home.switching() and not home.editor.get_editable()
+
+        def copy_address(app):
+            home = app.home
+            panel = home.view["review"]
+            assert panel["confirm"] == "Open in browser" and not panel["options"]
+            assert home.view["reader"][panel["address"]]["text"] == address
+            assert home.cancel.get_label() == "Done"
+            retired.append((home.copy_link, home.address_target))
+            home.copy_link.emit("clicked")
+            assert not any(i and i["op"] == "confirm" for i in [home.waiting, *home.queue])
+
         def inspect(app):
             home = app.home
+            assert home.copy_link is None
+            assert home.review_key is None and not home.address_target
+            home.copy_address(*retired.pop())
             buf = home.reader.get_buffer()
             source = buf.get_slice(*buf.get_bounds(), True)
 
@@ -1410,6 +1433,9 @@ def native(binary, role="history"):
                  (lambda app, _: app.home.reading_session() == "s5" and not app.home.waiting, pin),
                  (lambda app, _: app.home.reference and app.home.reference.window.get_mapped(), read_activity),
                  (lambda app, _: app.window.is_active() and not app.home.waiting and not app.home.queue, switch_page),
+                 (formatted, preview_address),
+                 (lambda app, _: app.home.copy_link and app.home.copy_link.get_mapped() and not app.home.waiting, copy_address),
+                 (copied(address), lambda app: app.home.cancel_review()),
                  (formatted, inspect), (formatted, enlarged),
                  (lambda app, text: formatted(app, text) and app.home.view["style"][6] == 0, hide_article),
                  (unpinned, done)])

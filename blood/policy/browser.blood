@@ -1,0 +1,21 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+/// One confirmed address can launch at most once. The host retains
+/// the original address and asks the OS to open it. Only the request
+/// number crosses this boundary. A zero result discards the event.
+@budget(max_heap_allocs: 0)
+@export("vapor_browser_v1")
+pub fn browser(phase: u8, event: u8, waiting: u64, number: u64) -> u8 {
+    if number == 0 { return 0 }
+    if event == 0 {
+        if phase == 0 && waiting == 0 { return 1 }
+        return 0
+    }
+    if phase != 1 || number != waiting { return 0 }
+    if event == 1 { return 2 }
+    if event == 2 { return 3 }
+    0
+}

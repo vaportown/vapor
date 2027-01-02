@@ -8,14 +8,7 @@ use crate::markdown::WebLink;
 use crate::view::{CellWidth, Tap};
 use std::collections::HashSet;
 
-#[derive(Default)]
-enum Browser {
-    #[default]
-    Ready,
-    Opening(u64),
-    Opened,
-    Failed,
-}
+use vapor_core::browser::Browser;
 
 #[derive(Default)]
 pub(super) struct Links {
@@ -352,11 +345,14 @@ impl Screen {
         }
         let address = &links.addresses[links.at];
         match command {
-            "link.open" if matches!(links.browser, Browser::Ready) => {
-                self.asked_so_far += 1;
-                links.browser = Browser::Opening(self.asked_so_far);
-                self.effects
-                    .push(Effect::OpenLink(self.asked_so_far, address.clone()));
+            "link.open" => {
+                let Some(id) = self.asked_so_far.checked_add(1) else {
+                    return;
+                };
+                if links.browser.begin(id) {
+                    self.asked_so_far = id;
+                    self.effects.push(Effect::OpenLink(id, address.clone()));
+                }
             }
             "link.copy" => {
                 let text = address.as_str().to_owned();
@@ -368,9 +364,14 @@ impl Screen {
 
     pub(crate) fn link_opened(&mut self, id: u64, ok: bool) {
         if let Some(links) = self.links.as_mut()
-            && matches!(links.browser, Browser::Opening(n) if n == id)
+            && links.browser.finish(id, ok)
         {
-            links.browser = if ok { Browser::Opened } else { Browser::Failed };
+            self.stale = true;
+        }
+        #[cfg(feature = "desktop")]
+        if let Some((_, browser)) = &mut self.desktop_browser
+            && browser.finish(id, ok)
+        {
             self.stale = true;
         }
     }

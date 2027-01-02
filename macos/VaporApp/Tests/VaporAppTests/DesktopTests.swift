@@ -961,6 +961,29 @@ final class DesktopTests: XCTestCase {
             XCTAssertTrue(model.browse(frame: try XCTUnwrap(model.packet?.frame), page: 2))
             let reader = desktop.reader
             try wait("formatted activity") { reader.string.contains(original) && reader.string.contains("Failed  No preview") }
+            let address = "https://example.invalid/review?tab=1#approval"
+            let inspect = (reader.string as NSString).range(of: "Inspect link…")
+            guard inspect.location != NSNotFound else { return XCTFail("Missing link review") }
+            let link = try XCTUnwrap(reader.attributedString().attribute(.link, at: inspect.location, effectiveRange: nil))
+            reader.clicked(onLink: link, at: inspect.location)
+            try wait("review full address") { model.packet?.overview?.review?.address != nil }
+            let index = try XCTUnwrap(model.packet?.overview?.review?.address)
+            XCTAssertEqual(model.packet?.overview?.reader[index].text, address)
+            XCTAssertEqual(model.packet?.overview?.review?.confirm, "Open in browser")
+            reader.copyDestination = pasteboard
+            let copyLink = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSButton }.first {
+                !$0.isHidden && $0.title == "Copy link"
+            })
+            copyLink.performClick(nil)
+            XCTAssertEqual(pasteboard.string(forType: .string), address)
+            XCTAssertEqual(model.packet?.revision, revision)
+            try checkpoint("link-review")
+            model.cancelReview()
+            try wait("return from address") {
+                model.packet?.overview?.review == nil && reader.string.contains(original)
+            }
+            XCTAssertFalse(reader.copyAddress(at: index, matching: address))
+            XCTAssertEqual(copy.reader.string, initial)
             func attribute(_ key: NSAttributedString.Key, _ phrase: String) -> Any? {
                 let range = (reader.string as NSString).range(of: phrase)
                 guard range.location != NSNotFound else { return nil }

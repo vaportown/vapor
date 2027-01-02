@@ -4,14 +4,18 @@
 //! A preview is a snapshot of a specific eligible prompt or question.
 //! Neither a label nor an index supplied by the host is an operation.
 use super::super::detail::{Message, Resolution};
+use super::address::Address;
+use super::reopen::Reopen;
 use super::{Draft, Screen, State, Which};
 use crate::settings::{Defaults, Preference};
 use crate::usage::{Recovery, RecoveryKey};
+use crate::view::{Did, Then};
 use crate::{
     cursor::Field,
     queue::{desktop_form, desktop_given},
 };
 use serde::{Deserialize, Serialize};
+use vapor_core::browser::Browser;
 use vapor_core::presentation::{
     AnswerAction, AnswerStage, AnswerState, Control, HOLD_MS, Paragraph, held, read_to,
 };
@@ -28,6 +32,10 @@ pub(super) enum Kind {
     Reply,
     Steer,
     Resolve,
+    #[serde(skip)]
+    Address,
+    #[serde(skip)]
+    Reopen,
     // Only a frame-bound link can supply a setting.
     #[serde(skip)]
     Defaults,
@@ -49,6 +57,8 @@ enum Offer {
     Answer(Box<Need>),
     Message(Box<Message>),
     Resolve(Box<Resolution>),
+    Address(Box<Address>),
+    Reopen(Box<Reopen>),
     Defaults(Box<Defaults>, Option<(&'static str, &'static str)>),
     Preference(Box<Preference>),
     Recovery(Box<Recovery>),
@@ -64,6 +74,8 @@ impl Offer {
             Offer::Answer(need) if need.kind == NeedKind::Permission => Kind::Permission,
             Offer::Answer(_) => Kind::Question,
             Offer::Resolve(_) => Kind::Resolve,
+            Offer::Address(_) => Kind::Address,
+            Offer::Reopen(_) => Kind::Reopen,
             Offer::Message(message) if message.timing == Timing::Steer => Kind::Steer,
             Offer::Message(_) => Kind::Reply,
         }
@@ -95,6 +107,7 @@ pub(super) struct Viewport {
 
 pub(super) struct Review {
     offer: Offer,
+    reader_epoch: u64,
     key: String,
     answer: AnswerState,
     given: Option<Given>,
@@ -116,6 +129,11 @@ pub(super) struct Panel {
     pub(super) options: Vec<String>,
     pub(super) permission: bool,
     pub(super) resolution: bool,
+    /// Index of the verbatim URL. Copying it is entirely local.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) address: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) subject: Option<String>,
     pub(super) defaults: bool,
     pub(super) saving: bool,
     /// Only selection changes can be activated from the question text.
@@ -184,7 +202,7 @@ impl Screen {
         })
     }
 
-    fn check_review(&self, draft: &Draft) -> Option<()> {
+    pub(super) fn check_review(&self, draft: &Draft) -> Option<()> {
         (self.connected()
             && !self.missed
             && self.can_switch()
@@ -199,6 +217,7 @@ impl Screen {
         }
         let home = &self.home;
         match kind {
+            Kind::Address | Kind::Reopen => None, // Only a displayed reader action has a destination.
             Kind::Defaults => self.initial_defaults(),
             Kind::Resolve => self
                 .desktop_resolution()
@@ -283,7 +302,33 @@ impl Review {
         matches!(&self.offer, Offer::Defaults(d, _) if d.saving)
     }
 
+    // Validate against the current document before the panel hides its
+    // actions. A stored message can outlive a filter match or a worker.
+    pub(super) fn has_source(
+        &self,
+        doc: &super::reader::Document,
+        selected: Option<&vapor_proto::home::Session>,
+    ) -> bool {
+        match &self.offer {
+            Offer::Address(item) => doc.links.iter().any(|link| {
+                matches!(
+                    &link.to, super::reader::Target::Address(target) if target == item
+                )
+            }),
+            Offer::Reopen(item) => selected == Some(&item.session),
+            _ => true,
+        }
+    }
+
     pub(super) fn still_current(&self, screen: &Screen) -> bool {
+        // A gap and a replacement snapshot can arrive between two frames.
+        // The old confirmation cannot authorize a restored reader.
+        if let Offer::Reopen(item) = &self.offer {
+            return self.reader_epoch == screen.desktop_reader_epoch && item.current(screen);
+        }
+        if let Offer::Address(item) = &self.offer {
+            return self.reader_epoch == screen.desktop_reader_epoch && item.current(screen);
+        }
         if screen
             .desktop_offer(self.offer.kind(), &screen.desktop_draft())
             .as_ref()
@@ -436,7 +481,10 @@ impl Review {
         self.prefix = 0;
     }
 
-    pub(super) fn panel(&self, ms: u64, body: &mut Vec<Paragraph>) -> Panel {
+    pub(super) fn panel(&self, screen: &Screen, body: &mut Vec<Paragraph>) -> Panel {
+        let ms = screen.ms;
+        let browser = screen.browser_for(&self.key);
+        let mut address = None;
         body.clear();
         let mut line = |role, text: String| {
             if !text.is_empty() {
@@ -453,6 +501,51 @@ impl Review {
             matches!(&self.offer, Offer::Answer(n) if matches!(n.reply, Reply::Several { .. }));
         let permission = self.offer.kind() == Kind::Permission;
         let confirm = match &self.offer {
+            Offer::Reopen(item) => {
+                let s = &item.session;
+                line(0, "Review reopening".into());
+                line(1, s.title.clone());
+                line(3, format!("{} · Session {}", s.client.name(), s.id));
+                line(4, s.folder.clone());
+                if s.cut_off {
+                    line(1, "Rex closed during work or a request. Check the last message before continuing.".into());
+                }
+                if s.uses_current_settings {
+                    line(1, "No settings were saved for this session. It will use your current settings.".into());
+                }
+                line(1, "Vapor will ask Rex to open the saved conversation. If there is no conversation to resume, Home can put the original request in an empty prompt.".into());
+                line(
+                    1,
+                    "Reopening won’t send the original request or replace a draft.".into(),
+                );
+                "Open in Rex"
+            }
+            Offer::Address(item) => {
+                line(0, "Review link".into());
+                address = Some(line(4, item.url.as_str().to_owned()) - 1);
+                let note = match browser {
+                    Browser::Ready
+                        if item
+                            .url
+                            .as_str()
+                            .get(..7)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("http://")) =>
+                    {
+                        "This link uses HTTP. Check the full address before opening it in your browser."
+                    }
+                    Browser::Ready => "Check the full address before opening it in your browser.",
+                    Browser::Opening(_) => "Waiting for your browser…",
+                    Browser::Opened => "Opened in your browser.",
+                    Browser::Failed => "Couldn’t open the browser. You can still copy the link.",
+                };
+                line(1, note.into());
+                match browser {
+                    Browser::Ready => "Open in browser",
+                    Browser::Opening(_) => "Opening…",
+                    Browser::Opened => "Opened",
+                    Browser::Failed => "Couldn’t open",
+                }
+            }
             Offer::Defaults(list, problem) => {
                 line(0, "Vapor defaults".into());
                 if let Some((title, detail)) = *problem {
@@ -699,6 +792,14 @@ impl Review {
             key: self.key.clone(),
             permission,
             resolution: self.offer.kind() == Kind::Resolve,
+            address,
+            subject: match &self.offer {
+                Offer::Reopen(_)
+                | Offer::Address(_)
+                | Offer::Recovery(_)
+                | Offer::Preference(_) => body.first().map(|line| line.text.clone()),
+                _ => None,
+            },
             defaults: self.defaults(),
             saving: self.saving(),
             options,
@@ -712,7 +813,7 @@ impl Review {
             multiple,
             writing: self.writing(),
             written: matches!(self.given, Some(Given::Text(_))),
-            ready: self.ready(ms),
+            ready: browser == Browser::Ready && self.ready(ms),
             through: self.seen(ms),
             complete: self.complete(ms),
             confirm,
@@ -755,6 +856,7 @@ impl State {
         }
         self.review = Some(Review {
             offer,
+            reader_epoch: screen.desktop_reader_epoch,
             key: crate::prompt::new_key(),
             answer: AnswerState::default(),
             given: None,
@@ -762,6 +864,28 @@ impl State {
             area: None,
             prefix: 0,
         });
+    }
+
+    pub(super) fn review_reopen(
+        &mut self,
+        screen: &Screen,
+        item: Box<Reopen>,
+    ) -> Result<(), &'static str> {
+        if self.review.is_some() || !self.receipts || !item.current(screen) {
+            return Err("stale");
+        }
+        self.start_review(screen, Offer::Reopen(item))
+    }
+
+    pub(super) fn review_address(
+        &mut self,
+        screen: &Screen,
+        address: Box<Address>,
+    ) -> Result<(), &'static str> {
+        if self.review.is_some() || !address.current(screen) {
+            return Err("stale");
+        }
+        self.start_review(screen, Offer::Address(address))
     }
 
     pub(super) fn review_offer(
@@ -779,6 +903,11 @@ impl State {
             return Err("busy");
         }
         let offer = screen.desktop_offer(kind, &view.draft).ok_or("terminal")?;
+        self.start_review(screen, offer)
+    }
+
+    fn start_review(&mut self, screen: &Screen, offer: Offer) -> Result<(), &'static str> {
+        let kind = offer.kind();
         let mut answer = AnswerState::default();
         let mut given = None;
         if let Offer::Answer(need) = &offer {
@@ -799,6 +928,7 @@ impl State {
         }
         self.review = Some(Review {
             offer,
+            reader_epoch: screen.desktop_reader_epoch,
             key: crate::prompt::new_key(),
             answer,
             given,
@@ -922,8 +1052,27 @@ impl State {
         if !review.ready(screen.ms) {
             return Err("not_ready");
         }
+        if let Offer::Address(address) = &review.offer {
+            // Leave the address available for Copy and display the OS
+            // result in this same review. A second activation is refused.
+            return address.open(screen, key);
+        }
         let review = self.review.take().ok_or("stale")?;
         let (part, did) = match review.offer {
+            Offer::Address(_) => unreachable!(),
+            Offer::Reopen(item) => {
+                if !self.receipts || !item.current(screen) {
+                    return Err("stale");
+                }
+                let did = crate::sessions::open(&screen.home, &item.session.id);
+                if !matches!(
+                    &did,
+                    Did::And(Then::Ask(vapor_proto::home::HomeRequest::Open { .. }))
+                ) {
+                    return Err("changed");
+                }
+                (Which::Sessions, Some(did))
+            }
             Offer::Defaults(list, _) => {
                 let part = Which::Setup;
                 (

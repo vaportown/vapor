@@ -62,6 +62,8 @@ fn build_policy() {
         "extern uint64_t vapor_search_v1(const uint64_t *query_ptr, size_t query_len, const uint32_t *lines_ptr, size_t lines_len, uint64_t *hits_ptr, size_t hits_len);",
         "extern uint8_t vapor_correspond_v1(uint8_t flags);",
         "extern uint64_t vapor_read_v1(uint32_t seen, uint32_t top, uint32_t bottom, uint32_t height, uint64_t since, uint64_t now);",
+        "extern uint8_t vapor_session_path_v1(uint8_t facts, uint8_t surface);",
+        "extern uint8_t vapor_browser_v1(uint8_t phase, uint8_t event, uint64_t waiting, uint64_t number);",
         "extern uint8_t vapor_reply_watch_v1(uint8_t state, uint8_t timing, uint8_t event, uint64_t elapsed);",
         "extern uint8_t vapor_setup_v1(uint16_t facts, uint8_t choices);",
         "extern uint8_t vapor_permission_v1(const uint8_t *items_ptr, size_t items_len);",

@@ -88,6 +88,10 @@ struct DesktopPacket: Decodable {
         }
 
         var validLinks: Bool {
+            if let index = review?.address {
+                guard reader.indices.contains(index), reader[index].role == 4,
+                      !reader[index].text.isEmpty else { return false }
+            }
             if self.actions != nil {
                 guard links?.isEmpty != false, let page = controls?.page, [3, 5, 6].contains(page) else { return false }
             }
@@ -229,6 +233,8 @@ struct DesktopPacket: Decodable {
 
     struct Review: Decodable {
         let key, confirm: String
+        let address: Int?
+        let subject: String?
         let ready, complete: Bool
         let through: Int
         let options: [String]
@@ -241,6 +247,7 @@ struct DesktopPacket: Decodable {
         var checked: [Int] { selected ?? picked.map { [$0] } ?? [] }
         var question: Bool { defaults != true && (editing || written == true || !options.isEmpty) }
         var instruction: String {
+            if let subject { return subject }
             if resolution == true { return "Review pending reply" }
             if saving == true { return "Saving defaults…" }
             return defaults == true ? "Review before saving" : "Review before sending"
@@ -253,6 +260,11 @@ struct DesktopPacket: Decodable {
             return confirm == "Save defaults"
         }
         var valid: Bool {
+            if address != nil {
+                guard resolution != true, defaults != true, permission != true, !question,
+                      !editing, checked.isEmpty, choices?.isEmpty != false,
+                      !ready || confirm == "Open in browser" else { return false }
+            }
             if resolution == true {
                 guard defaults != true, permission != true, !question, !editing, picked == nil,
                       checked.isEmpty, choices?.isEmpty != false,

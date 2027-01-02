@@ -56,6 +56,8 @@ In a wide window, use the buttons at the top to change sections or switch betwee
 | Undo or redo a prompt edit | Ctrl+Z or Ctrl+Shift+Z |
 | Copy a whole paragraph | Select part of it and press Ctrl+Alt+C |
 
+Choose **Inspect link…** under a reply or progress update to see the full web address, including the part after a question mark or #. **Copy link** leaves your browser closed. After you read the address, **Open in browser** hands it to your browser once. Choose **Done** to return to your draft.
+
 Choose **Check status** to look up a pending reply. **Withdraw** lets you review a request to remove the reply from the queue. If the session has already taken it, the message may still go through. A confirmed withdrawal restores the draft for editing.
 
 For an unconfirmed delivery, check the conversation in Rex first. **New reply** shows the text before you decide whether to stop tracking it and clear this local copy. Neither checking status nor starting fresh sends the old message again.
@@ -71,6 +73,12 @@ In **Needs you**, use **Select request** beside a heading to bring it to the top
 For a permission, choose **Review permission** when available. Check the sender and full request. Select a decision and check whether it also applies to future requests. **Send decision** becomes available after you’ve seen the complete review. Choosing another option starts the review again. **Cancel** leaves the request open. Some clients require you to finish in **Terminal**.
 
 After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
+
+## Return to a closed session
+
+Search for words you remember from the session, then select a result. For a closed personal session, choose **Review reopening…**. Check the folder and the session name. If no settings were saved, the review says that Vapor will use your current settings. Choose **Cancel** to return to the search or **Open in Rex** to continue.
+
+If there’s no conversation to resume, Vapor can restore the original request to an empty prompt. It won’t send it. If you’re already writing, your draft stays in place. If reopening is unconfirmed, check Rex before you try again.
 
 ## Check a reading or sign in
 

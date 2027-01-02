@@ -68,6 +68,8 @@ Press Shift+Command+F to find text in the reader. Command+G moves to the next ma
 
 Select part of a reply, command, or path in the reader and press Option+Command+C to copy its whole text block. Command+C copies only your selection. Both keep the original line breaks.
 
+Choose **Inspect link…** under a reply or progress update to see the full web address, including the part after a question mark or #. **Copy link** leaves your browser closed. After you read the address, **Open in browser** hands it to your browser once. Choose **Done** to return to your draft.
+
 A wide window shows shortcuts to **Overview**, **Needs you**, **Missions**, and **Usage**. When reading a session, switch between **Latest answer** and **Activity** in the same spot.
 
 Press Command+[ to go **Back** or Command+] to go **Forward**. You can also use **View** or **Go to**. Return to a session, request, mission or worker without losing your prompt. Vapor remembers the first visible line where possible. If a session no longer matches the filter or a request has changed, Vapor skips that stop. History clears when you leave the overview for the terminal or the connection resets.
@@ -101,6 +103,12 @@ For a permission, choose **Review permission** when available. Check the sender 
 After you send, wait for confirmation from Home. If the connection drops and the result is unclear, check **Needs you** or **Sessions** before trying again. Vapor keeps the prompt separate from the answer.
 
 If Vapor offers **Review in terminal**, finish the checks there with the same draft. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
+
+## Return to a closed session
+
+Search for words you remember from the session, then select a result. For a closed personal session, choose **Review reopening…**. Check the folder and the session name. If no settings were saved, the review says that Vapor will use your current settings. Choose **Cancel** to return to the search or **Open in Rex** to continue.
+
+If there’s no conversation to resume, Vapor can restore the original request to an empty prompt. It won’t send it. If you’re already writing, your draft stays in place. If reopening is unconfirmed, check Rex before you try again.
 
 ## Check a reading or sign in
 

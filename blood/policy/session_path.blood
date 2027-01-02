@@ -1,0 +1,28 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+/// [sessions.open] [sessions.reopen] An ordinary Enter can read a live
+/// session (1), read its final answer (2), continue interrupted work (3)
+/// or reopen a closed conversation (4). A reader link may offer only
+/// the last two, only for a matching personal session on this computer.
+@budget(max_heap_allocs: 0)
+@export("vapor_session_path_v1")
+pub fn session_path(facts: u8, surface: u8) -> u8 {
+    if facts >= 64 || surface > 1 { return 0 }
+    let answer = (facts & 1u8) != 0
+    let interrupted = (facts & 2u8) != 0
+    let closed = (facts & 4u8) != 0
+    if surface == 1 {
+        let personal = (facts & 8u8) != 0
+        let ready = (facts & 16u8) != 0
+        let current = (facts & 32u8) != 0
+        if !personal || !ready || !current || answer { return 0 }
+        if !closed && !interrupted { return 0 }
+    }
+    if answer { return 2 }
+    if interrupted { return 3 }
+    if closed { return 4 }
+    1
+}

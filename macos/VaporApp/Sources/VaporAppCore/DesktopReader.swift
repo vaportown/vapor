@@ -92,6 +92,12 @@ final class DesktopReader: NSTextView {
         return Block(version: version, range: range)
     }
 
+    func copyAddress(at index: Int, matching expected: String) -> Bool {
+        guard ranges.indices.contains(index), let span = Range(ranges[index], in: string),
+              string[span].utf8.elementsEqual(expected.utf8) else { return false }
+        return copyBlock(Block(version: version, range: ranges[index]))
+    }
+
     @discardableResult
     func copyBlock(_ block: Block) -> Bool {
         guard !isHiddenOrHasHiddenAncestor, version == block.version,

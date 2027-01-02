@@ -4,10 +4,12 @@
 //! The desktop is another presentation of this Home. Only the running
 //! Screen knows the current draft, ordered sessions, and live connection.
 //! The host can request a route. It cannot supply a key, answer or command.
+mod address;
 mod context;
 pub(super) mod delivery;
 mod pages;
 mod reader;
+mod reopen;
 mod review;
 pub(super) mod visits;
 use super::{InView, Screen, Since, Which};
@@ -363,6 +365,8 @@ fn row(session: &Session, list: &DesktopList<'_>, home: &Home, cx: &crate::view:
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Passage {
+    #[serde(skip)]
+    address_source: Option<u64>,
     label: &'static str,
     text: String,
     code: bool,
@@ -433,6 +437,7 @@ fn reading(
             }
         }
         Passage {
+            address_source: address::source(m).then_some(m.at),
             label,
             text,
             code,
@@ -453,6 +458,7 @@ fn reading(
     // current exchange, and omit only the exact moment already shown.
     if matches!(page, Transcript::Worker) && recent.moments.len() > rows.len() {
         rows.push(Passage {
+            address_source: None,
             label: "Activity",
             text: String::new(),
             code: false,
@@ -822,11 +828,23 @@ impl Screen {
         let previous = state.view.as_ref().map_or(&[][..], |v| v.reader.as_slice());
         let mut doc = if let Some(active) = &worker {
             let member = home.session(&active.session)?;
-            self.session_document(member, Some(active), false, connected, previous)?
+            self.session_document(member, Some(active), false, connected, previous, None)?
         } else if controls.page == 4 {
             self.mission_document(mission, connected, state.show_log)
         } else if let Some(active) = selected_session {
-            self.session_document(active, None, controls.page == 2, connected, previous)?
+            let reopen = if connected && state.receipts && state.review.is_none() {
+                reopen::Reopen::offer(self, active, &list)
+            } else {
+                None
+            };
+            self.session_document(
+                active,
+                None,
+                controls.page == 2,
+                connected,
+                previous,
+                reopen,
+            )?
         } else if controls.page >= 3 {
             self.desktop_page(controls.page, connected, can_reveal, &mut requests)?
         } else {
@@ -892,15 +910,16 @@ impl Screen {
             })?;
             doc
         };
+        let offered = state
+            .review
+            .as_ref()
+            .filter(|review| review.has_source(&doc, selected_session));
         doc.available(
             self,
             connected && draft.reply.is_none() && state.review.is_none(),
         );
         let mut reader = doc.rows;
-        let mut review = state
-            .review
-            .as_ref()
-            .map(|review| review.panel(self.ms, &mut reader));
+        let mut review = offered.map(|review| review.panel(self, &mut reader));
         if let Some(panel) = &mut review
             && panel.resolution
         {
@@ -1322,6 +1341,14 @@ impl State {
                         }
                         let kind = review::Kind::Recovery(offer.key);
                         self.review_offer(screen, frame, self.revision, kind)?;
+                    }
+                    Target::Reopen(offer) => {
+                        let offer = offer.clone();
+                        self.review_reopen(screen, offer)?;
+                    }
+                    Target::Address(address) => {
+                        let address = address.clone();
+                        self.review_address(screen, address)?;
                     }
                     Target::Preference(offer) => {
                         if view.controls.page != 6 {
@@ -1823,7 +1850,19 @@ impl State {
         }
         let next = if can_present {
             screen.desktop_visits.begin(self.frame + 1);
-            let projection = screen.desktop_overview(self);
+            let mut projection = screen.desktop_overview(self);
+            // Rebuild once with the underlying reader's controls after a
+            // live update withdrew the action the person was reviewing.
+            if self.review.is_some()
+                && projection
+                    .as_ref()
+                    .is_some_and(|view| view.review.is_none())
+            {
+                self.review = None;
+                self.error = Some("changed");
+                self.changed = true;
+                projection = screen.desktop_overview(self);
+            }
             if projection.is_none() {
                 self.requested = false;
                 self.acknowledged = self.visible && self.view.is_none();
@@ -1986,6 +2025,7 @@ mod tests {
     };
     use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest, MissionState};
 
+    mod address;
     mod answers;
     mod conversation;
     mod defaults;
@@ -1994,6 +2034,7 @@ mod tests {
     mod receipts;
     mod recovery;
     mod reference;
+    mod reopen;
     mod visits;
 
     fn open() -> (Screen, State) {
@@ -2150,7 +2191,9 @@ mod tests {
             }))
             .unwrap(),
         ];
-        let first = screen.session_document(&s, None, true, true, &[]).unwrap();
+        let first = screen
+            .session_document(&s, None, true, true, &[], None)
+            .unwrap();
         let shown = |rows: &[presentation::Paragraph]| {
             rows.iter()
                 .flat_map(|p| {
@@ -2171,12 +2214,12 @@ mod tests {
             ]
         );
         let again = screen
-            .session_document(&s, None, true, true, &first.rows)
+            .session_document(&s, None, true, true, &first.rows, None)
             .unwrap();
         assert_eq!(first.rows, again.rows);
         screen.home.recent[0].moments[0].text = "🧩 `cargo`".into();
         let changed = screen
-            .session_document(&s, None, true, true, &first.rows)
+            .session_document(&s, None, true, true, &first.rows, None)
             .unwrap();
         assert_eq!(shown(&changed.rows)[0], (4, "`cargo`".to_owned()));
     }
@@ -2229,7 +2272,7 @@ mod tests {
         screen.home.recent.clear();
         let read = |screen: &Screen| {
             screen
-                .session_document(&s, None, false, true, &[])
+                .session_document(&s, None, false, true, &[], None)
                 .unwrap()
                 .rows
                 .into_iter()
@@ -2265,7 +2308,9 @@ mod tests {
             answered: true,
         });
         s.summary_at = Some(sample::NOW - 20);
-        let doc = screen.session_document(&s, None, false, true, &[]).unwrap();
+        let doc = screen
+            .session_document(&s, None, false, true, &[], None)
+            .unwrap();
         assert!(!doc.rows.iter().any(|p| p.text.contains(&s.summary)));
         assert!(doc.rows.iter().any(|p| p.text == "The build failed."));
     }
@@ -2427,6 +2472,7 @@ mod tests {
                     false,
                     true,
                     &[],
+                    None,
                 )
                 .unwrap()
                 .rows;
@@ -4192,6 +4238,8 @@ mod tests {
         match kind {
             review::Kind::Reply
             | review::Kind::Resolve
+            | review::Kind::Address
+            | review::Kind::Reopen
             | review::Kind::Steer
             | review::Kind::Permission
             | review::Kind::Defaults

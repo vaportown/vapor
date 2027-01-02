@@ -432,6 +432,63 @@ class Window:
         home = self.ask("browse", frame=self.packet["frame"], page=0)
         assert home["controls"]["page"] == 0 and home["rows"] == view["rows"]
 
+    # [sessions.reopen] The reader never chooses the ID or writes directly to Rex.
+    def check_history(self, draft):
+        self.receive(lambda p: p["ack"] == 0)
+        self.ask("visible", active=True)
+        self.ask("overview", width=480, zoom=120, compact=True)
+        if not self.packet["overview"]:
+            self.receive(lambda p: p["overview"] is not None)
+        if draft:
+            self.ask("replace", revision=self.packet["revision"], anchor=0, caret=0, insert=draft, typing=False)
+        result = self.ask("search", query="caraway")
+        if result["waiting"]:
+            result = self.receive(lambda p: not p["overview"]["waiting"])["overview"]
+        row = next(r for r in result["rows"] if r["title"] == "Caraway notes")
+        page = self.ask("read", frame=self.packet["frame"], session=row["id"])
+        for cancel in (True, False):
+            index = next(i for i, link in enumerate(page["links"]) if link["label"] == "Review reopening…")
+            shown = self.ask("follow", frame=self.packet["frame"], index=index)
+            panel = shown["review"]
+            assert panel["confirm"] == "Open in Rex" and not panel["ready"]
+            assert any("current settings" in p["text"] for p in shown["reader"])
+            assert not self.effects.exists()
+            key = panel["key"]
+            self.ask("confirm", key=key, frame=self.packet["frame"], error="not_ready")
+            if cancel:
+                page = self.ask("cancel", key=key)
+                assert page["query"] == "caraway" and page["draft"]["text"] == draft
+        self.send("exposed", key=key, frame=self.packet["frame"],
+                  area={"top": 0, "bottom": 100, "height": 100, "width": 480})
+        self.receive(lambda p: p["overview"]["review"]["ready"])
+        commit = self.send("confirm", frame=self.packet["frame"], key=key)
+        assert os.write(self.writer, commit) == len(commit)
+        reply = self.receive(lambda p: p["ack"] == self.number and p["overview"]
+                             and p["overview"]["delivery"] and not p["overview"]["delivery"]["waiting"])["overview"]
+        assert reply["delivery"]["title"] == ("Prompt unchanged" if draft else "Request restored")
+        assert reply["draft"]["text"] == (draft or "Original request")
+        assert not reply["review"] and self.effects.read_text().splitlines() == ["reopen"]
+
+    def check_link(self):
+        self.receive(lambda p: p["ack"] == 0)
+        self.ask("visible", active=True)
+        self.ask("overview", width=480, zoom=120, compact=True)
+        if not self.packet["overview"]:
+            self.receive(lambda p: p["overview"] is not None)
+        self.ask("read", frame=self.packet["frame"], session="s5")
+        view = self.ask("browse", frame=self.packet["frame"], page=2)
+        source = self.packet["frame"]
+        at = next(i for i, link in enumerate(view["links"]) if link["label"] == "Inspect link…")
+        shown = self.ask("follow", frame=source, index=at)
+        review = shown["review"]
+        assert shown["reader"][review["address"]]["text"] == "https://example.invalid/review?tab=1#approval"
+        assert review["confirm"] == "Open in browser" and not review["ready"]
+        assert shown["draft"] == view["draft"]
+        restored = self.ask("cancel", key=review["key"])
+        assert restored["reader"] == view["reader"] and restored["draft"] == view["draft"]
+        self.ask("follow", frame=source, index=at, error="stale")
+        self.ask("confirm", frame=self.packet["frame"], key=review["key"], error="not_ready")
+
     def exercise(self):
         self.receive(lambda p: p["ack"] == 0)
         self.ask("visible", active=True)
@@ -584,6 +641,21 @@ if __name__ == "__main__":
             finally:
                 window.close()
             print(f"Home passed at {columns} columns.")
+    with tempfile.TemporaryDirectory() as profile:
+        window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "article")
+        try:
+            window.check_link()
+        finally:
+            window.close()
+        print("Inspected a link without opening the browser.")
+    for draft in ("", "Keep my notes for café"):
+        with tempfile.TemporaryDirectory() as profile:
+            window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 60, "reopen", "draft")
+            try:
+                window.check_history(draft)
+            finally:
+                window.close()
+            print("Reopened a search result once without sending a prompt.")
     for kind in ("question", "prompt", "reply", "queue", "steer", "permission"):
         with tempfile.TemporaryDirectory() as profile:
             window = Window(str(Path(sys.argv[1]).resolve(strict=True)), profile, 144,

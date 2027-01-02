@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use vapor_core::find::{CLOSED, Found, Query, SearchCache};
+use vapor_core::session_path::{Destination, SessionPath};
 use vapor_proto::home::{
     Chapter, Home, HomeReply, HomeRequest, Mission, MissionState, Place, Session, SessionSection,
     SessionState,
@@ -145,29 +146,48 @@ fn group(session: &Session) -> &str {
     }
 }
 
+pub(crate) fn path(session: &Session) -> SessionPath {
+    SessionPath::new(
+        session.finished(),
+        session.cut_off,
+        session.state == SessionState::Closed,
+    )
+}
+
 /// What Enter does with a session.
-const fn does(session: &Session) -> &'static str {
-    match (session.cut_off, session.state) {
-        _ if session.finished() => "read answer",
-        (true, _) => "go on",
-        (_, SessionState::Closed) => "open again",
-        _ => "details",
+fn does(session: &Session) -> &'static str {
+    match path(session).enter() {
+        Some(Destination::Answer) => "read answer",
+        Some(Destination::Continue) => "go on",
+        Some(Destination::Reopen) => "open again",
+        Some(Destination::Details) => "details",
+        None => "unavailable",
     }
 }
 
 pub(crate) fn readable(session: &Session) -> bool {
-    session.finished() || session.state != SessionState::Closed && !session.cut_off
+    matches!(
+        path(session).enter(),
+        Some(Destination::Answer | Destination::Details)
+    )
 }
 
 /// Read a live session or finished answer in place. Closed sessions keep the recovery path.
-fn open(home: &Home, id: &str) -> Did {
-    match home.session(id) {
-        Some(session) if readable(session) => Did::And(Then::Detail(id.into())),
-        _ => Did::And(Then::Ask(HomeRequest::Open {
-            session: id.into(),
-            from: None,
-            need: None,
-        })),
+pub(crate) fn open(home: &Home, id: &str) -> Did {
+    // A closed search hit can live only in the Sessions part.
+    let route = home
+        .session(id)
+        .map_or_else(|| SessionPath::new(false, false, true), path);
+    match route.enter() {
+        None => Did::Pass,
+        Some(Destination::Answer | Destination::Details) => Did::And(Then::Detail(id.into())),
+        Some(Destination::Continue | Destination::Reopen) => {
+            Did::And(Then::Ask(HomeRequest::Open {
+                session: id.into(),
+                from: None,
+                need: None,
+            }))
+        }
     }
 }
 

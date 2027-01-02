@@ -12,6 +12,9 @@ use vapor_proto::home::{HomeReply, HomeRequest, LoginAct, Refusal};
 enum Purpose {
     Start,
     Answer,
+    Reopen,
+    Restored,
+    Kept,
     Setting,
     Defaults,
     Reading,
@@ -40,6 +43,7 @@ impl Ticket {
         let (purpose, start) = match request {
             HomeRequest::Start { key, .. } => (Purpose::Start, Some(key.clone())),
             HomeRequest::Answer { .. } => (Purpose::Answer, None),
+            HomeRequest::Open { need: None, .. } => (Purpose::Reopen, None),
             HomeRequest::Set { confirm: false, .. } => (Purpose::Setting, None),
             HomeRequest::Set {
                 confirm: true,
@@ -77,6 +81,7 @@ impl Ticket {
         }
         let event = match &*reply {
             HomeReply::Done => DeliveryEvent::Done,
+            HomeReply::Draft { .. } if self.purpose == Purpose::Reopen => DeliveryEvent::Done,
             // Native subscription starts use Home's 32-digit hex key
             // directly as the session ID. A different row is no receipt.
             HomeReply::Started { id } if !id.is_empty() && self.start.as_ref() == Some(id) => {
@@ -106,6 +111,29 @@ impl Ticket {
         }
     }
 
+    // A valid Draft reply can still be declined by the prompt. Wait
+    // until it has made that decision before reporting what changed.
+    pub(in crate::screen) fn restored(&mut self, number: u64, accepted: bool) {
+        if number == self.number
+            && self.purpose == Purpose::Reopen
+            && self.phase == Delivery::Confirmed
+        {
+            self.purpose = if accepted {
+                Purpose::Restored
+            } else {
+                Purpose::Kept
+            };
+        }
+    }
+
+    pub(super) fn blocks_reopen(&self) -> bool {
+        self.waiting()
+            || matches!(
+                self.purpose,
+                Purpose::Reopen | Purpose::Restored | Purpose::Kept
+            )
+    }
+
     fn waiting(&self) -> bool {
         matches!(self.phase, Delivery::Waiting | Delivery::Interrupted)
     }
@@ -127,7 +155,7 @@ impl Ticket {
     }
 
     pub(super) fn notice(&self, rows: &[Row]) -> Notice {
-        use Purpose::{Answer, Defaults, Reading, Setting, SignIn, Start};
+        use Purpose::{Answer, Defaults, Kept, Reading, Reopen, Restored, Setting, SignIn, Start};
         let (title, detail) = match (self.purpose, self.phase) {
             (Reading, Delivery::Waiting) => (
                 "Checking usage…",
@@ -147,6 +175,25 @@ impl Ticket {
             (Reading | SignIn, Delivery::Changed | Delivery::Declined) => (
                 "Check the login",
                 "The action was declined. Open Terminal for details.",
+            ),
+            (Reopen, Delivery::Waiting) => {
+                ("Reopening session…", "Waiting for Rex or a saved request.")
+            }
+            (Reopen, Delivery::Confirmed) => (
+                "Session opened in Rex",
+                "The original request was not sent again.",
+            ),
+            (Restored, _) => (
+                "Request restored",
+                "There was no saved conversation. Review the request in your prompt before sending it.",
+            ),
+            (Kept, _) => (
+                "Prompt unchanged",
+                "Home couldn’t load the saved request into this prompt. Open Terminal for details.",
+            ),
+            (Reopen, Delivery::Changed | Delivery::Declined) => (
+                "Session unavailable",
+                "Check the session in Terminal before trying again.",
             ),
             (Start, Delivery::Waiting) => (
                 "Starting session…",
@@ -207,6 +254,10 @@ impl Ticket {
                 "Answer declined",
                 "Check Needs you or open Terminal for details.",
             ),
+            (Reopen, _) => (
+                "Reopening unconfirmed",
+                "Check Rex and Sessions before trying again. Home won’t repeat the request.",
+            ),
             (SignIn, _) => (
                 "Sign-in unconfirmed",
                 "Check Rex and Needs you before opening another pane.",
@@ -242,7 +293,8 @@ impl Ticket {
             detail,
             waiting: self.waiting(),
             session,
-            problem: !matches!(self.phase, Delivery::Waiting | Delivery::Confirmed),
+            problem: self.purpose == Kept
+                || !matches!(self.phase, Delivery::Waiting | Delivery::Confirmed),
         }
     }
 }

@@ -180,6 +180,7 @@ impl Link for StandIn {
                         let mut home = sample::markdown();
                         home.sessions[0].state = SessionState::Working;
                         home.recent[0].moments = serde_json::from_value(serde_json::json!([
+                            {"at":sample::NOW-1,"kind":"said","text":"[See the plan](https://example.invalid/review?tab=1#approval)."},
                             {"at":sample::NOW,"kind":"said","text":"🍇 café\n# Release plan\n\nTry **local mode** with `vapor home`.\n\n## Checks\n\n```sh\nvapor --version\n```\n\nVerify the preview before sending."},
                             {"at":sample::NOW,"kind":"edited","text":"plan.md","lines":[
                                 {"kind":"removed","text":"DRAFT"},{"kind":"added","text":"REVIEW"}
@@ -212,12 +213,27 @@ impl Link for StandIn {
         // [sessions.search] The native search field waits for history to finish ranking.
         // Leave the timing fixture alone. It counts terminal frames for each key.
         #[cfg(feature = "desktop")]
-        if self.role == "history" && matches!(_request, HomeRequest::FindClosed { .. }) {
+        if matches!(self.role.as_str(), "history" | "reopen")
+            && matches!(_request, HomeRequest::FindClosed { .. })
+        {
+            let mut sessions = Vec::new();
+            if self.role == "reopen" {
+                let mut old = sample::busy().sessions.remove(0);
+                old.title = "Caraway notes".into();
+                old.summary.clear();
+                old.id = "closed-caraway".into();
+                old.state = SessionState::Closed;
+                old.place = vapor_proto::home::Place::Nowhere;
+                old.mission = None;
+                old.cut_off = false;
+                old.uses_current_settings = true;
+                sessions.push(old);
+            }
             _into
                 .send(FromDaemon::Reply(
                     _number,
                     vapor_proto::home::HomeReply::Found {
-                        sessions: Vec::new(),
+                        sessions,
                         chapters: Vec::new(),
                     },
                 ))
@@ -237,6 +253,7 @@ impl Link for StandIn {
                 | "other"
                 | "setting"
                 | "defaults"
+                | "reopen"
                 | "refresh"
         ) {
             use vapor_proto::home::{Given, HomeReply, SessionInput};
@@ -246,6 +263,11 @@ impl Link for StandIn {
             let mut reply_id = None;
             let effect = match _request {
                 HomeRequest::Look { .. } => return,
+                HomeRequest::Open {
+                    session,
+                    need: None,
+                    from: None,
+                } if self.role == "reopen" && session == "closed-caraway" => "reopen",
                 HomeRequest::Input {
                     action: SessionInput::Read { session },
                 } if session == "s0"
@@ -385,6 +407,10 @@ impl Link for StandIn {
                             },
                         }
                     }
+                    "draft" if effect == "reopen" => HomeReply::Draft {
+                        prompt: "Original request".into(),
+                        choice: sample::busy().choices.default,
+                    },
                     "done" => HomeReply::Done,
                     "started" => HomeReply::Started {
                         id: start_id.unwrap(),
