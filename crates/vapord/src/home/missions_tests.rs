@@ -330,6 +330,55 @@ async fn a_report_links_to_one_owner_without_starting_or_reopening_work() {
     ));
 }
 
+// [missions.stop] Show which findings have no owner without copying private evidence.
+#[test]
+fn a_stopped_report_names_the_most_urgent_unassigned_findings() {
+    use wire::{Disposition, Finding, Priority};
+    let mut reports = findings::Reports::default();
+    let finding = |priority, title: &str, state| Finding {
+        priority,
+        title: title.into(),
+        state,
+        detail: "Private reproduction steps.".into(),
+        from: None,
+        to: None,
+    };
+    let items = [
+        (
+            "a".into(),
+            finding(Priority::P3, "Spelling", Disposition::Reported),
+        ),
+        (
+            "b".into(),
+            finding(Priority::P1, "Duplicate upload", Disposition::Reported),
+        ),
+        (
+            "c".into(),
+            finding(Priority::P0, "Lost update", Disposition::Reported),
+        ),
+        (
+            "d".into(),
+            finding(Priority::P0, "Already fixed", Disposition::Verified),
+        ),
+    ];
+    reports.remember("audit", MissionState::Done, items.into());
+    let lines = reports.summary("audit");
+    let text = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("3 unassigned") && text.contains("1 verified"),
+        "{text}"
+    );
+    assert!(text.contains("1 P0, 1 P1 pending"), "{text}");
+    let first = text.find("Lost update").expect("highest priority");
+    assert!(first < text.find("Duplicate upload").unwrap());
+    assert!(!text.contains("Spelling") && !text.contains("Already fixed"));
+    assert!(!text.contains("Private") && text.contains("vapor mission show audit"));
+}
+
 // [missions.stop] Older archives can supply evidence even when the list
 // omits them. A missing or inconsistent receipt must never supply it.
 #[tokio::test]
@@ -2698,9 +2747,19 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         let detail = linked.detail.as_deref().unwrap();
         assert!(detail.contains(expected), "{detail}");
         assert_eq!(detail.contains(&repair), expected != "1 unassigned");
+        assert!(
+            !detail.contains("vapor mission show") && !detail.contains("Cache outlives the record")
+        );
         let original = screen.missions.iter().find(|m| m.id == id).unwrap();
         assert_eq!(original.state, MissionState::Done);
         assert_eq!(original.next_check, None);
+        assert_eq!(
+            original
+                .findings
+                .iter()
+                .any(|line| line.text.contains("Cache outlives the record")),
+            expected == "1 unassigned"
+        );
     }
 
     // Answering "Archive" (option 0) archives the mission atomically.

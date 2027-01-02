@@ -488,7 +488,7 @@ impl DaemonState {
         let Some(guard) = begin(self, id) else {
             return Ok(refused(
                 id,
-                "A renewal for this harness is already running. Choose Open browser in Needs you if Claude asks you to sign in.",
+                "A renewal for this harness is already running. Follow the sign-in steps in Needs you.",
             ));
         };
         self.renew_with(

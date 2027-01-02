@@ -232,8 +232,8 @@ impl Screen {
             copied
         } else if self.away.is_some() || self.missed {
             "Offline".into()
-        } else if !self.home.needs.is_empty() {
-            format!("{} need you", self.home.needs.len())
+        } else if let Some((_, count)) = self.queue_count() {
+            count
         } else {
             format!("{}/{}", top + 1, total)
         };
