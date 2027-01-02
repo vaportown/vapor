@@ -899,10 +899,10 @@ class Overview:
 
     def disconnect(self):
         self.close_reference()
-        self.reset_reader()
         interrupted = self.unsaved()
         self.packet = self.view = self.waiting = None
         self.queue.clear()
+        self.reset_reader()
         self.app.overview.set_visible(False)
         if interrupted and self.root:
             self.keep_draft()

@@ -603,6 +603,20 @@ def check_visit_scroll():
         start = home.reader.get_buffer().get_iter_at_offset(offset)
         wait(lambda: scroll.get_value() > 1500 and
              abs(scroll.get_value() - home.reader.get_iter_location(start).y - inset) < 3)
+        # Cancelling Find can update navigation during teardown. Do not
+        # re-enable the toolbar over the terminal using the retired view.
+        home.app.overview = Gtk.Button()
+        home.app.terminal = Gtk.TextView()
+        home.app.stack.add_named(home.app.terminal, "terminal")
+        home.visit_bar = Gtk.Box()
+        home.packet = {"epoch": "a", "frame": 3}
+        home.view.update(connected=True, draft={"editable": True}, visits={"current": 1, "back": 2})
+        home.sync_visits()
+        assert home.visit_bar.get_first_child().get_sensitive()
+        home.reader_find.bar.set_visible(True)
+        home.reader_find.field.get_delegate().emit("preedit-changed", "あ")
+        home.disconnect()
+        assert not home.visit_bar.get_visible() and home.visit_source is None
     finally:
         Gtk.StyleContext.remove_provider_for_display(window.get_display(), home.style)
         window.destroy()
