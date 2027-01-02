@@ -1,8 +1,32 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Facts about the host: the operating system's version and the administrator's
-//! managed settings.
+//! Facts about the host: the operating system's version, the administrator's managed
+//! settings, and the variables that lead to the internet.
+
+/// The variables that tell a program how to reach the internet: through which proxy, for
+/// which hosts without it, and which certificates to trust. Some programs read only one case.
+pub const NETWORK_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// What this process has of [`NETWORK_ENV`], for a program that otherwise starts with an
+/// empty environment.
+pub fn network_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    NETWORK_ENV
+        .iter()
+        .filter_map(|&name| Some((name, std::env::var_os(name)?)))
+}
 
 /// The operating system's version as the system reports it: the product version on
 /// macOS (`15.2`), the kernel release on Linux (`6.8.0-49-generic`). `None` where it

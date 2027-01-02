@@ -182,6 +182,8 @@ vapor doctor
 
 `vapor doctor` names the fix for each problem it finds. On Linux without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal in place of `vapor daemon install`, and leave it running.
 
+Behind a proxy, run `vapor daemon install` in a shell that has your proxy and certificate settings, such as `HTTPS_PROXY`. The service saves proxy addresses without credentials and certificate paths. Run the command again when they change.
+
 To allow switches between logins of the same client while keeping a session from moving to another client, run `vapor settings other-clients off` before starting a session. [Summaries](docs/settings.md) have their own switch.
 
 ### Permission requests

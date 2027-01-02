@@ -651,6 +651,7 @@ pub(super) async fn confirm(
             let mut cmd = tokio::process::Command::new(bin);
             cmd.current_dir(&home)
                 .env_clear()
+                .envs(vapor_os::host::network_env())
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -681,6 +682,7 @@ pub(super) async fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_os::host::NETWORK_ENV;
     use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
 
     #[test]
@@ -1134,6 +1136,69 @@ mod tests {
                 ("Codex is separate", "login"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_summary_is_checked_through_the_proxy_and_without_a_secret() {
+        const CHILD: &str = "VAPOR_SUMMARY_CHECK_FIXTURE";
+        const TEST: &str = "summary_writer::fallback::tests::an_antigravity_summary_is_checked_through_the_proxy_and_without_a_secret";
+        // A client must not get an empty value for what isn't set.
+        let (unset, set) = NETWORK_ENV.split_last().unwrap();
+        let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env_clear()
+                .envs(set.iter().map(|name| (name, format!("the {name}"))))
+                .env("GEMINI_API_KEY", "secret")
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env("HOME", &home)
+                .env(CHILD, &home)
+                .output()
+                .unwrap();
+            let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            assert!(ran, "{output:?}");
+            return;
+        };
+        let profile = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&profile).unwrap();
+        vapor_test_support::write_ready_script(
+            home.join("agy"),
+            r#"#!/bin/sh
+env > "$HOME/$1"
+case "$1" in
+    models) printf 'gemini-4-hydrogen-low\tHydrogen\n' ;;
+    usage) cat "$HOME/meter" ;;
+esac
+"#,
+            0o700,
+        );
+        let now = DaemonState::now_secs();
+        let meter = json!({"accountId":"fixture","plan":"Google AI Pro","buckets":[
+            {"id":"gemini-5h","remaining_fraction":0.75,"reset_time":now + 3600},
+            {"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":now + 86400},
+        ]})
+        .to_string();
+        std::fs::write(home.join("meter"), &meter).unwrap();
+        let mut login = account(AccountReadiness::Ready);
+        login.provider = ProviderKind::Antigravity;
+        login.config_dir = Some(profile.to_string_lossy().into_owned());
+        login.usage =
+            Some(vapor_providers::antigravity::parse_agy_usage_json(&meter, now).unwrap());
+        let logins = [login];
+        let routes =
+            mission_routing::fallback_summary_routes(&home, &logins, ModelFamily::Hydrogen)
+                .unwrap();
+        assert!(confirm(&logins[0], &routes[0]).await.is_some());
+        for check in ["models", "usage"] {
+            let env = std::fs::read_to_string(home.join(check)).unwrap();
+            for name in set {
+                let found = env.lines().any(|l| l == format!("{name}=the {name}"));
+                assert!(found, "{check}: {name}");
+            }
+            assert!(!env.contains(unset) && !env.contains("secret"), "{check}");
+        }
     }
 
     const NOW: u64 = 1_800_000_000;

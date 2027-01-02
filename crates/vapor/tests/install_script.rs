@@ -94,6 +94,7 @@ impl Computer {
                 listen,
                 state_path,
                 path_env,
+                network_env: Vec::new(),
             });
             (home.join(".config/systemd/user/vapord.service"), text)
         };

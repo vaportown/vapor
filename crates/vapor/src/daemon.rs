@@ -10,6 +10,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use vapor_os::host::NETWORK_ENV;
 #[cfg(target_os = "macos")]
 use vapor_os::service::{
     launchctl_domain, launchctl_service_target, missing_launch_agent, restart_in_place,
@@ -250,6 +251,33 @@ pub fn telemetry_opt_out_env() -> Vec<(String, String)> {
         .collect()
 }
 
+/// A service file can be linked into a shared folder. Save only a proxy endpoint,
+/// without user information, a path, a query, or a fragment.
+pub(crate) fn service_network_setting(key: &str, value: &str) -> bool {
+    if value.is_empty() || value.contains(char::is_control) || !NETWORK_ENV.contains(&key) {
+        return false;
+    }
+    match key {
+        "SSL_CERT_FILE" | "SSL_CERT_DIR" | "NODE_EXTRA_CA_CERTS" => true,
+        "NO_PROXY" | "no_proxy" => !value.contains('@'),
+        _ => {
+            !value.contains(['@', '?', '#'])
+                && value.parse::<hyper::Uri>().is_ok_and(|uri| {
+                    uri.host().is_some_and(|host| !host.is_empty())
+                        && matches!(uri.path(), "" | "/")
+                })
+        }
+    }
+}
+
+fn network_env() -> Vec<(String, String)> {
+    NETWORK_ENV
+        .iter()
+        .filter_map(|&key| Some((key.to_string(), std::env::var(key).ok()?)))
+        .filter(|(key, value)| service_network_setting(key, value))
+        .collect()
+}
+
 /// Adds each of `vars` the plist's `EnvironmentVariables` does not name yet, and
 /// returns the new document; `None` when nothing is missing or there is no such dict.
 pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
@@ -257,6 +285,9 @@ pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
     let at = xml.find(ANCHOR)? + ANCHOR.len();
     let lines: String = vars
         .iter()
+        .filter(|(key, value)| {
+            !NETWORK_ENV.contains(&key.as_str()) || service_network_setting(key, value)
+        })
         .filter(|(key, _)| !xml.contains(&format!("<key>{}</key>", xml_escape(key))))
         .map(|(key, value)| {
             format!(
@@ -399,11 +430,7 @@ fn upgrade_installed_launch_agent(plist_path: &Path) -> Result<bool, String> {
     let Some(upgraded) = changed else {
         return Ok(false);
     };
-    // A plist kept elsewhere and linked here is updated where it is kept.
-    let target = fs::canonicalize(plist_path).unwrap_or_else(|_| plist_path.to_path_buf());
-    let staged = target.with_extension("plist.tmp");
-    fs::write(&staged, upgraded)
-        .and_then(|()| fs::rename(&staged, &target))
+    write_service(plist_path, &upgraded)
         .map_err(|e| format!("failed to update plist `{}`: {e}", plist_path.display()))?;
     Ok(true)
 }
@@ -414,20 +441,38 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
 }
 
 /// A second terminal may have installed the service since the first one offered setup.
-/// Publish a complete file only if the destination is free, and never restart a service.
+/// Publish a complete file only if the destination is free or, on Linux, holds a setup that
+/// didn't finish. Never restart a service.
 pub(crate) fn install_for_setup() -> Result<(), String> {
     install(&InstallOptions::default(), true)
 }
 
 pub(crate) fn write_new_service(path: &Path, contents: &str) -> Result<(), String> {
+    stage_service(path, contents)?
+        .persist_noclobber(path)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Replaces a service file in one step. One that is kept elsewhere and linked here is
+/// replaced where it is kept.
+pub(crate) fn write_service(path: &Path, contents: &str) -> Result<(), String> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    stage_service(&target, contents)?
+        .persist(&target)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Stage a private file beside the destination so publication stays on the same filesystem.
+fn stage_service(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile, String> {
     use std::io::Write;
     let folder = path.parent().ok_or("Missing service directory.")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
     file.write_all(contents.as_bytes())
         .map_err(|e| e.to_string())?;
-    file.persist_noclobber(path).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(file)
 }
 
 pub(crate) fn installed_vapord(home: &Path, force: bool) -> Result<PathBuf, String> {
@@ -435,6 +480,22 @@ pub(crate) fn installed_vapord(home: &Path, force: bool) -> Result<PathBuf, Stri
         .ok()
         .map(|exe| stable_exe_path(&exe));
     resolve_vapord_binary(current_exe.as_deref(), home, force)
+}
+
+/// The plist to install, with what `launchd` doesn't take from this shell.
+fn launch_agent_plist(cfg: &LaunchAgentConfig, network: &[(String, String)]) -> String {
+    let xml = render_launch_agent_plist(cfg);
+    let vars = [telemetry_opt_out_env().as_slice(), network].concat();
+    add_environment(&xml, &vars).unwrap_or(xml)
+}
+
+/// Report only the names saved in the service file.
+fn print_network(network: &[(String, String)]) {
+    let names: Vec<_> = network.iter().map(|(name, _)| name.as_str()).collect();
+    match names.as_slice() {
+        [] => println!("  Network: no proxy or certificate settings saved"),
+        names => println!("  Network: {} from this shell", names.join(", ")),
+    }
 }
 
 fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
@@ -462,8 +523,8 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         log_path: log_path.clone(),
         path_env: default_launch_agent_path(&home),
     };
-    let plist_xml = render_launch_agent_plist(&cfg);
-    let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);
+    let network = network_env();
+    let plist_xml = launch_agent_plist(&cfg, &network);
 
     if crate::systemd::applies() {
         let unit_path = crate::systemd::unit_path(&home);
@@ -472,6 +533,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
             listen: opts.listen.clone(),
             state_path: state_path.clone(),
             path_env: cfg.path_env.clone(),
+            network_env: network.clone(),
         });
         if let Some(parent) = state_path.parent()
             && !parent.as_os_str().is_empty()
@@ -489,6 +551,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     journalctl --user -u {}", crate::systemd::UNIT);
+        print_network(&network);
         println!(
             "A user service stops when you log out; run `loginctl enable-linger $USER` to keep vapord running."
         );
@@ -535,7 +598,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
             write_new_service(&plist_path, &plist_xml)?;
             return bootstrap_launch_agent(&domain, &plist_path.to_string_lossy());
         }
-        fs::write(&plist_path, plist_xml)
+        write_service(&plist_path, &plist_xml)
             .map_err(|e| format!("failed to write plist `{}`: {e}", plist_path.display()))?;
 
         let domain = launchctl_domain()?;
@@ -552,6 +615,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     {}", log_path.display());
+        print_network(&network);
         Ok(())
     }
 }
@@ -901,6 +965,7 @@ mod tests {
         let file = folder.join("service");
         let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
             path_env: String::new(),
+            network_env: Vec::new(),
             listen: DEFAULT_LISTEN_ADDR.into(),
             vapord_bin: vapord_bin.clone(),
             state_path: folder.join("pool.json"),
@@ -1059,6 +1124,131 @@ mod tests {
         ));
         assert_eq!(add_environment(&with, &vars), None);
         assert_eq!(add_environment(&xml, &[]), None);
+    }
+
+    #[test]
+    fn service_renderers_omit_proxy_credentials_even_when_given_settings_directly() {
+        let cfg = sample_config();
+        let settings = [
+            ("HTTP_PROXY", "http://fixture@omitted.invalid"),
+            ("http_proxy", "fixture@omitted.invalid:8080"),
+            ("HTTPS_PROXY", "https://fixture:%40@omitted.invalid/"),
+            ("https_proxy", "https://omitted.invalid/?key=fixture"),
+            ("ALL_PROXY", "socks5://fixture@omitted.invalid"),
+            ("all_proxy", "socks5h://omitted.invalid/fixture"),
+            ("NO_PROXY", "localhost,10.0.0.0/8"),
+            ("NODE_EXTRA_CA_CERTS", "/certs/team@work.pem"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let plist = launch_agent_plist(&cfg, &settings);
+        let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
+            path_env: cfg.path_env,
+            listen: cfg.listen,
+            vapord_bin: cfg.vapord_bin,
+            state_path: cfg.state_path,
+            network_env: settings.to_vec(),
+        });
+        for service in [plist, unit] {
+            assert!(!service.contains("omitted.invalid"));
+            assert!(service.contains("localhost,10.0.0.0/8"));
+            assert!(service.contains("/certs/team@work.pem"));
+        }
+    }
+
+    /// Installs in a child, which has its own home, environment, and stand-in for systemctl.
+    #[test]
+    fn a_service_gets_the_proxy_settings_of_the_shell_in_a_private_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const CHILD: &str = "VAPOR_SERVICE_PROXY_FIXTURE";
+        const TEST: &str =
+            "daemon::tests::a_service_gets_the_proxy_settings_of_the_shell_in_a_private_file";
+        if let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let plist = launch_agent_plist(&sample_config(), &network_env());
+            fs::write(home.join("plist"), plist).unwrap();
+            if crate::systemd::applies() {
+                install_daemon(&InstallOptions::default()).unwrap();
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        vapor_test_support::write_executable(home.join("systemctl"), "#!/bin/sh\n", 0o700);
+        let folders = ["dotfiles", ".local/bin", ".config/systemd/user"].map(|f| home.join(f));
+        folders.iter().for_each(|f| fs::create_dir_all(f).unwrap());
+        let [dotfiles, bin, units] = folders;
+        fs::write(bin.join("vapord"), "").unwrap();
+        // An earlier version left a file that every account can read, and the person keeps it
+        // elsewhere.
+        let kept = dotfiles.join("vapord.service");
+        fs::write(&kept, "[Unit]\n").unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o644)).unwrap();
+        let unit = units.join("vapord.service");
+        symlink(&kept, &unit).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
+            .envs([(CHILD, home), ("HOME", home), ("PATH", home)])
+            .envs([
+                ("HTTPS_PROXY", "https://proxy.example:8080/"),
+                ("http_proxy", "fixture@omitted.invalid:8000"),
+                ("all_proxy", "socks5h://fixture@omitted.invalid"),
+                ("no_proxy", "localhost,127.0.0.1"),
+                ("SSL_CERT_FILE", "/etc/our & their.pem"),
+                // The first sets nothing, and the second would add a line to the unit.
+                ("HTTP_PROXY", ""),
+                (
+                    "ALL_PROXY",
+                    "socks5://proxy.example\nExecStartPre=/bin/false",
+                ),
+                ("ANTHROPIC_API_KEY", "secret"),
+            ])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+
+        let plist = fs::read_to_string(home.join("plist")).unwrap();
+        assert!(!plist.contains("omitted.invalid"));
+        assert!(!said.contains("omitted.invalid") && !failed.contains("omitted.invalid"));
+        for (key, value) in [
+            ("HTTPS_PROXY", "https://proxy.example:8080/"),
+            ("no_proxy", "localhost,127.0.0.1"),
+            ("SSL_CERT_FILE", "/etc/our &amp; their.pem"),
+        ] {
+            let entry = format!("    <key>{key}</key>\n    <string>{value}</string>\n");
+            assert!(plist.contains(&entry), "{entry}{plist}");
+        }
+        assert_eq!(plist.matches("_PROXY</key>").count(), 1, "{plist}");
+        assert!(!plist.contains("secret"));
+        if !crate::systemd::applies() {
+            return;
+        }
+        assert!(said.contains("  Network: HTTPS_PROXY, no_proxy, SSL_CERT_FILE from this shell\n"));
+        assert!(!said.contains("proxy.example"));
+        let text = fs::read_to_string(&kept).unwrap();
+        assert!(!text.contains("omitted.invalid"));
+        let settings: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Environment="))
+            .collect();
+        assert_eq!(
+            settings[1..],
+            [
+                "VAPOR_SUPERVISOR=systemd",
+                r#""HTTPS_PROXY=https://proxy.example:8080/""#,
+                r#""no_proxy=localhost,127.0.0.1""#,
+                r#""SSL_CERT_FILE=/etc/our & their.pem""#,
+            ]
+        );
+        assert!(!text.contains("ExecStartPre") && !text.contains("secret"));
+        assert!(unit.symlink_metadata().unwrap().is_symlink());
+        let mode = fs::metadata(&unit).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

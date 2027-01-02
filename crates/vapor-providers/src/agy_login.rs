@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use vapor_os::host::NETWORK_ENV;
 
 const URL_TIMEOUT: Duration = Duration::from_secs(25);
 const PAGE_POLL: Duration = Duration::from_millis(300);
@@ -574,7 +575,7 @@ def stop_group(pid, sig):
     except (PermissionError, ProcessLookupError):
         pass
 with tempfile.TemporaryDirectory(prefix="vapor-agy-logout-") as d:
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME",*sys.argv[2:]) if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
@@ -641,7 +642,7 @@ except Exception:
 with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
     cb = shlex.join([sys.executable, "-I", "-c", CALLBACK, done_file])
     settings = json.dumps({"statusLine": {"enabled": True, "type": "command", "command": cb}})
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME",*sys.argv[5:]) if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
@@ -734,6 +735,7 @@ impl CliAgyLogin {
             .arg(&url_file)
             .arg(&login.done_file)
             .arg(&login.pid_file)
+            .args(NETWORK_ENV)
             .env("HOME", home_dir)
             .env("BROWSER", &helper)
             .current_dir(&login.dir)
@@ -814,6 +816,7 @@ impl SlotAuthDriver for AgySlotAuthDriver {
     fn sign_out(&self, home_dir: &Path) -> Result<(), String> {
         let status = Command::new("python3")
             .args(["-I", "-c", LOGOUT_PY, &self.binary])
+            .args(NETWORK_ENV)
             .env("HOME", home_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -957,6 +960,48 @@ mod tests {
                 self.remaining_polls -= 1;
                 None
             }
+        }
+    }
+
+    #[test]
+    fn signing_in_and_out_passes_the_proxy_settings_and_no_secret() {
+        const CHILD: &str = "VAPOR_AGY_SIGN_IN_FIXTURE";
+        const TEST: &str =
+            "agy_login::tests::signing_in_and_out_passes_the_proxy_settings_and_no_secret";
+        if let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let bin = home.join("agy").to_str().unwrap().to_owned();
+            AgySlotAuthDriver::new(bin.clone()).sign_out(&home).unwrap();
+            let mut login = CliAgyLogin::start(&bin, &home).unwrap();
+            assert!(login.wait_for_url().is_err());
+            return;
+        }
+        let dir = crate::claude_usage::PrivateTempDir::create().unwrap();
+        // Only a sign-in starts the client with arguments.
+        vapor_test_support::write_executable(
+            dir.path().join("agy"),
+            "#!/bin/sh\n[ $# = 0 ] && way=out || way=in\nenv > \"$HOME/$way\"\n",
+            0o700,
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .envs(NETWORK_ENV.iter().map(|name| (name, name)))
+            .env("ANTHROPIC_API_KEY", "secret")
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        for way in ["out", "in"] {
+            let env = fs::read_to_string(dir.path().join(way)).unwrap();
+            for name in NETWORK_ENV {
+                let set = env.lines().any(|line| line == format!("{name}={name}"));
+                assert!(set, "{name} when signing {way}");
+            }
+            assert!(!env.contains("ANTHROPIC_API_KEY"));
         }
     }
 

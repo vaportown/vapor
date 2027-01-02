@@ -1178,7 +1178,8 @@ impl AppServerClient {
         Ok(client)
     }
 
-    fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
+    /// Returns the id that the reply will have.
+    fn request(&mut self, method: &str, params: Value, deadline: Instant) -> Result<u64, String> {
         let req_id = self.next_id;
         self.next_id += 1;
 
@@ -1189,6 +1190,11 @@ impl AppServerClient {
             "params": params,
         });
         self.send_message(method, request, deadline)?;
+        Ok(req_id)
+    }
+
+    fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
+        let req_id = self.request(method, params, deadline)?;
         if self.isolated {
             return self.isolated_reply(req_id, deadline);
         }

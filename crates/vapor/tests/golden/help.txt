@@ -189,6 +189,8 @@ USAGE:
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart [--force] | stop | uninstall | status
       The daemon runs as a LaunchAgent on macOS or a systemd user service on Linux.
+      It saves certificate paths and proxy addresses from this shell, such as HTTPS_PROXY.
+      It skips proxy URLs with credentials. Run `vapor daemon install` again after changes.
       Sessions keep running through a restart. If the daemon has jobs in progress
       or can't confirm it is idle, --force restarts it anyway and can interrupt those jobs.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback

@@ -333,6 +333,7 @@ fn probe(
             ProviderKind::Grok => crate::grok::set_profile(&mut cmd, profile),
             ProviderKind::Antigravity => {
                 cmd.env_clear()
+                    .envs(vapor_os::host::network_env())
                     .env("PATH", "/usr/bin:/bin")
                     .env("BROWSER", "/usr/bin/false")
                     .env("HOME", home)

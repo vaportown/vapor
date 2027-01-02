@@ -1190,15 +1190,37 @@ fn mission_summary_managers_keep_the_services_proxy_and_exclusions() {
 }
 
 #[test]
-fn a_client_gets_no_secret_of_the_daemon() {
+fn a_client_gets_the_proxy_settings_but_no_secret_of_the_daemon() {
+    const CHILD: &str = "VAPOR_MANAGER_PROXY_FIXTURE";
+    const TEST: &str =
+        "manager_turn::tests::a_client_gets_the_proxy_settings_but_no_secret_of_the_daemon";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .envs(NETWORK_ENV.iter().map(|name| (name, name)))
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        return;
+    }
     // Cargo's own variables stand in for whatever a daemon may have.
     assert!(std::env::vars().any(|(name, _)| name.starts_with("CARGO")));
     let mut command = Command::new("/usr/bin/env");
     clean(&mut command, vec![("OWN".into(), "yes".into())]);
     let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
     assert!(out.contains("OWN=yes") && out.contains("PATH="), "{out}");
+    for name in NETWORK_ENV {
+        assert!(out.lines().any(|l| l == format!("{name}={name}")), "{name}");
+    }
     for (name, _) in out.lines().filter_map(|line| line.split_once('=')) {
-        assert!(KEPT.contains(&name) || name == "OWN", "{name} reaches it");
+        let kept = KEPT.contains(&name) || NETWORK_ENV.contains(&name);
+        assert!(kept || name == "OWN", "{name} reaches it");
     }
 }
 

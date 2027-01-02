@@ -56,6 +56,9 @@ fn client(
     )?;
     cmd.current_dir(work)
         .env_clear()
+        .envs(vapor_os::host::network_env())
+        // Codex from npm is a script that looks for Node here.
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
         .env("DO_NOT_TRACK", "1");
@@ -115,6 +118,20 @@ fn restricted(c: &Value) -> bool {
         && FEATURES.iter().all(|&k| c["features"][k] == false)
 }
 
+/// Two notices that Codex 0.180.0 sends on its own after a start. Neither changes what Vapor
+/// has checked, so neither is a reason to stop.
+fn startup_notice(msg: &Value) -> bool {
+    let notice = match msg["method"].as_str() {
+        // Advice about the settings, such as to install bubblewrap on Linux. `restricted` and
+        // `isolated_thread` check the ones that Vapor needs.
+        Some("configWarning") => true,
+        // Codex found the server of the login's workspace. A change of login has no reason.
+        Some("account/updated") => msg["params"]["reason"] == "workspaceRoutingReady",
+        _ => false,
+    };
+    notice && msg.get("id").is_none()
+}
+
 impl AppServerClient {
     // A full pipe can otherwise hold the lease forever when a client stops
     // reading. On timeout dropping the client also closes the process group.
@@ -137,23 +154,39 @@ impl AppServerClient {
     }
 
     fn next_frame(&self, deadline: Instant) -> Result<Value, String> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(INVALID)?;
-        let line = self
-            .lines_rx
-            .recv_timeout(remaining)
-            .map_err(|_| INVALID)?
-            .map_err(|_| INVALID)?
-            .ok_or(INVALID)?;
-        let msg = strict_frame(line.as_bytes()).map_err(|_| INVALID)?;
-        if !msg.is_object() || msg.get("error").is_some() || msg.get("warning").is_some() {
-            return Err(INVALID.into());
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(INVALID)?;
+            let line = self
+                .lines_rx
+                .recv_timeout(remaining)
+                .map_err(|_| INVALID)?
+                .map_err(|_| INVALID)?
+                .ok_or(INVALID)?;
+            let msg = strict_frame(line.as_bytes()).map_err(|_| INVALID)?;
+            if !msg.is_object() || msg.get("error").is_some() || msg.get("warning").is_some() {
+                return Err(INVALID.into());
+            }
+            if !startup_notice(&msg) {
+                return Ok(msg);
+            }
         }
-        Ok(msg)
     }
 
     pub(super) fn isolated_reply(&self, id: u64, deadline: Instant) -> Result<Value, String> {
+        // A quota change while checking the login invalidates the
+        // snapshot. Never send text on stale credit or plan evidence.
+        self.reply(id, deadline, |_| Err(INVALID.into()))
+    }
+
+    /// `notice` gets any other notice that comes before the reply.
+    fn reply(
+        &self,
+        id: u64,
+        deadline: Instant,
+        mut notice: impl FnMut(Value) -> Result<(), String>,
+    ) -> Result<Value, String> {
         for _ in 0..32 {
             let mut msg = self.next_frame(deadline)?;
             if let Some(key) = msg.get("id") {
@@ -164,9 +197,7 @@ impl AppServerClient {
             }
             match msg["method"].as_str() {
                 Some("remoteControl/status/changed") if msg["params"]["status"] == "disabled" => {}
-                // A quota change while checking the login invalidates the
-                // snapshot. Never send text on stale credit or plan evidence.
-                _ => return Err(INVALID.into()),
+                _ => notice(msg)?,
             }
         }
         Err(INVALID.into())
@@ -291,7 +322,7 @@ impl Session {
         }) {
             return Err(INVALID.into());
         }
-        let response = self.client.call(
+        let id = self.client.request(
             "turn/start",
             json!({
                 "threadId":self.thread,"model":self.model,"effort":"low",
@@ -299,9 +330,20 @@ impl Session {
             }),
             deadline,
         )?;
+        // Codex can start the turn before it replies. Its first notices wait here until the
+        // reply names the turn, and then get the same checks as the rest.
+        let mut early = Vec::new();
+        let response = self.client.reply(id, deadline, |msg| {
+            early.push(msg);
+            Ok(())
+        })?;
         let mut stream = turn::Receipt::start(&self.thread, &response["turn"]).ok_or(INVALID)?;
+        let mut early = early.into_iter();
         for _ in 0..4096 {
-            let msg = self.client.next_frame(deadline)?;
+            let msg = match early.next() {
+                Some(msg) => msg,
+                None => self.client.next_frame(deadline)?,
+            };
             if let Some(answer) = stream.consume(&msg)? {
                 return Ok(answer);
             }

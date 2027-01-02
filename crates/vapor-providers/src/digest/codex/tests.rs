@@ -8,6 +8,7 @@ use std::{
     fs,
     time::{SystemTime, UNIX_EPOCH},
 };
+use vapor_os::host::NETWORK_ENV;
 use vapor_proto::{AccountId, BasisPoints, QuotaWindow, UsageSnapshot};
 
 const MODEL: &str = "gpt-6.1-terra";
@@ -89,6 +90,7 @@ fn withdrawal_on_the_final_live_account_reply_prevents_turn_start() {
 fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() {
     // Give just this test two distinct home paths without changing the other tests' environment.
     const CHILD: &str = "VAPOR_TEST_CODEX_SUMMARY";
+    const PATH: &str = "/example/node/bin:/usr/bin:/bin";
     let Some(root) = std::env::var_os(CHILD) else {
         let dir = PrivateTempDir::create().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -96,6 +98,8 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
         fs::create_dir(root.join("fixed")).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
+            .envs(NETWORK_ENV.iter().map(|name| (name, name)))
+            .env("PATH", PATH)
             .env(CHILD, &root)
             .env("HOME", root.join("home"))
             .env("CFFIXED_USER_HOME", root.join("fixed"))
@@ -108,10 +112,18 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(root.join("profile/dispatched").is_file());
+        for login in ["file", "keyring"] {
+            let env = fs::read_to_string(root.join("profile/env").join(login)).unwrap();
+            assert!(env.lines().any(|l| l == format!("PATH={PATH}")), "{env}");
+            for name in NETWORK_ENV {
+                let found = env.lines().any(|l| l == format!("{name}={name}"));
+                assert!(found, "{login}: {name}");
+            }
+        }
         return;
     };
     let profile = Path::new(&root).join("profile");
-    fs::create_dir(&profile).unwrap();
+    fs::create_dir_all(profile.join("env")).unwrap();
     let (a, r, payer) = fixture(&profile);
     let calls = profile.join("dispatched");
     assert_eq!(crate::digest::eligible(&a, &r, 2_000_000), Ok(()));
@@ -158,6 +170,8 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     assert!(run(&a, &r, 1, "changed", &INPUT, || true).is_err());
     for mode in [
         "warning",
+        "new-login",
+        "new-reason",
         "no-isolation",
         "wrong-model",
         "tools",
@@ -196,6 +210,7 @@ fn after_dispatch_a_failed_turn_is_terminal_and_an_invalid_answer_keeps_usage() 
     let dir = PrivateTempDir::create().unwrap();
     let (a, r, payer) = fixture(dir.path());
     for (i, mode) in [
+        "early-other-turn",
         "warning-after",
         "tool-after",
         "different-turn",

@@ -6,6 +6,7 @@ use crate::claude_usage::PrivateTempDir;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use vapor_core::mission_routing::ModelFamily;
+use vapor_os::host::NETWORK_ENV;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow,
     UsageSnapshot,
@@ -524,6 +525,7 @@ printf '%s\n' "${11}" >> "$HOME/settings-sent"
 test "$PWD" != "$HOME"
 test -z "${GEMINI_API_KEY-}${CLAUDE_CONFIG_DIR-}"
 test "$BROWSER" = /usr/bin/false
+env > "$HOME/env"
 agent=".agents/agents/$5.md"
 grep -Fxq 'excludeDefaultComponents: true' "$agent"
 grep -Fxq 'tools: []' "$agent"
@@ -578,6 +580,7 @@ fn shared_dispatch_is_bound_to_one_fresh_tool_free_call() {
     child
         .current_dir(&home)
         .env_clear()
+        .envs(NETWORK_ENV.iter().map(|name| (name, name)))
         .env("HOME", &home)
         .env("TMPDIR", &home)
         .env("PATH", "/usr/bin:/bin")
@@ -596,6 +599,10 @@ fn shared_dispatch_is_bound_to_one_fresh_tool_free_call() {
     .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(fs::read(home.join("complete")).unwrap(), b"yes");
+    let env = fs::read_to_string(home.join("env")).unwrap();
+    for name in NETWORK_ENV {
+        assert!(env.lines().any(|l| l == format!("{name}={name}")), "{name}");
+    }
 }
 
 fn check_dispatch(home: &Path) {

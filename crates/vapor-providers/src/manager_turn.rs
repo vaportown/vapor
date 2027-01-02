@@ -33,6 +33,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use vapor_core::missions::Outcome;
 use vapor_core::secrets::redact_secrets;
+use vapor_os::host::NETWORK_ENV;
 use vapor_os::process::{kill_group, own_group};
 use vapor_proto::home::Secs;
 use vapor_proto::missions::ManagerAnswer;
@@ -45,7 +46,8 @@ const LINE: usize = 1024 * 1024;
 /// How much of an error matters.
 const NOISE: usize = 4 * 1024;
 
-/// What a client keeps of the daemon's environment. Anything else could be a secret.
+/// What a client keeps of the daemon's environment, besides [`NETWORK_ENV`]. Anything else
+/// could be a secret.
 const KEPT: &[&str] = &[
     "HOME",
     "PATH",
@@ -65,17 +67,6 @@ const KEPT: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
 ];
 
 const CLAUDE: &[&str] = &[
@@ -248,7 +239,8 @@ impl Job<'_> {
 }
 
 fn clean(command: &mut Command, own: Vec<(String, String)>) {
-    let kept = KEPT.iter().filter_map(|k| Some((k, std::env::var_os(k)?)));
+    let kept = KEPT.iter().chain(NETWORK_ENV);
+    let kept = kept.filter_map(|k| Some((k, std::env::var_os(k)?)));
     command.env_clear().envs(kept).envs(own);
 }
 

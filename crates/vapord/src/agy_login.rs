@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, process::Stdio};
 use tokio::process::Command;
 use vapor_core::PoolLedger;
+use vapor_os::host::NETWORK_ENV;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind,
@@ -423,6 +424,7 @@ pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
     // The helper owns and reaps its isolated PTY process, including on its internal deadline.
     let output = Command::new("python3")
         .args(["-I", "-c", script, binary])
+        .args(NETWORK_ENV)
         .env("HOME", home)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -458,6 +460,45 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: false,
         }
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_check_passes_the_proxy_settings_and_no_secret() {
+        const CHILD: &str = "VAPOR_SIGN_IN_CHECK_FIXTURE";
+        const TEST: &str =
+            "agy_login::tests::the_sign_in_check_passes_the_proxy_settings_and_no_secret";
+        if let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) {
+            assert!(
+                observe(home.join("agy").to_str().unwrap(), &home)
+                    .await
+                    .is_none()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        vapor_test_support::write_executable(
+            dir.path().join("agy"),
+            "#!/bin/sh\nenv > \"$HOME/env\"\n",
+            0o700,
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .envs(NETWORK_ENV.iter().map(|name| (name, name)))
+            .env("ANTHROPIC_API_KEY", "secret")
+            .env(CHILD, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        let env = std::fs::read_to_string(dir.path().join("env")).unwrap();
+        for name in NETWORK_ENV {
+            assert!(env.lines().any(|l| l == format!("{name}={name}")), "{name}");
+        }
+        assert!(!env.contains("ANTHROPIC_API_KEY"));
     }
 
     #[test]

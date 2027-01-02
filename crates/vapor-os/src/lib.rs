@@ -7,7 +7,8 @@
 //! interface per module.
 //!
 //! - [`disk`]: space available on the filesystem for a job's scratch directory.
-//! - [`host`]: the operating system's version and the administrator's managed settings.
+//! - [`host`]: the operating system's version, the administrator's managed settings, and
+//!   the variables that lead to the internet.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
 //! - [`peer`]: which local process is on the other end of a connection, and whose
 //!   descendant it is.

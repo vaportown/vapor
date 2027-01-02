@@ -213,6 +213,7 @@ pub(super) fn command(home: &Path, program: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
+        .envs(vapor_os::host::network_env())
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("TERM", "dumb")
