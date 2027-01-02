@@ -45,6 +45,7 @@ const INDENT: u16 = 2;
 /// Cells that a title keeps before the words beside it give way.
 const TITLE: usize = 24;
 const BRIEF_COMPLETE: &str = "Brief complete";
+pub(crate) const RESULTS: &str = "Mission results";
 /// The seconds before an asker stops waiting in which the time has a warm color.
 const LAST: Secs = 10;
 /// With fewer rows than this for the queue, the other parts need them more than its next items.
@@ -371,7 +372,87 @@ fn is_report(need: &Need) -> bool {
     !need.care && !need.unchecked && matches!(need.kind, NeedKind::MissionResult | NeedKind::Review)
 }
 
+// [missions.stop] A stopped report asks where to keep it. The manager
+// uses a separate question for anything that needs a decision.
+pub(crate) fn completed(need: &Need) -> bool {
+    need.kind == NeedKind::MissionResult && !need.failed && !need.care && !need.unchecked
+}
+
+// [missions.stop] A short summary puts pending priorities on the first line.
+// Linked missions can then come before a separate line of resolved findings.
+fn same_counts(snapshot: &str, current: &str) -> bool {
+    if snapshot == current {
+        return true;
+    }
+    let mut lines = current.lines();
+    let first = lines.next().unwrap_or_default();
+    let (then, priorities) = snapshot.split_once(" · ").unwrap_or((snapshot, ""));
+    let (now, pending) = first.split_once(" · ").unwrap_or((first, ""));
+    // Older daemons also include the command for the full report.
+    let outcomes = lines
+        .take_while(|line| !line.starts_with("Details · vapor mission show "))
+        .filter(|line| {
+            !line.starts_with("Report ")
+                && !line.starts_with("Owner ")
+                && !line.starts_with("Sent to ")
+                && !line.ends_with(" more linked missions")
+        });
+    priorities == pending
+        && std::iter::once(now)
+            .chain(outcomes)
+            .flat_map(|line| line.split(", "))
+            .eq(then.split(", "))
+}
+
+/// [missions.stop] The dated counts are useful when ownership has changed.
+/// Compare all the counts. Leave the saved text and manager's words alone.
+fn result_body(need: &Need) -> Option<&str> {
+    use vapor_core::missions::stop::COMPLETION_TITLE;
+    if !completed(need) {
+        return None;
+    }
+    let (heading, body) = need.text.split_once('\n').unwrap_or((&need.text, ""));
+    if heading != COMPLETION_TITLE {
+        return None;
+    }
+    if let Some((line, report)) = body.split_once('\n')
+        && let Some(then) = line.strip_prefix("Findings at completion · ")
+        && let Some(current) = need
+            .detail
+            .as_deref()
+            .and_then(|s| s.strip_prefix("Current findings · "))
+        && same_counts(then, current)
+    {
+        return Some(report);
+    }
+    Some(body)
+}
+
+fn keep_or_archive(need: &Need) -> bool {
+    use vapor_core::missions::stop::{ARCHIVE, KEEP_RESULT};
+    let Reply::One { answers } = &need.reply else {
+        return false;
+    };
+    completed(need)
+        && matches!(answers.as_slice(), [archive, keep]
+        if archive.label == ARCHIVE && keep.label == KEEP_RESULT && !archive.opens && !keep.opens)
+}
+
 fn request_rows(need: &Need, width: usize) -> Vec<Line> {
+    if let Some(body) = result_body(need) {
+        let mut lines = report(
+            need,
+            "No reply needed. Scheduled checks stopped.",
+            width,
+            Tone::Text,
+        );
+        lines.extend(report(need, body, width, Tone::Text));
+        if keep_or_archive(need) {
+            let help = "Archive closes the mission’s tabs. Keep in Missions clears this notice. Both keep the report. Neither starts work.";
+            lines.extend(report(need, help, width, Tone::Dim));
+        }
+        return lines;
+    }
     if is_report(need) {
         return report(need, &need.text, width, Tone::Text);
     }
@@ -490,7 +571,9 @@ fn choices(need: &Need, long: Option<usize>, home: &Home, cx: &Cx) -> Vec<Choice
         choices.push(Choice::Read);
     }
     let opens = opens && !choices.contains(&Choice::Open);
-    choices.push(Choice::Later);
+    if !completed(need) || home.needs.len() > 1 || choices.is_empty() {
+        choices.push(Choice::Later);
+    }
     choices.extend(opens.then_some(Choice::Open));
     choices
 }
@@ -880,14 +963,13 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
 }
 
 fn report_with_findings(need: &Need) -> bool {
-    need.kind == NeedKind::MissionResult && !need.failed && need.detail.is_some()
+    completed(need) && need.detail.is_some()
 }
 
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
     // [missions.chat] Keep the age of the report when its chat had a later turn.
-    let idle = if need.kind == NeedKind::MissionResult
-        && !need.failed
+    let idle = if completed(need)
         && let Some(id) = need.mission.as_deref()
         && let Some(mission) = home.missions.iter().find(|m| m.id == id)
         && let Some(chat) = mission.chat.as_deref().and_then(|id| home.session(id))
@@ -900,7 +982,7 @@ fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
     };
     // [missions.stop] The explanation in the saved report can be below
     // the fold when ownership has changed since the report.
-    if report_with_findings(need) {
+    if completed(need) && (idle.is_none() || need.detail.is_some()) {
         return [
             Token::new(Tone::Dim, BRIEF_COMPLETE)
                 .or(2, "complete")
@@ -1001,7 +1083,7 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
 
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
-    let report = is_report(need).then(|| tiles::plain(&need.text));
+    let report = is_report(need).then(|| tiles::plain(result_body(need).unwrap_or(&need.text)));
     let first = report
         .as_deref()
         .unwrap_or(&need.text)
@@ -1079,19 +1161,21 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
         why.push(Line::blank());
     }
     // Two cells stay free at the right end of the ground.
-    let ground = Cx {
+    let inset = Cx {
         width: cx.width.saturating_sub(2),
         ..*cx
     };
-    let request = request_rows(need, ground.width.into());
+    let request = request_rows(need, inset.width.into());
     let edge = || std::iter::once(Line::blank());
-    let request = held(need, &ground).into_iter().chain(request);
+    let request = held(need, &inset).into_iter().chain(request);
     let request = edge().chain(request).chain(edge());
     let answers = 1 + pills(need, &choices(need, None, home, cx), None, &[], cx).len();
-    let request = request.map(|line| Line {
-        ground: Ground::Alarm,
-        ..line
-    });
+    let ground = if completed(need) {
+        Ground::Soft
+    } else {
+        Ground::Alarm
+    };
+    let request = request.map(|line| Line { ground, ..line });
     let request: Vec<_> = request.collect();
     let used = lines.len() + why.len() + request.len() + answers;
     lines.extend(why);
@@ -1425,7 +1509,9 @@ impl Queue {
                 shown.choices.insert(i + 1, Choice::Send);
             }
         }
-        let mut needs_choice = need.care || need.unchecked;
+        // [missions.stop] Finishing a brief never selects Archive, even
+        // when a resize puts the entire report in the side preview.
+        let mut needs_choice = need.care || need.unchecked || need.kind == NeedKind::MissionResult;
         if self.page.is_none() {
             let long = shown.text.len();
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
@@ -1597,6 +1683,12 @@ impl Queue {
     /// The keys that choose a first answer, for the foot and for Enter without one. Up isn't
     /// among them, because it leads to the item above.
     fn first(&self, shown: &Shown<'_>, cx: &Cx) -> (&'static str, &'static str) {
+        if completed(shown.need) {
+            return (
+                "←→ choose",
+                "Use ← or → to choose what to do with the report.",
+            );
+        }
         match self.arrow(shown, Code::Down, cx) {
             Some(_) => ("←↓→ choose", CHOOSE_ROWS),
             None => ("←→ choose", CHOOSE),
@@ -2392,6 +2484,14 @@ impl Part for Queue {
             return Some(head.tap(KEYS[0].0));
         }
         let keys = Token::new(Tone::Dim, "←↑↓→ ↵").or(2, "");
+        if !ended && items.iter().all(|need| completed(need)) {
+            let results = Head {
+                name: RESULTS,
+                sign: sign(items[0]),
+                ..head
+            };
+            return Some(results.left(vec![count]).right(vec![keys]).tap("rest"));
+        }
         let head = head.left(vec![count]).right(vec![kinds, keys]);
         Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
     }
@@ -2439,6 +2539,12 @@ impl Part for Queue {
             };
         }
         let (does, enter) = match shown.choice() {
+            Some(Choice::Answer(0)) if keep_or_archive(need) => {
+                ("Close the mission’s tabs".into(), "↵ archive")
+            }
+            Some(Choice::Answer(1)) if keep_or_archive(need) => {
+                ("Dismiss this notice".into(), "↵ keep")
+            }
             Some(Choice::ShowAll(rows)) => (line_count(rows), "↵ show all"),
             Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
             Some(Choice::Answer(n)) => {
@@ -2477,10 +2583,14 @@ impl Part for Queue {
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
+            Some(Choice::Open) if need.session.is_none() && report_with_findings(need) => {
+                ("Show findings".into(), "↵ open")
+            }
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
             None if self.opening_question(need, cx) => (OPENING.into(), self.first(&shown, cx).0),
             None if shown.inline.is_some() => (line_count(all), "↵ read"),
+            None if keep_or_archive(need) => ("Keep or archive".into(), self.first(&shown, cx).0),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);

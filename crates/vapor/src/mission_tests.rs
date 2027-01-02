@@ -1021,6 +1021,8 @@ Log
         ..MissionPlan::default()
     });
     report.state = MissionState::Done;
+    report.mission.status_line =
+        "Kept the earlier version. [Report](file:///work/reports/checks.md)".into();
     report.findings = serde_json::from_value(serde_json::json!({
         "links":{"priority":"P1","title":"Bad link","state":"reported","detail":"Check the example."},
         "upload":{"priority":"P0","title":"Lost upload","state":"open","detail":"One retry.","to":"m-fix"},
@@ -1030,6 +1032,7 @@ Log
     let output = show(&report, NOW, 0);
     for words in [
         "brief complete, scheduled checks stopped",
+        "Report (/work/reports/checks.md)",
         "1 unassigned, 1 open, 1 verified",
         "P1 links · Bad link · unassigned",
         "P0 upload · Lost upload · open · owner m-fix (paused)",

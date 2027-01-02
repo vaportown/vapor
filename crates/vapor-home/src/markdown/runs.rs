@@ -20,6 +20,17 @@ pub(super) struct Runs {
     spans: Vec<Span>,
 }
 
+/// [missions.stop] Show a local file beside its label without adding an open action.
+/// Keep escapes in a URI, and never present a remote host as a local path.
+fn local_file(url: &str) -> Option<&str> {
+    let address = url.split(['?', '#']).next()?;
+    let path = address.strip_prefix("file://")?;
+    if !path.starts_with('/') || path.starts_with("//") || Safe::new(path).as_str() != path {
+        return None;
+    }
+    Some(if path.contains('%') { address } else { path })
+}
+
 impl Runs {
     pub fn has_link(&self) -> bool {
         self.spans.iter().any(|span| span.web.is_some())
@@ -52,7 +63,14 @@ impl Runs {
             if label.text.is_empty() {
                 self.push(Safe::new(url).as_str(), mark, None);
             } else {
+                let caption = label.text.trim();
+                let path = local_file(url).filter(|p| *p != caption && url != caption);
                 self.append(label);
+                if let Some(path) = path {
+                    self.push(" (", mark, None);
+                    self.push(path, Inline { code: true, ..mark }, None);
+                    self.push(")", mark, None);
+                }
             }
             return;
         };

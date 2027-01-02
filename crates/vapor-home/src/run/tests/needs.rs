@@ -39,6 +39,42 @@ fn clear() -> StatusFrame {
     }
 }
 
+// [queue.first] [missions.stop] A report survives a question arriving and leaving.
+#[test]
+fn rex_distinguishes_a_completed_report_from_a_request_for_an_answer() {
+    let question = a_question().needs.remove(0);
+    let mut report = sample::mission_result().needs.remove(0);
+    let mut done = StatusReport::from_vapor(ProgramStatus::Done, "Mission results");
+    done.id = Some("vapor-needs".into());
+    let done = StatusFrame::Report(done);
+    let first = needs(2, std::slice::from_ref(&report));
+    report.detail = Some("Owner changed".into());
+    let refreshed = needs(3, std::slice::from_ref(&report));
+    let mixed = needs(4, &[question.clone(), report.clone()]);
+    let another = Need {
+        id: "second".into(),
+        ..report.clone()
+    };
+    let more = needs(5, &[question, report.clone(), another]);
+    let remaining = needs(6, std::slice::from_ref(&report));
+    // Even a change of severity without a new version must surface.
+    report.failed = true;
+    let events = vec![
+        (0, all(1, sample::quiet())),
+        (100, first),
+        (200, refreshed),
+        (300, mixed),
+        (350, more),
+        (400, remaining),
+        (500, needs(7, &[report])),
+        (600, needs(8, &[])),
+    ];
+    assert_eq!(
+        play_with(&rex(), events, 600).statuses,
+        [done.clone(), blocked(), done, blocked(), clear()]
+    );
+}
+
 #[test]
 fn rex_needs_you_follows_the_queue_in_the_screen_pane() {
     let events = || {

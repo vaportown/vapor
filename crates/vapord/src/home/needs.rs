@@ -215,7 +215,13 @@ pub(super) fn with_missions(needs: &mut Vec<Need>, missions: &[wire::Mission]) {
             if !need.failed && !mission.findings.is_empty() {
                 // The dated manager report stays intact. Put current ownership
                 // in the detail, which is read again with the mission list.
-                let details = mission.findings.iter().map(|line| line.text.as_str());
+                // The Open mission button leads to the longer list and CLI
+                // command. Keep the owners and counts above the manager's report.
+                let details = mission
+                    .findings
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .take_while(|line| !line.starts_with("Details · vapor mission show "));
                 need.detail = Some(details.collect::<Vec<_>>().join("\n"));
             }
             return if need.failed {

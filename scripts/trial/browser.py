@@ -76,6 +76,10 @@ class Browser(http.server.BaseHTTPRequestHandler):
         if what == "eval":
             if tab["url"] == "https://claude.ai/oauth/authorize":
                 login = json.loads(FILE.read_text())
+                if ".focus(" in more["expression"]:
+                    if login.get("email_step") == "codeField":
+                        note("code field focused", tab=key)
+                    return self.answer({"value": True})
                 if "el.click()" in more["expression"]:
                     if not login["web_signed_in"]:
                         return self.answer({"value": False})
@@ -84,6 +88,8 @@ class Browser(http.server.BaseHTTPRequestHandler):
                     return self.answer({"value": True})
                 if login["web_signed_in"]:
                     state = {"path": "/oauth/authorize", "loggedInAs": [login["email"]], "buttons": [{"text": "Authorize"}]}
+                elif step := login.get("email_step"):
+                    state = {"path": "/magic-link" if step == "codeShown" else "/login", "isLoginPage": True, "emailStep": step}
                 elif tab.get("redirect"):
                     state = {"path": "/verify", "isChallengePage": True}
                 else:
